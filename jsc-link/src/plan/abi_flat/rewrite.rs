@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, SpillSlot,
-    ValueDef, ValueId,
+    BlockTarget, Carrier, CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee,
+    RTerm, Root, SpillSlot, SwitchCase, ThrowingOpMut, ValueDef, ValueId,
 };
-use crate::jir::semantic::{Callee, ConstTree, TypeId};
+use crate::jir::semantic::{ConstTree, TypeId};
 use crate::jir::types::TypeTable;
 
 use super::plan::AbiPlan;
 use super::shapes::{
     default_const_tree, is_flattenable_scalar, mask_bits, mut_enum_shape, store_view_ty,
-    FlatParamKind, FlatResultKind, FlatSig, MutEnumShape, ParamAccess,
+    FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape, ParamAccess,
+    ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -38,8 +39,7 @@ pub fn rewrite_callee(func: &mut Func, sig: &FlatSig) {
 
 pub(super) fn rewrite_callee_with(func: &mut Func, sig: &FlatSig, types: Option<&TypeTable>) {
     let (entry_ops, params, state) = rewrite_callee_params(func, sig, types);
-    func.params.clone_from(&params);
-    func.blocks[RBlockId(0)].params = params;
+    *func.params_mut() = params;
     let orig_ops = std::mem::take(&mut func.blocks[RBlockId(0)].plain_ops);
     if state.mut_enum_entries.is_empty() {
         func.blocks[RBlockId(0)].plain_ops = entry_ops.into_iter().chain(orig_ops).collect();
@@ -52,9 +52,9 @@ pub(super) fn rewrite_callee_with(func: &mut Func, sig: &FlatSig, types: Option<
         rewrite_callee_returns(func, sig, types, &outs, &state);
     }
 
-    func.sig.abi.parameters = func.params.len() as u16;
+    func.sig.abi.parameters = func.params().len() as u16;
     func.sig.arguments = func
-        .params
+        .params()
         .iter()
         .map(|param| func.values[*param].ty)
         .collect();
@@ -74,7 +74,7 @@ fn rewrite_callee_params(
         orig_params_by_pos: BTreeMap::new(),
     };
 
-    for (position, param) in func.params.clone().iter().enumerate() {
+    for (position, param) in func.params().to_vec().iter().enumerate() {
         state.orig_params_by_pos.insert(position, *param);
         let Some(flat) = sig.params.get(position).and_then(Option::as_ref) else {
             params.push(*param);
@@ -90,7 +90,7 @@ fn rewrite_callee_params(
                 // Physical-only parameters remain one semantic JIR parameter; Phase C expands them.
                 params.push(*param);
             }
-            FlatParamKind::ScalarRef { mutable, .. } => {
+            FlatParamKind::ScalarRef { access } => {
                 let v_in = define(func, flat.ty, origin);
                 params.push(v_in);
                 let cell = func.cells.push(CellDef {
@@ -114,7 +114,7 @@ fn rewrite_callee_params(
                     kind: OpKind::BorrowView {
                         root: Root::Cell(cell),
                         path: Vec::new(),
-                        mutable: *mutable,
+                        mutable: access.is_mutable(),
                     },
                 });
                 state.scalar_cells.insert(position, cell);
@@ -252,13 +252,13 @@ fn rewrite_callee_returns(
             .last()
             .map(|op| op.origin)
             .unwrap_or(OriginId(0));
-        let result_reads: Vec<ValueId> = match &sig.result {
-            Some(result) => match &result.kind {
+        let result_reads: Vec<ValueId> = match sig.return_mode() {
+            FlatReturnModeRef::Direct(result) => match &result.kind {
                 FlatResultKind::Aggregate { field_tys, passed } => {
                     let base = returned.expect("a flat aggregate result returns a value");
                     passed
                         .iter()
-                        .map(|&field| {
+                        .map(|field| {
                             let value = define(func, field_tys[field as usize], origin);
                             func.blocks[block].plain_ops.push(Op {
                                 result: Some(value),
@@ -280,7 +280,7 @@ fn rewrite_callee_returns(
                 | FlatResultKind::NicheProduct(_)
                 | FlatResultKind::Slice { .. } => Vec::new(),
             },
-            None => Vec::new(),
+            FlatReturnModeRef::Canonical | FlatReturnModeRef::OutFieldPrimary => Vec::new(),
         };
 
         let mut cur_block = block;
@@ -289,8 +289,7 @@ fn rewrite_callee_returns(
             let Some(param) = param_opt else { continue };
             match &param.kind {
                 FlatParamKind::ScalarRef {
-                    mutable: true,
-                    written: true,
+                    access: ScalarRefAccess::MutWritten,
                 } => {
                     let value = define(func, param.ty, origin);
                     func.blocks[cur_block].plain_ops.push(Op {
@@ -358,13 +357,13 @@ fn rewrite_callee_returns(
             }
         }
 
+        let returns_out_field = matches!(sig.return_mode(), FlatReturnModeRef::OutFieldPrimary);
         let mut spilled: Vec<ValueId> = result_reads.iter().skip(1).copied().collect();
-        spilled.extend(out_reads.iter().skip(usize::from(sig.returns_out_field)));
-        let result_offset = sig
-            .result
-            .as_ref()
-            .filter(|result| !result.is_aggregate())
-            .map_or(0, |_| sig.result_spills());
+        spilled.extend(out_reads.iter().skip(usize::from(returns_out_field)));
+        let result_offset = match sig.return_mode() {
+            FlatReturnModeRef::Direct(result) if !result.is_aggregate() => sig.result_spills(),
+            _ => 0,
+        };
         for (index, value) in spilled.into_iter().enumerate() {
             func.blocks[cur_block].plain_ops.push(Op {
                 result: None,
@@ -377,7 +376,7 @@ fn rewrite_callee_returns(
         }
         if let Some(primary) = result_reads
             .first()
-            .or_else(|| sig.returns_out_field.then(|| &out_reads[0]))
+            .or_else(|| returns_out_field.then(|| &out_reads[0]))
         {
             func.blocks[cur_block].term = RTerm::Return(Some(*primary));
         } else if cur_block != block {
@@ -385,12 +384,16 @@ fn rewrite_callee_returns(
         }
     }
 
-    if let Some(FlatResultKind::Aggregate { field_tys, passed }) =
-        sig.result.as_ref().map(|r| &r.kind)
-    {
-        func.sig.result = field_tys[passed[0] as usize];
-    } else if sig.returns_out_field {
-        func.sig.result = sig.out_ty(outs[0]);
+    match sig.return_mode() {
+        FlatReturnModeRef::Direct(result) => {
+            if let FlatResultKind::Aggregate { field_tys, passed } = &result.kind {
+                func.sig.result = field_tys[passed.first() as usize];
+            }
+        }
+        FlatReturnModeRef::OutFieldPrimary => {
+            func.sig.result = sig.out_ty(outs[0]);
+        }
+        FlatReturnModeRef::Canonical => {}
     }
 }
 
@@ -454,17 +457,16 @@ impl MutEnumEmit<'_> {
                     edge_args.push(val);
                 }
             }
-            self.func.blocks[arm].term = RTerm::Goto(join, edge_args);
+            self.func.blocks[arm].term = RTerm::Goto(BlockTarget::new(join, edge_args));
             arms.push(arm);
         }
-        let cases: Vec<(u128, RBlockId, Vec<ValueId>)> = self.shape.variants[..k - 1]
+        let cases: Vec<SwitchCase> = self.shape.variants[..k - 1]
             .iter()
             .enumerate()
             .map(|(variant_index, variant)| {
-                (
+                SwitchCase::bare(
                     mask_bits(variant.logical_discr as u128, self.shape.discr_bytes),
                     arms[variant_index],
-                    Vec::new(),
                 )
             })
             .collect();
@@ -472,7 +474,7 @@ impl MutEnumEmit<'_> {
             scrut: discr,
             scrut_ty: self.shape.discr_ty,
             cases,
-            default: (arms[k - 1], Vec::new()),
+            default: BlockTarget::bare(arms[k - 1]),
         };
         let mut join_params = Vec::with_capacity(1 + self.shape.payload_tys.len());
         join_params.push(define(self.func, self.shape.discr_ty, self.origin));
@@ -527,17 +529,16 @@ fn emit_mut_enum_rebuild_switch(
                 fields,
             },
         });
-        func.blocks[arm].term = RTerm::Goto(join, vec![agg_v]);
+        func.blocks[arm].term = RTerm::Goto(BlockTarget::new(join, vec![agg_v]));
         arms.push(arm);
     }
-    let cases: Vec<(u128, RBlockId, Vec<ValueId>)> = shape.variants[..k - 1]
+    let cases: Vec<SwitchCase> = shape.variants[..k - 1]
         .iter()
         .enumerate()
         .map(|(variant_index, variant)| {
-            (
+            SwitchCase::bare(
                 mask_bits(variant.logical_discr as u128, shape.discr_bytes),
                 arms[variant_index],
-                Vec::new(),
             )
         })
         .collect();
@@ -545,7 +546,7 @@ fn emit_mut_enum_rebuild_switch(
         scrut: tag_val,
         scrut_ty: shape.discr_ty,
         cases,
-        default: (arms[k - 1], Vec::new()),
+        default: BlockTarget::bare(arms[k - 1]),
     };
     let rebuilt = define(func, shape.ty, origin);
     func.blocks[join].params.push(rebuilt);
@@ -553,9 +554,7 @@ fn emit_mut_enum_rebuild_switch(
 }
 
 fn push_block(func: &mut Func) -> RBlockId {
-    let id = func.blocks.next_idx();
     func.blocks.push(RBlock {
-        id,
         params: Vec::new(),
         plain_ops: Vec::new(),
         term: RTerm::Unreachable,
@@ -575,31 +574,31 @@ struct InvokePost {
 
 fn rewrite_call_result(
     func: &mut Func,
-    op: &mut Op,
+    op_result: &mut Option<ValueId>,
     sig: &FlatSig,
     outs: &[(usize, u32)],
     origin: OriginId,
 ) -> Option<ValueId> {
-    let aggregate_result = op.result;
-    let flat_primary = match (&sig.result, aggregate_result) {
-        (Some(result), Some(_)) => match &result.kind {
+    let aggregate_result = *op_result;
+    match (sig.return_mode(), aggregate_result) {
+        (FlatReturnModeRef::Direct(result), Some(_)) => match &result.kind {
             FlatResultKind::Aggregate { field_tys, passed } => {
-                let value = define(func, field_tys[passed[0] as usize], origin);
-                op.result = Some(value);
+                let value = define(func, field_tys[passed.first() as usize], origin);
+                *op_result = Some(value);
                 Some(value)
             }
             _ => None,
         },
-        (Some(result), None) if result.is_aggregate() => {
-            op.result = None;
+        (FlatReturnModeRef::Direct(result), None) if result.is_aggregate() => {
+            *op_result = None;
+            None
+        }
+        (FlatReturnModeRef::OutFieldPrimary, _) => {
+            *op_result = Some(define(func, sig.out_ty(outs[0]), origin));
             None
         }
         _ => None,
-    };
-    if sig.result.is_none() && sig.returns_out_field {
-        op.result = Some(define(func, sig.out_ty(outs[0]), origin));
     }
-    flat_primary
 }
 
 /// Rewrites every call `func` makes to a flat callee, in place.
@@ -615,10 +614,10 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
         for mut op in ops {
             let sig = match &op.kind {
                 OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    host: None,
+                    callee: RCallee::Direct { item, .. },
+                    semantic,
                     ..
-                } => plan.call_signature(*item).cloned(),
+                } if !semantic.is_host() => plan.call_signature(*item).cloned(),
                 _ => None,
             };
             let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) else {
@@ -632,7 +631,7 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
 
             let outs = sig.out_fields();
             let aggregate_result = op.result;
-            let flat_primary = rewrite_call_result(func, &mut op, &sig, &outs, origin);
+            let flat_primary = rewrite_call_result(func, &mut op.result, &sig, &outs, origin);
             let primary = op.result;
             if let OpKind::Call { args, .. } = &mut op.kind {
                 *args = flat_args;
@@ -663,10 +662,10 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
             } => {
                 let sig = match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
-                    } => plan.call_signature(*item).cloned(),
+                    } if !semantic.is_host() => plan.call_signature(*item).cloned(),
                     _ => None,
                 };
                 if let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) {
@@ -677,9 +676,12 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
 
                     let outs = sig.out_fields();
                     let aggregate_result = op.result;
-                    let flat_primary = rewrite_call_result(func, &mut op, &sig, &outs, origin);
+                    let op_result = op
+                        .call_like_result_mut()
+                        .expect("invoke call has result slot");
+                    let flat_primary = rewrite_call_result(func, op_result, &sig, &outs, origin);
                     let primary = op.result;
-                    if let OpKind::Call { args, .. } = &mut op.kind {
+                    if let ThrowingOpMut::Call { args, .. } = op.as_throwing_mut() {
                         *args = flat_args;
                     }
                     let needs_rebuild = matches!(
@@ -688,7 +690,7 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                     );
                     if needs_rebuild || !outs.is_empty() {
                         invoke_posts.push(InvokePost {
-                            normal: normal.0,
+                            normal: normal.block,
                             sig,
                             outs,
                             aggregate_result,
@@ -844,7 +846,7 @@ fn emit_aggregate_result_rebuild(
     let mut fields = Vec::with_capacity(field_tys.len());
     for (field, &ty) in field_tys.iter().enumerate() {
         let field = field as u32;
-        let value = if passed.contains(&field) {
+        let value = if passed.contains(field) {
             let value = if lane == 0 {
                 first
             } else {
@@ -899,16 +901,17 @@ impl CopyBackCx<'_> {
         pointers: &BTreeMap<usize, ValueId>,
     ) {
         let origin = self.origin;
+        let returns_out_field = matches!(sig.return_mode(), FlatReturnModeRef::OutFieldPrimary);
         // Read every out-field from primary / SpillRead immediately after the Call so later
         // control flow cannot clobber spill registers, then store back per parameter.
         let out_values: Vec<ValueId> = outs
             .iter()
             .enumerate()
-            .map(|(index, out_field)| match (index, sig.returns_out_field) {
+            .map(|(index, out_field)| match (index, returns_out_field) {
                 (0, true) => primary.expect("a flat return defines a value"),
                 _ => {
                     let register = SpillSlot::new(
-                        sig.result_spills() + index as u32 + 1 - u32::from(sig.returns_out_field),
+                        sig.result_spills() + index as u32 + 1 - u32::from(returns_out_field),
                     )
                     .expect("non-zero copy-back spill register");
                     let value = define(self.func, sig.out_ty(*out_field), origin);
@@ -927,8 +930,7 @@ impl CopyBackCx<'_> {
             let Some(param) = param_opt else { continue };
             match &param.kind {
                 FlatParamKind::ScalarRef {
-                    mutable: true,
-                    written: true,
+                    access: ScalarRefAccess::MutWritten,
                 } => {
                     let value = out_values[out_cursor];
                     out_cursor += 1;

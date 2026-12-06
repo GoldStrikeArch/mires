@@ -8,9 +8,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::semantic::ItemId;
-use crate::plan::abi_flat::AbiPlan;
+use crate::plan::abi_flat::{AbiPlan, AbiReason};
 
 const SPEED_SMALL_PROGRAM_SLACK_BYTES: u64 = 4_096;
+
+/// Verdict for one ABI-connected economic group after local measurement screening.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum GroupVerdict {
+    Keep,
+    Drop(AbiReason),
+}
 
 /// Fast uncompressed local delta computed over only the functions touched by one economic group.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -43,25 +50,21 @@ pub(crate) fn evaluate_groups_local(
     });
     let scheduled = crate::par::map(&order, |&idx| {
         let plan = candidate.subset(&groups[idx]);
-        let outcome = match screen(&plan) {
-            None => Err("validation.physical-measurement"),
+        let verdict = match screen(&plan) {
+            None => GroupVerdict::Drop(AbiReason::PhysicalMeasurement),
             Some(delta) => decide_local(&plan, delta),
         };
-        (idx, outcome)
+        (idx, verdict)
     });
-    let mut outcomes: Vec<Option<Result<(), &'static str>>> = vec![None; groups.len()];
-    for (idx, outcome) in scheduled {
-        outcomes[idx] = Some(outcome);
-    }
 
     let mut selected: BTreeSet<ItemId> = BTreeSet::new();
-    let mut reasons: BTreeMap<ItemId, String> = BTreeMap::new();
-    for (items, outcome) in groups.into_iter().zip(outcomes) {
-        match outcome.expect("every economic group was evaluated") {
-            Ok(()) => selected.extend(items),
-            Err(reason) => {
-                for item in items {
-                    reasons.insert(item, reason.to_owned());
+    let mut reasons: BTreeMap<ItemId, AbiReason> = BTreeMap::new();
+    for (idx, verdict) in scheduled {
+        match verdict {
+            GroupVerdict::Keep => selected.extend(groups[idx].iter().copied()),
+            GroupVerdict::Drop(reason) => {
+                for &item in &groups[idx] {
+                    reasons.insert(item, reason.clone());
                 }
             }
         }
@@ -70,7 +73,7 @@ pub(crate) fn evaluate_groups_local(
     candidate.with_economic_selection(&selected, &reasons)
 }
 
-fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> Result<(), &'static str> {
+fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> GroupVerdict {
     let speed_exempt = plan.has_slice_param()
         || plan.has_off_zero_slice()
         || plan.has_i64_pair_abi()
@@ -87,12 +90,12 @@ fn decide_local(plan: &AbiPlan, delta: LocalDelta) -> Result<(), &'static str> {
         || (delta.delta_min as u64) <= (delta.before_min / 2).max(SPEED_SMALL_PROGRAM_SLACK_BYTES);
 
     if !(alloc_win || exempt_ok || size_win || delta.call_graph_changed) {
-        return Err("cost.hotness-evidence-missing");
+        return GroupVerdict::Drop(AbiReason::HotnessEvidenceMissing);
     }
     if !within_size_cap {
-        return Err("cost.speed-growth-budget");
+        return GroupVerdict::Drop(AbiReason::SpeedGrowthBudget);
     }
-    Ok(())
+    GroupVerdict::Keep
 }
 
 #[cfg(test)]
@@ -124,7 +127,8 @@ mod tests {
 
     fn decision_reason<'a>(plan: &'a AbiPlan, name: &str) -> Option<&'a str> {
         plan.decision(&JsName::new(name.to_owned()))
-            .and_then(|d| d.reason.as_deref())
+            .and_then(|d| d.reason())
+            .map(AbiReason::as_str)
     }
 
     #[test]

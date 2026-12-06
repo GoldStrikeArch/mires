@@ -62,15 +62,22 @@ fn build_op_and_term_uses(func: &Func) -> (Vec<Vec<(RBlockId, usize)>>, Vec<bool
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SliceOffset {
+    Zero,
+    Dynamic {
+        value: ValueId,
+        known_const: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SliceOrigin {
     /// Underlying immutable `&[T]` slice value.
     src_slice: ValueId,
     /// Element type `T`.
     elem_ty: TypeId,
-    /// Dynamic offset in elements (`None` means offset 0).
-    offset: Option<ValueId>,
-    /// Constant offset in elements (`Some(0)` when `offset` is `None`).
-    const_offset: Option<u64>,
+    /// Offset from the start of `src_slice`, in elements.
+    offset: SliceOffset,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -480,8 +487,7 @@ fn trace_ptr_origin(
                     return Some(SliceOrigin {
                         src_slice: src,
                         elem_ty: s_elem,
-                        offset: None,
-                        const_offset: Some(0),
+                        offset: SliceOffset::Zero,
                     });
                 }
                 return None;
@@ -504,15 +510,17 @@ fn trace_ptr_origin(
                 return None;
             }
             let base = trace_ptr_origin(func, table, du, views, elem_ty, *l, depth - 1)?;
-            if base.offset.is_some() {
+            if !matches!(base.offset, SliceOffset::Zero) {
                 return None;
             }
-            let const_off = const_u64_of(func, table, du, *r);
+            let known_const = const_u64_of(func, table, du, *r);
             Some(SliceOrigin {
                 src_slice: base.src_slice,
                 elem_ty: base.elem_ty,
-                offset: Some(*r),
-                const_offset: const_off,
+                offset: SliceOffset::Dynamic {
+                    value: *r,
+                    known_const,
+                },
             })
         }
         _ => None,
@@ -587,7 +595,7 @@ fn find_unsigned_int_ty(table: &TypeTable, bits: u32) -> Option<TypeId> {
         .iter()
         .find(|d| {
             d.js.transparent.is_none()
-                && matches!(d.kind, TypeKind::Integer { signed: false, bits: b } if b == bits)
+                && matches!(d.kind, TypeKind::Integer { signed: false, width } if width.bits() == bits)
         })
         .map(|d| d.id)
 }
@@ -743,8 +751,8 @@ fn decompose_byte_ptr_stores(
                 };
                 let (elem_ty, elem_ref_ty, direct_elems, elem_count, elem_bytes) =
                     match inner_desc.kind {
-                        TypeKind::Integer { bits, .. } if matches!(bits, 16 | 32 | 64) => {
-                            (cur_ty, None, None, None, bits / 8)
+                        TypeKind::Integer { width, .. } if matches!(width.bits(), 16 | 32 | 64) => {
+                            (cur_ty, None, None, None, u32::from(width.bytes()))
                         }
                         TypeKind::Array { element, length } if (1..=4).contains(&length) => {
                             let Some(ed) = table.get(element) else {
@@ -753,13 +761,13 @@ fn decompose_byte_ptr_stores(
                             if ed.js.transparent.is_some() {
                                 continue;
                             }
-                            let TypeKind::Integer { bits, .. } = ed.kind else {
+                            let TypeKind::Integer { width, .. } = ed.kind else {
                                 continue;
                             };
-                            if !matches!(bits, 8 | 16 | 32 | 64) {
+                            if !matches!(width.bits(), 8 | 16 | 32 | 64) {
                                 continue;
                             }
-                            let eb = bits / 8;
+                            let eb = u32::from(width.bytes());
                             if (length as u32) * eb > 16 {
                                 continue;
                             }
@@ -1015,16 +1023,14 @@ fn peel_byte_array_wrapper(
             fields.push(tf.field);
             ty = tf.ty;
         } else if let TypeKind::Adt {
-            form: crate::jir::types::NominalForm::Struct,
-            variants,
+            kind:
+                crate::jir::types::AdtKind::Struct {
+                    fields: sfields, ..
+                },
             ..
         } = &desc.kind
         {
-            let [variant] = variants.as_slice() else {
-                return None;
-            };
-            let non_zst: Vec<(u32, TypeId)> = variant
-                .fields
+            let non_zst: Vec<(u32, TypeId)> = sfields
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| !table.is_zst(f.ty))
@@ -2147,7 +2153,7 @@ pub(super) fn forward_slice_views(
                         let Some(orig) = info.origin else {
                             continue;
                         };
-                        let Some(idx) = orig.offset else {
+                        let SliceOffset::Dynamic { value: idx, .. } = orig.offset else {
                             continue;
                         };
                         if func.values[*v].ty != func.values[orig.src_slice].ty {
@@ -2198,7 +2204,11 @@ pub(super) fn forward_slice_views(
                         let Some(orig) = info.origin else {
                             continue;
                         };
-                        let Some(k) = orig.const_offset else {
+                        let SliceOffset::Dynamic {
+                            known_const: Some(k),
+                            ..
+                        } = orig.offset
+                        else {
                             continue;
                         };
                         if k == 0 || func.values[res].ty != func.values[orig.src_slice].ty {
@@ -2268,31 +2278,39 @@ pub(super) fn forward_slice_views(
                         else {
                             continue;
                         };
-                        let load_off = if let Some(off) = orig.const_offset {
-                            if off.checked_add(n).is_none() {
-                                continue;
+                        let load_off = match orig.offset {
+                            SliceOffset::Zero => ByteLoadOffset::Const(0),
+                            SliceOffset::Dynamic {
+                                known_const: Some(off),
+                                ..
+                            } => {
+                                if off.checked_add(n).is_none() {
+                                    continue;
+                                }
+                                ByteLoadOffset::Const(off)
                             }
-                            ByteLoadOffset::Const(off)
-                        } else if let Some(dyn_off) = orig.offset {
-                            let off_ty = func.values[dyn_off].ty;
-                            let Some((false, bits)) = table.int_info(off_ty) else {
-                                continue;
-                            };
-                            if !matches!(bits, 32 | 64)
-                                || func.values[dyn_off].carrier != Carrier::Baseline
-                                || !du
-                                    .def_block(dyn_off)
-                                    .is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb))
-                            {
-                                continue;
+                            SliceOffset::Dynamic {
+                                value: dyn_off,
+                                known_const: None,
+                            } => {
+                                let off_ty = func.values[dyn_off].ty;
+                                let Some((false, bits)) = table.int_info(off_ty) else {
+                                    continue;
+                                };
+                                if !matches!(bits, 32 | 64)
+                                    || func.values[dyn_off].carrier != Carrier::Baseline
+                                    || !du
+                                        .def_block(dyn_off)
+                                        .is_some_and(|def_bb| cfg.doms.dominates(def_bb, bb))
+                                {
+                                    continue;
+                                }
+                                ByteLoadOffset::Dynamic {
+                                    val: dyn_off,
+                                    ty: off_ty,
+                                    bytes: (bits / 8) as u8,
+                                }
                             }
-                            ByteLoadOffset::Dynamic {
-                                val: dyn_off,
-                                ty: off_ty,
-                                bytes: (bits / 8) as u8,
-                            }
-                        } else {
-                            continue;
                         };
                         if !du
                             .def_block(orig.src_slice)

@@ -45,12 +45,13 @@
 //!   verifies its rewrite with, naming the carriers it committed. A carrier no plan committed is
 //!   still a verify failure, so a lowering can never be handed a shape it has no emission for.
 //! - `Host` is accepted by the verifier (it type-checks) when emitted by lowering passes.
-//! - An intrinsic is always [`OpKind::Intrinsic`]; `Call` with [`Callee::Intrinsic`] is rejected so
-//!   a lowerer has one place to dispatch on the name.
+//! - An intrinsic is always [`OpKind::Intrinsic`]; [`OpKind::Call`] carries [`RCallee`], which
+//!   has no intrinsic variant and embeds the callee [`ValueId`] inside [`RCallee::Indirect`].
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
+use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
@@ -58,10 +59,10 @@ use rcgjs_object::index_vec::{Idx, IndexVec};
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::semantic::{
-    AssertMessage, BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DirectItemRef, DropGlue,
-    HostPayload, ItemId, Signature, TypeId, UnaryOp,
+    AssertMessage, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DirectItemRef,
+    DropGlue, HostPayload, ItemId, Signature, TypeId, UnaryOp,
 };
-use rcgjs_object::jir::types::{NominalForm, SigAbi, SigTable, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, SigAbi, SigTable, TypeKind, TypeTable};
 use rcgjs_object::jir::verify::{VerifyError, VerifyErrorKind};
 
 /// An SSA value: an index into [`Func::values`].
@@ -156,14 +157,12 @@ pub struct Func {
     pub item: ItemId,
     /// The Rust signature and JavaScript ABI shape, exactly the JIR-S body's.
     pub sig: Signature,
-    /// The parameters in JavaScript ABI order: one per MIR argument, a spread tuple already
-    /// counted as its arity by `sig.abi`. Equal to block 0's `params`.
-    pub params: Vec<ValueId>,
     /// Indexed by [`ValueId`].
     pub values: IndexVec<ValueId, ValueDef>,
     /// Indexed by [`CellId`].
     pub cells: IndexVec<CellId, CellDef>,
-    /// Indexed by [`RBlockId`].
+    /// Indexed by [`RBlockId`]. Block 0 is the entry block whose [`RBlock::params`] are the
+    /// function's parameters in JavaScript ABI order (accessible via [`Func::params`]).
     pub blocks: IndexVec<RBlockId, RBlock>,
 }
 
@@ -173,6 +172,31 @@ impl AsRef<Func> for Func {
         self
     }
 }
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for super::AnyStage {}
+    impl Sealed for super::PreAbi {}
+    impl Sealed for super::AbiRewritten {}
+}
+
+/// Sealed marker trait for valid [`VerifiedFunc`] compiler lifecycle stages.
+pub trait FuncStage: private::Sealed {}
+
+impl FuncStage for AnyStage {}
+impl FuncStage for PreAbi {}
+impl FuncStage for AbiRewritten {}
+
+/// Sealed marker trait for initial [`VerifiedFunc`] stages that may be entered directly from a
+/// freshly verified [`Func`] ([`AnyStage`] or [`PreAbi`]).
+///
+/// [`AbiRewritten`] intentionally does **not** implement `InitialStage`: a raw [`Func`] cannot
+/// construct `VerifiedFunc<AbiRewritten>` directly and must transition through
+/// [`VerifiedFunc<PreAbi>`](VerifiedFunc).
+pub trait InitialStage: FuncStage {}
+
+impl InitialStage for AnyStage {}
+impl InitialStage for PreAbi {}
 
 /// Default stage marker when a consumer accepts any verified [`Func`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -199,23 +223,25 @@ pub enum PassResult<T, E> {
     Abort(E),
 }
 
-/// Compile-time capability witness that the wrapped [`Func`] passed IR verification and sits at
-/// phantom compiler lifecycle stage `S`.
+/// Compile-time capability witness that the wrapped [`Func`] passed IR verification under the
+/// recorded [`CarrierPolicy`] and sits at phantom compiler lifecycle stage `S`.
 ///
-/// Both fields are private so outside code can never construct a `VerifiedFunc` without going
-/// through one of the verifying constructors on [`Func`].
+/// All fields are private so outside code can never construct a `VerifiedFunc` without going
+/// through one of the verifying constructors on [`Func`] (which require `S:` [`InitialStage`]) or
+/// a valid stage transition method.
 ///
 /// # Compile-time invariants
 ///
 /// Direct construction from outside [`crate::repr`] is rejected:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use std::marker::PhantomData;
-/// use mires_jir_ssa::repr::{AnyStage, Func, VerifiedFunc};
+/// use mires_jir_ssa::repr::{AnyStage, CarrierPolicy, Func, VerifiedFunc};
 ///
 /// fn forge(func: Func) -> VerifiedFunc<AnyStage> {
 ///     VerifiedFunc {
 ///         func,
+///         policy: CarrierPolicy::BASELINE,
 ///         _stage: PhantomData,
 ///     }
 /// }
@@ -223,7 +249,7 @@ pub enum PassResult<T, E> {
 ///
 /// Passing a [`PreAbi`] function where an [`AbiRewritten`] function is required is rejected:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use mires_jir_ssa::repr::{AbiRewritten, PreAbi, VerifiedFunc};
 ///
 /// fn lower_phase_c(_func: &VerifiedFunc<AbiRewritten>) {}
@@ -232,9 +258,31 @@ pub enum PassResult<T, E> {
 ///     lower_phase_c(func);
 /// }
 /// ```
+///
+/// Constructing `VerifiedFunc<AbiRewritten>` directly from a raw [`Func`] is rejected because
+/// [`AbiRewritten`] does not implement [`InitialStage`]:
+///
+/// ```compile_fail,E0277
+/// use mires_jir_ssa::repr::{AbiRewritten, Func, VerifiedFunc};
+/// use rcgjs_object::jir::types::TypeTable;
+///
+/// fn forge_abi_rewritten(func: Func, table: &TypeTable) -> VerifiedFunc<AbiRewritten> {
+///     func.into_verified::<AbiRewritten>(table).unwrap()
+/// }
+/// ```
+///
+/// Stage traits are sealed so outside code cannot forge custom stages:
+///
+/// ```compile_fail,E0277
+/// use mires_jir_ssa::repr::FuncStage;
+///
+/// struct CustomStage;
+/// impl FuncStage for CustomStage {}
+/// ```
 #[derive(Debug)]
 pub struct VerifiedFunc<S = AnyStage> {
     func: Func,
+    policy: CarrierPolicy,
     _stage: std::marker::PhantomData<fn(S) -> S>,
 }
 
@@ -243,6 +291,7 @@ impl<S> Clone for VerifiedFunc<S> {
     fn clone(&self) -> Self {
         Self {
             func: self.func.clone(),
+            policy: self.policy,
             _stage: std::marker::PhantomData,
         }
     }
@@ -264,17 +313,25 @@ impl<S> VerifiedFunc<S> {
         &self.func
     }
 
+    /// Returns the [`CarrierPolicy`] under which this function was last verified.
+    #[inline]
+    pub fn carrier_policy(&self) -> CarrierPolicy {
+        self.policy
+    }
+
     /// Unwraps the inner [`Func`] so a pass can mutate and re-verify it.
     #[inline]
     pub fn into_inner(self) -> Func {
         self.func
     }
 
-    /// Erases the phantom stage marker into [`AnyStage`] while preserving the verification witness.
+    /// Erases the phantom stage marker into [`AnyStage`] while preserving the verification witness
+    /// and [`CarrierPolicy`].
     #[inline]
     pub fn erase_stage(self) -> VerifiedFunc<AnyStage> {
         VerifiedFunc {
             func: self.func,
+            policy: self.policy,
             _stage: std::marker::PhantomData,
         }
     }
@@ -290,7 +347,7 @@ impl<S> VerifiedFunc<S> {
 
     /// Retargets direct `Call` and `Drop` [`ItemId`]s in place.
     ///
-    /// [`Func::verify`] never inspects [`Callee::Direct::item`] or [`DropGlue::Direct::item`], so
+    /// [`Func::verify`] never inspects [`RCallee::Direct`] or [`DropGlue::Direct`] item IDs, so
     /// updating direct call/drop target item IDs (e.g. for region-scoped clones) preserves every
     /// verified invariant without re-running the verifier.
     pub fn retarget_direct_items(
@@ -299,22 +356,22 @@ impl<S> VerifiedFunc<S> {
         mut map_drop: impl FnMut(ItemId, StrId) -> Option<ItemId>,
     ) {
         for block in &mut self.func.blocks {
-            for op in block.all_ops_mut() {
-                match &mut op.kind {
-                    OpKind::Call {
-                        callee: Callee::Direct { item, link_name },
+            for mut op in block.all_ops_mut() {
+                match op.as_throwing_mut() {
+                    Some(ThrowingOpMut::Call {
+                        callee: RCallee::Direct { item, link_name },
                         ..
-                    } => {
+                    }) => {
                         if let Some(new_item) = map_call(*item, *link_name) {
                             *item = new_item;
                         }
                     }
-                    OpKind::Drop {
-                        glue: DropGlue::Direct { item, link_name },
+                    Some(ThrowingOpMut::Drop {
+                        glue: DropGlue::Direct(target),
                         ..
-                    } => {
-                        if let Some(new_item) = map_drop(*item, *link_name) {
-                            *item = new_item;
+                    }) => {
+                        if let Some(new_item) = map_drop(target.item, target.link_name) {
+                            target.item = new_item;
                         }
                     }
                     _ => {}
@@ -329,8 +386,8 @@ impl<S> VerifiedFunc<S> {
     /// preserves every verified invariant without re-running the verifier.
     pub fn map_call_semantics(&mut self, mut map: impl FnMut(&mut CallSemantic)) {
         for block in &mut self.func.blocks {
-            for op in block.all_ops_mut() {
-                if let OpKind::Call { semantic, .. } = &mut op.kind {
+            for mut op in block.all_ops_mut() {
+                if let Some(ThrowingOpMut::Call { semantic, .. }) = op.as_throwing_mut() {
                     map(semantic);
                 }
             }
@@ -364,6 +421,7 @@ impl<S> VerifiedFunc<S> {
                 self.func
                     .verify_carriers(table, policy)
                     .map_err(map_verify_err)?;
+                self.policy = policy;
                 Ok((self, out))
             }
             PassResult::Abort(err) => Err(err),
@@ -397,6 +455,7 @@ impl<S> VerifiedFunc<S> {
                 self.func
                     .verify_carriers_with_interns(interns, policy)
                     .map_err(map_verify_err)?;
+                self.policy = policy;
                 Ok((self, out))
             }
             PassResult::Abort(err) => Err(err),
@@ -406,17 +465,43 @@ impl<S> VerifiedFunc<S> {
 
 impl VerifiedFunc<PreAbi> {
     /// Advances an unmodified [`PreAbi`] function to [`AbiRewritten`] without re-running the
-    /// verifier.
+    /// verifier, preserving its verified [`CarrierPolicy`].
     ///
     /// Callers may only use this when physical ABI rewriting was a no-op for this function.
-    /// Modified functions must instead unwrap via [`Self::into_inner`] and re-verify into
-    /// `VerifiedFunc<AbiRewritten>`.
+    /// Modified functions must instead transition through [`Self::try_rewrite_to_abi`].
     #[inline]
     pub fn into_abi_rewritten_unchanged(self) -> VerifiedFunc<AbiRewritten> {
         VerifiedFunc {
             func: self.func,
+            policy: self.policy,
             _stage: std::marker::PhantomData,
         }
+    }
+
+    /// Mutates a [`PreAbi`] function into physical ABI form, verifies it against `table` under
+    /// `carriers`, and advances its capability token to [`AbiRewritten`].
+    ///
+    /// This is the sole verifying transition into `VerifiedFunc<AbiRewritten>`; raw [`Func`]s
+    /// cannot enter [`AbiRewritten`] directly because [`AbiRewritten`] does not implement
+    /// [`InitialStage`].
+    pub fn try_rewrite_to_abi<T>(
+        mut self,
+        table: &TypeTable,
+        carriers: CarrierPolicy,
+        mutate: impl FnOnce(&mut Func) -> T,
+    ) -> Result<(VerifiedFunc<AbiRewritten>, T), Box<VerifyError>> {
+        let out = mutate(&mut self.func);
+        self.func
+            .verify_carriers(table, carriers)
+            .map_err(Box::new)?;
+        Ok((
+            VerifiedFunc {
+                func: self.func,
+                policy: carriers,
+                _stage: std::marker::PhantomData,
+            },
+            out,
+        ))
     }
 }
 
@@ -560,11 +645,11 @@ impl CarrierPolicy {
 
 /// One block: parameters, straight-line plain ops, and one terminator.
 ///
+/// The block's [`RBlockId`] is its index inside [`Func::blocks`] (no duplicate `id` field).
 /// Any unwind-protected operation lives inside [`RTerm::Invoke::op`] rather than in `plain_ops`,
 /// so appending to or retaining `plain_ops` can never displace or delete a protected op.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RBlock {
-    pub id: RBlockId,
     /// The values bound on entry from the incoming edge's arguments.
     pub params: Vec<ValueId>,
     /// Non-protected operations executed before [`Self::term`].
@@ -611,20 +696,166 @@ impl ExactSizeIterator for BlockOps<'_> {
 
 impl std::iter::FusedIterator for BlockOps<'_> {}
 
-/// Mutable iterator over every [`Op`] in an [`RBlock`] in execution order (`plain_ops`, followed
-/// by the embedded [`RTerm::Invoke::op`] if present).
+/// Mutable handle to an operation in an [`RBlock`], preserving the invariant that an
+/// [`RTerm::Invoke`] op can only be mutated through [`InvokeOp`]'s throwing-only API.
+#[derive(Debug)]
+pub enum OpMut<'a> {
+    Plain(&'a mut Op),
+    Invoke(&'a mut InvokeOp),
+}
+
+impl<'a> OpMut<'a> {
+    /// Read-only view of the underlying [`Op`].
+    #[inline]
+    pub fn as_op(&self) -> &Op {
+        match self {
+            Self::Plain(op) => op,
+            Self::Invoke(invoke) => invoke.as_op(),
+        }
+    }
+
+    /// The defined SSA value, if any.
+    #[inline]
+    pub fn result(&self) -> Option<ValueId> {
+        self.as_op().result
+    }
+
+    /// Mutable reference to the defined SSA value, if one is present (for SSA renumbering).
+    #[inline]
+    pub fn result_mut(&mut self) -> Option<&mut ValueId> {
+        match self {
+            Self::Plain(op) => op.result.as_mut(),
+            Self::Invoke(invoke) => invoke.result_mut(),
+        }
+    }
+
+    /// Mutable access to `result: Option<ValueId>` when this op is call-like (`Call`, `Intrinsic`,
+    /// or `Host`), returning `None` for non-call-like ops.
+    #[inline]
+    pub fn call_like_result_mut(&mut self) -> Option<&mut Option<ValueId>> {
+        match self {
+            Self::Plain(op) => matches!(
+                op.kind,
+                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+            )
+            .then_some(&mut op.result),
+            Self::Invoke(invoke) => invoke.call_like_result_mut(),
+        }
+    }
+
+    /// The diagnostic origin of this operation.
+    #[inline]
+    pub fn origin(&self) -> OriginId {
+        self.as_op().origin
+    }
+
+    /// Mutable reference to the diagnostic origin of this operation.
+    #[inline]
+    pub fn origin_mut(&mut self) -> &mut OriginId {
+        match self {
+            Self::Plain(op) => &mut op.origin,
+            Self::Invoke(invoke) => invoke.origin_mut(),
+        }
+    }
+
+    /// Borrows this operation as a throwing op if its kind is one of the 5 throwing kinds.
+    #[inline]
+    pub fn as_throwing(&self) -> Option<ThrowingOpRef<'_>> {
+        match self {
+            Self::Plain(op) => op.kind.as_throwing(),
+            Self::Invoke(invoke) => Some(invoke.as_throwing()),
+        }
+    }
+
+    /// Mutably borrows this operation's payload if its kind is one of the 5 throwing kinds.
+    #[inline]
+    pub fn as_throwing_mut(&mut self) -> Option<ThrowingOpMut<'_>> {
+        match self {
+            Self::Plain(op) => op.kind.as_throwing_mut(),
+            Self::Invoke(invoke) => Some(invoke.as_throwing_mut()),
+        }
+    }
+
+    /// Replaces the kind of this operation with a [`ThrowingOpKind`] (invariant-preserving for
+    /// both plain and invoke ops).
+    #[inline]
+    pub fn set_throwing_kind(&mut self, kind: ThrowingOpKind) {
+        match self {
+            Self::Plain(op) => op.kind = kind.into(),
+            Self::Invoke(invoke) => invoke.set_kind(kind),
+        }
+    }
+
+    /// Mutably visits every [`ValueId`] operand read by this op, in operand order.
+    #[inline]
+    pub fn visit_values_mut(&mut self, f: impl FnMut(&mut ValueId)) {
+        match self {
+            Self::Plain(op) => op.kind.visit_values_mut(f),
+            Self::Invoke(invoke) => invoke.visit_values_mut(f),
+        }
+    }
+
+    /// Mutably visits every [`CellId`] referenced by this op.
+    #[inline]
+    pub fn visit_cells_mut(&mut self, f: impl FnMut(&mut CellId)) {
+        match self {
+            Self::Plain(op) => op.kind.visit_cells_mut(f),
+            Self::Invoke(invoke) => invoke.visit_cells_mut(f),
+        }
+    }
+
+    /// Unwraps the mutable plain [`Op`] reference if this handle refers to a plain op.
+    #[inline]
+    pub fn into_plain(self) -> Option<&'a mut Op> {
+        match self {
+            Self::Plain(op) => Some(op),
+            Self::Invoke(_) => None,
+        }
+    }
+
+    /// Unwraps the mutable [`InvokeOp`] reference if this handle refers to an invoke op.
+    #[inline]
+    pub fn into_invoke(self) -> Option<&'a mut InvokeOp> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Invoke(invoke) => Some(invoke),
+        }
+    }
+}
+
+impl Deref for OpMut<'_> {
+    type Target = Op;
+
+    #[inline]
+    fn deref(&self) -> &Op {
+        self.as_op()
+    }
+}
+
+impl AsRef<Op> for OpMut<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Op {
+        self.as_op()
+    }
+}
+
+/// Mutable iterator over every op in an [`RBlock`] in execution order (`plain_ops`, followed by
+/// the embedded [`RTerm::Invoke::op`] if present).
 #[derive(Debug)]
 pub struct BlockOpsMut<'a> {
     plain: std::slice::IterMut<'a, Op>,
-    invoke: Option<&'a mut Op>,
+    invoke: Option<&'a mut InvokeOp>,
 }
 
 impl<'a> Iterator for BlockOpsMut<'a> {
-    type Item = &'a mut Op;
+    type Item = OpMut<'a>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.plain.next().or_else(|| self.invoke.take())
+        self.plain
+            .next()
+            .map(OpMut::Plain)
+            .or_else(|| self.invoke.take().map(OpMut::Invoke))
     }
 
     #[inline]
@@ -637,7 +868,10 @@ impl<'a> Iterator for BlockOpsMut<'a> {
 impl DoubleEndedIterator for BlockOpsMut<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.invoke.take().or_else(|| self.plain.next_back())
+        self.invoke
+            .take()
+            .map(OpMut::Invoke)
+            .or_else(|| self.plain.next_back().map(OpMut::Plain))
     }
 }
 
@@ -653,13 +887,13 @@ impl std::iter::FusedIterator for BlockOpsMut<'_> {}
 impl RBlock {
     /// The operation protected by [`RTerm::Invoke`], if this block terminates with `Invoke`.
     #[inline]
-    pub fn invoke_op(&self) -> Option<&Op> {
+    pub fn invoke_op(&self) -> Option<&InvokeOp> {
         self.term.invoke_op()
     }
 
     /// Mutable access to the operation protected by [`RTerm::Invoke`], if any.
     #[inline]
-    pub fn invoke_op_mut(&mut self) -> Option<&mut Op> {
+    pub fn invoke_op_mut(&mut self) -> Option<&mut InvokeOp> {
         self.term.invoke_op_mut()
     }
 
@@ -668,7 +902,7 @@ impl RBlock {
     pub fn all_ops(&self) -> BlockOps<'_> {
         BlockOps {
             plain: self.plain_ops.iter(),
-            invoke: self.term.invoke_op(),
+            invoke: self.term.invoke_op().map(InvokeOp::as_op),
         }
     }
 
@@ -695,19 +929,19 @@ impl RBlock {
         if idx < self.plain_ops.len() {
             Some(&self.plain_ops[idx])
         } else if idx == self.plain_ops.len() {
-            self.term.invoke_op()
+            self.term.invoke_op().map(InvokeOp::as_op)
         } else {
             None
         }
     }
 
-    /// Returns a mutable reference to the op at logical index `idx`.
+    /// Returns a mutable handle to the op at logical index `idx`.
     #[inline]
-    pub fn op_mut(&mut self, idx: usize) -> Option<&mut Op> {
+    pub fn op_mut(&mut self, idx: usize) -> Option<OpMut<'_>> {
         if idx < self.plain_ops.len() {
-            Some(&mut self.plain_ops[idx])
+            Some(OpMut::Plain(&mut self.plain_ops[idx]))
         } else if idx == self.plain_ops.len() {
-            self.term.invoke_op_mut()
+            self.term.invoke_op_mut().map(OpMut::Invoke)
         } else {
             None
         }
@@ -730,10 +964,686 @@ impl RBlock {
     /// Mutably visits every [`ValueId`] read by this block (all ops in order, then terminator
     /// uses).
     pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        for op in self.all_ops_mut() {
-            op.kind.visit_values_mut(&mut f);
+        for mut op in self.all_ops_mut() {
+            op.visit_values_mut(&mut f);
         }
         self.term.visit_values_mut(f);
+    }
+}
+
+/// The call target of a JIR-R [`OpKind::Call`] (or [`ThrowingOpKind::Call`]).
+///
+/// Unlike JIR-S [`rcgjs_object::jir::semantic::Callee`]:
+/// - Compiler intrinsics are unrepresentable here (they are always [`OpKind::Intrinsic`]).
+/// - The callee function pointer operand (`ValueId`) lives directly inside [`Self::Indirect`],
+///   so indirect calls cannot omit their function value and non-indirect calls cannot attach one.
+///
+/// # Compile-time invariants
+///
+/// Intrinsics are not a variant of [`RCallee`]:
+///
+/// ```compile_fail,E0599
+/// use mires_jir_ssa::repr::RCallee;
+/// use rcgjs_object::jir::interns::StrId;
+///
+/// let _ = RCallee::Intrinsic {
+///     name: StrId(0),
+///     types: Vec::new(),
+///     fallback: None,
+/// };
+/// ```
+///
+/// Direct calls cannot attach a `function` operand:
+///
+/// ```compile_fail,E0559
+/// use mires_jir_ssa::repr::{RCallee, ValueId};
+/// use rcgjs_object::jir::interns::StrId;
+/// use rcgjs_object::jir::semantic::{DefinitionId, ItemId};
+///
+/// let item = ItemId {
+///     definition: DefinitionId { crate_id: 0, local_hash: 0 },
+///     instantiation: 0,
+/// };
+/// let _ = RCallee::Direct {
+///     item,
+///     link_name: StrId(0),
+///     function: Some(ValueId(0)),
+/// };
+/// ```
+///
+/// [`OpKind::Call`] carries no separate `function` or `host` field:
+///
+/// ```compile_fail,E0559
+/// use mires_jir_ssa::repr::{OpKind, RCallee, ValueId};
+/// use rcgjs_object::jir::origin::CallerLocation;
+/// use rcgjs_object::jir::semantic::CallSemantic;
+///
+/// let _ = OpKind::Call {
+///     callee: RCallee::Nop,
+///     function: Some(ValueId(0)),
+///     args: Vec::new(),
+///     track_caller: CallerLocation::None,
+///     semantic: CallSemantic::Ordinary,
+/// };
+/// ```
+///
+/// ```compile_fail,E0559
+/// use mires_jir_ssa::repr::{OpKind, RCallee};
+/// use rcgjs_object::jir::origin::CallerLocation;
+/// use rcgjs_object::jir::semantic::CallSemantic;
+///
+/// let _ = OpKind::Call {
+///     callee: RCallee::Nop,
+///     args: Vec::new(),
+///     track_caller: CallerLocation::None,
+///     semantic: CallSemantic::Ordinary,
+///     host: None,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum RCallee {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// A resolved monomorphic instance with a body of its own.
+    Direct { item: ItemId, link_name: StrId },
+    /// A foreign (`extern` block) item with the Rust ABI and a plain-identifier symbol.
+    Foreign {
+        definition: DefinitionId,
+        symbol: StrId,
+    },
+    /// A call through a function pointer or an unresolvable `FnDef`.
+    ///
+    /// `function` is the callee SSA value; `signature` is its callable Rust type.
+    Indirect {
+        function: ValueId,
+        signature: TypeId,
+    },
+    /// A virtual call: `slot` is the absolute vtable slot and `receiver` is the `dyn` type
+    /// dispatched on (the receiver SSA value itself is `args[0]`).
+    Virtual { slot: u32, receiver: TypeId },
+    /// A call the lowering emits as `__rt.<member>(...)`.
+    Runtime { member: StrId, sysroot: bool },
+    /// A call that lowers to nothing (`drop_in_place::<T>` for empty drop glue).
+    Nop,
+}
+
+impl RCallee {
+    /// Returns the indirect callee [`ValueId`] if this is [`Self::Indirect`].
+    #[inline]
+    pub const fn indirect_function(&self) -> Option<ValueId> {
+        match *self {
+            Self::Indirect { function, .. } => Some(function),
+            Self::Direct { .. }
+            | Self::Foreign { .. }
+            | Self::Virtual { .. }
+            | Self::Runtime { .. }
+            | Self::Nop => None,
+        }
+    }
+
+    /// Invokes `f` with any [`ValueId`] read by this callee target ([`Self::Indirect::function`]).
+    #[inline]
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        if let Self::Indirect { function, .. } = *self {
+            f(function);
+        }
+    }
+
+    /// Mutably visits any [`ValueId`] read by this callee target ([`Self::Indirect::function`]).
+    #[inline]
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        if let Self::Indirect { function, .. } = self {
+            f(function);
+        }
+    }
+}
+
+/// Operations that may throw / unwind and are therefore legal inside [`RTerm::Invoke`].
+///
+/// Non-throwing operations (`Const`, `Copy`, `Binary`, `Field`, ...) do not exist in this enum,
+/// making non-throwing [`RTerm::Invoke`] terminators unrepresentable at compile time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ThrowingOpKind {
+    /// Append-only: postcard serializes this enum by index.
+    Call {
+        callee: RCallee,
+        args: Vec<ValueId>,
+        track_caller: CallerLocation,
+        semantic: CallSemantic,
+    },
+    Intrinsic {
+        name: StrId,
+        types: Vec<TypeId>,
+        fallback: Option<DirectItemRef>,
+        args: Vec<ValueId>,
+        track_caller: CallerLocation,
+    },
+    Host {
+        payload: HostPayload,
+        args: Vec<ValueId>,
+    },
+    Drop {
+        root: Root,
+        path: Vec<Proj>,
+        glue: DropGlue,
+    },
+    Assert {
+        cond: ValueId,
+        expected: bool,
+        msg: RAssertMessage,
+        track_caller: CallerLocation,
+    },
+}
+
+impl ThrowingOpKind {
+    /// Whether an op of this kind defines a value (`None` for call-like ops, `Some(false)` for
+    /// `Drop` and `Assert`).
+    #[inline]
+    pub const fn produces_value(&self) -> Option<bool> {
+        match self {
+            Self::Call { .. } | Self::Intrinsic { .. } | Self::Host { .. } => None,
+            Self::Drop { .. } | Self::Assert { .. } => Some(false),
+        }
+    }
+
+    /// Every value this throwing op reads, in operand order.
+    pub fn uses(&self) -> Vec<ValueId> {
+        let mut uses = Vec::new();
+        self.for_each_use(|v| uses.push(v));
+        uses
+    }
+
+    /// Invokes `f` with every [`ValueId`] operand read by this throwing op, in operand order.
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        match self {
+            Self::Call { callee, args, .. } => {
+                callee.for_each_use(&mut f);
+                args.iter().copied().for_each(f);
+            }
+            Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
+                args.iter().copied().for_each(f);
+            }
+            Self::Drop { root, path, .. } => {
+                if let Root::Value(v) = root {
+                    f(*v);
+                }
+                for proj in path {
+                    if let Proj::Index(v) = proj {
+                        f(*v);
+                    }
+                }
+            }
+            Self::Assert { cond, msg, .. } => {
+                f(*cond);
+                msg.for_each_use(f);
+            }
+        }
+    }
+
+    /// Mutably visits every [`ValueId`] operand read by this throwing op, in operand order.
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        match self {
+            Self::Call { callee, args, .. } => {
+                callee.visit_values_mut(&mut f);
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
+                for arg in args {
+                    f(arg);
+                }
+            }
+            Self::Drop { root, path, .. } => {
+                if let Root::Value(v) = root {
+                    f(v);
+                }
+                for proj in path {
+                    if let Proj::Index(v) = proj {
+                        f(v);
+                    }
+                }
+            }
+            Self::Assert { cond, msg, .. } => {
+                f(cond);
+                msg.visit_values_mut(f);
+            }
+        }
+    }
+
+    /// Mutably visits every [`CellId`] referenced by this throwing op.
+    pub fn visit_cells_mut(&mut self, mut f: impl FnMut(&mut CellId)) {
+        if let Self::Drop {
+            root: Root::Cell(cell),
+            ..
+        } = self
+        {
+            f(cell);
+        }
+    }
+}
+
+impl From<ThrowingOpKind> for OpKind {
+    #[inline]
+    fn from(kind: ThrowingOpKind) -> Self {
+        match kind {
+            ThrowingOpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            },
+            ThrowingOpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            },
+            ThrowingOpKind::Host { payload, args } => Self::Host { payload, args },
+            ThrowingOpKind::Drop { root, path, glue } => Self::Drop { root, path, glue },
+            ThrowingOpKind::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            } => Self::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            },
+        }
+    }
+}
+
+impl TryFrom<OpKind> for ThrowingOpKind {
+    type Error = OpKind;
+
+    #[inline]
+    fn try_from(kind: OpKind) -> Result<Self, Self::Error> {
+        match kind {
+            OpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Ok(Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            }),
+            OpKind::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Ok(Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            }),
+            OpKind::Host { payload, args } => Ok(Self::Host { payload, args }),
+            OpKind::Drop { root, path, glue } => Ok(Self::Drop { root, path, glue }),
+            OpKind::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            } => Ok(Self::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            }),
+            other => Err(other),
+        }
+    }
+}
+
+/// Borrowed view of a [`ThrowingOpKind`] (variant order matches [`ThrowingOpKind`] for serde).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum ThrowingOpRef<'a> {
+    Call {
+        callee: &'a RCallee,
+        args: &'a [ValueId],
+        track_caller: &'a CallerLocation,
+        semantic: &'a CallSemantic,
+    },
+    Intrinsic {
+        name: StrId,
+        types: &'a [TypeId],
+        fallback: &'a Option<DirectItemRef>,
+        args: &'a [ValueId],
+        track_caller: &'a CallerLocation,
+    },
+    Host {
+        payload: &'a HostPayload,
+        args: &'a [ValueId],
+    },
+    Drop {
+        root: &'a Root,
+        path: &'a [Proj],
+        glue: &'a DropGlue,
+    },
+    Assert {
+        cond: ValueId,
+        expected: bool,
+        msg: &'a RAssertMessage,
+        track_caller: &'a CallerLocation,
+    },
+}
+
+/// Mutable borrowed view of a [`ThrowingOpKind`]'s fields.
+#[derive(Debug)]
+pub enum ThrowingOpMut<'a> {
+    Call {
+        callee: &'a mut RCallee,
+        args: &'a mut Vec<ValueId>,
+        track_caller: &'a mut CallerLocation,
+        semantic: &'a mut CallSemantic,
+    },
+    Intrinsic {
+        name: &'a mut StrId,
+        types: &'a mut Vec<TypeId>,
+        fallback: &'a mut Option<DirectItemRef>,
+        args: &'a mut Vec<ValueId>,
+        track_caller: &'a mut CallerLocation,
+    },
+    Host {
+        payload: &'a mut HostPayload,
+        args: &'a mut Vec<ValueId>,
+    },
+    Drop {
+        root: &'a mut Root,
+        path: &'a mut Vec<Proj>,
+        glue: &'a mut DropGlue,
+    },
+    Assert {
+        cond: &'a mut ValueId,
+        expected: &'a mut bool,
+        msg: &'a mut RAssertMessage,
+        track_caller: &'a mut CallerLocation,
+    },
+}
+
+/// An unwind-protected operation embedded inside [`RTerm::Invoke`].
+///
+/// Its inner [`Op`] is private and can only be constructed from a [`ThrowingOpKind`] (via
+/// [`Self::new`], [`Self::effect`], or [`Self::try_from_op`]) and mutated through throwing-only
+/// APIs ([`Self::as_throwing_mut`], [`Self::set_kind`], [`Self::visit_values_mut`],
+/// [`Self::visit_cells_mut`]). As a result, non-throwing ops (`Const`, `Copy`, `Binary`, ...)
+/// cannot inhabit [`RTerm::Invoke`] at compile time, while read-only access via [`Self::as_op`] /
+/// [`Deref<Target = Op>`] remains zero-cost so [`RBlock::all_ops`] inspects plain and invoke ops
+/// uniformly without allocation.
+///
+/// # Compile-time invariants
+///
+/// An arbitrary [`Op`] (such as `Const` or `Binary`) cannot be placed directly in
+/// [`RTerm::Invoke`]:
+///
+/// ```compile_fail,E0308
+/// use mires_jir_ssa::repr::{BlockTarget, Op, OpKind, RBlockId, RTerm, ValueId};
+/// use rcgjs_object::jir::origin::OriginId;
+/// use rcgjs_object::jir::semantic::ConstTree;
+///
+/// let non_throwing = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
+/// let _ = RTerm::Invoke {
+///     op: Box::new(non_throwing),
+///     normal: BlockTarget::bare(RBlockId(1)),
+///     unwind: BlockTarget::bare(RBlockId(2)),
+/// };
+/// ```
+///
+/// Non-throwing variants do not exist on [`ThrowingOpKind`]:
+///
+/// ```compile_fail,E0599
+/// use mires_jir_ssa::repr::{InvokeOp, ThrowingOpKind, ValueId};
+/// use rcgjs_object::jir::origin::OriginId;
+///
+/// let _ = InvokeOp::new(Some(ValueId(1)), OriginId(0), ThrowingOpKind::Copy(ValueId(0)));
+/// ```
+///
+/// External code cannot forge [`InvokeOp`] by accessing its private inner field:
+///
+/// ```compile_fail,E0451
+/// use mires_jir_ssa::repr::{InvokeOp, Op, OpKind, ValueId};
+/// use rcgjs_object::jir::origin::OriginId;
+/// use rcgjs_object::jir::semantic::ConstTree;
+///
+/// let op = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
+/// let _ = InvokeOp { op };
+/// ```
+///
+/// Mutating an [`InvokeOp`] through `invoke_op_mut()` cannot replace its kind with a non-throwing
+/// [`OpKind`]:
+///
+/// ```compile_fail,E0308
+/// use mires_jir_ssa::repr::{InvokeOp, OpKind, ValueId};
+///
+/// fn corrupt(invoke: &mut InvokeOp) {
+///     invoke.set_kind(OpKind::Copy(ValueId(0)));
+/// }
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvokeOp {
+    op: Op,
+}
+
+impl InvokeOp {
+    /// Constructs an [`InvokeOp`] from a [`ThrowingOpKind`].
+    #[inline]
+    pub fn new(result: Option<ValueId>, origin: OriginId, kind: ThrowingOpKind) -> Self {
+        Self {
+            op: Op {
+                result,
+                origin,
+                kind: kind.into(),
+            },
+        }
+    }
+
+    /// Constructs a result-free [`InvokeOp`] from a [`ThrowingOpKind`].
+    #[inline]
+    pub fn effect(origin: OriginId, kind: ThrowingOpKind) -> Self {
+        Self::new(None, origin, kind)
+    }
+
+    /// Promotes a plain [`Op`] into an [`InvokeOp`] if its kind is throwing, returning the
+    /// original [`Op`] unchanged otherwise.
+    #[inline]
+    #[allow(
+        clippy::result_large_err,
+        reason = "TryFrom-style conversion returns the input Op on mismatch without heap allocation"
+    )]
+    pub fn try_from_op(op: Op) -> Result<Self, Op> {
+        if op.kind.is_throwing() {
+            Ok(Self { op })
+        } else {
+            Err(op)
+        }
+    }
+
+    /// Consumes this [`InvokeOp`] into a plain [`Op`] (e.g. when pruning unwind protection).
+    #[inline]
+    pub fn into_op(self) -> Op {
+        self.op
+    }
+
+    /// Consumes this [`InvokeOp`] into `(result, origin, ThrowingOpKind)`.
+    #[inline]
+    pub fn into_throwing(self) -> (Option<ValueId>, OriginId, ThrowingOpKind) {
+        let kind = ThrowingOpKind::try_from(self.op.kind)
+            .unwrap_or_else(|_| unreachable!("InvokeOp invariant: kind is always throwing"));
+        (self.op.result, self.op.origin, kind)
+    }
+
+    /// Zero-cost read-only view as a plain [`Op`].
+    #[inline]
+    pub fn as_op(&self) -> &Op {
+        &self.op
+    }
+
+    /// Zero-cost borrowed view restricted to the 5 throwing variants.
+    #[inline]
+    pub fn as_throwing(&self) -> ThrowingOpRef<'_> {
+        self.op
+            .kind
+            .as_throwing()
+            .unwrap_or_else(|| unreachable!("InvokeOp invariant: kind is always throwing"))
+    }
+
+    /// Mutable borrowed view restricted to the 5 throwing variants.
+    #[inline]
+    pub fn as_throwing_mut(&mut self) -> ThrowingOpMut<'_> {
+        self.op
+            .kind
+            .as_throwing_mut()
+            .unwrap_or_else(|| unreachable!("InvokeOp invariant: kind is always throwing"))
+    }
+
+    /// The defined SSA value, if any.
+    #[inline]
+    pub fn result(&self) -> Option<ValueId> {
+        self.op.result
+    }
+
+    /// Mutable reference to the defined SSA value, if one is present (for SSA renumbering).
+    #[inline]
+    pub fn result_mut(&mut self) -> Option<&mut ValueId> {
+        self.op.result.as_mut()
+    }
+
+    /// Mutable access to `result: Option<ValueId>` when this invoke op is call-like (`Call`,
+    /// `Intrinsic`, or `Host`), returning `None` for `Drop` and `Assert`.
+    #[inline]
+    pub fn call_like_result_mut(&mut self) -> Option<&mut Option<ValueId>> {
+        matches!(
+            self.op.kind,
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+        )
+        .then_some(&mut self.op.result)
+    }
+
+    /// The diagnostic origin of this operation.
+    #[inline]
+    pub fn origin(&self) -> OriginId {
+        self.op.origin
+    }
+
+    /// Mutable reference to the diagnostic origin of this operation.
+    #[inline]
+    pub fn origin_mut(&mut self) -> &mut OriginId {
+        &mut self.op.origin
+    }
+
+    /// Replaces this invoke op's kind with another [`ThrowingOpKind`].
+    #[inline]
+    pub fn set_kind(&mut self, kind: ThrowingOpKind) {
+        self.op.kind = kind.into();
+    }
+
+    /// Every value this invoke op reads, in operand order.
+    #[inline]
+    pub fn uses(&self) -> Vec<ValueId> {
+        self.op.kind.uses()
+    }
+
+    /// Invokes `f` with every [`ValueId`] operand read by this invoke op, in operand order.
+    #[inline]
+    pub fn for_each_use(&self, f: impl FnMut(ValueId)) {
+        self.op.kind.for_each_use(f);
+    }
+
+    /// Mutably visits every [`ValueId`] operand read by this invoke op, in operand order.
+    #[inline]
+    pub fn visit_values_mut(&mut self, f: impl FnMut(&mut ValueId)) {
+        self.op.kind.visit_values_mut(f);
+    }
+
+    /// Mutably visits every [`CellId`] referenced by this invoke op.
+    #[inline]
+    pub fn visit_cells_mut(&mut self, f: impl FnMut(&mut CellId)) {
+        self.op.kind.visit_cells_mut(f);
+    }
+}
+
+impl Deref for InvokeOp {
+    type Target = Op;
+
+    #[inline]
+    fn deref(&self) -> &Op {
+        &self.op
+    }
+}
+
+impl AsRef<Op> for InvokeOp {
+    #[inline]
+    fn as_ref(&self) -> &Op {
+        &self.op
+    }
+}
+
+impl From<InvokeOp> for Op {
+    #[inline]
+    fn from(invoke: InvokeOp) -> Self {
+        invoke.op
+    }
+}
+
+impl TryFrom<Op> for InvokeOp {
+    type Error = Op;
+
+    #[inline]
+    fn try_from(op: Op) -> Result<Self, Self::Error> {
+        Self::try_from_op(op)
+    }
+}
+
+#[derive(Serialize)]
+struct InvokeOpWireRef<'a> {
+    result: Option<ValueId>,
+    origin: OriginId,
+    kind: ThrowingOpRef<'a>,
+}
+
+#[derive(Deserialize)]
+struct InvokeOpWire {
+    result: Option<ValueId>,
+    origin: OriginId,
+    kind: ThrowingOpKind,
+}
+
+impl Serialize for InvokeOp {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        InvokeOpWireRef {
+            result: self.op.result,
+            origin: self.op.origin,
+            kind: self.as_throwing(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InvokeOp {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = InvokeOpWire::deserialize(deserializer)?;
+        Ok(Self::new(wire.result, wire.origin, wire.kind))
     }
 }
 
@@ -745,6 +1655,48 @@ pub struct Op {
     pub result: Option<ValueId>,
     pub origin: OriginId,
     pub kind: OpKind,
+}
+
+impl Op {
+    /// Constructs an operation with an optional result.
+    #[inline]
+    pub const fn new(result: Option<ValueId>, origin: OriginId, kind: OpKind) -> Self {
+        Self {
+            result,
+            origin,
+            kind,
+        }
+    }
+
+    /// Constructs an operation that defines `result`.
+    #[inline]
+    pub const fn value(result: ValueId, origin: OriginId, kind: OpKind) -> Self {
+        Self {
+            result: Some(result),
+            origin,
+            kind,
+        }
+    }
+
+    /// Constructs an operation that defines no value.
+    #[inline]
+    pub const fn effect(origin: OriginId, kind: OpKind) -> Self {
+        Self {
+            result: None,
+            origin,
+            kind,
+        }
+    }
+
+    /// Promotes this operation into an [`InvokeOp`] if its kind is throwing.
+    #[inline]
+    #[allow(
+        clippy::result_large_err,
+        reason = "TryFrom-style conversion returns self on mismatch without heap allocation"
+    )]
+    pub fn try_into_invoke(self) -> Result<InvokeOp, Self> {
+        InvokeOp::try_from_op(self)
+    }
 }
 
 /// The operations. See the module documentation for the value semantics.
@@ -837,17 +1789,15 @@ pub enum OpKind {
         from: TypeId,
         to: TypeId,
     },
-    /// A call. `function` is the callee operand for [`Callee::Indirect`] (the function pointer
-    /// value) and `None` otherwise. `result` is `None` when the callee returns `()`, never, or
-    /// the result is unused. Exceptions propagate unless this op is embedded inside
+    /// A call. For [`RCallee::Indirect`], the callee function pointer operand lives inside the
+    /// `callee` variant itself. `result` is `None` when the callee returns `()`, never, or the
+    /// result is unused. Exceptions propagate unless this op is embedded inside
     /// [`RTerm::Invoke::op`].
     Call {
-        callee: Callee,
-        function: Option<ValueId>,
+        callee: RCallee,
         args: Vec<ValueId>,
         track_caller: CallerLocation,
         semantic: CallSemantic,
-        host: Option<HostPayload>,
     },
     /// A compiler intrinsic by name with its type arguments and, when it has one, the MIR body
     /// the lowering falls back to.
@@ -893,6 +1843,121 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// Whether this operation kind may throw / unwind and is therefore legal inside
+    /// [`RTerm::Invoke`].
+    #[inline]
+    pub const fn is_throwing(&self) -> bool {
+        matches!(
+            self,
+            Self::Call { .. }
+                | Self::Intrinsic { .. }
+                | Self::Host { .. }
+                | Self::Drop { .. }
+                | Self::Assert { .. }
+        )
+    }
+
+    /// Borrows this operation kind as a [`ThrowingOpRef`] if it is one of the 5 throwing kinds.
+    #[inline]
+    pub fn as_throwing(&self) -> Option<ThrowingOpRef<'_>> {
+        match self {
+            Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Some(ThrowingOpRef::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            }),
+            Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Some(ThrowingOpRef::Intrinsic {
+                name: *name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            }),
+            Self::Host { payload, args } => Some(ThrowingOpRef::Host { payload, args }),
+            Self::Drop { root, path, glue } => Some(ThrowingOpRef::Drop { root, path, glue }),
+            Self::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            } => Some(ThrowingOpRef::Assert {
+                cond: *cond,
+                expected: *expected,
+                msg,
+                track_caller,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows this operation kind as a [`ThrowingOpMut`] if it is one of the 5 throwing
+    /// kinds.
+    #[inline]
+    pub fn as_throwing_mut(&mut self) -> Option<ThrowingOpMut<'_>> {
+        match self {
+            Self::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } => Some(ThrowingOpMut::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            }),
+            Self::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            } => Some(ThrowingOpMut::Intrinsic {
+                name,
+                types,
+                fallback,
+                args,
+                track_caller,
+            }),
+            Self::Host { payload, args } => Some(ThrowingOpMut::Host { payload, args }),
+            Self::Drop { root, path, glue } => Some(ThrowingOpMut::Drop { root, path, glue }),
+            Self::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            } => Some(ThrowingOpMut::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Attempts to convert this operation kind into a [`ThrowingOpKind`].
+    #[inline]
+    #[allow(
+        clippy::result_large_err,
+        reason = "TryFrom-style conversion returns self on mismatch without heap allocation"
+    )]
+    pub fn try_into_throwing(self) -> Result<ThrowingOpKind, Self> {
+        ThrowingOpKind::try_from(self)
+    }
+
     /// Whether an op of this kind defines a value.
     ///
     /// `Call` and `Intrinsic` may or may not (`result` decides); everything else is fixed.
@@ -996,10 +2061,8 @@ impl OpKind {
                 f(*l);
                 f(*r);
             }
-            Self::Call { function, args, .. } => {
-                if let Some(function) = function {
-                    f(*function);
-                }
+            Self::Call { callee, args, .. } => {
+                callee.for_each_use(&mut f);
                 args.iter().copied().for_each(f);
             }
             Self::Intrinsic { args, .. } | Self::Host { args, .. } => {
@@ -1064,10 +2127,8 @@ impl OpKind {
                 f(l);
                 f(r);
             }
-            Self::Call { function, args, .. } => {
-                if let Some(function) = function {
-                    f(function);
-                }
+            Self::Call { callee, args, .. } => {
+                callee.visit_values_mut(&mut f);
                 for arg in args {
                     f(arg);
                 }
@@ -1149,18 +2210,66 @@ pub enum Proj {
 /// [`rcgjs_object::jir::semantic::AssertMessage`] specialized to SSA [`ValueId`] operands.
 pub type RAssertMessage = AssertMessage<ValueId>;
 
+/// A CFG branch edge target: destination block and arguments passed to its block parameters.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BlockTarget {
+    pub block: RBlockId,
+    pub args: Vec<ValueId>,
+}
+
+impl BlockTarget {
+    /// Creates a branch target passing `args` to `block`.
+    #[inline]
+    pub const fn new(block: RBlockId, args: Vec<ValueId>) -> Self {
+        Self { block, args }
+    }
+
+    /// Creates a branch target passing no block arguments to `block`.
+    #[inline]
+    pub const fn bare(block: RBlockId) -> Self {
+        Self {
+            block,
+            args: Vec::new(),
+        }
+    }
+}
+
+/// One discriminant arm of an [`RTerm::Switch`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCase {
+    pub value: u128,
+    pub target: BlockTarget,
+}
+
+impl SwitchCase {
+    /// Creates a switch arm matching `value` and branching to `target`.
+    #[inline]
+    pub const fn new(value: u128, target: BlockTarget) -> Self {
+        Self { value, target }
+    }
+
+    /// Creates a switch arm matching `value` and branching to `block` with no arguments.
+    #[inline]
+    pub const fn bare(value: u128, block: RBlockId) -> Self {
+        Self {
+            value,
+            target: BlockTarget::bare(block),
+        }
+    }
+}
+
 /// A block terminator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RTerm {
     /// Append-only: postcard serializes this enum by index.
-    Goto(RBlockId, Vec<ValueId>),
+    Goto(BlockTarget),
     /// A multi-way branch on the raw unsigned bits of `scrut` (of type `scrut_ty`: an integer,
     /// `bool`, or `char`), as MIR's `SwitchInt` carries them.
     Switch {
         scrut: ValueId,
         scrut_ty: TypeId,
-        cases: Vec<(u128, RBlockId, Vec<ValueId>)>,
-        default: (RBlockId, Vec<ValueId>),
+        cases: Vec<SwitchCase>,
+        default: BlockTarget,
     },
     /// Returns `Some(v)` or, for a `()`-returning function, `None`.
     Return(Option<ValueId>),
@@ -1171,16 +2280,16 @@ pub enum RTerm {
     /// `op.result` is defined at the private `normal` successor, never on the `unwind` edge.
     /// Operations in [`RBlock::plain_ops`] execute outside the protected region.
     Invoke {
-        op: Box<Op>,
-        normal: (RBlockId, Vec<ValueId>),
-        unwind: (RBlockId, Vec<ValueId>),
+        op: Box<InvokeOp>,
+        normal: BlockTarget,
+        unwind: BlockTarget,
     },
 }
 
 impl RTerm {
     /// Returns the protected operation if this terminator is [`Self::Invoke`].
     #[inline]
-    pub fn invoke_op(&self) -> Option<&Op> {
+    pub fn invoke_op(&self) -> Option<&InvokeOp> {
         match self {
             Self::Invoke { op, .. } => Some(op),
             _ => None,
@@ -1190,25 +2299,63 @@ impl RTerm {
     /// Returns a mutable reference to the protected operation if this terminator is
     /// [`Self::Invoke`].
     #[inline]
-    pub fn invoke_op_mut(&mut self) -> Option<&mut Op> {
+    pub fn invoke_op_mut(&mut self) -> Option<&mut InvokeOp> {
         match self {
             Self::Invoke { op, .. } => Some(op),
             _ => None,
         }
     }
 
+    /// Invokes `f` with every outgoing [`BlockTarget`] in terminator order without allocating.
+    #[inline]
+    pub fn for_each_target(&self, mut f: impl FnMut(&BlockTarget)) {
+        match self {
+            Self::Goto(target) => f(target),
+            Self::Switch { cases, default, .. } => {
+                for case in cases {
+                    f(&case.target);
+                }
+                f(default);
+            }
+            Self::Invoke { normal, unwind, .. } => {
+                f(normal);
+                f(unwind);
+            }
+            Self::Return(_) | Self::Unreachable | Self::Throw(_) => {}
+        }
+    }
+
+    /// Mutably visits every outgoing [`BlockTarget`] in terminator order.
+    #[inline]
+    pub fn for_each_target_mut(&mut self, mut f: impl FnMut(&mut BlockTarget)) {
+        match self {
+            Self::Goto(target) => f(target),
+            Self::Switch { cases, default, .. } => {
+                for case in cases {
+                    f(&mut case.target);
+                }
+                f(default);
+            }
+            Self::Invoke { normal, unwind, .. } => {
+                f(normal);
+                f(unwind);
+            }
+            Self::Return(_) | Self::Unreachable | Self::Throw(_) => {}
+        }
+    }
+
     /// The successor blocks with the arguments passed on each edge, in order.
     pub fn edges(&self) -> Vec<(RBlockId, &[ValueId])> {
         match self {
-            Self::Goto(block, args) => vec![(*block, args.as_slice())],
+            Self::Goto(target) => vec![(target.block, target.args.as_slice())],
             Self::Switch { cases, default, .. } => cases
                 .iter()
-                .map(|(_, block, args)| (*block, args.as_slice()))
-                .chain(std::iter::once((default.0, default.1.as_slice())))
+                .map(|case| (case.target.block, case.target.args.as_slice()))
+                .chain(std::iter::once((default.block, default.args.as_slice())))
                 .collect(),
             Self::Invoke { normal, unwind, .. } => vec![
-                (normal.0, normal.1.as_slice()),
-                (unwind.0, unwind.1.as_slice()),
+                (normal.block, normal.args.as_slice()),
+                (unwind.block, unwind.args.as_slice()),
             ],
             Self::Return(_) | Self::Unreachable | Self::Throw(_) => Vec::new(),
         }
@@ -1216,20 +2363,7 @@ impl RTerm {
 
     /// Invokes `f` with every successor block target in terminator order without allocating.
     pub fn for_each_succ(&self, mut f: impl FnMut(RBlockId)) {
-        match self {
-            Self::Goto(block, _) => f(*block),
-            Self::Switch { cases, default, .. } => {
-                for (_, block, _) in cases {
-                    f(*block);
-                }
-                f(default.0);
-            }
-            Self::Invoke { normal, unwind, .. } => {
-                f(normal.0);
-                f(unwind.0);
-            }
-            Self::Return(_) | Self::Unreachable | Self::Throw(_) => {}
-        }
+        self.for_each_target(|target| f(target.block));
     }
 
     /// The successor blocks, in order, without their arguments.
@@ -1241,25 +2375,12 @@ impl RTerm {
 
     /// Mutably visits every outgoing `(target, edge_args)` pair in order.
     pub fn edges_mut(&mut self, mut f: impl FnMut(&mut RBlockId, &mut Vec<ValueId>)) {
-        match self {
-            Self::Goto(block, args) => f(block, args),
-            Self::Switch { cases, default, .. } => {
-                for (_, block, args) in cases {
-                    f(block, args);
-                }
-                f(&mut default.0, &mut default.1);
-            }
-            Self::Invoke { normal, unwind, .. } => {
-                f(&mut normal.0, &mut normal.1);
-                f(&mut unwind.0, &mut unwind.1);
-            }
-            Self::Return(_) | Self::Unreachable | Self::Throw(_) => {}
-        }
+        self.for_each_target_mut(|target| f(&mut target.block, &mut target.args));
     }
 
     /// Mutably visits every successor block target in order.
     pub fn targets_mut(&mut self, mut f: impl FnMut(&mut RBlockId)) {
-        self.edges_mut(|block, _| f(block));
+        self.for_each_target_mut(|target| f(&mut target.block));
     }
 
     /// Invokes `f` with every [`ValueId`] read by this terminator itself (scrutinee,
@@ -1267,7 +2388,7 @@ impl RTerm {
     /// (which [`RBlock::all_ops`] visits).
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
-            Self::Goto(_, args) => args.iter().copied().for_each(f),
+            Self::Goto(target) => target.args.iter().copied().for_each(f),
             Self::Switch {
                 scrut,
                 cases,
@@ -1275,14 +2396,14 @@ impl RTerm {
                 ..
             } => {
                 f(*scrut);
-                for (_, _, args) in cases {
-                    args.iter().copied().for_each(&mut f);
+                for case in cases {
+                    case.target.args.iter().copied().for_each(&mut f);
                 }
-                default.1.iter().copied().for_each(f);
+                default.args.iter().copied().for_each(f);
             }
             Self::Invoke { normal, unwind, .. } => {
-                normal.1.iter().copied().for_each(&mut f);
-                unwind.1.iter().copied().for_each(f);
+                normal.args.iter().copied().for_each(&mut f);
+                unwind.args.iter().copied().for_each(f);
             }
             Self::Return(v) | Self::Throw(v) => {
                 if let Some(v) = v {
@@ -1298,8 +2419,8 @@ impl RTerm {
     /// (which [`RBlock::all_ops_mut`] visits).
     pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
-            Self::Goto(_, args) => {
-                for v in args {
+            Self::Goto(target) => {
+                for v in &mut target.args {
                     f(v);
                 }
             }
@@ -1310,20 +2431,20 @@ impl RTerm {
                 ..
             } => {
                 f(scrut);
-                for (_, _, args) in cases {
-                    for v in args {
+                for case in cases {
+                    for v in &mut case.target.args {
                         f(v);
                     }
                 }
-                for v in &mut default.1 {
+                for v in &mut default.args {
                     f(v);
                 }
             }
             Self::Invoke { normal, unwind, .. } => {
-                for v in &mut normal.1 {
+                for v in &mut normal.args {
                     f(v);
                 }
-                for v in &mut unwind.1 {
+                for v in &mut unwind.args {
                     f(v);
                 }
             }
@@ -1363,11 +2484,9 @@ impl FuncBuilder {
             func: Func {
                 item,
                 sig,
-                params: Vec::new(),
                 values: IndexVec::new(),
                 cells: IndexVec::new(),
                 blocks: IndexVec::from(vec![RBlock {
-                    id: RBlockId(0),
                     params: Vec::new(),
                     plain_ops: Vec::new(),
                     term: RTerm::Unreachable,
@@ -1389,10 +2508,9 @@ impl FuncBuilder {
         self.func.push_value(ty, Carrier::Baseline, origin)
     }
 
-    /// Adds an entry parameter (a block 0 parameter listed in `Func::params`).
+    /// Adds an entry parameter (a block 0 parameter returned by [`Func::params`]).
     pub fn param(&mut self, ty: TypeId, origin: OriginId) -> ValueId {
         let id = self.value(ty, origin);
-        self.func.params.push(id);
         self.func.blocks[Self::ENTRY].params.push(id);
         id
     }
@@ -1404,9 +2522,7 @@ impl FuncBuilder {
 
     /// Adds an empty block terminated by `Unreachable` until `terminate` replaces that.
     pub fn block(&mut self) -> RBlockId {
-        let id = self.func.blocks.next_idx();
         self.func.blocks.push(RBlock {
-            id,
             params: Vec::new(),
             plain_ops: Vec::new(),
             term: RTerm::Unreachable,
@@ -1445,21 +2561,17 @@ impl FuncBuilder {
     pub fn invoke_op(
         &mut self,
         block: RBlockId,
-        kind: OpKind,
+        kind: ThrowingOpKind,
         ty: TypeId,
         origin: OriginId,
-        normal: (RBlockId, Vec<ValueId>),
-        unwind: (RBlockId, Vec<ValueId>),
+        normal: BlockTarget,
+        unwind: BlockTarget,
     ) -> ValueId {
         let result = self.value(ty, origin);
         self.terminate(
             block,
             RTerm::Invoke {
-                op: Box::new(Op {
-                    result: Some(result),
-                    origin,
-                    kind,
-                }),
+                op: Box::new(InvokeOp::new(Some(result), origin, kind)),
                 normal,
                 unwind,
             },
@@ -1471,19 +2583,15 @@ impl FuncBuilder {
     pub fn invoke_effect(
         &mut self,
         block: RBlockId,
-        kind: OpKind,
+        kind: ThrowingOpKind,
         origin: OriginId,
-        normal: (RBlockId, Vec<ValueId>),
-        unwind: (RBlockId, Vec<ValueId>),
+        normal: BlockTarget,
+        unwind: BlockTarget,
     ) {
         self.terminate(
             block,
             RTerm::Invoke {
-                op: Box::new(Op {
-                    result: None,
-                    origin,
-                    kind,
-                }),
+                op: Box::new(InvokeOp::effect(origin, kind)),
                 normal,
                 unwind,
             },
@@ -1826,7 +2934,7 @@ impl<'a> Verifier<'a> {
             Some(
                 TypeKind::Opaque
                     | TypeKind::Adt {
-                        form: NominalForm::Opaque,
+                        kind: AdtKind::Opaque,
                         ..
                     }
             )
@@ -1842,7 +2950,7 @@ impl<'a> Verifier<'a> {
                     TypeKind::Integer { .. }
                         | TypeKind::Opaque
                         | TypeKind::Adt {
-                            form: NominalForm::Opaque,
+                            kind: AdtKind::Opaque,
                             ..
                         }
                 )
@@ -1979,7 +3087,7 @@ impl<'a> Verifier<'a> {
                             | TypeKind::Integer { .. }
                             | TypeKind::Opaque
                             | TypeKind::Adt {
-                                form: NominalForm::Opaque,
+                                kind: AdtKind::Opaque,
                                 ..
                             }
                     )
@@ -2060,7 +3168,7 @@ impl<'a> Verifier<'a> {
                         | TypeKind::Bool
                         | TypeKind::Opaque
                         | TypeKind::Adt {
-                            form: NominalForm::Opaque,
+                            kind: AdtKind::Opaque,
                             ..
                         }
                 )
@@ -2081,11 +3189,9 @@ impl<'a> Verifier<'a> {
         let base_desc = self.table.require(base_peeled, "set discriminant base")?;
         match &base_desc.kind {
             TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants,
+                kind: AdtKind::Enum { variants, .. },
                 ..
-            }
-            | TypeKind::Coroutine { variants, .. } => {
+            } => {
                 if !variants.is_empty() && (variant as usize) >= variants.len() {
                     return Err(Self::err(format!(
                         "SetDiscriminant on v{} variant {variant} out of range (len {})",
@@ -2095,8 +3201,18 @@ impl<'a> Verifier<'a> {
                 }
                 Ok(())
             }
+            TypeKind::Coroutine(coro) => {
+                if !coro.states.is_empty() && (variant as usize) >= coro.states.len() {
+                    return Err(Self::err(format!(
+                        "SetDiscriminant on v{} variant {variant} out of range (len {})",
+                        base.0,
+                        coro.states.len()
+                    )));
+                }
+                Ok(())
+            }
             TypeKind::Adt {
-                form: NominalForm::Opaque,
+                kind: AdtKind::Opaque,
                 ..
             }
             | TypeKind::Opaque => Ok(()),
@@ -2145,7 +3261,7 @@ impl<'a> Verifier<'a> {
                             TypeKind::Dynamic { .. }
                             | TypeKind::Opaque
                             | TypeKind::Adt {
-                                form: NominalForm::Opaque,
+                                kind: AdtKind::Opaque,
                                 ..
                             },
                         ) => {
@@ -2174,7 +3290,7 @@ impl<'a> Verifier<'a> {
                         TypeKind::RawPointer { .. }
                             | TypeKind::Reference { .. }
                             | TypeKind::Adt {
-                                form: NominalForm::Struct | NominalForm::Opaque,
+                                kind: AdtKind::Struct { .. } | AdtKind::Opaque,
                                 ..
                             }
                             | TypeKind::Opaque
@@ -2191,27 +3307,24 @@ impl<'a> Verifier<'a> {
 
     fn check_call(
         &self,
-        callee: &Callee,
-        function: Option<ValueId>,
+        callee: &RCallee,
         args: &[ValueId],
         result: Option<ValueId>,
     ) -> Result<(), VerifyError> {
-        if matches!(callee, Callee::Intrinsic { .. }) {
-            return Err(Self::err(
-                "Call with Callee::Intrinsic; intrinsics are OpKind::Intrinsic",
-            ));
-        }
-        match (callee, function) {
-            (Callee::Indirect { signature }, Some(function)) => {
+        match callee {
+            RCallee::Indirect {
+                function,
+                signature,
+            } => {
                 self.ty(*signature, "indirect callee signature")?;
-                self.expect_type(function, *signature, "indirect callee")?;
+                self.expect_type(*function, *signature, "indirect callee")?;
                 let sig_peeled = self.table.peeled(*signature);
                 let sig_id = match self.table.get(sig_peeled).map(|d| &d.kind) {
                     Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) => Some(*sig),
                     Some(
                         TypeKind::Opaque
                         | TypeKind::Adt {
-                            form: NominalForm::Opaque,
+                            kind: AdtKind::Opaque,
                             ..
                         },
                     ) => None,
@@ -2224,8 +3337,7 @@ impl<'a> Verifier<'a> {
                 };
                 if let (Some(sig_id), Some(sigs)) = (sig_id, self.sigs) {
                     if let Some(sig_desc) = sigs.get(sig_id) {
-                        if sig_desc.abi != SigAbi::RustCall
-                            && sig_desc.spread_arity.is_none()
+                        if !matches!(sig_desc.abi, SigAbi::RustCall { .. })
                             && !sig_desc.track_caller
                         {
                             if args.len() != sig_desc.inputs.len() {
@@ -2253,21 +3365,16 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            (Callee::Indirect { .. }, None) => {
-                return Err(Self::err("indirect call without a function value"));
-            }
-            (_, Some(_)) => {
-                return Err(Self::err(
-                    "call with a function value but a non-indirect callee",
-                ));
-            }
-            (Callee::Virtual { receiver, .. }, None) => {
+            RCallee::Virtual { receiver, .. } => {
                 self.ty(*receiver, "virtual call receiver")?;
                 if args.is_empty() {
                     return Err(Self::err("virtual call has no receiver argument"));
                 }
             }
-            (_, None) => {}
+            RCallee::Direct { .. }
+            | RCallee::Foreign { .. }
+            | RCallee::Runtime { .. }
+            | RCallee::Nop => {}
         }
         Ok(())
     }
@@ -2295,16 +3402,12 @@ impl<'a> Verifier<'a> {
         if func.blocks.is_empty() {
             return Err(Self::err("function has no entry block"));
         }
-        if func.blocks[RBlockId(0)].params != func.params {
-            return Err(Self::err(
-                "entry block parameters differ from the function parameters",
-            ));
-        }
-        if usize::from(func.sig.abi.parameters) != func.params.len() {
+        let entry_params = func.params();
+        if usize::from(func.sig.abi.parameters) != entry_params.len() {
             return Err(Self::err(format!(
                 "signature declares {} JavaScript parameters but the function has {}",
                 func.sig.abi.parameters,
-                func.params.len()
+                entry_params.len()
             )));
         }
         let define = |v: ValueId, site: DefSite, defs: &mut Vec<Option<DefSite>>| {
@@ -2317,47 +3420,44 @@ impl<'a> Verifier<'a> {
             *slot = Some(site);
             Ok(())
         };
-        let check_produces = |index: usize, position: usize, op: &Op| -> Result<(), VerifyError> {
-            match (op.kind.produces_value(), op.result) {
-                (Some(true), None) => Err(Self::err(format!(
-                    "op {position} of b{index} ({}) must define a value",
-                    op_name(&op.kind)
-                ))),
-                (Some(false), Some(_)) => Err(Self::err(format!(
-                    "op {position} of b{index} ({}) cannot define a value",
-                    op_name(&op.kind)
-                ))),
-                _ => Ok(()),
-            }
-        };
+        let check_produces =
+            |block_id: RBlockId, position: usize, op: &Op| -> Result<(), VerifyError> {
+                match (op.kind.produces_value(), op.result) {
+                    (Some(true), None) => Err(Self::err(format!(
+                        "op {position} of b{} ({}) must define a value",
+                        block_id.0,
+                        op_name(&op.kind)
+                    ))),
+                    (Some(false), Some(_)) => Err(Self::err(format!(
+                        "op {position} of b{} ({}) cannot define a value",
+                        block_id.0,
+                        op_name(&op.kind)
+                    ))),
+                    _ => Ok(()),
+                }
+            };
         let mut defs = vec![None; func.values.len()];
-        for (index, block) in func.blocks.iter().enumerate() {
-            if block.id.0 as usize != index {
-                return Err(Self::err(format!(
-                    "block b{} is stored at index {index}",
-                    block.id.0
-                )));
-            }
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for param in &block.params {
-                define(*param, DefSite::Param(block.id), &mut defs)?;
+                define(*param, DefSite::Param(block_id), &mut defs)?;
             }
             for (position, op) in block.plain_ops.iter().enumerate() {
-                check_produces(index, position, op)?;
+                check_produces(block_id, position, op)?;
                 if let Some(result) = op.result {
-                    define(result, DefSite::Op(block.id, position), &mut defs)?;
+                    define(result, DefSite::Op(block_id, position), &mut defs)?;
                 }
             }
             if let RTerm::Invoke { op, normal, unwind } = &block.term {
-                self.block(normal.0)?;
-                self.block(unwind.0)?;
-                if normal.0 == RBlockId(0)
-                    || normal.0 == block.id
-                    || normal.0 == unwind.0
-                    || func.blocks.iter().any(|predecessor| {
+                self.block(normal.block)?;
+                self.block(unwind.block)?;
+                if normal.block == RBlockId(0)
+                    || normal.block == block_id
+                    || normal.block == unwind.block
+                    || func.blocks.iter_enumerated().any(|(pred_id, predecessor)| {
                         let mut targets_normal = false;
-                        if predecessor.id != block.id {
+                        if pred_id != block_id {
                             predecessor.term.for_each_succ(|succ| {
-                                if succ == normal.0 {
+                                if succ == normal.block {
                                     targets_normal = true;
                                 }
                             });
@@ -2367,19 +3467,9 @@ impl<'a> Verifier<'a> {
                 {
                     return Err(Self::err("invoke normal successor must be private"));
                 }
-                if !matches!(
-                    op.kind,
-                    OpKind::Call { .. }
-                        | OpKind::Intrinsic { .. }
-                        | OpKind::Host { .. }
-                        | OpKind::Drop { .. }
-                        | OpKind::Assert { .. }
-                ) {
-                    return Err(Self::err("invoke must protect a call, drop, or assert"));
-                }
-                check_produces(index, block.plain_ops.len(), op)?;
-                if let Some(result) = op.result {
-                    define(result, DefSite::Param(normal.0), &mut defs)?;
+                check_produces(block_id, block.plain_ops.len(), op)?;
+                if let Some(result) = op.result() {
+                    define(result, DefSite::Param(normal.block), &mut defs)?;
                 }
             }
         }
@@ -2534,13 +3624,11 @@ impl<'a> Verifier<'a> {
             // Legitimately opaque types have no field descriptors in the type table.
             TypeKind::Opaque
             | TypeKind::Adt {
-                form: NominalForm::Opaque,
+                kind: AdtKind::Opaque,
                 ..
             } => Ok(()),
-            // Error-tainted coroutines have empty `variants` when `coroutine_layout` failed.
-            TypeKind::Coroutine { variants, .. } if variant.is_some() && variants.is_empty() => {
-                Ok(())
-            }
+            // Error-tainted coroutines have empty `states` when `coroutine_layout` failed.
+            TypeKind::Coroutine(coro) if variant.is_some() && coro.states.is_empty() => Ok(()),
             // `TypeTable::field` only stores one `js.fields` entry (`Index(0)`) for arrays,
             // while JIR-R permits direct element `Field` projections for any `field < length`.
             TypeKind::Array { element, length }
@@ -2566,9 +3654,7 @@ impl<'a> Verifier<'a> {
                     )))
                 }
             }
-            TypeKind::Closure { upvars, .. }
-            | TypeKind::CoroutineClosure { upvars, .. }
-            | TypeKind::Coroutine { upvars, .. }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. }
                 if variant.is_none() && descriptor.js.fields.is_empty() =>
             {
                 if let Some(&upvar_ty) = upvars.get(field as usize) {
@@ -2583,10 +3669,23 @@ impl<'a> Verifier<'a> {
                     )))
                 }
             }
+            TypeKind::Coroutine(coro) if variant.is_none() && descriptor.js.fields.is_empty() => {
+                if let Some(&upvar_ty) = coro.upvars.get(field as usize) {
+                    if let Some(v) = value {
+                        self.expect_type(v, upvar_ty, what)?;
+                    }
+                    Ok(())
+                } else {
+                    Err(Self::err(format!(
+                        "{what}: v{} of type {:032x} has no field {field}",
+                        base.0, base_ty.0
+                    )))
+                }
+            }
             TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
+            | TypeKind::Float(_)
             | TypeKind::Str
             | TypeKind::Never
             | TypeKind::Slice(_)
@@ -2601,7 +3700,7 @@ impl<'a> Verifier<'a> {
             | TypeKind::Tuple(_)
             | TypeKind::Array { .. }
             | TypeKind::Closure { .. }
-            | TypeKind::Coroutine { .. }
+            | TypeKind::Coroutine(_)
             | TypeKind::CoroutineClosure { .. } => Err(Self::err(format!(
                 "{what}: v{} of type {:032x} has no field {field} (variant {variant:?})",
                 base.0, base_ty.0
@@ -2637,7 +3736,7 @@ impl<'a> Verifier<'a> {
                     Some(
                         TypeKind::Opaque
                         | TypeKind::Adt {
-                            form: NominalForm::Opaque,
+                            kind: AdtKind::Opaque,
                             ..
                         },
                     ) => Ok(()),
@@ -2743,13 +3842,8 @@ impl<'a> Verifier<'a> {
                     self.expect_type(result, *to, "cast result")?;
                 }
             }
-            OpKind::Call {
-                callee,
-                function,
-                args,
-                ..
-            } => {
-                self.check_call(callee, *function, args, result)?;
+            OpKind::Call { callee, args, .. } => {
+                self.check_call(callee, args, result)?;
             }
             OpKind::Repeat { v, count } => {
                 self.check_repeat(*v, *count, result)?;
@@ -2778,14 +3872,14 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
-    fn check_term(&self, block: &RBlock) -> Result<(), VerifyError> {
+    fn check_term(&self, block_id: RBlockId, block: &RBlock) -> Result<(), VerifyError> {
         let position = block.plain_ops.len();
         let mut use_err = None;
         block.term.for_each_use(|v| {
             if use_err.is_none() {
                 if let Err(err) = self
                     .value_def(v)
-                    .and_then(|_| self.dominated(v, block.id, position))
+                    .and_then(|_| self.dominated(v, block_id, position))
                 {
                     use_err = Some(err);
                 }
@@ -2795,10 +3889,10 @@ impl<'a> Verifier<'a> {
             return Err(err);
         }
         match &block.term {
-            RTerm::Goto(target, args) => self.check_edge(block.id, *target, args)?,
+            RTerm::Goto(target) => self.check_edge(block_id, target.block, &target.args)?,
             RTerm::Invoke { normal, unwind, .. } => {
-                self.check_edge(block.id, normal.0, &normal.1)?;
-                self.check_edge(block.id, unwind.0, &unwind.1)?;
+                self.check_edge(block_id, normal.block, &normal.args)?;
+                self.check_edge(block_id, unwind.block, &unwind.args)?;
             }
             RTerm::Switch {
                 scrut,
@@ -2809,16 +3903,16 @@ impl<'a> Verifier<'a> {
                 self.ty(*scrut_ty, "switch scrutinee")?;
                 self.expect_type(*scrut, *scrut_ty, "switch scrutinee")?;
                 let mut seen = BTreeSet::new();
-                for (value, target, args) in cases {
-                    if !seen.insert(*value) {
+                for case in cases {
+                    if !seen.insert(case.value) {
                         return Err(Self::err(format!(
-                            "switch in b{} has duplicate case {value}",
-                            block.id.0
+                            "switch in b{} has duplicate case {}",
+                            block_id.0, case.value
                         )));
                     }
-                    self.check_edge(block.id, *target, args)?;
+                    self.check_edge(block_id, case.target.block, &case.target.args)?;
                 }
-                self.check_edge(block.id, default.0, &default.1)?;
+                self.check_edge(block_id, default.block, &default.args)?;
             }
             RTerm::Return(v) => match v {
                 Some(v) => self.expect_type(*v, self.func.sig.result, "return")?,
@@ -2826,7 +3920,7 @@ impl<'a> Verifier<'a> {
                     if !self.table.is_zst(self.func.sig.result) {
                         return Err(Self::err(format!(
                             "b{} returns nothing from a function with a non-zero-sized result",
-                            block.id.0
+                            block_id.0
                         )));
                     }
                 }
@@ -2850,7 +3944,7 @@ impl<'a> Verifier<'a> {
                 let block = &self.func.blocks[id];
                 block.term.for_each_succ(|target| {
                     let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
-                        if unwind.0 == target);
+                        if unwind.block == target);
                     let incoming = pending[id.0 as usize] || caught;
                     let state = &mut pending[target.0 as usize];
                     if *state && !incoming {
@@ -3046,20 +4140,24 @@ impl Func {
 
     /// Checks the function's SSA and structural invariants against `table`.
     ///
-    /// Checked: block 0 exists and its parameters are `params` (as many as the ABI declares);
+    /// Checked: block 0 exists and its parameters match the ABI parameter count;
     /// every value is defined exactly once, by a block parameter or an op whose kind produces a
     /// value; every use is dominated by its definition (RPO dominators; a use in the same block
-    /// must come after the definition); every `Goto`/`Switch` edge passes as many arguments as
-    /// the target has parameters, with equal types and carriers; `Switch` cases are unique and the
-    /// scrutinee has `scrut_ty`; a moved value is not used again on any path (forward
-    /// may-be-moved dataflow); a cell is loaded, stored, borrowed, or dropped only where a
-    /// `CellAlloc` reaches it on every path; `Copy`/`Move` keep both type and carrier; `CellLoad`/
-    /// `CellStore` agree with `CellDef::ty`; `Field`/`SetField` name a valid field and agree with
-    /// its type (except on opaque types); `Deref`/`StoreThrough` name a pointer (or synthetic view)
-    /// and agree with its pointee; `Cast` operand and
-    /// result carry `from` and `to`; `Return` matches the signature; a borrow of a value with an
-    /// empty path names an indirect type; every carrier is one the policy allows; `Call` never
-    /// carries `Callee::Intrinsic`; every referenced type resolves.
+    /// must come after the definition); every `Goto`/`Switch`/`Invoke` edge passes as many
+    /// arguments as the target has parameters, with equal types and carriers; `Switch` cases are
+    /// unique and the scrutinee has `scrut_ty`; a moved value is not used again on any path
+    /// (forward may-be-moved dataflow); a cell is loaded, stored, borrowed, or dropped only where
+    /// a `CellAlloc` reaches it on every path; `Copy`/`Move` keep both type and carrier;
+    /// `CellLoad`/`CellStore` agree with `CellDef::ty`; `Field`/`SetField` name a valid field and
+    /// agree with its type (except on opaque types); `Deref`/`StoreThrough` name a pointer (or
+    /// synthetic view) and agree with its pointee; `Cast` operand and result carry `from` and
+    /// `to`; `Return` matches the signature; a borrow of a value with an empty path names an
+    /// indirect type; every carrier is one the policy allows; every referenced type resolves.
+    ///
+    /// Additional invariants (no intrinsics in [`OpKind::Call`], indirect callee operands present
+    /// iff [`RCallee::Indirect`], only throwing ops in [`RTerm::Invoke`], block IDs matching their
+    /// [`IndexVec`] indices, and entry parameters being the sole source of function parameters)
+    /// are enforced at compile time by the IR types themselves.
     ///
     /// Not checked (the lowerer declines these itself): intern ids, origin ids (origins live in
     /// the JIR-S origin table beside the function), and the shape of `Const` trees.
@@ -3096,37 +4194,43 @@ impl Func {
     }
 
     /// Verifies this function under [`CarrierPolicy::BASELINE`] and returns a [`VerifiedFunc`]
-    /// capability token at stage `S`.
-    pub fn into_verified<S>(self, table: &TypeTable) -> Result<VerifiedFunc<S>, VerifyError> {
+    /// capability token at initial stage `S`.
+    pub fn into_verified<S: InitialStage>(
+        self,
+        table: &TypeTable,
+    ) -> Result<VerifiedFunc<S>, VerifyError> {
         self.verify(table)?;
         Ok(VerifiedFunc {
             func: self,
+            policy: CarrierPolicy::BASELINE,
             _stage: std::marker::PhantomData,
         })
     }
 
     /// Verifies this function against `interns` under [`CarrierPolicy::BASELINE`] and returns a
-    /// [`VerifiedFunc`] capability token at stage `S`.
-    pub fn into_verified_with_interns<S>(
+    /// [`VerifiedFunc`] capability token at initial stage `S`.
+    pub fn into_verified_with_interns<S: InitialStage>(
         self,
         interns: &Interns,
     ) -> Result<VerifiedFunc<S>, VerifyError> {
         self.verify_with_interns(interns)?;
         Ok(VerifiedFunc {
             func: self,
+            policy: CarrierPolicy::BASELINE,
             _stage: std::marker::PhantomData,
         })
     }
 
     /// Like [`Self::into_verified_with_interns`], returning `self` alongside the error on failure
     /// so callers such as SSA construction can inspect the unverified IR before retrying.
-    pub fn try_into_verified_with_interns<S>(
+    pub fn try_into_verified_with_interns<S: InitialStage>(
         self,
         interns: &Interns,
     ) -> Result<VerifiedFunc<S>, Box<(Self, VerifyError)>> {
         match self.verify_with_interns(interns) {
             Ok(()) => Ok(VerifiedFunc {
                 func: self,
+                policy: CarrierPolicy::BASELINE,
                 _stage: std::marker::PhantomData,
             }),
             Err(err) => Err(Box::new((self, err))),
@@ -3134,8 +4238,8 @@ impl Func {
     }
 
     /// Verifies this function under `carriers` and returns a [`VerifiedFunc`] capability token at
-    /// stage `S`.
-    pub fn into_verified_carriers<S>(
+    /// initial stage `S`.
+    pub fn into_verified_carriers<S: InitialStage>(
         self,
         table: &TypeTable,
         carriers: CarrierPolicy,
@@ -3143,13 +4247,14 @@ impl Func {
         self.verify_carriers(table, carriers)?;
         Ok(VerifiedFunc {
             func: self,
+            policy: carriers,
             _stage: std::marker::PhantomData,
         })
     }
 
     /// Verifies this function against `interns` under `carriers` and returns a [`VerifiedFunc`]
-    /// capability token at stage `S`.
-    pub fn into_verified_carriers_with_interns<S>(
+    /// capability token at initial stage `S`.
+    pub fn into_verified_carriers_with_interns<S: InitialStage>(
         self,
         interns: &Interns,
         carriers: CarrierPolicy,
@@ -3157,6 +4262,7 @@ impl Func {
         self.verify_carriers_with_interns(interns, carriers)?;
         Ok(VerifiedFunc {
             func: self,
+            policy: carriers,
             _stage: std::marker::PhantomData,
         })
     }
@@ -3177,8 +4283,8 @@ impl Func {
             doms,
         };
         verifier.collect_defs()?;
-        for block in &self.blocks {
-            if !verifier.doms.is_reachable(block.id) {
+        for (block_id, block) in self.blocks.iter_enumerated() {
+            if !verifier.doms.is_reachable(block_id) {
                 // Unreachable blocks are checked for structure only: dominance is undefined there.
                 for op in block.all_ops() {
                     let mut err = None;
@@ -3194,17 +4300,36 @@ impl Func {
                     }
                 }
                 for (target, args) in block.term.edges() {
-                    verifier.check_edge(block.id, target, args)?;
+                    verifier.check_edge(block_id, target, args)?;
                 }
                 continue;
             }
             for (position, op) in block.all_ops().enumerate() {
-                verifier.check_op(block.id, position, op)?;
+                verifier.check_op(block_id, position, op)?;
             }
-            verifier.check_term(block)?;
+            verifier.check_term(block_id, block)?;
         }
         verifier.check_exception_flow()?;
         verifier.check_moves_and_cells()
+    }
+
+    /// The function's entry parameters in JavaScript ABI order (`blocks[ENTRY].params`).
+    ///
+    /// Returns an empty slice if the function has no entry block.
+    #[inline]
+    pub fn params(&self) -> &[ValueId] {
+        self.blocks
+            .get(FuncBuilder::ENTRY)
+            .map_or(&[], |entry| entry.params.as_slice())
+    }
+
+    /// Mutable access to the function's entry parameters (`blocks[ENTRY].params`).
+    ///
+    /// # Panics
+    /// Panics if the function has no entry block (`blocks` is empty).
+    #[inline]
+    pub fn params_mut(&mut self) -> &mut Vec<ValueId> {
+        &mut self.blocks[FuncBuilder::ENTRY].params
     }
 
     /// Returns the definition of SSA value `id`.
@@ -3315,8 +4440,8 @@ mod tests {
         let mut term = RTerm::Switch {
             scrut: v0,
             scrut_ty: TypeId(1),
-            cases: vec![(0, RBlockId(1), vec![v0])],
-            default: (RBlockId(2), vec![v1]),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(RBlockId(1), vec![v0]))],
+            default: BlockTarget::new(RBlockId(2), vec![v1]),
         };
         term.visit_values_mut(|v| {
             if *v == v0 {
@@ -3336,11 +4461,11 @@ mod tests {
         }
     }
 
-    fn invoke_term(op: Op) -> RTerm {
+    fn invoke_term(op: InvokeOp) -> RTerm {
         RTerm::Invoke {
             op: Box::new(op),
-            normal: (RBlockId(1), Vec::new()),
-            unwind: (RBlockId(2), Vec::new()),
+            normal: BlockTarget::bare(RBlockId(1)),
+            unwind: BlockTarget::bare(RBlockId(2)),
         }
     }
 
@@ -3348,20 +4473,19 @@ mod tests {
     fn rblock_all_ops_and_invoke_op_preserve_separation() {
         let op0 = dummy_op(Some(ValueId(0)), OpKind::Const(ConstTree::Unit));
         let op1 = dummy_op(Some(ValueId(1)), OpKind::Copy(ValueId(0)));
-        let protected_call = dummy_op(
+        let protected_call = InvokeOp::new(
             Some(ValueId(2)),
-            OpKind::Call {
-                callee: Callee::Nop,
-                function: None,
+            OriginId(0),
+            ThrowingOpKind::Call {
+                callee: RCallee::Nop,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         );
+        let protected_op = protected_call.as_op().clone();
 
         let mut plain = RBlock {
-            id: RBlockId(0),
             params: Vec::new(),
             plain_ops: vec![op0.clone()],
             term: RTerm::Return(None),
@@ -3378,7 +4502,6 @@ mod tests {
         // Invoke block keeps the protected op inside RTerm::Invoke so plain_ops mutation
         // can never displace or drop it.
         let mut invoke = RBlock {
-            id: RBlockId(0),
             params: Vec::new(),
             plain_ops: vec![op0.clone()],
             term: invoke_term(protected_call.clone()),
@@ -3386,7 +4509,7 @@ mod tests {
         assert_eq!(invoke.invoke_op(), Some(&protected_call));
         assert_eq!(invoke.op_count(), 2);
         assert_eq!(invoke.op(0), Some(&op0));
-        assert_eq!(invoke.op(1), Some(&protected_call));
+        assert_eq!(invoke.op(1), Some(&protected_op));
         assert!(!invoke.is_invoke_op(0));
         assert!(invoke.is_invoke_op(1));
 
@@ -3394,18 +4517,94 @@ mod tests {
         assert_eq!(invoke.op_count(), 3);
         assert_eq!(
             invoke.all_ops().cloned().collect::<Vec<_>>(),
-            vec![op0.clone(), op1.clone(), protected_call.clone()]
+            vec![op0.clone(), op1.clone(), protected_op.clone()]
         );
         assert_eq!(
             invoke.all_ops().rev().cloned().collect::<Vec<_>>(),
-            vec![protected_call.clone(), op1, op0]
+            vec![protected_op.clone(), op1, op0]
         );
 
         // Clearing plain_ops still leaves the protected invoke op intact.
         invoke.plain_ops.clear();
         assert_eq!(invoke.op_count(), 1);
-        assert_eq!(invoke.op(0), Some(&protected_call));
+        assert_eq!(invoke.op(0), Some(&protected_op));
         assert!(invoke.is_invoke_op(0));
+    }
+
+    #[test]
+    fn invoke_op_round_trips_all_throwing_variants_and_rejects_non_throwing() {
+        use rcgjs_object::jir::interns::BytesId;
+
+        let non_throwing = Op::value(ValueId(0), OriginId(0), OpKind::Const(ConstTree::Unit));
+        assert_eq!(
+            InvokeOp::try_from_op(non_throwing.clone()),
+            Err(non_throwing)
+        );
+
+        let variants = vec![
+            InvokeOp::new(
+                Some(ValueId(3)),
+                OriginId(1),
+                ThrowingOpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: ValueId(0),
+                        signature: TypeId(7),
+                    },
+                    args: vec![ValueId(1), ValueId(2)],
+                    track_caller: CallerLocation::Forward,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+            InvokeOp::new(
+                Some(ValueId(4)),
+                OriginId(2),
+                ThrowingOpKind::Intrinsic {
+                    name: StrId(9),
+                    types: vec![TypeId(1)],
+                    fallback: None,
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                },
+            ),
+            InvokeOp::new(
+                Some(ValueId(5)),
+                OriginId(3),
+                ThrowingOpKind::Host {
+                    payload: HostPayload::Extern(BytesId(1)),
+                    args: vec![ValueId(1)],
+                },
+            ),
+            InvokeOp::effect(
+                OriginId(4),
+                ThrowingOpKind::Drop {
+                    root: Root::Cell(CellId(2)),
+                    path: vec![Proj::Index(ValueId(0))],
+                    glue: DropGlue::Dynamic,
+                },
+            ),
+            InvokeOp::effect(
+                OriginId(5),
+                ThrowingOpKind::Assert {
+                    cond: ValueId(0),
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        length: ValueId(1),
+                        index: ValueId(2),
+                    },
+                    track_caller: CallerLocation::None,
+                },
+            ),
+        ];
+
+        for invoke in variants {
+            let json = serde_json::to_string(&invoke).expect("serialize InvokeOp");
+            let decoded: InvokeOp = serde_json::from_str(&json).expect("deserialize InvokeOp");
+            assert_eq!(decoded, invoke);
+
+            let plain: Op = invoke.clone().into_op();
+            let promoted = InvokeOp::try_from_op(plain).expect("throwing op promotes");
+            assert_eq!(promoted, invoke);
+        }
     }
 
     #[test]
@@ -3420,22 +4619,18 @@ mod tests {
     }
 
     fn test_type_table() -> TypeTable {
+        use std::num::NonZeroU64;
+
         use rcgjs_object::jir::types::{
-            FieldDescriptor, FieldKey, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeMeta,
-            VariantDescriptor,
+            AdtMeta, FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, PointerForm,
+            TypeDescriptor,
         };
 
         let make = |id: u128, kind: TypeKind, is_indirect: bool| TypeDescriptor {
             id: TypeId(id),
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect,
@@ -3445,7 +4640,6 @@ mod tests {
                 peeled: TypeId(id),
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -3458,7 +4652,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
             false,
         ));
@@ -3484,16 +4678,11 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: AdtKind::Struct {
                     name: StrId(2),
                     fields: pair_fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: AdtMeta::default(),
             },
             true,
         );
@@ -3527,7 +4716,7 @@ mod tests {
         table.insert(ref_i32);
         // 6: TypeKind::Opaque
         table.insert(make(6, TypeKind::Opaque, false));
-        // 7: Adt { form: NominalForm::Opaque }
+        // 7: Adt { kind: AdtKind::Opaque }
         table.insert(make(
             7,
             TypeKind::Adt {
@@ -3536,9 +4725,8 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
-                form: NominalForm::Opaque,
-                variants: Vec::new(),
-                niche: None,
+                kind: AdtKind::Opaque,
+                meta: AdtMeta::default(),
             },
             false,
         ));
@@ -3790,21 +4978,21 @@ mod tests {
             RTerm::Switch {
                 scrut: p0,
                 scrut_ty: TypeId(1),
-                cases: vec![(0, left, Vec::new()), (1, left, Vec::new())],
-                default: (right, Vec::new()),
+                cases: vec![SwitchCase::bare(0, left), SwitchCase::bare(1, left)],
+                default: BlockTarget::bare(right),
             },
         );
-        b.terminate(left, RTerm::Goto(merge, Vec::new()));
-        b.terminate(right, RTerm::Goto(merge, Vec::new()));
+        b.terminate(left, RTerm::Goto(BlockTarget::bare(merge)));
+        b.terminate(right, RTerm::Goto(BlockTarget::bare(merge)));
         b.terminate(merge, RTerm::Return(Some(p0)));
-        b.terminate(dead, RTerm::Goto(dead, Vec::new()));
+        b.terminate(dead, RTerm::Goto(BlockTarget::bare(dead)));
 
         let mut func = b.finish();
         // Exercise typed Func accessors.
         assert_eq!(func.value(p0).ty, TypeId(1));
         func.value_mut(p0).origin = OriginId(1);
         assert_eq!(func.value(p0).origin, OriginId(1));
-        assert_eq!(func.block(merge).id, merge);
+        assert!(func.block(merge).plain_ops.is_empty());
         func.block_mut(merge).plain_ops.clear();
         let cell_id = func.cells.push(CellDef {
             ty: TypeId(1),
@@ -3901,15 +5089,15 @@ mod tests {
             RTerm::Switch {
                 scrut: p0,
                 scrut_ty: I32,
-                cases: vec![(0, left, Vec::new())],
-                default: (right, Vec::new()),
+                cases: vec![SwitchCase::bare(0, left)],
+                default: BlockTarget::bare(right),
             },
         );
         // Move `last_v` only in `left`, and allocate `last_c` only in `left`.
         let _moved = builder.op(left, OpKind::Move(last_v), I32, OriginId(0));
         builder.effect(left, OpKind::CellAlloc(last_c), OriginId(0));
-        builder.terminate(left, RTerm::Goto(merge, Vec::new()));
-        builder.terminate(right, RTerm::Goto(merge, Vec::new()));
+        builder.terminate(left, RTerm::Goto(BlockTarget::bare(merge)));
+        builder.terminate(right, RTerm::Goto(BlockTarget::bare(merge)));
         builder.terminate(merge, RTerm::Return(Some(last_v)));
 
         let mut func = builder.finish();
@@ -3949,8 +5137,8 @@ mod tests {
     )]
     fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
         use rcgjs_object::jir::types::{
-            IntFacts, IntRepr, JsFacts, LayoutFacts, SigDescriptor, TypeDescriptor, TypeMeta,
-            VariantDescriptor,
+            AdtMeta, EnumTagLayout, IntFacts, IntWidth, JsFacts, LayoutFacts, SigDescriptor,
+            TypeDescriptor, VariantDescriptor,
         };
 
         const I32: TypeId = TypeId(10);
@@ -3969,7 +5157,6 @@ mod tests {
             inputs: vec![I32, U32],
             output: I32,
             abi: SigAbi::Rust,
-            spread_arity: None,
             track_caller: false,
             unwind: false,
         });
@@ -3982,7 +5169,6 @@ mod tests {
             peeled,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3992,11 +5178,7 @@ mod tests {
                 id,
                 name: None,
                 kind,
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: mk_js(id, int),
             });
         };
@@ -4005,12 +5187,11 @@ mod tests {
             I32,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
             Some(IntFacts {
                 signed: true,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: IntWidth::W32,
             }),
         );
         insert(
@@ -4018,12 +5199,11 @@ mod tests {
             U32,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: IntWidth::W32,
             },
             Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: IntWidth::W32,
             }),
         );
         insert(&mut interns, BOOL, TypeKind::Bool, None);
@@ -4044,27 +5224,25 @@ mod tests {
                     crate_id: 1,
                     local_hash: 14,
                 },
-                form: NominalForm::Enum,
                 args: Vec::new(),
-                variants: vec![
-                    VariantDescriptor {
-                        name: StrId(0),
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: StrId(0),
-                        fields: Vec::new(),
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
             },
             None,
         );
@@ -4092,14 +5270,7 @@ mod tests {
             id: UNIT,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
-            layout: LayoutFacts {
-                size: Some(0),
-                align: Some(1),
-                zst: true,
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::zst(),
             js: mk_js(UNIT, None),
         });
 
@@ -4241,12 +5412,13 @@ mod tests {
             let bad = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Indirect { signature: FN_PTR },
-                    function: Some(f),
+                    callee: RCallee::Indirect {
+                        function: f,
+                        signature: FN_PTR,
+                    },
                     args: vec![x], // signature expects (I32, U32)!
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 I32,
                 OriginId(0),
@@ -4262,12 +5434,13 @@ mod tests {
             let ok = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Indirect { signature: FN_PTR },
-                    function: Some(f),
+                    callee: RCallee::Indirect {
+                        function: f,
+                        signature: FN_PTR,
+                    },
                     args: vec![x, y],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 I32,
                 OriginId(0),
@@ -4280,9 +5453,7 @@ mod tests {
     #[test]
     fn verified_func_enforces_verification_and_stage_transitions() {
         use rcgjs_object::jir::semantic::InlineHint;
-        use rcgjs_object::jir::types::{
-            IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta,
-        };
+        use rcgjs_object::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor};
 
         let mut interns = Interns::new();
         let i32_ty = TypeId(1);
@@ -4291,18 +5462,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: true,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -4311,7 +5477,6 @@ mod tests {
                 peeled: i32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -4357,16 +5522,19 @@ mod tests {
             .finish()
             .into_verified_with_interns(&interns)
             .expect("valid func verifies");
+        assert_eq!(pre.carrier_policy(), CarrierPolicy::BASELINE);
         let retagged = pre.with_item(ItemId {
             instantiation: 9,
             ..item
         });
         assert_eq!(retagged.item.instantiation, 9);
+        assert_eq!(retagged.carrier_policy(), CarrierPolicy::BASELINE);
 
+        let widened_policy = CarrierPolicy::BASELINE.with(Carrier::HostString);
         let (retagged, out) = retagged
             .try_pass_with_interns(
                 &interns,
-                |_| CarrierPolicy::BASELINE,
+                |_| widened_policy,
                 |func| {
                     func.blocks[RBlockId(0)].plain_ops[0].kind =
                         OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 });
@@ -4376,6 +5544,7 @@ mod tests {
             )
             .expect("valid rewrite re-verifies");
         assert_eq!(out, 42);
+        assert_eq!(retagged.carrier_policy(), widened_policy);
 
         // An invalid rewrite fails re-verification.
         let invalid_rewrite = retagged.clone().try_pass_with_interns(
@@ -4389,8 +5558,35 @@ mod tests {
         );
         assert!(invalid_rewrite.is_err());
 
+        // `try_rewrite_to_abi` transitions `PreAbi -> AbiRewritten` with verification and updates
+        // the recorded `CarrierPolicy`, rejecting invalid rewrites.
+        let invalid_abi =
+            retagged
+                .clone()
+                .try_rewrite_to_abi(&interns.types, CarrierPolicy::BASELINE, |func| {
+                    func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(999)));
+                });
+        assert!(invalid_abi.is_err());
+
+        let (abi_mutated, tag) = retagged
+            .clone()
+            .try_rewrite_to_abi(&interns.types, CarrierPolicy::BASELINE, |func| {
+                func.blocks[RBlockId(0)].plain_ops[0].kind =
+                    OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 });
+                "abi"
+            })
+            .expect("valid ABI rewrite verifies");
+        assert_eq!(tag, "abi");
+        assert_eq!(abi_mutated.carrier_policy(), CarrierPolicy::BASELINE);
+        assert_eq!(
+            abi_mutated.blocks[RBlockId(0)].plain_ops[0].kind,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 })
+        );
+
         let rewritten: VerifiedFunc<AbiRewritten> = retagged.into_abi_rewritten_unchanged();
+        assert_eq!(rewritten.carrier_policy(), widened_policy);
         let erased: VerifiedFunc<AnyStage> = rewritten.erase_stage();
+        assert_eq!(erased.carrier_policy(), widened_policy);
         assert_eq!(
             erased.blocks[RBlockId(0)].plain_ops[0].kind,
             OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 })

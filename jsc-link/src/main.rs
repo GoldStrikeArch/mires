@@ -103,10 +103,8 @@ fn run_verify_artifacts(path: &Path) -> ExitCode {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    match mires_jsast::artifact::ArtifactManifest::read(path)
-        .and_then(|manifest| manifest.verify(directory))
-    {
-        Ok(()) => ExitCode::SUCCESS,
+    match mires_jsast::artifact::VerifiedManifest::read_and_verify(path, directory) {
+        Ok(_verified) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!(
                 "error: artifact verification of `{}` failed: {error}",

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Func, OpKind, ValueId};
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
@@ -11,12 +12,13 @@ use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, IntRepr, NominalForm, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind,
+    TypeTable,
 };
 
 use super::call::Lowered;
 use super::value::{self, mask, mask_ty, TAG};
-use super::{decline, JsCx, Res};
+use super::{decline, shim_call, JsCx, Res};
 
 /// The JavaScript operator of an overflow-reporting operator, applied at full precision.
 fn overflow_operator(op: BinaryOp) -> Option<JsBinOp> {
@@ -181,11 +183,11 @@ pub(super) fn int32_only_values(
     };
 
     let mut set = BTreeSet::new();
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         // Non-entry block parameters of type `u32`/`usize` can also be `int32_only` when every
         // consumer only reads their low 32 bits; incoming edges may supply either signed `Int32`
         // or unsigned `Uint32` since all bit-rep-only consumers agree on both.
-        if block.id.0 > 0 {
+        if block_id.0 > 0 {
             for &param in &block.params {
                 if !carried_pairs.contains_key(&param) && is_u32_num(func.values[param].ty) {
                     set.insert(param);
@@ -582,8 +584,8 @@ fn collect_smi_field_sources(
 
     let mut set: BTreeSet<ValueId> = BTreeSet::new();
     let mut saw_field_read = false;
-    for block in &func.blocks {
-        if block.id.0 > 0 {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id.0 > 0 {
             for &param in &block.params {
                 if !carried_pairs.contains_key(&param) && is_u32_num(table, func.values[param].ty) {
                     set.insert(param);
@@ -648,9 +650,9 @@ fn prune_strict_i32_producers(
     set: &mut BTreeSet<ValueId>,
 ) -> bool {
     let mut removed = false;
-    for block in &func.blocks {
-        if block.id.0 > 0 {
-            let preds = &incoming[block.id.0 as usize];
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id.0 > 0 {
+            let preds = &incoming[block_id.0 as usize];
             for (pos, &param) in block.params.iter().enumerate() {
                 if !set.contains(&param) {
                     continue;
@@ -850,6 +852,46 @@ pub(super) fn strict_i32_u32_values(
     set
 }
 
+/// Normalization mode for unsigned 32-bit (`u32`/`usize`) binary operation results.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum U32Norm {
+    /// Canonical unsigned 32-bit normalization (`>>> 0`).
+    #[default]
+    Unsigned,
+    /// Consumers only observe the low 32 bits (`| 0` suffices instead of `>>> 0`).
+    Int32Only,
+    /// Value is proven non-negative in `[0, i32::MAX]`: signed `| 0` is bit-identical to `>>> 0`
+    /// and unsigned right shifts (`>>>`) need no outer wrap at all.
+    SmiI31,
+}
+
+impl U32Norm {
+    /// Projects `(int32_only, smi_i31)` onto its algebraic [`U32Norm`] (`SmiI31` dominates
+    /// `Int32Only` for binary ops).
+    #[must_use]
+    pub const fn from_flags(int32_only: bool, smi_i31: bool) -> Self {
+        if smi_i31 {
+            Self::SmiI31
+        } else if int32_only {
+            Self::Int32Only
+        } else {
+            Self::Unsigned
+        }
+    }
+
+    /// Returns `true` when signed `| 0` normalization can replace `>>> 0`.
+    #[must_use]
+    pub const fn uses_i32_wrap(self) -> bool {
+        matches!(self, Self::Int32Only | Self::SmiI31)
+    }
+
+    /// Returns `true` when an unsigned right shift (`lhs >>> k`) needs no outer wrap.
+    #[must_use]
+    pub const fn omits_shr_wrap(self) -> bool {
+        matches!(self, Self::SmiI31)
+    }
+}
+
 /// Operands and types for lowering a binary rvalue ([`JsCx::binary`]).
 pub struct BinaryArgs {
     pub op: BinaryOp,
@@ -858,8 +900,7 @@ pub struct BinaryArgs {
     pub result_ty: TypeId,
     pub lhs: Expr,
     pub rhs: Expr,
-    pub int32_only: bool,
-    pub smi_i31: bool,
+    pub norm: U32Norm,
 }
 
 impl<'a> JsCx<'a> {
@@ -1085,16 +1126,22 @@ impl<'a> JsCx<'a> {
         let (wrapped, exact) = if product_32(self.table, op, ty) {
             self.product_32_halves(lhs, rhs)
         } else {
-            let exact = self.temp_name();
+            let exact_name = self.alloc_temp();
             (
-                jsast::assign(exact.clone(), jsast::binary(js_op, lhs, rhs)),
-                exact,
+                jsast::assign(
+                    jsast::AssignTarget::ident(exact_name.clone()),
+                    jsast::binary(js_op, lhs, rhs),
+                ),
+                jsast::id(exact_name),
             )
         };
-        let bound = self.temp_name();
+        let bound_name = self.alloc_temp();
         Ok(jsast::array(vec![
-            jsast::assign(bound.clone(), mask(repr, signed, bits, wrapped)),
-            jsast::binary(JsBinOp::StrictNe, bound, exact),
+            jsast::assign(
+                jsast::AssignTarget::ident(bound_name.clone()),
+                mask(repr, signed, bits, wrapped),
+            ),
+            jsast::binary(JsBinOp::StrictNe, jsast::id(bound_name), exact),
         ]))
     }
 
@@ -1196,13 +1243,11 @@ impl<'a> JsCx<'a> {
         ) {
             return (value.clone(), value);
         }
-        let name = self.temp_name();
-        (jsast::assign(name.clone(), value), name)
-    }
-
-    /// A fresh hoisted temporary, for an assignment spelled inside an expression.
-    fn temp_name(&mut self) -> Expr {
-        self.temp(jsast::undefined()).1
+        let name = self.alloc_temp();
+        (
+            jsast::assign(jsast::AssignTarget::ident(name.clone()), value),
+            jsast::id(name),
+        )
     }
 
     /// Every other binary operator (`rvalue.rs::codegen_binop`).
@@ -1213,8 +1258,7 @@ impl<'a> JsCx<'a> {
             rhs_ty,
             lhs,
             rhs,
-            int32_only,
-            smi_i31,
+            norm,
             ..
         } = args;
         let table = self.table;
@@ -1293,7 +1337,7 @@ impl<'a> JsCx<'a> {
         };
         let repr = table.int_repr(ty);
         let mask_signed =
-            if (int32_only || smi_i31) && repr == IntRepr::Number && !signed && bits == 32 {
+            if norm.uses_i32_wrap() && repr == IntRepr::Number && !signed && bits == 32 {
                 true
             } else {
                 signed
@@ -1451,7 +1495,7 @@ impl<'a> JsCx<'a> {
                 // masked shift amount is non-negative, so `lhs >> k` remains in `[0, 2^bits)`
                 // without an outer `BigInt.asUintN(bits, ...)`. Likewise, an unsigned 32-bit
                 // `lhs >>> shift` proven in `[0, i32::MAX]` needs neither `>>> 0` nor `| 0`.
-                if (repr == IntRepr::Number && !signed && bits == 32 && smi_i31)
+                if (repr == IntRepr::Number && !signed && bits == 32 && norm.omits_shr_wrap())
                     || (self.opts.is_optimized() && repr == IntRepr::BigInt && !signed)
                 {
                     shifted
@@ -1619,7 +1663,7 @@ impl<'a> JsCx<'a> {
                 if table.int_repr(from_ty) == IntRepr::BigInt
                     && value::float_bits(table, to_ty) == Some(32)
                 {
-                    return Ok(jsast::rt_call("i2f32_big", vec![value]));
+                    return Ok(shim_call(ShimHelper::I2f32Big, vec![value]));
                 }
                 let value = match table.int_repr(from_ty) {
                     IntRepr::BigInt => jsast::to_number(value),
@@ -1672,7 +1716,7 @@ impl<'a> JsCx<'a> {
                 let address = match value::pointee_of(table, from_ty) {
                     Some(pointee) => self.ptr_addr(pointee, value),
                     None if matches!(value::kind(table, from_ty), Some(TypeKind::FnPtr { .. })) => {
-                        jsast::rt_call("addr", vec![value, jsast::num(1.0)])
+                        shim_call(ShimHelper::Addr, vec![value, jsast::num(1.0)])
                     }
                     None => value,
                 };
@@ -1722,8 +1766,8 @@ impl<'a> JsCx<'a> {
         }
         let from_pointee = value::pointee_of(table, from_ptr)?;
         let to_pointee = value::pointee_of(table, to_ptr)?;
-        if !table.get(from_pointee).is_some_and(|d| d.layout.sized)
-            || !table.get(to_pointee).is_some_and(|d| d.layout.sized)
+        if !table.get(from_pointee).is_some_and(|d| d.layout.is_sized())
+            || !table.get(to_pointee).is_some_and(|d| d.layout.is_sized())
         {
             return None;
         }
@@ -1764,7 +1808,10 @@ impl<'a> JsCx<'a> {
         let is_byte_int = |ty: TypeId| {
             matches!(
                 value::kind(table, ty),
-                Some(TypeKind::Integer { bits: 8, .. })
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
             )
         };
         let is_one_byte_indirect = |ty: TypeId| {
@@ -1776,8 +1823,8 @@ impl<'a> JsCx<'a> {
             let read_arrow = super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
             let write_arrow = super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
                 .unwrap_or_else(jsast::null);
-            return Some(jsast::rt_call(
-                "pod_view",
+            return Some(shim_call(
+                ShimHelper::PodView,
                 vec![value.clone(), read_arrow, write_arrow],
             ));
         }
@@ -1786,8 +1833,8 @@ impl<'a> JsCx<'a> {
             let write_arrow = super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
                 .unwrap_or_else(jsast::null);
             let zero_factory = self.zero_factory(to);
-            return Some(jsast::rt_call(
-                "unscale_1_ind",
+            return Some(shim_call(
+                ShimHelper::Unscale1Ind,
                 vec![value.clone(), zero_factory, read_arrow, write_arrow],
             ));
         }
@@ -1847,18 +1894,18 @@ impl<'a> JsCx<'a> {
         }
         let mut ptr_expr = value;
         for _ in 0..unwrap_arrays {
-            ptr_expr = jsast::rt_call("unwindow", vec![ptr_expr]);
+            ptr_expr = shim_call(ShimHelper::Unwindow, vec![ptr_expr]);
         }
-        let scaled = jsast::rt_call(
-            "scale_scalar",
+        let scaled = shim_call(
+            ShimHelper::ScaleScalar,
             vec![
                 ptr_expr,
                 jsast::num(from_size as f64),
                 jsast::string(from_kind),
             ],
         );
-        Ok(jsast::rt_call(
-            "unscale_scalar",
+        Ok(shim_call(
+            ShimHelper::UnscaleScalar,
             vec![
                 scaled,
                 jsast::num(to_size as f64),
@@ -2019,12 +2066,16 @@ impl<'a> JsCx<'a> {
         let (
             TypeKind::Adt {
                 def: def_a,
-                variants: variants_a,
+                kind: AdtKind::Struct {
+                    fields: fields_a, ..
+                },
                 ..
             },
             TypeKind::Adt {
                 def: def_b,
-                variants: variants_b,
+                kind: AdtKind::Struct {
+                    fields: fields_b, ..
+                },
                 ..
             },
         ) = (&from.kind, &to.kind)
@@ -2037,18 +2088,12 @@ impl<'a> JsCx<'a> {
                 "unsize between two different structs",
             ));
         }
-        let (Some(variant_a), Some(variant_b)) = (variants_a.first(), variants_b.first()) else {
-            return Err(decline(
-                OpClass::Unsize,
-                "unsize of a struct without a variant",
-            ));
-        };
         let (setup, mut operands) =
             OperandEvaluation::Materialize.capture(vec![value], |value| self.temp(value));
         let value = operands.pop().expect("one unsizing operand");
-        let mut entries = Vec::with_capacity(variant_a.fields.len());
+        let mut entries = Vec::with_capacity(fields_a.len());
         let mut coerced = false;
-        for (field_a, field_b) in variant_a.fields.iter().zip(&variant_b.fields) {
+        for (field_a, field_b) in fields_a.iter().zip(fields_b) {
             let key = value::key_name(self.interns, field_a.key).unwrap_or_default();
             let read = jsast::member(value.clone(), key.clone());
             if field_a.ty == field_b.ty || table.is_zst(field_a.ty) {
@@ -2088,19 +2133,17 @@ impl<'a> JsCx<'a> {
                     (
                         TypeKind::Adt {
                             def: def_a,
-                            variants: va,
-                            form: NominalForm::Struct,
+                            kind: AdtKind::Struct { fields: fa, .. },
                             ..
                         },
                         TypeKind::Adt {
                             def: def_b,
-                            variants: vb,
-                            form: NominalForm::Struct,
+                            kind: AdtKind::Struct { fields: fb, .. },
                             ..
                         },
                     ) if def_a == def_b => {
-                        let fa = va.first()?.fields.last()?;
-                        let fb = vb.first()?.fields.last()?;
+                        let fa = fa.last()?;
+                        let fb = fb.last()?;
                         Some((fa.ty, fb.ty))
                     }
                     (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
@@ -2175,21 +2218,24 @@ impl<'a> JsCx<'a> {
                         }
                         if let Expr::Num(n) = value {
                             if n > 0.0 && n < 4096.0 {
-                                return Ok(jsast::rt_call(
-                                    "slice_from_parts",
+                                return Ok(shim_call(
+                                    ShimHelper::SliceFromParts,
                                     vec![value, jsast::num(0)],
                                 ));
                             }
                         }
-                        return Ok(jsast::rt_call("unwindow_slice", vec![value, jsast::num(0)]));
+                        return Ok(shim_call(
+                            ShimHelper::UnwindowSlice,
+                            vec![value, jsast::num(0)],
+                        ));
                     }
                     return Ok(self.empty_slice_expr(value, *element));
                 }
                 if !raw || table.is_zst(*element) {
                     return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
                 }
-                Ok(jsast::rt_call(
-                    "unwindow_slice",
+                Ok(shim_call(
+                    ShimHelper::UnwindowSlice,
                     vec![value, jsast::num(len as f64)],
                 ))
             }
@@ -2235,7 +2281,7 @@ impl<'a> JsCx<'a> {
             && self
                 .table
                 .get(self.table.peeled(element))
-                .and_then(|d| d.layout.align)
+                .and_then(|d| d.layout.align())
                 .unwrap_or(1)
                 <= 16;
         match value {
@@ -2353,8 +2399,8 @@ impl<'a> JsCx<'a> {
             return Err(decline(OpClass::Cast, "FloatToInt into a non-integer"));
         };
         Ok(match self.table.int_repr(to_ty) {
-            IntRepr::BigInt => jsast::rt_call(
-                "f2i_big",
+            IntRepr::BigInt => shim_call(
+                ShimHelper::F2iBig,
                 vec![value, jsast::num(bits), jsast::boolean(signed)],
             ),
             IntRepr::Number => {
@@ -2404,7 +2450,10 @@ impl<'a> JsCx<'a> {
                         .into_expr()
                         .expect("operand captures are assignments")
                 } else {
-                    jsast::rt_call("f2i", vec![value, jsast::num(min), jsast::num(max)])
+                    shim_call(
+                        ShimHelper::F2i,
+                        vec![value, jsast::num(min), jsast::num(max)],
+                    )
                 }
             }
         })
@@ -2541,7 +2590,7 @@ impl<'a> JsCx<'a> {
             let is_union = matches!(
                 descriptor.kind,
                 TypeKind::Adt {
-                    form: NominalForm::Union,
+                    kind: AdtKind::Union { .. },
                     ..
                 }
             );
@@ -2590,7 +2639,7 @@ impl<'a> JsCx<'a> {
             TypeKind::Closure { .. } | TypeKind::CoroutineClosure { .. } => {
                 Ok(jsast::array(values))
             }
-            TypeKind::Coroutine { .. } => {
+            TypeKind::Coroutine(..) => {
                 let upvars = values
                     .into_iter()
                     .enumerate()
@@ -2604,42 +2653,53 @@ impl<'a> JsCx<'a> {
             } else {
                 jsast::array(values)
             }),
-            TypeKind::Adt { form, variants, .. } => {
-                let index = if *form == NominalForm::Enum {
-                    variant
-                } else {
-                    0
-                };
-                let Some(descriptor) = variants.get(index as usize) else {
-                    return Err(decline(OpClass::Rvalue, "aggregate of a missing variant"));
-                };
-                let mut entries = Vec::new();
-                match active_field {
-                    Some(field) => {
-                        if let (Some(value), Some(field)) = (
-                            values.into_iter().next(),
-                            descriptor.fields.get(field as usize),
-                        ) {
-                            entries.push((self.aggregate_key(field.key)?, value));
-                        }
-                    }
-                    None => {
-                        for (field, value) in descriptor.fields.iter().zip(values) {
-                            if *form == NominalForm::Enum
-                                && matches!(field.key, FieldKey::Transparent)
-                            {
-                                continue;
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Enum { variants, .. } => {
+                    let Some(descriptor) = variants.get(variant as usize) else {
+                        return Err(decline(OpClass::Rvalue, "aggregate of a missing variant"));
+                    };
+                    let mut entries = Vec::new();
+                    match active_field {
+                        Some(field) => {
+                            if let (Some(value), Some(field)) = (
+                                values.into_iter().next(),
+                                descriptor.fields.get(field as usize),
+                            ) {
+                                entries.push((self.aggregate_key(field.key)?, value));
                             }
-                            entries.push((self.aggregate_key(field.key)?, value));
+                        }
+                        None => {
+                            for (field, value) in descriptor.fields.iter().zip(values) {
+                                if matches!(field.key, FieldKey::Transparent) {
+                                    continue;
+                                }
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
                         }
                     }
+                    value::enum_value(table, interns, ty, variant, entries)
+                        .ok_or_else(|| decline(OpClass::Rvalue, "enum aggregate"))
                 }
-                if *form == NominalForm::Enum {
-                    return value::enum_value(table, interns, ty, variant, entries)
-                        .ok_or_else(|| decline(OpClass::Rvalue, "enum aggregate"));
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    let mut entries = Vec::new();
+                    match active_field {
+                        Some(field) => {
+                            if let (Some(value), Some(field)) =
+                                (values.into_iter().next(), fields.get(field as usize))
+                            {
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                        None => {
+                            for (field, value) in fields.iter().zip(values) {
+                                entries.push((self.aggregate_key(field.key)?, value));
+                            }
+                        }
+                    }
+                    Ok(jsast::object(entries))
                 }
-                Ok(jsast::object(entries))
-            }
+                AdtKind::Opaque => Err(decline(OpClass::Rvalue, "aggregate of an opaque type")),
+            },
             TypeKind::RawPointer { pointee, .. } => {
                 let mut values = values.into_iter();
                 let (Some(data), Some(meta)) = (values.next(), values.next()) else {
@@ -2649,7 +2709,7 @@ impl<'a> JsCx<'a> {
                     ));
                 };
                 if matches!(value::kind(table, *pointee), Some(TypeKind::Dynamic { .. })) {
-                    Ok(jsast::rt_call("dyn_from_raw", vec![data, meta]))
+                    Ok(shim_call(ShimHelper::DynFromRaw, vec![data, meta]))
                 } else {
                     self.build_fat(*pointee, true, data_ty, data, meta)
                 }
@@ -2685,7 +2745,10 @@ impl<'a> JsCx<'a> {
             && matches!(count, 2 | 4 | 8)
             && matches!(
                 value::kind(self.table, self.table.peeled(element_ty)),
-                Some(TypeKind::Integer { bits: 8, .. })
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                })
             )
             && jsast::is_droppable(&element)
             && self.all_byte_repeats_folded_by_transmute(element_ty, count)
@@ -2725,7 +2788,10 @@ impl<'a> JsCx<'a> {
                         .expect("temp binding is an assignment");
                 }
                 if count <= 256 {
-                    return jsast::rt_call("arr_repeat", vec![jsast::num(count as f64), element]);
+                    return shim_call(
+                        ShimHelper::ArrRepeat,
+                        vec![jsast::num(count as f64), element],
+                    );
                 }
             }
             return jsast::method_call(
@@ -2755,8 +2821,8 @@ impl<'a> JsCx<'a> {
                 if count <= 4 {
                     jsast::array(vec![cloned; count as usize])
                 } else {
-                    jsast::rt_call(
-                        "arr_repeat_fn",
+                    shim_call(
+                        ShimHelper::ArrRepeatFn,
                         vec![jsast::num(count as f64), jsast::arrow(vec![], cloned)],
                     )
                 }
@@ -3192,12 +3258,27 @@ impl<'a> JsCx<'a> {
             return Ok(jsast::num(0));
         };
         let discr_repr = table.int_repr(discr_ty);
+        if repr == EnumRepr::State {
+            if table.variant_count(peeled) <= 1 {
+                if as_tag {
+                    if let Some(tag) = value::variant_tag(table, self.interns, peeled, 0) {
+                        return Ok(tag);
+                    }
+                }
+                return Ok(value::discriminant_literal(table, peeled, 0, discr_repr));
+            }
+            if as_tag {
+                return Ok(value::tag_expr(repr, value));
+            }
+            return value::discriminant_number(table, self.interns, peeled, value, discr_repr)
+                .ok_or_else(|| decline(OpClass::Rvalue, "discriminant of a non-enum"));
+        }
         let variants = table.variants(peeled);
         // A layout with one possible variant (`Variants::Single`) has no tag in the value; the
         // discriminant is that variant's, known at compile time. `ControlFlow<Infallible, T>` is
         // the case that matters: one variant is uninhabited, so the enum has two variants and one
-        // layout, and every `?` reaches it. The table says so by every variant lacking a physical
-        // tag under no niche (a `Number` enum keeps its discriminant as the value regardless).
+        // layout, and every `?` reaches it. The table says so by `EnumTagLayout::None` (a
+        // `Number` enum keeps its discriminant as the value regardless).
         let inhabited: Vec<usize> = variants
             .iter()
             .enumerate()
@@ -3209,14 +3290,16 @@ impl<'a> JsCx<'a> {
             })
             .map(|(index, _)| index)
             .collect();
-        let untagged = match table.get(peeled).map(|d| &d.kind) {
-            Some(TypeKind::Adt { niche, .. }) => {
-                niche.is_none()
-                    && variants.iter().all(|v| v.physical_tag.is_none())
-                    && !matches!(repr, EnumRepr::Number { .. })
-            }
-            _ => false,
-        };
+        let untagged = matches!(
+            table.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum {
+                    tag_layout: EnumTagLayout::None,
+                    ..
+                },
+                ..
+            }) if !matches!(repr, EnumRepr::Number { .. })
+        );
         if inhabited.len() <= 1 || untagged {
             let index = inhabited.first().copied().unwrap_or(0) as u32;
             if as_tag {
@@ -3286,7 +3369,7 @@ impl<'a> JsCx<'a> {
             EnumRepr::Tag { fieldless: false }
             | EnumRepr::IntTag { fieldless: false }
             | EnumRepr::State => Ok(vec![jsast::assign_stmt(
-                jsast::member(self.read_place(&place), TAG),
+                jsast::AssignTarget::member(self.read_place(&place), TAG),
                 tag,
             )]),
             EnumRepr::Number { .. }
@@ -3311,41 +3394,41 @@ fn reinterp_scalar_kind(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
     match value::kind(table, ty)? {
         TypeKind::Integer {
             signed: false,
-            bits: 16,
+            width: IntWidth::W16,
         } => Some("u16"),
         TypeKind::Integer {
             signed: true,
-            bits: 16,
+            width: IntWidth::W16,
         } => Some("i16"),
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: IntWidth::W32,
         } => Some("u32"),
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         } => Some("i32"),
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: IntWidth::W64,
         } => Some("u64"),
         TypeKind::Integer {
             signed: true,
-            bits: 64,
+            width: IntWidth::W64,
         } => Some("i64"),
         TypeKind::Integer {
             signed: false,
-            bits: 128,
+            width: IntWidth::W128,
         } => Some("u128"),
         TypeKind::Integer {
             signed: true,
-            bits: 128,
+            width: IntWidth::W128,
         } => Some("i128"),
-        TypeKind::Float { bits: 32 } => Some("f32"),
-        TypeKind::Float { bits: 64 } => Some("f64"),
+        TypeKind::Float(FloatWidth::F32) => Some("f32"),
+        TypeKind::Float(FloatWidth::F64) => Some("f64"),
         TypeKind::Char => Some("u32"),
         TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some("u32")
         }
@@ -3367,7 +3450,10 @@ fn is_byte_array_of_len(table: &TypeTable, ty: TypeId, expected_len: u64) -> boo
             if *length == expected_len
                 && matches!(
                     value::kind(table, table.peeled(*element)),
-                    Some(TypeKind::Integer { bits: 8, .. })
+                    Some(TypeKind::Integer {
+                        width: IntWidth::W8,
+                        ..
+                    })
                 )
     )
 }
@@ -3432,14 +3518,16 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
     match expr {
         // `new Uint8Array(N)` / `new Int8Array(N)` -> all zeros.
         Expr::New(ctor, args)
-            if args.len() == 1
-                && args[0] == expected_n
+            if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if *arg == expected_n)
                 && matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array" || id == "Int8Array") =>
         {
             Some(jsast::num(0))
         }
         // `new Uint8Array(N).fill(x)` / `new Int8Array(N).fill(x)` / `new Array(N).fill(x)`.
-        Expr::Call(callee, args) if args.len() == 1 => {
+        Expr::Call(callee, args) => {
+            let [jsast::ArgOrElem::Value(fill_arg)] = args.as_slice() else {
+                return None;
+            };
             let Expr::Member(recv, method) = callee.as_ref() else {
                 return None;
             };
@@ -3449,20 +3537,19 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
             let Expr::New(ctor, new_args) = recv.as_ref() else {
                 return None;
             };
-            if new_args.len() == 1
-                && new_args[0] == expected_n
+            if matches!(new_args.as_slice(), [jsast::ArgOrElem::Value(arg)] if *arg == expected_n)
                 && matches!(ctor.as_ref(), Expr::Ident(id) if matches!(id.as_str(), "Uint8Array" | "Int8Array" | "Array"))
             {
-                Some(args[0].clone())
+                Some(fill_arg.clone())
             } else {
                 None
             }
         }
         // `[x, x, ...]` with identical pure atoms.
         Expr::Array(elems) if elems.len() == width as usize => {
-            let first = elems.first()?;
+            let first = elems.first()?.as_value()?;
             if matches!(first, Expr::Ident(_) | Expr::Num(_))
-                && elems[1..].iter().all(|e| e == first)
+                && elems[1..].iter().all(|e| e.as_value() == Some(first))
             {
                 Some(first.clone())
             } else {
@@ -3471,10 +3558,7 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
         }
         // `($t = x, [$t, $t, ...])` from non-atomic packed repeat.
         Expr::Seq(items) if items.len() == 2 => {
-            let Expr::Assign(lhs, rhs) = &items[0] else {
-                return None;
-            };
-            let Expr::Ident(tmp) = lhs.as_ref() else {
+            let Expr::Assign(jsast::AssignTarget::Ident(tmp), rhs) = &items[0] else {
                 return None;
             };
             let Expr::Array(elems) = &items[1] else {
@@ -3483,7 +3567,7 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
             if elems.len() == width as usize
                 && elems
                     .iter()
-                    .all(|e| matches!(e, Expr::Ident(id) if id == tmp))
+                    .all(|e| matches!(e, jsast::ArgOrElem::Value(Expr::Ident(id)) if id == tmp))
             {
                 Some((**rhs).clone())
             } else {
@@ -3523,30 +3607,30 @@ pub(super) fn typed_array_ctor(
     match table.get(peeled).map(|d| &d.kind) {
         Some(TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: IntWidth::W8,
         }) => Some(("Uint8Array", false)),
         Some(TypeKind::Integer {
             signed: true,
-            bits: 8,
+            width: IntWidth::W8,
         }) => Some(("Int8Array", false)),
         Some(TypeKind::Integer {
             signed: false,
-            bits: 16,
+            width: IntWidth::W16,
         }) => Some(("Uint16Array", false)),
         Some(TypeKind::Integer {
             signed: true,
-            bits: 16,
+            width: IntWidth::W16,
         }) => Some(("Int16Array", false)),
         Some(TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: IntWidth::W32,
         }) => Some(("Uint32Array", false)),
         Some(TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         }) => Some(("Int32Array", false)),
-        Some(TypeKind::Float { bits: 32 }) => Some(("Float32Array", true)),
-        Some(TypeKind::Float { bits: 64 }) => Some(("Float64Array", true)),
+        Some(TypeKind::Float(FloatWidth::F32)) => Some(("Float32Array", true)),
+        Some(TypeKind::Float(FloatWidth::F64)) => Some(("Float64Array", true)),
         _ => None,
     }
 }
@@ -3607,7 +3691,6 @@ mod tests {
     use rcgjs_object::jir::semantic::DefinitionId;
     use rcgjs_object::jir::types::{
         FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TransparentField, TypeDescriptor,
-        TypeMeta, VariantDescriptor,
     };
 
     fn scalar_desc(
@@ -3621,22 +3704,11 @@ mod tests {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int: int.map(|(signed, bits)| IntFacts {
                     signed,
-                    bits,
-                    repr: if bits > 32 {
-                        IntRepr::BigInt
-                    } else {
-                        IntRepr::Number
-                    },
+                    width: IntWidth::from_bits(bits).unwrap(),
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -3644,13 +3716,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: matches!(int, Some((_, 8))),
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -3671,28 +3741,17 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: vec![inner],
-                form: NominalForm::Union,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Union {
                     name,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: inner,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: false,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -3704,13 +3763,11 @@ mod tests {
                 }),
                 crosses_transparent_union: true,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: size == 1,
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -3730,12 +3787,17 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
         ));
-        table.insert(scalar_desc(2, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(scalar_desc(
+            2,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            8,
+            None,
+        ));
         table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
         table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
         table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
@@ -3778,11 +3840,9 @@ mod tests {
         use crate::lower::js::ItemSummary;
         use crate::lower::plan::Plan;
         use crate::opts::{Opts, Profile};
-        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
-        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let mut interns = Interns::default();
         let t_u8 = TypeId(1);
@@ -3799,12 +3859,17 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
         ));
-        table.insert(scalar_desc(2, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(scalar_desc(
+            2,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            8,
+            None,
+        ));
         table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
         table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
         table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
@@ -3846,45 +3911,19 @@ mod tests {
             },
             values: IndexVec::new(),
             cells: IndexVec::new(),
-            params: Vec::new(),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: Vec::new(),
                 plain_ops: Vec::new(),
                 term: RTerm::Return(None),
             }]),
         };
         let plan = Plan::default();
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "f".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerMode::On,
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
 
         // `[MaybeUninit::<u8>::uninit(); 40]` -> `new Uint8Array(40)` (zero Proxy allocs in itoa).
@@ -4034,14 +4073,12 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
-        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
-        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::origin::OriginId;
         use rcgjs_object::jir::semantic::{
-            AbiSignature, Body, BodyKind, BodySemantic, ItemId, Signature,
+            AbiSignature, Body, BodySemantic, FnBody, ItemId, Signature,
         };
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let mut interns = Interns::default();
         let t_u8 = TypeId(1);
@@ -4056,7 +4093,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -4065,7 +4102,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 16,
+                width: rcgjs_object::jir::types::IntWidth::W16,
             },
             2,
             Some((false, 16)),
@@ -4074,7 +4111,7 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
@@ -4083,15 +4120,14 @@ mod tests {
             4,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             Some((false, 64)),
         );
         u64_d.js.int = Some(IntFacts {
             signed: false,
-            bits: 64,
-            repr: IntRepr::BigInt,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         });
         interns.types.insert(u64_d);
         for (id, len) in [(5, 2u64), (6, 4u64), (7, 8u64)] {
@@ -4109,46 +4145,20 @@ mod tests {
         }
 
         let lower_fn = |name: &str, func: &Func| -> String {
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: func.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: name.to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts {
-                optimizer: crate::opts::OptimizerMode::On,
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
@@ -4162,18 +4172,12 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
-                byte_views: ByteViewPlan {
-                    raw_byte_derefs: false,
-                    elide_scale_scalar: true,
-                },
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let verified = func
@@ -4215,11 +4219,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![vdef(t_u8), vdef(arr_ty), vdef(out_ty)]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(
@@ -4276,11 +4278,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![vdef(t_u8), vdef(t_arr8)]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![mk_op(
                     Some(1),
@@ -4330,16 +4330,12 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
-        use mires_jir_ssa::repr::{
-            Carrier, Func, Op, Proj, RBlock, RBlockId, RTerm, Root, ValueDef,
-        };
-        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, Proj, RBlock, RTerm, Root, ValueDef};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::origin::OriginId;
         use rcgjs_object::jir::semantic::{
-            AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
+            AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
         };
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let mut interns = Interns::default();
         let t_u8 = TypeId(1);
@@ -4353,7 +4349,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -4362,7 +4358,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
@@ -4371,15 +4367,14 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             Some((false, 64)),
         );
         u64_d.js.int = Some(IntFacts {
             signed: false,
-            bits: 64,
-            repr: IntRepr::BigInt,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         });
         interns.types.insert(u64_d);
         for (id, len) in [(4, 4u64), (5, 8u64)] {
@@ -4408,46 +4403,20 @@ mod tests {
         interns.types.insert(ref_u8);
 
         let lower_fn = |name: &str, func: &Func| -> String {
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: func.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: name.to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts {
-                optimizer: crate::opts::OptimizerMode::On,
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
@@ -4461,18 +4430,12 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
-                byte_views: ByteViewPlan {
-                    raw_byte_derefs: false,
-                    elide_scale_scalar: true,
-                },
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let verified = func
@@ -4516,7 +4479,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 vdef(t_u8),     // 0: param x
@@ -4527,7 +4489,6 @@ mod tests {
                 vdef(out_ty),   // 5: transmute(buf)
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(
@@ -4592,7 +4553,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 vdef(t_u8),     // 0: param x
@@ -4604,7 +4564,6 @@ mod tests {
                 vdef(t_u64),    // 6: transmute(5)
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(
@@ -4670,7 +4629,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 vdef(t_u8),     // 0: param x
@@ -4680,7 +4638,6 @@ mod tests {
                 vdef(t_u64),    // 4: transmute(2)
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(
@@ -4760,14 +4717,12 @@ mod tests {
         use crate::lower::js::{host, unsize, ItemSummary};
         use crate::lower::{LowerInput, NestedClone};
         use crate::opts::{Opts, Profile};
-        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
-        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RTerm, ValueDef};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::origin::OriginId;
         use rcgjs_object::jir::semantic::{
-            AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
+            AbiSignature, Body, BodySemantic, ConstTree, FnBody, ItemId, Signature,
         };
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let mut interns = Interns::default();
         let t_u8 = TypeId(1);
@@ -4775,53 +4730,27 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
         ));
 
         let lower_fn = |name: &str, func: &Func| -> String {
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: func.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: name.to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts {
-                optimizer: crate::opts::OptimizerMode::On,
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let items = host::ItemIndex::new();
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
@@ -4835,18 +4764,12 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
-                byte_views: ByteViewPlan {
-                    raw_byte_derefs: false,
-                    elide_scale_scalar: true,
-                },
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let verified = func
@@ -4888,11 +4811,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![vdef(t_u8), vdef(t_u8), vdef(t_u8)]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(
@@ -4943,11 +4864,9 @@ mod tests {
     fn empty_slice_fatten_eliminates_fallback_and_hoists_shared_const() {
         use crate::lower::js::{host, ItemSummary, Plan, ProgramPlans};
         use crate::opts::{Opts, Profile};
-        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
-        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let interns = Interns::default();
         let t_u8 = TypeId(1);
@@ -4965,7 +4884,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -4981,7 +4900,7 @@ mod tests {
         ));
         table.insert(scalar_desc(3, TypeKind::Slice(t_u8), 0, None));
         let mut over = scalar_desc(4, TypeKind::Tuple(Vec::new()), 0, None);
-        over.layout.align = Some(32);
+        over.layout = LayoutFacts::sized(0, std::num::NonZeroU64::new(32).unwrap());
         table.insert(over);
         table.insert(scalar_desc(
             5,
@@ -4994,8 +4913,7 @@ mod tests {
         ));
         table.insert(scalar_desc(6, TypeKind::Slice(t_over), 0, None));
         let mut zst = scalar_desc(7, TypeKind::Tuple(Vec::new()), 0, None);
-        zst.layout.zst = true;
-        zst.layout.align = Some(1);
+        zst.layout = LayoutFacts::zst();
         table.insert(zst);
         table.insert(scalar_desc(
             8,
@@ -5024,45 +4942,19 @@ mod tests {
             },
             values: IndexVec::new(),
             cells: IndexVec::new(),
-            params: Vec::new(),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: Vec::new(),
                 plain_ops: Vec::new(),
                 term: RTerm::Return(None),
             }]),
         };
         let plan = Plan::default();
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "f".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerMode::On,
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
 
         // Non-linked mode: eliminates `[] || []` redundant fallback.
         let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
@@ -5101,8 +4993,7 @@ mod tests {
             item_id,
             host::ItemEntry {
                 name: "f".to_owned(),
-                params: 0,
-                abi_known: true,
+                params: Some(0),
                 result: Some(t_u8),
                 arguments: Vec::new(),
                 caller_location: false,
@@ -5165,11 +5056,9 @@ mod tests {
     fn u128_shift_folds_const_amount_and_omits_redundant_shr_mask() {
         use crate::lower::js::{ItemSummary, Plan};
         use crate::opts::{EcmaTarget, Opts, Profile};
-        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
-        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+        use rcgjs_object::item::JsName;
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
 
         let interns = Interns::default();
         let t_u32 = TypeId(1);
@@ -5180,17 +5069,24 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
         ));
         for (id, signed) in [(2, false), (3, true)] {
-            let mut d = scalar_desc(id, TypeKind::Integer { signed, bits: 128 }, 16, None);
+            let mut d = scalar_desc(
+                id,
+                TypeKind::Integer {
+                    signed,
+                    width: rcgjs_object::jir::types::IntWidth::W128,
+                },
+                16,
+                None,
+            );
             d.js.int = Some(IntFacts {
                 signed,
-                bits: 128,
-                repr: IntRepr::BigInt,
+                width: rcgjs_object::jir::types::IntWidth::W128,
             });
             table.insert(d);
         }
@@ -5209,45 +5105,19 @@ mod tests {
             },
             values: IndexVec::new(),
             cells: IndexVec::new(),
-            params: Vec::new(),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: Vec::new(),
                 plain_ops: Vec::new(),
                 term: RTerm::Return(None),
             }]),
         };
         let plan = Plan::default();
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "f".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerMode::On,
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
 
         let mk_shift = |op: BinaryOp, ty: TypeId, rhs: Expr| BinaryArgs {
@@ -5257,8 +5127,7 @@ mod tests {
             result_ty: ty,
             lhs: jsast::id("a"),
             rhs,
-            int32_only: false,
-            smi_i31: false,
+            norm: U32Norm::Unsigned,
         };
         let u128_shr_const = cx
             .binary(mk_shift(BinaryOp::Shr, t_u128, jsast::num(64)))

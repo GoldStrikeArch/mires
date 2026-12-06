@@ -5,15 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{Func, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{Func, OpKind, Proj, RCallee, Root, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DropGlue,
-};
+use rcgjs_object::jir::semantic::{BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue};
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalForm, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth,
+    PinnedBoundary, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 
 use crate::analysis::byte_views::reachable_blocks;
@@ -161,7 +159,7 @@ pub fn filter_smi_u32_fields_post_ssa<F: std::borrow::Borrow<Func>>(
 fn is_string_ty(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(table.peeled(ty))
-        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
 }
 
 /// Whether `ty` is *directly* `alloc::string::String` without peeling `#[repr(transparent)]`
@@ -171,18 +169,18 @@ fn is_string_ty(table: &TypeTable, ty: TypeId) -> bool {
 fn is_direct_string_ty(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(ty)
-        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
 }
 
 pub fn is_string_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body.as_ref().map(|b| b.semantic) {
+    match item.jir.body().and_then(|b| b.semantic()) {
         Some(BodySemantic::Standard(
             rcgjs_object::jir::semantic::StandardOperation::StringDrop,
         )) => true,
-        Some(BodySemantic::DropGlue(ty)) => item
+        Some(BodySemantic::DropGlue { ty, .. }) => item
             .jir
             .interns()
             .is_some_and(|interns| is_direct_string_ty(&interns.types, ty)),
@@ -277,14 +275,28 @@ fn const_has_nonempty_container(
         return !const_is_zero_vec_string(tree);
     }
     match (tree, table.get(peeled).map(|d| &d.kind)) {
-        (ConstTree::Aggregate(fields), Some(TypeKind::Adt { variants, .. })) => {
-            variants.first().is_some_and(|v| {
-                fields
-                    .iter()
-                    .zip(&v.fields)
-                    .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
-            })
-        }
+        (
+            ConstTree::Aggregate(fields),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { fields: af, .. } | AdtKind::Union { fields: af, .. },
+                ..
+            }),
+        ) => fields
+            .iter()
+            .zip(af)
+            .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred)),
+        (
+            ConstTree::Aggregate(fields),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }),
+        ) => variants.first().is_some_and(|v| {
+            fields
+                .iter()
+                .zip(&v.fields)
+                .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
+        }),
         (ConstTree::Aggregate(fields), Some(TypeKind::Tuple(elems))) => fields
             .iter()
             .zip(elems)
@@ -292,14 +304,18 @@ fn const_has_nonempty_container(
         (ConstTree::Aggregate(fields), Some(TypeKind::Array { element, .. })) => fields
             .iter()
             .any(|f| const_has_nonempty_container(table, f, *element, pred)),
-        (ConstTree::Variant { variant, fields }, Some(TypeKind::Adt { variants, .. })) => {
-            variants.get(*variant as usize).is_some_and(|v| {
-                fields
-                    .iter()
-                    .zip(&v.fields)
-                    .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
-            })
-        }
+        (
+            ConstTree::Variant { variant, fields },
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }),
+        ) => variants.get(*variant as usize).is_some_and(|v| {
+            fields
+                .iter()
+                .zip(&v.fields)
+                .any(|(f, fd)| const_has_nonempty_container(table, f, fd.ty, pred))
+        }),
         (
             ConstTree::Reference(inner),
             Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }),
@@ -431,7 +447,7 @@ pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<Typ
     if !heap.native_vec_enabled || !is_global_vec_drop_glue(Some(item)) {
         return None;
     }
-    let BodySemantic::DropGlue(ty) = item.jir.body.as_ref()?.semantic else {
+    let BodySemantic::DropGlue { ty, .. } = item.jir.body()?.semantic()? else {
         return None;
     };
     let table = &item.jir.interns()?.types;
@@ -444,16 +460,14 @@ pub fn native_vec_drop_glue_elem(heap: &HeapPlan, item: &LinkItem) -> Option<Typ
 /// Whether `ty` (after peeling transparent wrappers) is `alloc::vec::Vec<T, Global>`.
 pub fn is_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
     table.get(table.peeled(ty)).is_some_and(|d| {
-        d.meta.candidate == RepresentationCandidate::Vec
-            && d.meta.allocator == AllocatorIdentity::Global
+        d.candidate() == RepresentationCandidate::Vec && d.allocator() == AllocatorIdentity::Global
     })
 }
 
 /// Whether `ty` is *directly* `alloc::vec::Vec<T, Global>` without peeling transparent wrappers.
 pub fn is_direct_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
     table.get(ty).is_some_and(|d| {
-        d.meta.candidate == RepresentationCandidate::Vec
-            && d.meta.allocator == AllocatorIdentity::Global
+        d.candidate() == RepresentationCandidate::Vec && d.allocator() == AllocatorIdentity::Global
     })
 }
 
@@ -461,8 +475,8 @@ pub fn is_direct_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
 pub fn global_vec_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.meta.candidate != RepresentationCandidate::Vec
-        || desc.meta.allocator != AllocatorIdentity::Global
+    if desc.candidate() != RepresentationCandidate::Vec
+        || desc.allocator() != AllocatorIdentity::Global
     {
         return None;
     }
@@ -482,21 +496,25 @@ pub fn is_unsafe_cell_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bo
     {
         return true;
     }
-    if let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
-        ..
-    } = &desc.kind
-    {
-        if variants.is_empty() {
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { name, fields },
+            ..
+        } => {
+            if fields.is_empty() && desc.js.transparent.is_some() {
+                return true;
+            }
+            if matches!(interns.str(*name), Some("UnsafeCell" | "SyncUnsafeCell")) {
+                return true;
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Opaque,
+            ..
+        } if desc.js.transparent.is_some() => {
             return true;
         }
-        if variants
-            .iter()
-            .any(|v| matches!(interns.str(v.name), Some("UnsafeCell" | "SyncUnsafeCell")))
-        {
-            return true;
-        }
+        _ => {}
     }
     false
 }
@@ -506,7 +524,7 @@ pub fn is_unsafe_cell_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bo
 ///
 /// Enforces fail-closed invariants at every peeling step (rejecting host/boundary/candidate types,
 /// transparent unions such as `MaybeUninit`, `UnsafeCell`, ZSTs, unsized types, and drop types)
-/// and requires `outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes)` so linear
+/// and requires `outer.layout.size() == Some(bytes) && outer.layout.align() == Some(bytes)` so linear
 /// TypedArray storage stays byte-exact for `copy_nonoverlapping`, `from_raw_parts`, `as_ptr`,
 /// `TypedRealloc`, and zero-Proxy byte views.
 pub fn peeled_typed_array_kind(
@@ -519,18 +537,18 @@ pub fn peeled_typed_array_kind(
     let mut leaf = None;
     for _ in 0..16 {
         let desc = table.get(cur)?;
-        if desc.meta.boundary != PinnedBoundary::None
-            || desc.meta.boundary_kind != BoundaryKind::None
-            || desc.meta.candidate.is_special_repr()
+        if desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || desc.candidate().is_special_repr()
             || desc.js.crosses_transparent_union
-            || desc.layout.zst
-            || !desc.layout.sized
-            || desc.layout.needs_drop
-            || desc.layout.has_own_drop
+            || desc.layout.is_zst()
+            || !desc.layout.is_sized()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
             || matches!(
                 desc.kind,
                 TypeKind::Adt {
-                    form: NominalForm::Union,
+                    kind: AdtKind::Union { .. },
                     ..
                 }
             )
@@ -556,75 +574,74 @@ pub fn peeled_typed_array_kind(
         break;
     }
     let desc = leaf?;
-    let (kind, bytes) = match (&desc.kind, desc.js.enum_repr) {
+    let (kind, bytes) = match (&desc.kind, table.enum_repr(desc.id)) {
         (
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: IntWidth::W8,
             },
             _,
         ) => (0u8, 1u64),
         (
             TypeKind::Integer {
                 signed: true,
-                bits: 8,
+                width: IntWidth::W8,
             },
             _,
         ) => (1u8, 1u64),
         (
             TypeKind::Integer {
                 signed: false,
-                bits: 16,
+                width: IntWidth::W16,
             },
             _,
         ) => (2u8, 2u64),
         (
             TypeKind::Integer {
                 signed: true,
-                bits: 16,
+                width: IntWidth::W16,
             },
             _,
         ) => (3u8, 2u64),
         (
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: IntWidth::W32,
             },
             _,
         ) => (4u8, 4u64),
         (
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
             _,
         ) => (5u8, 4u64),
-        (TypeKind::Float { bits: 32 }, _) => (6u8, 4u64),
-        (TypeKind::Float { bits: 64 }, _) => (7u8, 8u64),
+        (TypeKind::Float(FloatWidth::F32), _) => (6u8, 4u64),
+        (TypeKind::Float(FloatWidth::F64), _) => (7u8, 8u64),
         (TypeKind::Char, _) => (4u8, 4u64),
         (
             TypeKind::Adt {
-                form: NominalForm::Enum,
+                kind: AdtKind::Enum { .. },
                 ..
             },
-            Some(EnumRepr::Number { bits, signed }),
-        ) => match (bits, signed) {
-            (8, false) => (0u8, 1u64),
-            (8, true) => (1u8, 1u64),
-            (16, false) => (2u8, 2u64),
-            (16, true) => (3u8, 2u64),
-            (32, false) => (4u8, 4u64),
-            (32, true) => (5u8, 4u64),
+            Some(EnumRepr::Number { width, signed }),
+        ) => match (width, signed) {
+            (IntWidth::W8, false) => (0u8, 1u64),
+            (IntWidth::W8, true) => (1u8, 1u64),
+            (IntWidth::W16, false) => (2u8, 2u64),
+            (IntWidth::W16, true) => (3u8, 2u64),
+            (IntWidth::W32, false) => (4u8, 4u64),
+            (IntWidth::W32, true) => (5u8, 4u64),
             _ => return None,
         },
         (
             TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants,
+                kind: AdtKind::Enum { variants, .. },
                 ..
             },
             Some(EnumRepr::IntTag { fieldless: true }),
-        ) => match desc.layout.size {
+        ) => match desc.layout.size() {
             Some(1) if variants.len() <= u8::MAX as usize + 1 => (0u8, 1u64),
             Some(2) if variants.len() <= u16::MAX as usize + 1 => (2u8, 2u64),
             Some(4) if variants.len() <= u32::MAX as usize => (4u8, 4u64),
@@ -632,7 +649,7 @@ pub fn peeled_typed_array_kind(
         },
         _ => return None,
     };
-    if outer.layout.size == Some(bytes) && outer.layout.align == Some(bytes) {
+    if outer.layout.size() == Some(bytes) && outer.layout.align() == Some(bytes) {
         Some((kind, bytes))
     } else {
         None
@@ -682,18 +699,18 @@ pub fn ty_effectively_needs_drop(
         let Some(desc) = table.get(ty) else {
             return true;
         };
-        if !desc.layout.needs_drop {
+        if !desc.layout.needs_drop() {
             return false;
         }
         if !seen.insert(ty) {
             return true;
         }
-        if native_string && desc.meta.candidate == RepresentationCandidate::String {
+        if native_string && desc.candidate() == RepresentationCandidate::String {
             return false;
         }
         if native_vec_no_raw
-            && desc.meta.candidate == RepresentationCandidate::Vec
-            && desc.meta.allocator == AllocatorIdentity::Global
+            && desc.candidate() == RepresentationCandidate::Vec
+            && desc.allocator() == AllocatorIdentity::Global
         {
             return match &desc.kind {
                 TypeKind::Adt { args, .. } => args
@@ -702,7 +719,7 @@ pub fn ty_effectively_needs_drop(
                 _ => true,
             };
         }
-        if desc.layout.has_own_drop {
+        if desc.layout.has_own_drop() {
             return true;
         }
         match &desc.kind {
@@ -716,16 +733,11 @@ pub fn ty_effectively_needs_drop(
             // structural drop on their fields (check ALL fields, including ZST fields that may
             // implement `Drop`).
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
-            } if desc.js.transparent.is_some() => match variants.as_slice() {
-                [variant] => variant
-                    .fields
-                    .iter()
-                    .any(|f| go(table, f.ty, native_string, native_vec_no_raw, seen)),
-                _ => true,
-            },
+            } if desc.js.transparent.is_some() => fields
+                .iter()
+                .any(|f| go(table, f.ty, native_string, native_vec_no_raw, seen)),
             _ => true,
         }
     }
@@ -737,8 +749,8 @@ pub fn is_global_vec_drop_glue(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body.as_ref().map(|b| b.semantic) {
-        Some(BodySemantic::DropGlue(ty)) => item
+    match item.jir.body().and_then(|b| b.semantic()) {
+        Some(BodySemantic::DropGlue { ty, .. }) => item
             .jir
             .interns()
             .is_some_and(|interns| is_direct_global_vec_ty(&interns.types, ty)),
@@ -755,8 +767,8 @@ pub fn is_noop_global_vec_drop_glue(
     let Some(item) = item else {
         return false;
     };
-    match item.jir.body.as_ref().map(|b| b.semantic) {
-        Some(BodySemantic::DropGlue(ty)) => item.jir.interns().is_some_and(|interns| {
+    match item.jir.body().and_then(|b| b.semantic()) {
+        Some(BodySemantic::DropGlue { ty, .. }) => item.jir.interns().is_some_and(|interns| {
             is_direct_global_vec_ty(&interns.types, ty)
                 && !ty_effectively_needs_drop(&interns.types, ty, native_string, native_vec_no_raw)
         }),
@@ -769,8 +781,8 @@ pub(super) fn is_raw_vec_drop_glue(item: Option<&LinkItem>) -> bool {
         return false;
     };
     if !matches!(
-        item.jir.body.as_ref().map(|b| b.semantic),
-        Some(BodySemantic::DropGlue(_))
+        item.jir.body().and_then(|b| b.semantic()),
+        Some(BodySemantic::DropGlue { .. })
     ) {
         return false;
     }
@@ -824,7 +836,7 @@ fn arr_global_vec_ty(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option
     let peeled = table.peeled(ty);
     let elem = global_vec_elem_ty(table, peeled)?;
     let elem_desc = table.get(elem)?;
-    if elem_desc.layout.zst || native_vec_ta_kind(table, interns, elem).is_some() {
+    if elem_desc.layout.is_zst() || native_vec_ta_kind(table, interns, elem).is_some() {
         return None;
     }
     Some(peeled)
@@ -932,7 +944,7 @@ pub(super) fn scan_func_for_packed_arr_vecs(
                     }
                     if matches!(
                         callee,
-                        Callee::Foreign { .. } | Callee::Runtime { sysroot: false, .. }
+                        RCallee::Foreign { .. } | RCallee::Runtime { sysroot: false, .. }
                     ) {
                         for &arg in args {
                             if let Some(ty) = func.ty(arg) {
@@ -1001,6 +1013,6 @@ pub(super) fn vec_resize_is_ta(
     let Some(elem_ty) = global_vec_elem_ty(table, vec_ty) else {
         return false;
     };
-    table.get(elem_ty).is_some_and(|d| !d.layout.zst)
+    table.get(elem_ty).is_some_and(|d| !d.layout.is_zst())
         && native_vec_ta_kind(table, interns, elem_ty).is_some()
 }

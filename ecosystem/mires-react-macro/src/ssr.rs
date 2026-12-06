@@ -1,10 +1,10 @@
 //! Compiled direct-to-HTML SSR companion codegen for `#[component]` and `rsx!`.
 //!
 //! For every SSR-eligible `#[component]`, generates a hidden companion function
-//! `__mires_ssr_<Name>(...) -> Element` whose `rsx!` invocations expand into pre-fused compile-time
-//! HTML string concatenation (omitting event-handler closures, skipping VDOM object allocations,
-//! and rewriting `ctx.provider(val, body)` into `ssr_with_context(&ctx, val, || body)` so nested
-//! child SSR calls observe the provided context value).
+//! `__mires_ssr_<Name>(...) -> SsrHtml` whose `rsx!` invocations expand into pre-fused
+//! compile-time HTML string concatenation (omitting event-handler closures, skipping VDOM object
+//! allocations, and rewriting `ctx.provider(val, body)` into `ssr_with_context(&ctx, val, || body)`
+//! so nested child SSR calls observe the provided context value).
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
@@ -34,7 +34,7 @@ pub(crate) fn can_register_root_ssr(item_fn: &ItemFn, param_tys: &[&Type]) -> bo
         .any(|ty| type_mentions_react_node_or_el(ty))
 }
 
-/// Generates the hidden companion SSR function `__mires_ssr_<Name>(...) -> Element`.
+/// Generates the hidden companion SSR function `__mires_ssr_<Name>(...) -> SsrHtml`.
 pub(crate) fn generate_ssr_companion(
     orig_fn: &ItemFn,
     ssr_fn_ident: &Ident,
@@ -46,7 +46,19 @@ pub(crate) fn generate_ssr_companion(
         .attrs
         .retain(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"));
     ssr_fn.sig.ident = ssr_fn_ident.clone();
-    rewrite_block_for_ssr(&mut ssr_fn.block);
+    ssr_fn.sig.output = syn::parse_quote!(-> ::mires_react::__private::SsrHtml);
+
+    let direct_html_tail = !crate::memo::contains_early_return(&ssr_fn.block)
+        && try_rewrite_block_as_ssr_html(&mut ssr_fn.block);
+    if !direct_html_tail {
+        rewrite_block_for_ssr(&mut ssr_fn.block);
+        let rewritten_block = &ssr_fn.block;
+        *ssr_fn.block = syn::parse_quote! {{
+            let __mires_ssr_el: ::mires_react::__private::Element =
+                (|| -> ::mires_react::__private::Element #rewritten_block)();
+            ::mires_react::__private::ssr_child(__mires_ssr_el)
+        }};
+    }
 
     quote! {
         #(#cfg_attrs)*
@@ -144,30 +156,104 @@ fn expr_calls_use_id(expr: &Expr) -> bool {
 // AST Rewriter for SSR Companion Body
 // ---------------------------------------------------------------------------------------------
 
+fn rewrite_stmt_for_ssr(stmt: &mut Stmt) {
+    match stmt {
+        Stmt::Local(local) => {
+            if let Some(init) = &mut local.init {
+                rewrite_expr_for_ssr(&mut init.expr);
+                if let Some((_, div)) = &mut init.diverge {
+                    rewrite_expr_for_ssr(div);
+                }
+            }
+        }
+        Stmt::Expr(expr, _) => {
+            rewrite_expr_for_ssr(expr);
+        }
+        Stmt::Macro(sm) if path_ends_with(&sm.mac.path, "rsx") => {
+            if let Ok(node) = rsx::parse_rsx_tokens(sm.mac.tokens.clone()) {
+                let expanded = expand_rsx_node_ssr(&node);
+                if let Ok(expr) = syn::parse2::<Expr>(expanded) {
+                    *stmt = Stmt::Expr(expr, sm.semi_token);
+                }
+            }
+        }
+        Stmt::Item(_) | Stmt::Macro(_) => {}
+    }
+}
+
 fn rewrite_block_for_ssr(block: &mut Block) {
     for stmt in &mut block.stmts {
-        match stmt {
-            Stmt::Local(local) => {
-                if let Some(init) = &mut local.init {
-                    rewrite_expr_for_ssr(&mut init.expr);
-                    if let Some((_, div)) = &mut init.diverge {
-                        rewrite_expr_for_ssr(div);
-                    }
-                }
-            }
-            Stmt::Expr(expr, _) => {
-                rewrite_expr_for_ssr(expr);
-            }
-            Stmt::Macro(sm) if path_ends_with(&sm.mac.path, "rsx") => {
-                if let Ok(node) = rsx::parse_rsx_tokens(sm.mac.tokens.clone()) {
-                    let expanded = expand_rsx_node_ssr(&node);
-                    if let Ok(expr) = syn::parse2::<Expr>(expanded) {
-                        *stmt = Stmt::Expr(expr, sm.semi_token);
-                    }
-                }
-            }
-            Stmt::Item(_) | Stmt::Macro(_) => {}
+        rewrite_stmt_for_ssr(stmt);
+    }
+}
+
+/// Attempts to rewrite `block` so its tail expression evaluates directly to [`SsrHtml`] without
+/// wrapping through [`Element`]. Returns `false` (leaving `block` untouched) if the tail is not
+/// a direct `rsx!` / `ctx.provider(..., rsx! { ... })` expression.
+fn try_rewrite_block_as_ssr_html(block: &mut Block) -> bool {
+    let mut candidate = block.clone();
+    let Some((last, init)) = candidate.stmts.split_last_mut() else {
+        return false;
+    };
+    let tail_ok = match last {
+        Stmt::Expr(expr, None) => try_rewrite_expr_as_ssr_html(expr),
+        Stmt::Macro(sm) if sm.semi_token.is_none() && path_ends_with(&sm.mac.path, "rsx") => {
+            let Ok(node) = rsx::parse_rsx_tokens(sm.mac.tokens.clone()) else {
+                return false;
+            };
+            let expanded = expand_rsx_node_ssr_html(&node);
+            let Ok(expr) = syn::parse2::<Expr>(expanded) else {
+                return false;
+            };
+            *last = Stmt::Expr(expr, None);
+            true
         }
+        _ => false,
+    };
+    if !tail_ok {
+        return false;
+    }
+    for stmt in init {
+        rewrite_stmt_for_ssr(stmt);
+    }
+    *block = candidate;
+    true
+}
+
+fn try_rewrite_expr_as_ssr_html(expr: &mut Expr) -> bool {
+    match expr {
+        Expr::Macro(mac) if path_ends_with(&mac.mac.path, "rsx") => {
+            let Ok(node) = rsx::parse_rsx_tokens(mac.mac.tokens.clone()) else {
+                return false;
+            };
+            let expanded = expand_rsx_node_ssr_html(&node);
+            let Ok(parsed) = syn::parse2::<Expr>(expanded) else {
+                return false;
+            };
+            *expr = parsed;
+            true
+        }
+        Expr::MethodCall(mc) if mc.method == "provider" && mc.args.len() == 2 => {
+            let mut body_arg = mc.args[1].clone();
+            if !try_rewrite_expr_as_ssr_html(&mut body_arg) {
+                return false;
+            }
+            let mut recv = (*mc.receiver).clone();
+            let mut val_arg = mc.args[0].clone();
+            rewrite_expr_for_ssr(&mut recv);
+            rewrite_expr_for_ssr(&mut val_arg);
+            let Ok(rewritten) = syn::parse2::<Expr>(quote! {
+                ::mires_react::__private::ssr_with_context(&(#recv), #val_arg, || #body_arg)
+            }) else {
+                return false;
+            };
+            *expr = rewritten;
+            true
+        }
+        Expr::Paren(ep) => try_rewrite_expr_as_ssr_html(&mut ep.expr),
+        Expr::Group(eg) => try_rewrite_expr_as_ssr_html(&mut eg.expr),
+        Expr::Block(eb) if eb.label.is_none() => try_rewrite_block_as_ssr_html(&mut eb.block),
+        _ => false,
     }
 }
 
@@ -314,13 +400,13 @@ impl SsrParts {
         self.parts.push(SsrPart::Dyn(tokens));
     }
 
-    fn into_js_value_tokens(self) -> TokenStream {
+    fn into_ssr_html_tokens(self) -> TokenStream {
         let mut iter = self.parts.into_iter().map(|part| match part {
-            SsrPart::Static(s) => quote! { ::mires_react::__private::mires::JsValue::erase(#s) },
+            SsrPart::Static(s) => quote! { ::mires_react::__private::ssr_html_from_str(#s) },
             SsrPart::Dyn(t) => t,
         });
         let Some(first) = iter.next() else {
-            return quote! { ::mires_react::__private::mires::JsValue::erase("") };
+            return quote! { ::mires_react::__private::SsrHtml::empty() };
         };
         iter.fold(first, |acc, next| {
             quote! { ::mires_react::__private::ssr_add(#acc, #next) }
@@ -328,10 +414,14 @@ impl SsrParts {
     }
 }
 
-fn expand_rsx_node_ssr(node: &RsxNode) -> TokenStream {
+fn expand_rsx_node_ssr_html(node: &RsxNode) -> TokenStream {
     let mut parts = SsrParts::default();
     emit_node_into_parts(node, &mut parts);
-    let html = parts.into_js_value_tokens();
+    parts.into_ssr_html_tokens()
+}
+
+fn expand_rsx_node_ssr(node: &RsxNode) -> TokenStream {
+    let html = expand_rsx_node_ssr_html(node);
     quote! { ::mires_react::__private::ssr_html_element(#html) }
 }
 
@@ -344,8 +434,7 @@ fn emit_node_into_parts(node: &RsxNode, parts: &mut SsrParts) {
             }
         }
         RsxNode::Component(comp) => {
-            let call = expand_component_ssr(comp);
-            parts.push_dyn(quote! { ::mires_react::__private::ssr_child(#call) });
+            parts.push_dyn(expand_component_ssr(comp));
         }
     }
 }
@@ -478,7 +567,7 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
         for child in &comp.children {
             emit_child_into_parts(child, &mut child_parts);
         }
-        let html = child_parts.into_js_value_tokens();
+        let html = child_parts.into_ssr_html_tokens();
         quote! { .children(::mires_react::__private::ssr_html_node(#html)) }
     };
 

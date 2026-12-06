@@ -209,9 +209,10 @@ fn pointer_tag_variant(
     {
         return Err(TagError::Unreadable);
     }
-    let pointer = read_pointer(tcx, alloc, tag_offset, false);
-    match (pointer.alloc_id(), pointer.offset) {
-        (Some(alloc_id), Some(offset)) if !may_be_null(tcx, alloc_id, offset) => {
+    match read_pointer(tcx, alloc, tag_offset, false) {
+        ReadPointer::Thin(PtrWord::Provenance { prov, offset })
+            if !may_be_null(tcx, prov.alloc_id(), offset) =>
+        {
             Ok(*untagged_variant)
         }
         _ => Err(TagError::Unreadable),
@@ -252,37 +253,37 @@ pub(crate) enum PointerMeta {
     },
 }
 
-/// A pointer read out of an allocation: which allocation it names, where into it, and how long the
-/// pointee is (or which vtable it carries) when the pointer is wide.
-///
-/// The bytes at the pointer's own offset are only half of it: they hold the offset *within* the
-/// allocation being pointed at, and the allocation itself comes from the provenance recorded beside
-/// them. No provenance means the bytes are an address and nothing else, which is the address form
-/// of the pointer model: `ptr::null()`, an integer cast to a pointer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Pointer {
-    pub(crate) provenance: Option<CtfeProvenance>,
-    /// The offset into the pointed-at allocation, or the bare address when there is no provenance;
-    /// `None` when the pointer's own bytes could not be read.
-    pub(crate) offset: Option<Size>,
-    /// Metadata from the second slot of a wide pointer, when readable.
-    pub(crate) meta: Option<PointerMeta>,
-}
-
-impl Pointer {
-    /// The allocation this pointer names, if it names one.
-    pub(crate) fn alloc_id(&self) -> Option<AllocId> {
-        self.provenance.map(|provenance| provenance.alloc_id())
-    }
-
+impl PointerMeta {
     /// The scalar length carried by a wide slice/`str` pointer, if its metadata is a bare integer
     /// without provenance.
-    pub(crate) fn meta_len(&self) -> Option<u64> {
-        match self.meta {
-            Some(PointerMeta::Scalar(len)) => Some(len),
-            Some(PointerMeta::Provenance { .. }) | None => None,
+    pub(crate) fn scalar_len(self) -> Option<u64> {
+        match self {
+            Self::Scalar(len) => Some(len),
+            Self::Provenance { .. } => None,
         }
     }
+}
+
+/// The data word of a pointer read out of constant memory.
+///
+/// The bytes at the pointer's own offset hold either an offset *within* the allocation named by
+/// its provenance, or a bare address when there is no provenance (`ptr::null()`, an integer cast
+/// to a pointer).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PtrWord {
+    /// A pointer naming an allocation via CTFE provenance plus its byte offset within it.
+    Provenance { prov: CtfeProvenance, offset: Size },
+    /// A bare address with no provenance.
+    BareAddress(Size),
+}
+
+/// A pointer read out of an allocation: uninitialized/unreadable, a thin pointer word, or a wide
+/// pointer pairing its data word with readable metadata.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReadPointer {
+    Uninitialized,
+    Thin(PtrWord),
+    Wide { data: PtrWord, meta: PointerMeta },
 }
 
 /// Reads the pointer stored at `offset`, taking its metadata from the next slot when `wide`.
@@ -291,30 +292,37 @@ pub(crate) fn read_pointer(
     alloc: &Allocation,
     offset: Size,
     wide: bool,
-) -> Pointer {
+) -> ReadPointer {
     let pointer_size = tcx.data_layout.pointer_size();
-    let ptr_offset = read_scalar(tcx, alloc, offset, pointer_size)
-        .map(|int| Size::from_bytes(int.to_uint(pointer_size) as u64));
-    let meta = if wide {
-        let meta_offset = offset + pointer_size;
-        read_scalar(tcx, alloc, meta_offset, pointer_size).map(|int| {
-            let value = int.to_uint(pointer_size) as u64;
-            match alloc.provenance().ptrs().get(&meta_offset).copied() {
-                Some(provenance) => PointerMeta::Provenance {
-                    provenance,
-                    offset: value,
-                },
-                None => PointerMeta::Scalar(value),
-            }
-        })
-    } else {
-        None
+    let Some(ptr_offset) = read_scalar(tcx, alloc, offset, pointer_size)
+        .map(|int| Size::from_bytes(int.to_uint(pointer_size) as u64))
+    else {
+        return ReadPointer::Uninitialized;
     };
-    Pointer {
-        provenance: alloc.provenance().ptrs().get(&offset).copied(),
-        offset: ptr_offset,
-        meta,
+    let data = match alloc.provenance().ptrs().get(&offset).copied() {
+        Some(prov) => PtrWord::Provenance {
+            prov,
+            offset: ptr_offset,
+        },
+        None => PtrWord::BareAddress(ptr_offset),
+    };
+    if !wide {
+        return ReadPointer::Thin(data);
     }
+    let meta_offset = offset + pointer_size;
+    let Some(meta) = read_scalar(tcx, alloc, meta_offset, pointer_size).map(|int| {
+        let value = int.to_uint(pointer_size) as u64;
+        match alloc.provenance().ptrs().get(&meta_offset).copied() {
+            Some(provenance) => PointerMeta::Provenance {
+                provenance,
+                offset: value,
+            },
+            None => PointerMeta::Scalar(value),
+        }
+    }) else {
+        return ReadPointer::Uninitialized;
+    };
+    ReadPointer::Wide { data, meta }
 }
 
 /// The concrete type and principal trait named by a wide trait-object pointer's vtable metadata.
@@ -322,12 +330,12 @@ pub(crate) fn read_pointer(
 /// `None` unless the metadata slot points at offset zero of a `GlobalAlloc::VTable`.
 pub(crate) fn read_vtable<'tcx>(
     tcx: TyCtxt<'tcx>,
-    pointer: &Pointer,
+    meta: PointerMeta,
 ) -> Option<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>)> {
-    let Some(PointerMeta::Provenance {
+    let PointerMeta::Provenance {
         provenance,
         offset: 0,
-    }) = pointer.meta
+    } = meta
     else {
         return None;
     };
@@ -451,7 +459,8 @@ impl<'a, 'tcx> StaticPathCx<'a, 'tcx> {
         // Peel patterns and non-union transparent wrappers (e.g. `UnsafeCell`, `Cell`,
         // `ManuallyDrop`, `#[repr(transparent)]` structs) whose JS representation IS the inner
         // aggregate.
-        let (ty, rem) = crate::value::peel_non_union_transparent_at(tcx, cur_ty, rem_offset)?;
+        let crate::value::PeeledOffset { ty, offset: rem } =
+            crate::value::peel_non_union_transparent_at(tcx, cur_ty, rem_offset)?;
 
         let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
         if layout.is_zst() {

@@ -25,8 +25,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
-use crate::jir::semantic::{Callee, CastKind, DropGlue, ItemId, UnaryOp};
+use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
+use crate::jir::semantic::{CastKind, DropGlue, ItemId, UnaryOp};
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::opt::candidates;
@@ -46,33 +46,124 @@ pub enum ParamKind {
     Slice,
 }
 
-/// What one parameter's uses came to.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ParamUse {
-    /// Whether a use this module does not recognize as a field access was found. A parameter that
-    /// escapes is never flattened.
-    pub escapes: bool,
-    /// Whether the body ever *writes* a field of the parameter. A `&mut T` that is only read is a
-    /// `&T` as far as the flat ABI is concerned: it needs no copy-back and no spill register.
-    /// A forward counts as a write, because what the callee does with it is not this summary's
-    /// to say.
-    pub written: bool,
-    /// Whether this body itself mutates the value. A pure direct-call forward sets `written`
-    /// conservatively for reference copy-back, but tagged by-value lanes only need to reject an
-    /// actual `SetField`, `SetDiscriminant`, or store through a view.
-    pub mutated: bool,
-    /// Local top-level field write bitmask (`bit i` = field `i` written) for `ParamKind::ByRef`,
-    /// or `None` when all fields must conservatively be treated as written (whole-struct
-    /// `StoreThrough`, `SetDiscriminant`, or field index >= 16). Excludes writes through
-    /// `whole_forwards`, which `plan/abi_flat` propagates interprocedurally.
-    pub written_fields: Option<u16>,
-    /// Direct-call `(callee, parameter index)` forwards of the whole `ByRef` aggregate (`p` /
-    /// `&*p` / `&mut *p`), distinct from subfield forwards (`&mut (*p).fi`) that only taint field
-    /// `fi` in `written_fields`.
-    pub whole_forwards: BTreeSet<(ItemId, usize)>,
-    /// The `(callee, parameter index)` pairs the parameter flows into as a direct call argument.
-    /// Field-only *if* those parameters are themselves flattened.
-    pub forwards: BTreeSet<(ItemId, usize)>,
+/// How a non-escaping parameter is accessed by a function body.
+///
+/// Replaces the `(written, mutated)` boolean pair, making the impossible
+/// `(written: false, mutated: true)` combination unrepresentable:
+/// - [`Self::ReadOnly`]: neither mutated locally nor forwarded to another call.
+/// - [`Self::ForwardedOnly`]: not directly mutated by this body, but forwarded to direct
+///   callee(s), which conservatively counts as a write for reference copy-back unless narrowed
+///   interprocedurally.
+/// - [`Self::Mutated`]: directly mutated by `SetField`, `SetDiscriminant`, `StoreThrough`, or
+///   forwarding a `&mut` view of a by-value parameter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WriteAccess {
+    #[default]
+    ReadOnly,
+    ForwardedOnly,
+    Mutated,
+}
+
+impl WriteAccess {
+    /// Whether reference copy-back must conservatively treat the parameter as written.
+    pub const fn is_written(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    /// Whether the body itself directly mutates the parameter.
+    pub const fn is_mutated(self) -> bool {
+        matches!(self, Self::Mutated)
+    }
+
+    /// Joins two access levels monotonically (`ReadOnly < ForwardedOnly < Mutated`).
+    pub fn join(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Mutated, _) | (_, Self::Mutated) => Self::Mutated,
+            (Self::ForwardedOnly, _) | (_, Self::ForwardedOnly) => Self::ForwardedOnly,
+            (Self::ReadOnly, Self::ReadOnly) => Self::ReadOnly,
+        };
+    }
+}
+
+/// Local top-level field write set for a `ParamKind::ByRef` parameter, replacing the inverted
+/// `Option<u16>` (`None` = all fields written).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WrittenFields {
+    /// Exact bitmask of locally written top-level fields (`bit i` = field `i`).
+    Mask(u16),
+    /// Conservative saturation: all fields must be treated as written (whole-struct
+    /// `StoreThrough`, `SetDiscriminant`, field index `>= 16`, or non-`ByRef` parameter).
+    All,
+}
+
+impl WrittenFields {
+    /// Empty local write mask (`0`: no top-level fields written locally).
+    pub const NONE: Self = Self::Mask(0);
+
+    /// Records a write to top-level `field` (saturating to [`Self::All`] for `field >= 16`).
+    pub fn mark_field(&mut self, field: u32) {
+        if let Self::Mask(bits) = self {
+            if field < 16 {
+                *bits |= 1u16 << field;
+            } else {
+                *self = Self::All;
+            }
+        }
+    }
+
+    /// Saturates to [`Self::All`].
+    pub fn mark_all(&mut self) {
+        *self = Self::All;
+    }
+}
+
+/// Exhaustive algebraic summary of how one parameter is used by a function body.
+///
+/// Separates escaping parameters (where field/write/forward facts are meaningless) from
+/// strictly field-only parameters carrying typed [`WriteAccess`] and [`WrittenFields`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParamUse {
+    /// A use this module does not recognize as a field access was found; never flattened.
+    Escapes,
+    /// Strictly field-only (plus direct-call forwards closed interprocedurally).
+    FieldOnly {
+        access: WriteAccess,
+        written_fields: WrittenFields,
+        /// Direct-call `(callee, parameter index)` forwards of the whole `ByRef` aggregate (`p` /
+        /// `&*p` / `&mut *p`), distinct from subfield forwards (`&mut (*p).fi`) that only taint
+        /// field `fi` in `written_fields`.
+        whole_forwards: BTreeSet<(ItemId, usize)>,
+        /// The `(callee, parameter index)` pairs the parameter flows into as a direct call
+        /// argument. Field-only *if* those parameters are themselves flattened.
+        forwards: BTreeSet<(ItemId, usize)>,
+    },
+}
+
+impl ParamUse {
+    /// Constructs an escaping parameter summary.
+    pub fn escapes() -> Self {
+        Self::Escapes
+    }
+
+    /// Constructs a field-only parameter summary from typed [`WriteAccess`] and [`WrittenFields`].
+    pub fn field_only(
+        access: WriteAccess,
+        written_fields: WrittenFields,
+        whole_forwards: BTreeSet<(ItemId, usize)>,
+        forwards: BTreeSet<(ItemId, usize)>,
+    ) -> Self {
+        Self::FieldOnly {
+            access,
+            written_fields,
+            whole_forwards,
+            forwards,
+        }
+    }
+
+    /// Whether this parameter escapes.
+    pub fn is_escaping(&self) -> bool {
+        matches!(self, Self::Escapes)
+    }
 }
 
 /// Summarizes each parameter of `func` named by `kinds`.
@@ -84,13 +175,12 @@ pub fn summarize(func: &Func, table: &TypeTable, kinds: &[Option<ParamKind>]) ->
     kinds
         .iter()
         .enumerate()
-        .map(|(position, kind)| match (kind, func.params.get(position)) {
-            (Some(kind), Some(param)) => summarize_one(func, table, &index, *param, *kind),
-            _ => ParamUse {
-                escapes: true,
-                ..ParamUse::default()
+        .map(
+            |(position, kind)| match (kind, func.params().get(position)) {
+                (Some(kind), Some(param)) => summarize_one(func, table, &index, *param, *kind),
+                _ => ParamUse::escapes(),
             },
-        })
+        )
         .collect()
 }
 
@@ -107,12 +197,12 @@ impl UseIndex {
         let mut ops: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
         let mut term_escapes = BTreeSet::new();
         let mut edge_targets: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (position, op) in block.all_ops().enumerate() {
                 for v in op.kind.uses() {
                     let sites = ops.entry(v).or_default();
-                    if sites.last() != Some(&(block.id, position)) {
-                        sites.push((block.id, position));
+                    if sites.last() != Some(&(block_id, position)) {
+                        sites.push((block_id, position));
                     }
                 }
             }
@@ -197,16 +287,6 @@ fn insert_target(map: &mut BTreeMap<ValueId, ViewTarget>, v: ValueId, target: Vi
     }
 }
 
-fn mark_field_written(mask: &mut Option<u16>, field: u32) {
-    if let Some(bits) = mask {
-        if field < 16 {
-            *bits |= 1u16 << field;
-        } else {
-            *mask = None;
-        }
-    }
-}
-
 fn borrow_child_target(parent: ViewTarget, path: &[Proj], through_pointer: bool) -> ViewTarget {
     if let ViewTarget::Field(fi) = parent {
         return ViewTarget::Field(fi);
@@ -263,8 +343,15 @@ fn summarize_one(
         }
         ParamKind::Slice => unreachable!("handled above"),
     }
-    let mut use_ = ParamUse::default();
-    let mut written_mask: Option<u16> = Some(0);
+    let mut escapes = false;
+    let mut access = WriteAccess::ReadOnly;
+    let mut written_fields = if kind == ParamKind::ByRef {
+        WrittenFields::NONE
+    } else {
+        WrittenFields::All
+    };
+    let mut whole_forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
+    let mut forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
     // The maps/sets only grow monotonically, so re-walking until none changes terminates.
     loop {
         let mut changed = false;
@@ -280,7 +367,7 @@ fn summarize_one(
             .collect();
         for (v, role, target) in tracked {
             if index.has_any_terminator_use(v) {
-                use_.escapes = true;
+                escapes = true;
             }
             for site in index.ops.get(&v).map(Vec::as_slice).unwrap_or_default() {
                 let op = index.op(func, *site);
@@ -296,59 +383,60 @@ fn summarize_one(
                                 changed |= insert_target(&mut objects, result, child_target);
                             }
                         }
-                        None => use_.escapes = true,
+                        None => escapes = true,
                     },
                     Verdict::View(child_target) => match op.result {
                         Some(result) => {
                             changed |= insert_target(&mut views, result, child_target);
                         }
-                        None => use_.escapes = true,
+                        None => escapes = true,
                     },
                     Verdict::SubView => match op.result {
                         Some(result) => {
                             changed |= sub_views.insert(result);
                         }
-                        None => use_.escapes = true,
+                        None => escapes = true,
                     },
                     Verdict::Wrote(field_opt) => {
-                        use_.written = true;
-                        use_.mutated = true;
+                        access.join(WriteAccess::Mutated);
                         match field_opt {
-                            Some(field) => mark_field_written(&mut written_mask, field),
-                            None => written_mask = None,
+                            Some(field) => written_fields.mark_field(field),
+                            None => written_fields.mark_all(),
                         }
                     }
                     Verdict::Forward(item, positions) => {
-                        use_.written = true;
                         if kind == ParamKind::ByValue && role == TrackedRole::View {
-                            use_.mutated = true;
+                            access.join(WriteAccess::Mutated);
+                        } else {
+                            access.join(WriteAccess::ForwardedOnly);
                         }
                         for position in positions {
-                            use_.forwards.insert((item, position));
+                            forwards.insert((item, position));
                             if kind == ParamKind::ByRef {
                                 match target {
                                     ViewTarget::Whole => {
-                                        use_.whole_forwards.insert((item, position));
+                                        whole_forwards.insert((item, position));
                                     }
                                     ViewTarget::Field(fi) => {
-                                        mark_field_written(&mut written_mask, fi);
+                                        written_fields.mark_field(fi);
                                     }
                                 }
                             }
                         }
                     }
-                    Verdict::Escape => use_.escapes = true,
+                    Verdict::Escape => escapes = true,
                 }
             }
         }
-        if use_.escapes || !changed {
+        if escapes || !changed {
             break;
         }
     }
-    if kind == ParamKind::ByRef {
-        use_.written_fields = written_mask;
+    if escapes {
+        ParamUse::escapes()
+    } else {
+        ParamUse::field_only(access, written_fields, whole_forwards, forwards)
     }
-    use_
 }
 
 fn merge_field_set(
@@ -376,7 +464,7 @@ fn step_slice_aggs(
     table: &TypeTable,
     index: &UseIndex,
     state: &mut SliceTraceState,
-    use_: &mut ParamUse,
+    escapes: &mut bool,
 ) -> bool {
     let mut changed = false;
     let cur_aggs: Vec<(ValueId, BTreeSet<u32>)> = state
@@ -386,7 +474,7 @@ fn step_slice_aggs(
         .collect();
     for (agg, slice_fields) in cur_aggs {
         if index.term_escapes.contains(&agg) {
-            use_.escapes = true;
+            *escapes = true;
         }
         if let Some(targets) = index.edge_targets.get(&agg) {
             let agg_ty = func.ty(agg);
@@ -396,7 +484,7 @@ fn step_slice_aggs(
                     let grew = merge_field_set(&mut state.slice_aggs, target_param, &slice_fields);
                     changed |= !was_present || grew;
                 } else {
-                    use_.escapes = true;
+                    *escapes = true;
                 }
             }
         }
@@ -409,7 +497,7 @@ fn step_slice_aggs(
                         let grew = merge_field_set(&mut state.slice_aggs, result, &slice_fields);
                         changed |= !was_present || grew;
                     } else {
-                        use_.escapes = true;
+                        *escapes = true;
                     }
                 }
                 OpKind::Field {
@@ -424,7 +512,7 @@ fn step_slice_aggs(
                             {
                                 changed |= state.views.insert(res);
                             }
-                            _ => use_.escapes = true,
+                            _ => *escapes = true,
                         }
                     }
                 }
@@ -446,7 +534,7 @@ fn step_slice_aggs(
                     ..
                 } if *root == agg && view_path(path, false) => {
                     let Some(result) = op.result else {
-                        use_.escapes = true;
+                        *escapes = true;
                         continue;
                     };
                     if path.is_empty() {
@@ -459,11 +547,11 @@ fn step_slice_aggs(
                             if path.len() == 1 {
                                 changed |= state.slice_field_views.insert(result);
                             } else {
-                                use_.escapes = true;
+                                *escapes = true;
                             }
                         }
                     } else {
-                        use_.escapes = true;
+                        *escapes = true;
                     }
                 }
                 OpKind::Drop {
@@ -471,7 +559,7 @@ fn step_slice_aggs(
                     path,
                     glue: DropGlue::None,
                 } if *root == agg && path.is_empty() => {}
-                _ => use_.escapes = true,
+                _ => *escapes = true,
             }
         }
     }
@@ -483,7 +571,7 @@ fn step_slice_agg_views(
     table: &TypeTable,
     index: &UseIndex,
     state: &mut SliceTraceState,
-    use_: &mut ParamUse,
+    escapes: &mut bool,
 ) -> bool {
     let mut changed = false;
     let cur_agg_views: Vec<(ValueId, BTreeSet<u32>)> = state
@@ -493,7 +581,7 @@ fn step_slice_agg_views(
         .collect();
     for (agg_v, slice_fields) in cur_agg_views {
         if index.has_any_terminator_use(agg_v) {
-            use_.escapes = true;
+            *escapes = true;
         }
         for site in index.ops.get(&agg_v).map(Vec::as_slice).unwrap_or_default() {
             let op = index.op(func, *site);
@@ -505,7 +593,7 @@ fn step_slice_agg_views(
                             merge_field_set(&mut state.slice_agg_views, result, &slice_fields);
                         changed |= !was_present || grew;
                     } else {
-                        use_.escapes = true;
+                        *escapes = true;
                     }
                 }
                 OpKind::Deref(ptr) if *ptr == agg_v => {
@@ -514,7 +602,7 @@ fn step_slice_agg_views(
                         let grew = merge_field_set(&mut state.slice_aggs, result, &slice_fields);
                         changed |= !was_present || grew;
                     } else {
-                        use_.escapes = true;
+                        *escapes = true;
                     }
                 }
                 OpKind::StoreThrough { ptr, v: rhs } if *ptr == agg_v && *rhs != agg_v => {}
@@ -524,7 +612,7 @@ fn step_slice_agg_views(
                     ..
                 } if *root == agg_v && view_path(path, true) => {
                     let Some(result) = op.result else {
-                        use_.escapes = true;
+                        *escapes = true;
                         continue;
                     };
                     let rest = &path[1..];
@@ -538,11 +626,11 @@ fn step_slice_agg_views(
                             if rest.len() == 1 {
                                 changed |= state.slice_field_views.insert(result);
                             } else {
-                                use_.escapes = true;
+                                *escapes = true;
                             }
                         }
                     } else {
-                        use_.escapes = true;
+                        *escapes = true;
                     }
                 }
                 OpKind::Drop {
@@ -550,7 +638,7 @@ fn step_slice_agg_views(
                     path,
                     glue: DropGlue::None,
                 } if *root == agg_v && path.is_empty() => {}
-                _ => use_.escapes = true,
+                _ => *escapes = true,
             }
         }
     }
@@ -558,14 +646,14 @@ fn step_slice_agg_views(
     let cur_field_views: Vec<ValueId> = state.slice_field_views.iter().copied().collect();
     for fv in cur_field_views {
         if index.has_any_terminator_use(fv) {
-            use_.escapes = true;
+            *escapes = true;
         }
         for site in index.ops.get(&fv).map(Vec::as_slice).unwrap_or_default() {
             let op = index.op(func, *site);
             match &op.kind {
                 OpKind::Copy(src) | OpKind::Move(src) if *src == fv => match op.result {
                     Some(result) => changed |= state.slice_field_views.insert(result),
-                    None => use_.escapes = true,
+                    None => *escapes = true,
                 },
                 OpKind::BorrowView {
                     root: Root::Value(root),
@@ -573,13 +661,13 @@ fn step_slice_agg_views(
                     ..
                 } if *root == fv && path.as_slice() == [Proj::Deref] => match op.result {
                     Some(result) => changed |= state.slice_field_views.insert(result),
-                    None => use_.escapes = true,
+                    None => *escapes = true,
                 },
                 OpKind::Deref(ptr) if *ptr == fv => match op.result {
                     Some(res) if func.ty(res).is_some_and(|ty| is_slice_ptr_ty(table, ty)) => {
                         changed |= state.views.insert(res);
                     }
-                    _ => use_.escapes = true,
+                    _ => *escapes = true,
                 },
                 OpKind::StoreThrough { ptr, v: rhs } if *ptr == fv && *rhs != fv => {}
                 OpKind::Drop {
@@ -587,7 +675,7 @@ fn step_slice_agg_views(
                     path,
                     glue: DropGlue::None,
                 } if *root == fv && path.is_empty() => {}
-                _ => use_.escapes = true,
+                _ => *escapes = true,
             }
         }
     }
@@ -603,7 +691,9 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
         deferred_set_fields: Vec::new(),
         deferred_store_throughs: Vec::new(),
     };
-    let mut use_ = ParamUse::default();
+    let mut escapes = false;
+    let mut access = WriteAccess::ReadOnly;
+    let mut forwards: BTreeSet<(ItemId, usize)> = BTreeSet::new();
 
     loop {
         let mut changed = false;
@@ -611,7 +701,7 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
         let cur_views: Vec<ValueId> = state.views.iter().copied().collect();
         for v in cur_views {
             if index.term_escapes.contains(&v) {
-                use_.escapes = true;
+                escapes = true;
             }
             if let Some(targets) = index.edge_targets.get(&v) {
                 for &target_param in targets {
@@ -621,7 +711,7 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                     {
                         changed |= state.views.insert(target_param);
                     } else {
-                        use_.escapes = true;
+                        escapes = true;
                     }
                 }
             }
@@ -631,7 +721,7 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                     OpKind::Copy(source) | OpKind::Move(source) if *source == v => {
                         match op.result {
                             Some(result) => changed |= state.views.insert(result),
-                            None => use_.escapes = true,
+                            None => escapes = true,
                         }
                     }
                     OpKind::Unary {
@@ -656,13 +746,13 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                         {
                             match op.result {
                                 Some(result) => changed |= state.views.insert(result),
-                                None => use_.escapes = true,
+                                None => escapes = true,
                             }
                         }
                     }
                     OpKind::SliceView { ptr, .. } if *ptr == v => match op.result {
                         Some(result) => changed |= state.views.insert(result),
-                        None => use_.escapes = true,
+                        None => escapes = true,
                     },
                     OpKind::Cast {
                         kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
@@ -673,10 +763,10 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                         if is_slice_ptr_ty(table, *to) {
                             match op.result {
                                 Some(result) => changed |= state.views.insert(result),
-                                None => use_.escapes = true,
+                                None => escapes = true,
                             }
                         } else if !is_sized_ptr_ty(table, *to) {
-                            use_.escapes = true;
+                            escapes = true;
                         }
                     }
                     OpKind::Drop {
@@ -689,7 +779,7 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                         variant: 0,
                         active_field: None,
                         fields,
-                    } if fields.contains(&v) && candidates::shape(table, *ty, 0).is_some() => {
+                    } if fields.contains(&v) && candidates::scalar_shape(table, *ty).is_some() => {
                         if let Some(agg) = op.result {
                             let fset: BTreeSet<u32> = fields
                                 .iter()
@@ -701,7 +791,7 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                             let grew = merge_field_set(&mut state.slice_aggs, agg, &fset);
                             changed |= !was_present || grew;
                         } else {
-                            use_.escapes = true;
+                            escapes = true;
                         }
                     }
                     OpKind::SetField {
@@ -722,11 +812,11 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                         }
                     }
                     OpKind::Call {
-                        callee: Callee::Direct { item, .. },
+                        callee: RCallee::Direct { item, .. },
                         args,
-                        host: None,
+                        semantic,
                         ..
-                    } => {
+                    } if !semantic.is_host() => {
                         let positions: Vec<usize> = args
                             .iter()
                             .enumerate()
@@ -734,46 +824,50 @@ fn summarize_slice(func: &Func, table: &TypeTable, index: &UseIndex, param: Valu
                             .map(|(position, _)| position)
                             .collect();
                         if positions.is_empty() {
-                            use_.escapes = true;
+                            escapes = true;
                         } else {
-                            use_.written = true;
-                            use_.forwards
+                            access.join(WriteAccess::ForwardedOnly);
+                            forwards
                                 .extend(positions.into_iter().map(|position| (*item, position)));
                         }
                     }
-                    _ => use_.escapes = true,
+                    _ => escapes = true,
                 }
             }
         }
 
-        changed |= step_slice_aggs(func, table, index, &mut state, &mut use_);
-        changed |= step_slice_agg_views(func, table, index, &mut state, &mut use_);
+        changed |= step_slice_aggs(func, table, index, &mut state, &mut escapes);
+        changed |= step_slice_agg_views(func, table, index, &mut state, &mut escapes);
 
-        if use_.escapes || !changed {
+        if escapes || !changed {
             break;
         }
     }
-    if !use_.escapes {
+    if !escapes {
         for (base, field) in state.deferred_set_fields {
             if !state
                 .slice_aggs
                 .get(&base)
                 .is_some_and(|fset| fset.contains(&field))
             {
-                use_.escapes = true;
+                escapes = true;
                 break;
             }
         }
     }
-    if !use_.escapes {
+    if !escapes {
         for ptr in state.deferred_store_throughs {
             if !state.slice_field_views.contains(&ptr) {
-                use_.escapes = true;
+                escapes = true;
                 break;
             }
         }
     }
-    use_
+    if escapes {
+        ParamUse::escapes()
+    } else {
+        ParamUse::field_only(access, WrittenFields::All, BTreeSet::new(), forwards)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -829,11 +923,11 @@ fn classify(
                 ..
             } if *root == v && path.as_slice() == [Proj::Deref] => Verdict::View(target),
             OpKind::Call {
-                callee: Callee::Direct { item, .. },
+                callee: RCallee::Direct { item, .. },
                 args,
-                host: None,
+                semantic,
                 ..
-            } => {
+            } if !semantic.is_host() => {
                 let positions: Vec<usize> = args
                     .iter()
                     .enumerate()
@@ -877,11 +971,11 @@ fn classify(
                 }
             }
             OpKind::Call {
-                callee: Callee::Direct { item, .. },
+                callee: RCallee::Direct { item, .. },
                 args,
-                host: None,
+                semantic,
                 ..
-            } if is_view => {
+            } if is_view && !semantic.is_host() => {
                 let positions: Vec<usize> = args
                     .iter()
                     .enumerate()
@@ -926,11 +1020,11 @@ fn classify(
             Verdict::View(borrow_child_target(target, path, is_view))
         }
         OpKind::Call {
-            callee: Callee::Direct { item, .. },
+            callee: RCallee::Direct { item, .. },
             args,
-            host: None,
+            semantic,
             ..
-        } => {
+        } if !semantic.is_host() => {
             let positions: Vec<usize> = args
                 .iter()
                 .enumerate()
@@ -976,7 +1070,7 @@ pub(crate) fn is_sized_ptr_ty(table: &TypeTable, ty: crate::jir::semantic::TypeI
     };
     table
         .get(table.peeled(pointee))
-        .is_some_and(|d| d.layout.sized)
+        .is_some_and(|d| d.layout.is_sized())
 }
 
 /// A place walk that consumes a slice through its data, never its materialized fat-pointer
@@ -1029,8 +1123,8 @@ mod tests {
     use crate::jir::repr::{FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, Signature, TypeId};
     use crate::jir::types::{
-        EnumRepr, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TypeDescriptor,
-        TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
+        VariantDescriptor,
     };
 
     const O: OriginId = OriginId(0);
@@ -1063,19 +1157,17 @@ mod tests {
         id: TypeId,
         kind: TypeKind,
         indirect: bool,
-        enum_repr: Option<EnumRepr>,
+        enum_repr: Option<rcgjs_object::jir::types::WireEnumRepr>,
     ) -> TypeDescriptor {
         TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                sized: true,
-                zst: id == UNIT,
-                size: Some(if id == UNIT { 0 } else { 4 }),
-                ..LayoutFacts::default()
+            layout: if id == UNIT {
+                LayoutFacts::zst()
+            } else {
+                LayoutFacts::sized(4, std::num::NonZeroU64::MIN)
             },
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: indirect,
@@ -1085,7 +1177,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1099,7 +1190,7 @@ mod tests {
             I32,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             None,
@@ -1131,33 +1222,31 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: StrId(0),
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: StrId(0),
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: I32,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: I32,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             true,
-            Some(EnumRepr::Tag { fieldless: false }),
+            Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
         ));
         t.insert(desc(
             REF_ENUM,
@@ -1190,9 +1279,13 @@ mod tests {
         b.effect(FuncBuilder::ENTRY, OpKind::StoreThrough { ptr: p, v }, O);
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let summary = summarize(&b.finish(), &t, &[Some(ParamKind::ByRefScalar)]);
-        assert!(!summary[0].escapes);
-        assert!(summary[0].written);
-        assert!(summary[0].mutated);
+        assert!(matches!(
+            summary[0],
+            ParamUse::FieldOnly {
+                access: WriteAccess::Mutated,
+                ..
+            }
+        ));
 
         let mut escaping = FuncBuilder::new(item(2), sig(vec![REF_I32], UNIT));
         let p2 = escaping.param(REF_I32, O);
@@ -1209,7 +1302,7 @@ mod tests {
         );
         escaping.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let summary2 = summarize(&escaping.finish(), &t, &[Some(ParamKind::ByRefScalar)]);
-        assert!(summary2[0].escapes);
+        assert!(summary2[0].is_escaping());
     }
 
     #[test]
@@ -1247,8 +1340,13 @@ mod tests {
         );
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let summary = summarize(&b.finish(), &t, &[Some(ParamKind::ByRefEnum)]);
-        assert!(!summary[0].escapes);
-        assert!(summary[0].written);
+        assert!(matches!(
+            summary[0],
+            ParamUse::FieldOnly {
+                access: WriteAccess::Mutated,
+                ..
+            }
+        ));
 
         // Passing a subfield borrow `&mut (*p).field` to another call must escape!
         let mut escaping = FuncBuilder::new(item(4), sig(vec![REF_ENUM], UNIT));
@@ -1270,20 +1368,18 @@ mod tests {
         escaping.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: crate::jir::semantic::Callee::Direct {
+                callee: crate::jir::repr::RCallee::Direct {
                     item: item(9),
                     link_name: StrId(0),
                 },
-                function: None,
                 args: vec![sub],
                 track_caller: CallerLocation::None,
                 semantic: crate::jir::semantic::CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
         escaping.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let summary2 = summarize(&escaping.finish(), &t, &[Some(ParamKind::ByRefEnum)]);
-        assert!(summary2[0].escapes);
+        assert!(summary2[0].is_escaping());
     }
 }

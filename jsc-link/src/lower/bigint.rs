@@ -55,7 +55,7 @@
 //! # Trial lowerings see inline constants
 //!
 //! The whole-program cost trials (`physical_program_metrics` and the representation planner's
-//! `program_cost`) lower through `LowerInput { bigints: None, .. }`: they price, and the
+//! `program_cost`) lower through `LoweringPhase::CostTrial` (no hoisted BigInt names): they price, and the
 //! lowering-reuse cache (`plan/lowering_reuse.rs`) stores, the inline spelling the unmodified
 //! linker prices. The hoist is a pure function of the final declaration applied after every
 //! decision is made, so no decision can depend on it, and no cached trial lowering is ever
@@ -225,8 +225,15 @@ fn link_item<const N: usize>(
 ) -> LinkItem {
     let name = JsName::new(name.to_owned());
     let refs: BTreeSet<JsName> = refs.into_iter().map(JsName::new).collect();
-    let (js, mappings) =
-        jsast::render_item_mapped(&decl, kind, &debug_path, None, &[], opts.comments, opts);
+    let (js, mappings) = jsast::render_item_mapped(
+        &decl,
+        kind,
+        &debug_path,
+        None,
+        &[],
+        opts.link.comments,
+        opts,
+    );
     LinkItem {
         name,
         kind,
@@ -306,10 +313,10 @@ impl Hoist<'_> {
             Stmt::Switch(discriminant, cases) => {
                 let guarded = self.expr(discriminant, guarded);
                 for case in cases {
-                    for test in &mut case.tests {
+                    for test in case.tests_mut() {
                         self.expr(test, guarded);
                     }
-                    self.stmts(&mut case.body, guarded);
+                    self.stmts(case.body_mut(), guarded);
                 }
                 guarded
             }
@@ -318,7 +325,7 @@ impl Hoist<'_> {
                 guarded
             }
             Stmt::Block(body) => self.stmts(body, guarded),
-            Stmt::LoopForever(_, body) => {
+            Stmt::LoopForever(body) => {
                 self.stmts(body, guarded);
                 guarded
             }
@@ -346,6 +353,17 @@ impl Hoist<'_> {
         }
     }
 
+    fn assign_target(&mut self, target: &mut jsast::AssignTarget, guarded: bool) -> bool {
+        match target {
+            jsast::AssignTarget::Ident(_) => guarded,
+            jsast::AssignTarget::Member(object, _) => self.expr(object, guarded),
+            jsast::AssignTarget::Index(object, index) => {
+                let guarded = self.expr(object, guarded);
+                self.expr(index, guarded)
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &mut Expr, guarded: bool) -> bool {
         match expr {
             Expr::BigInt(digits) => {
@@ -364,26 +382,25 @@ impl Hoist<'_> {
                 };
                 true
             }
-            Expr::Member(object, _) | Expr::Unary(_, object) | Expr::Spread(object) => {
-                self.expr(object, guarded)
-            }
+            Expr::Member(object, _) | Expr::Unary(_, object) => self.expr(object, guarded),
             Expr::Binary(BinOp::And | BinOp::Or, left, right) => {
                 let guarded = self.expr(left, guarded);
                 self.expr(right, guarded);
                 guarded
             }
-            // An assignment evaluates its target's object and key before its value.
-            Expr::Index(left, right)
-            | Expr::Binary(_, left, right)
-            | Expr::Assign(left, right)
-            | Expr::CompoundAssign(_, left, right) => {
+            Expr::Index(left, right) | Expr::Binary(_, left, right) => {
                 let guarded = self.expr(left, guarded);
+                self.expr(right, guarded)
+            }
+            // An assignment evaluates its target's object and key before its value.
+            Expr::Assign(target, right) | Expr::CompoundAssign(_, target, right) => {
+                let guarded = self.assign_target(target, guarded);
                 self.expr(right, guarded)
             }
             Expr::Call(callee, arguments) | Expr::New(callee, arguments) => {
                 let mut guarded = self.expr(callee, guarded);
                 for argument in arguments {
-                    guarded = self.expr(argument, guarded);
+                    guarded = self.expr(argument.expr_mut(), guarded);
                 }
                 guarded
             }
@@ -400,7 +417,14 @@ impl Hoist<'_> {
                 }
                 guarded
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                let mut guarded = guarded;
+                for item in items {
+                    guarded = self.expr(item.expr_mut(), guarded);
+                }
+                guarded
+            }
+            Expr::Seq(items) => {
                 let mut guarded = guarded;
                 for item in items {
                     guarded = self.expr(item, guarded);
@@ -514,7 +538,7 @@ mod tests {
             vec!["a".to_owned()],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("a"),
+                    jsast::AssignTarget::ident("a"),
                     jsast::binary(
                         BinOp::Shr,
                         jsast::id("a"),
@@ -578,7 +602,7 @@ mod tests {
                 "if(a)",
             ),
             (
-                Stmt::LoopForever(None, vec![expr(jsast::bigint(1u32)), Stmt::Break(None)]),
+                Stmt::LoopForever(vec![expr(jsast::bigint(1u32)), Stmt::Break(None)]),
                 "for(;;)",
             ),
             (
@@ -642,10 +666,10 @@ mod tests {
             Stmt::While(uses(1, 2), vec![expr(jsast::bigint(3u32))]),
             Stmt::Switch(
                 jsast::bigint(4u32),
-                vec![jsast::SwitchCase {
-                    tests: vec![jsast::bigint(5u32)],
-                    body: vec![expr(jsast::bigint(6u32))],
-                }],
+                vec![jsast::SwitchCase::single(
+                    jsast::bigint(5u32),
+                    vec![expr(jsast::bigint(6u32))],
+                )],
             ),
             Stmt::Block(vec![expr(jsast::bigint(7u32))]),
             ret(jsast::bigint(8u32)),

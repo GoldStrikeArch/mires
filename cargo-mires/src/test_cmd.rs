@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,7 +12,9 @@ use std::time::Instant;
 
 use serde::Deserialize;
 
-use crate::cli::{PanicFmt, PanicMode, Profile, TestCliOptions};
+use crate::cli::{
+    CfgSpec, DiffMode, PackageScope, PanicFmt, PanicMode, Profile, ProfileSelection, TestCliOptions,
+};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
@@ -85,23 +88,60 @@ impl TestOutcome {
     }
 }
 
+/// Unique key identifying a single test case across multi-binary test runs.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct TestKey {
+    pub binary: String,
+    pub test: String,
+}
+
+impl TestKey {
+    /// Construct a [`TestKey`] from a normalized binary name and test path.
+    pub fn new(binary: impl Into<String>, test: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            test: test.into(),
+        }
+    }
+}
+
+impl fmt::Display for TestKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}::{}", self.binary, self.test)
+    }
+}
+
 /// Parsed test results for a single test run (native or Mires).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ParsedTestRun {
-    /// Map from `(normalized_binary_key, test_name)` to outcome.
-    pub outcomes: BTreeMap<(String, String), TestOutcome>,
-    /// Per-test captured stdout keyed by `(normalized_binary_key, test_name)`.
-    pub test_stdout: BTreeMap<(String, String), String>,
+    /// Map from [`TestKey`] to outcome.
+    pub outcomes: BTreeMap<TestKey, TestOutcome>,
+    /// Per-test captured stdout keyed by [`TestKey`].
+    pub test_stdout: BTreeMap<TestKey, String>,
     pub passed: usize,
     pub failed: usize,
     pub ignored: usize,
     pub filtered_out: usize,
 }
 
+/// Outcome of executing a full native or Mires test suite.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TestRunResult {
+    pub run: ParsedTestRun,
+    pub succeeded: bool,
+}
+
+/// Whether differential verification also compares captured per-test stdout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StdoutComparison {
+    Ignore,
+    Exact,
+}
+
 /// Execute `cargo mires test`.
 pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
-    let (profile, panic, panic_fmt, meta_cfgs) = resolve_test_settings(opts);
+    let (profile, panic, panic_fmt, meta_cfgs) = resolve_test_settings(opts)?;
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile,
@@ -117,7 +157,7 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
         println!(
             "Compiled {} test target(s) for `{}` (profile={}) in {:.2}s:",
             binaries.len(),
-            toolchain.target_name,
+            toolchain.target.name(),
             profile,
             started.elapsed().as_secs_f64()
         );
@@ -134,60 +174,49 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
         return Ok(());
     }
 
-    let (mires_run, mires_ok) = execute_mires_binaries(opts, &binaries)?;
+    let mires_res = execute_mires_binaries(opts, &binaries)?;
 
-    if opts.diff || opts.compare_stdout {
-        let (native_run, native_ok) = execute_native_tests(opts, &toolchain.channel, profile)?;
-        verify_differential_parity(
-            &native_run,
-            native_ok,
-            &mires_run,
-            mires_ok,
-            opts.compare_stdout,
-        )?;
+    match opts.diff_mode {
+        DiffMode::None => {}
+        DiffMode::Outcomes => {
+            let native_res = execute_native_tests(opts, &toolchain.channel, profile)?;
+            verify_differential_parity(&native_res, &mires_res, StdoutComparison::Ignore)?;
+        }
+        DiffMode::OutcomesAndStdout => {
+            let native_res = execute_native_tests(opts, &toolchain.channel, profile)?;
+            verify_differential_parity(&native_res, &mires_res, StdoutComparison::Exact)?;
+        }
     }
 
-    if !mires_ok {
+    if !mires_res.succeeded {
         return Err(MiresError::Build(format!(
             "test failed ({} passed, {} failed, {} ignored)",
-            mires_run.passed, mires_run.failed, mires_run.ignored
+            mires_res.run.passed, mires_res.run.failed, mires_res.run.ignored
         )));
     }
 
     Ok(())
 }
 
-fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt, Vec<String>) {
-    let meta =
-        metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref());
+fn resolve_test_settings(
+    opts: &TestCliOptions,
+) -> Result<(Profile, PanicMode, PanicFmt, Vec<CfgSpec>)> {
+    let meta = metadata::try_load_sysroot_metadata(
+        opts.manifest_path.as_deref(),
+        opts.scope.package_name(),
+    )?;
 
-    let meta_profile = meta
-        .as_ref()
-        .and_then(|m| m.profile.as_deref())
-        .and_then(Profile::parse);
-    let meta_panic = meta
-        .as_ref()
-        .and_then(|m| m.panic.as_deref())
-        .and_then(PanicMode::parse);
-    let meta_cfgs: Vec<String> = meta
-        .as_ref()
-        .and_then(|m| m.cfgs.as_deref())
-        .map(|list| {
-            list.iter()
-                .filter_map(|raw| crate::cli::normalize_cfg_spec(raw).ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    let meta_profile = meta.as_ref().and_then(|m| m.profile);
+    let meta_panic = meta.as_ref().and_then(|m| m.panic);
+    let meta_cfgs = meta.map(|m| m.cfgs).unwrap_or_default();
 
-    let profile = if let Some(explicit) = opts.profile {
-        explicit
-    } else if opts.release {
-        match meta_profile {
+    let profile = match opts.profile {
+        Some(ProfileSelection::Explicit { profile, .. }) => profile,
+        Some(ProfileSelection::Release) => match meta_profile {
             Some(p) if p.is_release() => p,
             _ => Profile::ReleaseSpeed,
-        }
-    } else {
-        Profile::Dev
+        },
+        None => Profile::Dev,
     };
 
     let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
@@ -195,7 +224,7 @@ fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt
     // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
     // is explicitly requested on the CLI.
     let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
-    (profile, panic, panic_fmt, meta_cfgs)
+    Ok((profile, panic, panic_fmt, meta_cfgs))
 }
 
 fn compute_test_build_fp(
@@ -203,16 +232,20 @@ fn compute_test_build_fp(
     panic: PanicMode,
     emit_args: &[String],
     link_args: &[&str],
-    cfgs: &[String],
+    cfgs: &[CfgSpec],
     link_env_overrides: &[(String, String)],
 ) -> String {
     let sysroot = toolchain.sysroot_dir.to_string_lossy();
     let emit_joined = emit_args.join("\n");
     let link_joined = link_args.join("\n");
-    let cfgs_joined = cfgs.join("\n");
+    let cfgs_joined: String = cfgs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut parts: Vec<String> = Vec::with_capacity(8 + link_env_overrides.len());
-    parts.push(toolchain.dylib_sha256.clone());
-    parts.push(toolchain.jsc_link_sha256.clone());
+    parts.push(toolchain.dylib_sha256.as_str().to_owned());
+    parts.push(toolchain.jsc_link_sha256.as_str().to_owned());
     parts.push(sysroot.into_owned());
     parts.push(panic.as_str().to_owned());
     parts.push(emit_joined);
@@ -231,7 +264,7 @@ fn compile_mires_tests(
     toolchain: &ToolchainInfo,
     profile: Profile,
     panic: PanicMode,
-    meta_cfgs: &[String],
+    meta_cfgs: &[CfgSpec],
 ) -> Result<Vec<CompiledTestBinary>> {
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
@@ -244,7 +277,7 @@ fn compile_mires_tests(
         "js-source-map=off",
     ];
 
-    let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
+    let rustflags_env = target_rustflags_env_name(toolchain.target.name());
     let existing_rustflags = env::var(&rustflags_env).ok();
     let global_rustflags = env::var("RUSTFLAGS").ok();
     let effective = crate::build::effective_cfgs(
@@ -271,19 +304,18 @@ fn compile_mires_tests(
 
     let dev_checks = !profile.is_release();
     let wrapper_config_json = WrapperConfig {
-        mode: WrapperMode::Test(CodegenConfig {
-            backend: toolchain.dylib_path.clone(),
-            producer: toolchain.dylib_sha256.clone(),
-            overflow_checks: dev_checks,
-            debug_assertions: dev_checks,
-            emit_args,
-            link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
-            jsc_link: toolchain.jsc_link_path.clone(),
-            record_file: None,
-        }),
-        target: toolchain.target_arg.clone(),
-        target_name: toolchain.target_name.clone(),
-        is_json_target: toolchain.is_json_target,
+        mode: WrapperMode::Test {
+            codegen: CodegenConfig {
+                backend: toolchain.dylib_path.clone(),
+                producer: toolchain.dylib_sha256.clone(),
+                overflow_checks: dev_checks,
+                debug_assertions: dev_checks,
+                emit_args,
+                link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
+                jsc_link: toolchain.jsc_link_path.clone(),
+            },
+        },
+        target: toolchain.target.clone(),
         sysroot: toolchain.sysroot_dir.clone(),
         panic,
         cfgs: effective,
@@ -293,12 +325,12 @@ fn compile_mires_tests(
 
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("test");
-    if toolchain.is_json_target {
+    if toolchain.target.is_json() {
         cmd.arg("-Z").arg("json-target-spec");
     }
     cmd.arg("--no-run")
         .arg("--target")
-        .arg(&toolchain.target_arg)
+        .arg(toolchain.target.rustc_arg().as_ref())
         .arg("--message-format=json-render-diagnostics");
 
     append_test_cargo_flags(&mut cmd, opts, profile.is_release());
@@ -330,10 +362,14 @@ fn append_test_cargo_flags(cmd: &mut Command, opts: &TestCliOptions, release: bo
     if let Some(manifest) = &opts.manifest_path {
         cmd.arg("--manifest-path").arg(manifest);
     }
-    if opts.workspace {
-        cmd.arg("--workspace");
-    } else if let Some(pkg) = &opts.package {
-        cmd.arg("-p").arg(pkg);
+    match &opts.scope {
+        PackageScope::Default => {}
+        PackageScope::Workspace => {
+            cmd.arg("--workspace");
+        }
+        PackageScope::Package(pkg) => {
+            cmd.arg("-p").arg(pkg);
+        }
     }
     if release {
         cmd.arg("--release");
@@ -409,7 +445,7 @@ fn extract_test_binaries(stdout: &str) -> Vec<CompiledTestBinary> {
 fn execute_mires_binaries(
     opts: &TestCliOptions,
     binaries: &[CompiledTestBinary],
-) -> Result<(ParsedTestRun, bool)> {
+) -> Result<TestRunResult> {
     let mut combined_args: Vec<String> = Vec::new();
     combined_args.extend(opts.filters.iter().cloned());
     combined_args.extend(opts.harness_args.iter().cloned());
@@ -459,7 +495,10 @@ fn execute_mires_binaries(
         parse_libtest_output_into(&stdout, &bin_key, &mut aggregate);
     }
 
-    Ok((aggregate, all_ok))
+    Ok(TestRunResult {
+        run: aggregate,
+        succeeded: all_ok,
+    })
 }
 
 fn stage_mjs_module(executable: &Path) -> Result<PathBuf> {
@@ -499,7 +538,7 @@ fn execute_native_tests(
     opts: &TestCliOptions,
     channel: &str,
     profile: Profile,
-) -> Result<(ParsedTestRun, bool)> {
+) -> Result<TestRunResult> {
     println!("==> Running native `cargo test` for differential comparison");
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{channel}"))
@@ -526,7 +565,7 @@ fn execute_native_tests(
         .harness_args
         .iter()
         .any(|a| a == "--show-output" || a == "--nocapture");
-    let need_show_output = opts.compare_stdout && !has_output_flag;
+    let need_show_output = opts.diff_mode == DiffMode::OutcomesAndStdout && !has_output_flag;
 
     if !opts.filters.is_empty()
         || !opts.harness_args.is_empty()
@@ -568,29 +607,30 @@ fn execute_native_tests(
     }
 
     let parsed = parse_native_cargo_test_output(&stdout, &stderr);
-    Ok((parsed, output.status.success()))
+    Ok(TestRunResult {
+        run: parsed,
+        succeeded: output.status.success(),
+    })
 }
 
 fn verify_differential_parity(
-    native: &ParsedTestRun,
-    native_ok: bool,
-    mires: &ParsedTestRun,
-    mires_ok: bool,
-    compare_stdout: bool,
+    native: &TestRunResult,
+    mires: &TestRunResult,
+    stdout_comparison: StdoutComparison,
 ) -> Result<()> {
     let mut mismatches: Vec<String> = Vec::new();
 
-    for (key, native_outcome) in &native.outcomes {
-        match mires.outcomes.get(key) {
+    for (key, native_outcome) in &native.run.outcomes {
+        match mires.run.outcomes.get(key) {
             Some(mires_outcome) if mires_outcome == native_outcome => {
-                if compare_stdout && *native_outcome == TestOutcome::Ok {
-                    let native_out = native.test_stdout.get(key).map_or("", String::as_str);
-                    let mires_out = mires.test_stdout.get(key).map_or("", String::as_str);
+                if stdout_comparison == StdoutComparison::Exact
+                    && *native_outcome == TestOutcome::Ok
+                {
+                    let native_out = native.run.test_stdout.get(key).map_or("", String::as_str);
+                    let mires_out = mires.run.test_stdout.get(key).map_or("", String::as_str);
                     if native_out != mires_out {
                         mismatches.push(format!(
-                            "  {}::{}: stdout mismatch:\n{}",
-                            key.0,
-                            key.1,
+                            "  {key}: stdout mismatch:\n{}",
                             format_stdout_diff(native_out, mires_out)
                         ));
                     }
@@ -598,38 +638,33 @@ fn verify_differential_parity(
             }
             Some(mires_outcome) => {
                 mismatches.push(format!(
-                    "  {}::{}: native={} vs mires={}",
-                    key.0,
-                    key.1,
+                    "  {key}: native={} vs mires={}",
                     native_outcome.as_str(),
                     mires_outcome.as_str()
                 ));
             }
             None => {
                 mismatches.push(format!(
-                    "  {}::{}: native={} vs mires=MISSING",
-                    key.0,
-                    key.1,
+                    "  {key}: native={} vs mires=MISSING",
                     native_outcome.as_str()
                 ));
             }
         }
     }
 
-    for (key, mires_outcome) in &mires.outcomes {
-        if !native.outcomes.contains_key(key) {
+    for (key, mires_outcome) in &mires.run.outcomes {
+        if !native.run.outcomes.contains_key(key) {
             mismatches.push(format!(
-                "  {}::{}: native=MISSING vs mires={}",
-                key.0,
-                key.1,
+                "  {key}: native=MISSING vs mires={}",
                 mires_outcome.as_str()
             ));
         }
     }
 
-    if native_ok != mires_ok {
+    if native.succeeded != mires.succeeded {
         mismatches.push(format!(
-            "  exit status mismatch: native_ok={native_ok} vs mires_ok={mires_ok}"
+            "  exit status mismatch: native_ok={} vs mires_ok={}",
+            native.succeeded, mires.succeeded
         ));
     }
 
@@ -641,18 +676,17 @@ fn verify_differential_parity(
         )));
     }
 
-    let stdout_suffix = if compare_stdout {
-        " (+ stdout parity)"
-    } else {
-        ""
+    let stdout_suffix = match stdout_comparison {
+        StdoutComparison::Exact => " (+ stdout parity)",
+        StdoutComparison::Ignore => "",
     };
     println!(
         "Differential check PASSED{stdout_suffix}: {}/{} tests matched native rustc ({} passed, {} failed, {} ignored)",
-        mires.outcomes.len(),
-        native.outcomes.len(),
-        mires.passed,
-        mires.failed,
-        mires.ignored
+        mires.run.outcomes.len(),
+        native.run.outcomes.len(),
+        mires.run.passed,
+        mires.run.failed,
+        mires.run.ignored
     );
     Ok(())
 }
@@ -705,9 +739,30 @@ fn flush_captured_stdout(
     }
     if !buf.is_empty() {
         run.test_stdout
-            .insert((bin_key.to_owned(), test_name.to_owned()), buf.join("\n"));
+            .insert(TestKey::new(bin_key, test_name), buf.join("\n"));
     }
     buf.clear();
+}
+
+struct ActiveTestOutput {
+    test_name: String,
+    lines: Vec<String>,
+}
+
+enum SectionState {
+    RunningTests,
+    OutputBlocks { active: Option<ActiveTestOutput> },
+    SummaryList,
+}
+
+impl SectionState {
+    fn flush_active(&mut self, run: &mut ParsedTestRun, bin_key: &str) {
+        if let Self::OutputBlocks { active } = self {
+            if let Some(mut block) = active.take() {
+                flush_captured_stdout(run, bin_key, &block.test_name, &mut block.lines);
+            }
+        }
+    }
 }
 
 /// Parse native `cargo test` output (tracking `Running ... (<exe>)` headers from stderr/stdout).
@@ -715,13 +770,6 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
     // Cargo writes `Running ... (target/debug/deps/<name>-<hash>)` on stderr and
     // test lines on stdout; extract ordered binary keys from stderr and map each
     // `running N tests` section in stdout to its corresponding binary key.
-    #[derive(Clone, Copy, Eq, PartialEq)]
-    enum SectionState {
-        RunningTests,
-        OutputBlocks,
-        SummaryList,
-    }
-
     let headers = extract_running_binary_keys(stderr);
     let mut run = ParsedTestRun::default();
     let mut section_idx = 0usize;
@@ -731,8 +779,6 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
         .unwrap_or_else(|| "default".to_owned());
     let mut saw_first_section = false;
     let mut state = SectionState::RunningTests;
-    let mut active_output_test: Option<String> = None;
-    let mut output_buf: Vec<String> = Vec::new();
 
     for raw_line in stdout.lines() {
         let cleaned = strip_ansi_escapes(raw_line);
@@ -742,9 +788,7 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
         if trimmed.starts_with("running ")
             && (trimmed.ends_with(" test") || trimmed.ends_with(" tests"))
         {
-            if let Some(name) = active_output_test.take() {
-                flush_captured_stdout(&mut run, &current_key, &name, &mut output_buf);
-            }
+            state.flush_active(&mut run, &current_key);
             if saw_first_section {
                 section_idx += 1;
                 current_key = headers
@@ -759,49 +803,53 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
         }
 
         if trimmed.starts_with("test result: ") {
-            if let Some(name) = active_output_test.take() {
-                flush_captured_stdout(&mut run, &current_key, &name, &mut output_buf);
-            }
+            state.flush_active(&mut run, &current_key);
             parse_single_libtest_line(trimmed, &current_key, &mut run);
             state = SectionState::SummaryList;
             continue;
         }
 
         if trimmed == "successes:" || trimmed == "failures:" {
-            if let Some(name) = active_output_test.take() {
-                flush_captured_stdout(&mut run, &current_key, &name, &mut output_buf);
-            }
+            state.flush_active(&mut run, &current_key);
             state = match state {
-                SectionState::RunningTests => SectionState::OutputBlocks,
-                SectionState::OutputBlocks | SectionState::SummaryList => SectionState::SummaryList,
+                SectionState::RunningTests => SectionState::OutputBlocks { active: None },
+                SectionState::OutputBlocks { .. } | SectionState::SummaryList => {
+                    SectionState::SummaryList
+                }
             };
             continue;
         }
 
-        match state {
+        match &mut state {
             SectionState::RunningTests => {
                 parse_single_libtest_line(trimmed, &current_key, &mut run);
             }
-            SectionState::OutputBlocks => {
+            SectionState::OutputBlocks { active } => {
                 if let Some(rest) = trimmed
                     .strip_prefix("---- ")
                     .and_then(|s| s.strip_suffix(" stdout ----"))
                 {
-                    if let Some(name) = active_output_test.take() {
-                        flush_captured_stdout(&mut run, &current_key, &name, &mut output_buf);
+                    if let Some(mut prev) = active.take() {
+                        flush_captured_stdout(
+                            &mut run,
+                            &current_key,
+                            &prev.test_name,
+                            &mut prev.lines,
+                        );
                     }
-                    active_output_test = Some(rest.trim().to_owned());
-                } else if active_output_test.is_some() {
-                    output_buf.push(no_cr.to_owned());
+                    *active = Some(ActiveTestOutput {
+                        test_name: rest.trim().to_owned(),
+                        lines: Vec::new(),
+                    });
+                } else if let Some(block) = active {
+                    block.lines.push(no_cr.to_owned());
                 }
             }
             SectionState::SummaryList => {}
         }
     }
 
-    if let Some(name) = active_output_test.take() {
-        flush_captured_stdout(&mut run, &current_key, &name, &mut output_buf);
-    }
+    state.flush_active(&mut run, &current_key);
 
     run
 }
@@ -941,8 +989,7 @@ fn parse_single_libtest_line(
                 None
             };
             if let Some(outcome) = outcome {
-                run.outcomes
-                    .insert((bin_key.to_owned(), name.to_owned()), outcome);
+                run.outcomes.insert(TestKey::new(bin_key, name), outcome);
                 return Some((name.to_owned(), outcome));
             }
             return None;
@@ -999,23 +1046,19 @@ test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 3 filtered out; 
         assert_eq!(run.ignored, 1);
         assert_eq!(run.filtered_out, 3);
         assert_eq!(
-            run.outcomes
-                .get(&("my_crate".to_owned(), "a::basic".to_owned())),
+            run.outcomes.get(&TestKey::new("my_crate", "a::basic")),
             Some(&TestOutcome::Ok)
         );
         assert_eq!(
-            run.outcomes
-                .get(&("my_crate".to_owned(), "a::panics".to_owned())),
+            run.outcomes.get(&TestKey::new("my_crate", "a::panics")),
             Some(&TestOutcome::Ok)
         );
         assert_eq!(
-            run.outcomes
-                .get(&("my_crate".to_owned(), "a::later".to_owned())),
+            run.outcomes.get(&TestKey::new("my_crate", "a::later")),
             Some(&TestOutcome::Ignored)
         );
         assert_eq!(
-            run.outcomes
-                .get(&("my_crate".to_owned(), "a::broken".to_owned())),
+            run.outcomes.get(&TestKey::new("my_crate", "a::broken")),
             Some(&TestOutcome::Failed)
         );
     }
@@ -1040,26 +1083,33 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let native = parse_native_cargo_test_output(stdout, stderr);
         assert_eq!(native.passed, 2);
         assert_eq!(
-            native
-                .outcomes
-                .get(&("my_crate".to_owned(), "unit_ok".to_owned())),
+            native.outcomes.get(&TestKey::new("my_crate", "unit_ok")),
             Some(&TestOutcome::Ok)
         );
         assert_eq!(
-            native
-                .outcomes
-                .get(&("integ".to_owned(), "integ_ok".to_owned())),
+            native.outcomes.get(&TestKey::new("integ", "integ_ok")),
             Some(&TestOutcome::Ok)
         );
 
-        assert!(verify_differential_parity(&native, true, &native, true, false).is_ok());
-
-        let mut broken = native.clone();
-        broken.outcomes.insert(
-            ("integ".to_owned(), "integ_ok".to_owned()),
-            TestOutcome::Failed,
+        let native_res = TestRunResult {
+            run: native.clone(),
+            succeeded: true,
+        };
+        assert!(
+            verify_differential_parity(&native_res, &native_res, StdoutComparison::Ignore).is_ok()
         );
-        assert!(verify_differential_parity(&native, true, &broken, false, false).is_err());
+
+        let mut broken = native;
+        broken
+            .outcomes
+            .insert(TestKey::new("integ", "integ_ok"), TestOutcome::Failed);
+        let broken_res = TestRunResult {
+            run: broken,
+            succeeded: false,
+        };
+        assert!(
+            verify_differential_parity(&native_res, &broken_res, StdoutComparison::Ignore).is_err()
+        );
     }
 
     #[test]
@@ -1117,23 +1167,41 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(
             native
                 .test_stdout
-                .get(&("my_crate".to_owned(), "a::prints".to_owned()))
+                .get(&TestKey::new("my_crate", "a::prints"))
                 .map(String::as_str),
             Some("hello world\n  indented line")
         );
         assert_eq!(
             mires_ok
                 .test_stdout
-                .get(&("my_crate".to_owned(), "a::prints".to_owned()))
+                .get(&TestKey::new("my_crate", "a::prints"))
                 .map(String::as_str),
             Some("hello world\n  indented line")
         );
 
-        assert!(verify_differential_parity(&native, true, &mires_ok, true, true).is_ok());
-        // With compare_stdout=false, stdout difference is ignored.
-        assert!(verify_differential_parity(&native, true, &mires_diff, true, false).is_ok());
-        // With compare_stdout=true, stdout difference is reported and fails.
-        let err = verify_differential_parity(&native, true, &mires_diff, true, true)
+        let native_res = TestRunResult {
+            run: native,
+            succeeded: true,
+        };
+        let mires_ok_res = TestRunResult {
+            run: mires_ok,
+            succeeded: true,
+        };
+        let mires_diff_res = TestRunResult {
+            run: mires_diff,
+            succeeded: true,
+        };
+
+        assert!(
+            verify_differential_parity(&native_res, &mires_ok_res, StdoutComparison::Exact).is_ok()
+        );
+        // With StdoutComparison::Ignore, stdout difference is ignored.
+        assert!(
+            verify_differential_parity(&native_res, &mires_diff_res, StdoutComparison::Ignore)
+                .is_ok()
+        );
+        // With StdoutComparison::Exact, stdout difference is reported and fails.
+        let err = verify_differential_parity(&native_res, &mires_diff_res, StdoutComparison::Exact)
             .unwrap_err()
             .to_string();
         assert!(err.contains("stdout mismatch"), "unexpected error: {err}");
@@ -1169,13 +1237,13 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
         assert_eq!(
             native
                 .outcomes
-                .get(&("adler2".to_owned(), "tests::bufread".to_owned())),
+                .get(&TestKey::new("adler2", "tests::bufread")),
             Some(&TestOutcome::Ok)
         );
         assert_eq!(
             native
                 .outcomes
-                .get(&("integ_suite".to_owned(), "integ_case".to_owned())),
+                .get(&TestKey::new("integ_suite", "integ_case")),
             Some(&TestOutcome::Ok)
         );
     }
@@ -1192,38 +1260,38 @@ test skip_case::run ... noteignored\n\
 test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
         let native = parse_native_cargo_test_output(stdout, stderr);
         assert_eq!(
-            native.outcomes.get(&(
-                "shard".to_owned(),
-                "coercion_box_dyn_to_ref_dyn::run".to_owned()
-            )),
+            native
+                .outcomes
+                .get(&TestKey::new("shard", "coercion_box_dyn_to_ref_dyn::run")),
             Some(&TestOutcome::Ok)
         );
         assert_eq!(
             native
                 .outcomes
-                .get(&("shard".to_owned(), "fail_case::run".to_owned())),
+                .get(&TestKey::new("shard", "fail_case::run")),
             Some(&TestOutcome::Failed)
         );
         assert_eq!(
             native
                 .outcomes
-                .get(&("shard".to_owned(), "skip_case::run".to_owned())),
+                .get(&TestKey::new("shard", "skip_case::run")),
             Some(&TestOutcome::Ignored)
         );
     }
 
     #[test]
     fn test_build_fp_invalidates_on_jsc_link_hash_and_link_env_overrides() {
-        let make_tc = |dylib_sha: &str, jsc_link_sha: &str| ToolchainInfo {
+        let make_tc = |dylib_tag: &str, jsc_link_tag: &str| ToolchainInfo {
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
-            dylib_sha256: dylib_sha.to_owned(),
+            dylib_sha256: mires_config::sha256_bytes(dylib_tag.as_bytes()),
             jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: jsc_link_sha.to_owned(),
+            jsc_link_sha256: mires_config::sha256_bytes(jsc_link_tag.as_bytes()),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
-            target_arg: "mires32-unwind".to_owned(),
-            target_name: "mires32-unwind".to_owned(),
-            is_json_target: true,
+            target: sysroot::TargetSpec::Json {
+                spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
+                name: "mires32-unwind".to_owned(),
+            },
         };
 
         let emit_args = vec!["js-profile=dev".to_owned()];
@@ -1288,7 +1356,7 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
             PanicMode::Unwind,
             &emit_args,
             &link_args,
-            &["getrandom_backend=\"custom\"".to_owned()],
+            &[CfgSpec::parse("getrandom_backend=\"custom\"").unwrap()],
             &[],
         );
 
@@ -1305,36 +1373,43 @@ test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; 
     #[test]
     fn test_settings_default_to_full_panic_fmt_even_in_release() {
         let dev = TestCliOptions {
-            profile: Some(Profile::Dev),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::Dev,
+                cargo_release: false,
+            }),
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&dev);
+        let (p, panic, fmt, _) = resolve_test_settings(&dev).unwrap();
         assert_eq!(
             (p, panic, fmt),
             (Profile::Dev, PanicMode::Unwind, PanicFmt::Full)
         );
 
         let release = TestCliOptions {
-            release: true,
-            profile: Some(Profile::ReleaseSpeed),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSpeed,
+                cargo_release: true,
+            }),
             panic: Some(PanicMode::Unwind),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&release);
+        let (p, panic, fmt, _) = resolve_test_settings(&release).unwrap();
         assert_eq!(
             (p, panic, fmt),
             (Profile::ReleaseSpeed, PanicMode::Unwind, PanicFmt::Full)
         );
 
         let explicit_minimal = TestCliOptions {
-            release: true,
-            profile: Some(Profile::ReleaseSize),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            }),
             panic: Some(PanicMode::Unwind),
             panic_fmt: Some(PanicFmt::Minimal),
             ..Default::default()
         };
-        let (p, panic, fmt, _) = resolve_test_settings(&explicit_minimal);
+        let (p, panic, fmt, _) = resolve_test_settings(&explicit_minimal).unwrap();
         assert_eq!(
             (p, panic, fmt),
             (Profile::ReleaseSize, PanicMode::Unwind, PanicFmt::Minimal)

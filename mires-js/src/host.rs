@@ -745,23 +745,37 @@ where
     f.with_scoped_js_once_callback(scope)
 }
 
-/// A Rust return type accepted when invoking a [`JsFn`] from Rust: either `()` (ignoring the
-/// JavaScript return value) or any [`HostValue`] (checked and read via [`JsValue::read`]).
+/// A Rust return type accepted when invoking a [`JsFn`] from Rust or awaiting a
+/// [`TypedPromise`](crate::TypedPromise): either `()` (ignoring the JavaScript return value) or
+/// any [`HostValue`] (checked and read via [`JsValue::read`] / [`JsValue::try_read`]).
 ///
 /// This trait is sealed.
-pub trait HostCallReturn: sealed::Sealed {
+pub trait HostCallReturn: sealed::Sealed + Sized {
     /// Converts the raw JavaScript return value into `Self`.
     #[doc(hidden)]
     fn from_js_value(value: JsValue) -> Self;
+
+    /// Converts the raw JavaScript return value into `Self`, returning `Err(value)` if it does
+    /// not match `Self`'s runtime host representation.
+    #[doc(hidden)]
+    fn try_from_js_value(value: JsValue) -> Result<Self, JsValue>;
 }
 
 impl HostCallReturn for () {
     fn from_js_value(_: JsValue) {}
+
+    fn try_from_js_value(_: JsValue) -> Result<Self, JsValue> {
+        Ok(())
+    }
 }
 
 impl<T: HostValue> HostCallReturn for T {
     fn from_js_value(value: JsValue) -> Self {
         value.read()
+    }
+
+    fn try_from_js_value(value: JsValue) -> Result<Self, JsValue> {
+        value.try_read()
     }
 }
 
@@ -910,16 +924,6 @@ impl<Args, Ret> JsFn<Args, Ret> {
         with_scoped_fn_once(f, scope)
     }
 
-    /// Invokes `.dispose()` on a disposable callback handle obtained via
-    /// [`DisposableCallback::forget`] (no-op on native host builds).
-    #[doc(hidden)]
-    pub fn dispose_handle(self) {
-        #[cfg(mires)]
-        {
-            js_callback_dispose(self.as_value());
-        }
-    }
-
     fn from_callback_value(value: JsValue) -> Self {
         #[cfg(mires)]
         {
@@ -1012,17 +1016,93 @@ impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
     }
 }
 
+/// A leaked disposable JavaScript callback handle returned by [`DisposableCallback::forget`].
+///
+/// Unlike [`DisposableCallback`], dropping a `DisposableFn` does **not** automatically dispose
+/// the underlying host closure; ownership has been transferred to JavaScript or to a caller-managed
+/// guard. Call [`dispose_handle`](Self::dispose_handle) when deterministic cleanup is needed.
+#[repr(transparent)]
+pub struct DisposableFn<Args, Ret = ()>(JsFn<Args, Ret>);
+
+impl<Args, Ret> Clone for DisposableFn<Args, Ret> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Args, Ret> Copy for DisposableFn<Args, Ret> {}
+
+impl<Args, Ret> core::ops::Deref for DisposableFn<Args, Ret> {
+    type Target = JsFn<Args, Ret>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<Args, Ret> DisposableFn<Args, Ret> {
+    /// Returns the underlying typed [`JsFn`] handle.
+    #[must_use]
+    pub const fn as_fn(self) -> JsFn<Args, Ret> {
+        self.0
+    }
+
+    /// Consumes this handle and returns the underlying typed [`JsFn`].
+    #[must_use]
+    pub const fn into_fn(self) -> JsFn<Args, Ret> {
+        self.0
+    }
+
+    /// Erases this callback handle to an opaque [`JsValue`].
+    #[must_use]
+    pub fn as_value(self) -> JsValue {
+        self.0.as_value()
+    }
+
+    /// Consumes this handle and returns it as an opaque [`JsValue`].
+    #[must_use]
+    pub fn into_value(self) -> JsValue {
+        self.0.as_value()
+    }
+
+    /// Invokes `.dispose()` on the underlying disposable host callback (no-op on native host
+    /// builds).
+    pub fn dispose_handle(self) {
+        #[cfg(mires)]
+        {
+            js_callback_dispose(self.0.as_value());
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = self.0;
+        }
+    }
+}
+
+impl<Args, Ret> From<DisposableFn<Args, Ret>> for JsFn<Args, Ret> {
+    fn from(value: DisposableFn<Args, Ret>) -> Self {
+        value.0
+    }
+}
+
+impl<Args, Ret> From<DisposableFn<Args, Ret>> for JsValue {
+    fn from(value: DisposableFn<Args, Ret>) -> Self {
+        value.as_value()
+    }
+}
+
 /// An owned JavaScript callback handle that deterministically disposes its captured Rust closure
 /// when dropped or when [`dispose`](Self::dispose) is called.
 ///
+/// At runtime this is a zero-overhead `#[repr(transparent)]` wrapper around [`JsFn<Args, Ret>`].
 /// Dropping a `DisposableCallback` invokes `f.dispose()` on the host `__rt.cb_disposable` wrapper,
 /// marking the callback dead (future JS calls throw), unregistering its `FinalizationRegistry`
 /// fallback, and immediately running the closure's Rust `Drop` glue. Call
-/// [`forget`](Self::forget) to transfer ownership permanently to JavaScript without disposing on
-/// Rust drop.
+/// [`forget`](Self::forget) to transfer ownership to JavaScript as a [`DisposableFn`] without
+/// disposing on Rust drop.
+#[repr(transparent)]
 pub struct DisposableCallback<Args, Ret = ()> {
     func: JsFn<Args, Ret>,
-    active: bool,
 }
 
 impl<Args, Ret> DisposableCallback<Args, Ret> {
@@ -1035,7 +1115,6 @@ impl<Args, Ret> DisposableCallback<Args, Ret> {
     {
         Self {
             func: JsFn::from_callback_value(f.into_js_disposable_callback()),
-            active: true,
         }
     }
 
@@ -1048,7 +1127,6 @@ impl<Args, Ret> DisposableCallback<Args, Ret> {
     {
         Self {
             func: JsFn::from_callback_value(f.into_js_disposable_mut_callback()),
-            active: true,
         }
     }
 
@@ -1065,26 +1143,27 @@ impl<Args, Ret> DisposableCallback<Args, Ret> {
     }
 
     /// Disposes this callback immediately, releasing its captured Rust state.
-    pub fn dispose(mut self) {
-        self.dispose_inner();
+    pub fn dispose(self) {
+        drop(self);
     }
 
     /// Transfers ownership of this callback to JavaScript without disposing it on Rust drop,
-    /// returning the underlying [`JsFn`].
+    /// returning a [`DisposableFn`] handle that can still be explicitly disposed later.
     #[must_use]
-    pub fn forget(mut self) -> JsFn<Args, Ret> {
-        self.active = false;
-        self.func
+    pub fn forget(self) -> DisposableFn<Args, Ret> {
+        let func = self.func;
+        core::mem::forget(self);
+        DisposableFn(func)
     }
 
-    fn dispose_inner(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
+    fn dispose_inner(&self) {
         #[cfg(mires)]
         {
             js_callback_dispose(self.func.as_value());
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = self.func;
         }
     }
 }
@@ -1103,7 +1182,6 @@ impl<Args, Ret> DisposableCallback<Args, Ret> {
                 handle: crate::HostHandle::from_raw(raw),
                 _marker: core::marker::PhantomData,
             },
-            active: true,
         }
     }
 }
@@ -2023,7 +2101,7 @@ mod js_fn_mut_tests {
 
         use super::super::{
             callback_once, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once,
-            DisposableCallback, JsFn,
+            DisposableCallback, DisposableFn, JsFn,
         };
 
         #[test]
@@ -2072,7 +2150,10 @@ mod js_fn_mut_tests {
                         hits += delta;
                         hits
                     });
-                let _leaked: JsFn<(i32,), i32> = d1.forget();
+                let leaked: DisposableFn<(i32,), i32> = d1.forget();
+                let _fn_ref: &JsFn<(i32,), i32> = &leaked;
+                let _fn_val: JsFn<(i32,), i32> = leaked.into_fn();
+                leaked.dispose_handle();
 
                 let d2 = JsFn::<(i32, i32), ()>::new_disposable(|_a: i32, _b: i32| {});
                 drop(d2);
@@ -2086,11 +2167,23 @@ mod js_fn_mut_tests {
             };
             let _ = check_all;
 
+            assert_eq!(
+                core::mem::size_of::<DisposableCallback<(i32,), ()>>(),
+                core::mem::size_of::<JsFn<(i32,), ()>>()
+            );
+            assert_eq!(
+                core::mem::size_of::<DisposableFn<(i32,), ()>>(),
+                core::mem::size_of::<JsFn<(i32,), ()>>()
+            );
+
             let cb = DisposableCallback::<(i32,), ()>::from_raw_for_test(42);
             assert_eq!(cb.as_value().raw(), 42);
             assert_eq!(cb.as_fn().as_value().raw(), 42);
-            let leaked = cb.forget();
+            let leaked: DisposableFn<(i32,), ()> = cb.forget();
             assert_eq!(leaked.as_value().raw(), 42);
+            assert_eq!(leaked.as_fn().as_value().raw(), 42);
+            assert_eq!(leaked.into_fn().as_value().raw(), 42);
+            leaked.dispose_handle();
 
             let cb2 = DisposableCallback::<(), ()>::from_raw_for_test(99);
             cb2.dispose();

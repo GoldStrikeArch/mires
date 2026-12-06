@@ -9,8 +9,8 @@ use rcgjs_object::item::{ItemKind, JsItem, JsName, Linkage, Zombie};
 use rcgjs_object::opts::{EcmaTarget, Opts, StrRepr};
 
 use super::ast::{
-    ArrowBody, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Mapping, Stmt, SwitchCase, UnOp,
-    PREC_ASSIGN, PREC_CALL, PREC_COND, PREC_UNARY,
+    ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Mapping,
+    Stmt, SwitchCase, UnOp, PREC_ASSIGN, PREC_CALL, PREC_COND, PREC_UNARY,
 };
 use super::build::{is_plain_ident, lower_logical_assignment};
 
@@ -55,13 +55,13 @@ impl PrintOptions {
     /// Derives printer options from backend/linker [`Opts`].
     pub fn from_opts(opts: &Opts) -> Self {
         Self {
-            style: if opts.minify.is_enabled() {
+            style: if opts.link.minify.is_enabled() {
                 Style::Compact
             } else {
                 Style::Readable
             },
-            target: opts.ecma_target,
-            str_repr: opts.str_repr,
+            target: opts.link.ecma_target,
+            str_repr: opts.link.str_repr,
         }
     }
 }
@@ -644,7 +644,7 @@ impl Printer {
             Expr::Unary(op, operand) => self.unary_expr(*op, operand),
             Expr::Binary(op, lhs, rhs) => self.binary_expr(*op, lhs, rhs),
             Expr::Assign(target, value) => {
-                self.expr(target, PREC_CALL);
+                self.assign_target(target);
                 self.spaced_around("=");
                 self.expr(value, PREC_ASSIGN);
             }
@@ -660,10 +660,6 @@ impl Printer {
             }
             Expr::Object(entries) => self.object_expr(entries),
             Expr::Array(items) => self.array_expr(items),
-            Expr::Spread(inner) => {
-                self.out.push_str("...");
-                self.expr(inner, PREC_ASSIGN);
-            }
             Expr::Arrow(params, body) => self.arrow_expr(params, body),
             Expr::Seq(items) => self.seq_expr(items),
             Expr::Raw(text) => self.out.push_str(text),
@@ -693,7 +689,30 @@ impl Printer {
         }
     }
 
-    fn new_expr(&mut self, callee: &Expr, args: &[Expr]) {
+    fn assign_target(&mut self, target: &AssignTarget) {
+        match target {
+            AssignTarget::Ident(name) => self.out.push_str(name),
+            AssignTarget::Member(obj, name) => self.member_expr(obj, name),
+            AssignTarget::Index(obj, index) => {
+                self.object_of_access(obj);
+                self.out.push('[');
+                self.expr(index, 0);
+                self.out.push(']');
+            }
+        }
+    }
+
+    fn arg_or_elem(&mut self, item: &ArgOrElem) {
+        match item {
+            ArgOrElem::Value(expr) => self.expr(expr, PREC_ASSIGN),
+            ArgOrElem::Spread(inner) => {
+                self.out.push_str("...");
+                self.expr(inner, PREC_ASSIGN);
+            }
+        }
+    }
+
+    fn new_expr(&mut self, callee: &Expr, args: &[ArgOrElem]) {
         self.spaced("new");
         let start = self.out.len();
         if callee.head_is_call() {
@@ -730,13 +749,13 @@ impl Printer {
         self.glue(start);
     }
 
-    fn compound_assign_expr(&mut self, op: CompoundOp, target: &Expr, value: &Expr) {
+    fn compound_assign_expr(&mut self, op: CompoundOp, target: &AssignTarget, value: &Expr) {
         if self.target == EcmaTarget::Es2018 && matches!(op, CompoundOp::And | CompoundOp::Or) {
             let lowered = lower_logical_assignment(op.to_bin_op(), target, value);
             self.expr_bare(&lowered);
             return;
         }
-        self.expr(target, PREC_CALL);
+        self.assign_target(target);
         if !self.compact() {
             self.out.push(' ');
         }
@@ -779,13 +798,13 @@ impl Printer {
         self.out.push('}');
     }
 
-    fn array_expr(&mut self, items: &[Expr]) {
+    fn array_expr(&mut self, items: &[ArgOrElem]) {
         self.out.push('[');
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.separator();
             }
-            self.expr(item, PREC_ASSIGN);
+            self.arg_or_elem(item);
         }
         self.out.push(']');
     }
@@ -844,13 +863,13 @@ impl Printer {
         self.spaced(",");
     }
 
-    fn args(&mut self, args: &[Expr]) {
+    fn args(&mut self, args: &[ArgOrElem]) {
         self.out.push('(');
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
                 self.separator();
             }
-            self.expr(arg, PREC_ASSIGN);
+            self.arg_or_elem(arg);
         }
         self.out.push(')');
     }
@@ -955,11 +974,7 @@ impl Printer {
                 self.spaced(":");
                 self.stmt_bare(inner);
             }
-            Stmt::LoopForever(label, body) => {
-                if let Some(label) = label {
-                    self.out.push_str(label);
-                    self.spaced(":");
-                }
+            Stmt::LoopForever(body) => {
                 self.out.push_str(if self.compact() {
                     "for(;;)"
                 } else {
@@ -1027,26 +1042,34 @@ impl Printer {
         self.out.push_str(if self.compact() { "{" } else { " {\n" });
         self.indent += 1;
         for case in cases {
-            if case.tests.is_empty() {
-                self.write_indent();
-                self.out.push_str("default:");
-                self.newline();
-            } else {
-                for test in &case.tests {
+            match case {
+                SwitchCase::Default { body } => {
                     self.write_indent();
-                    self.spaced("case");
-                    let start = self.out.len();
-                    self.expr(test, PREC_ASSIGN);
-                    self.glue(start);
-                    self.out.push(':');
+                    self.out.push_str("default:");
                     self.newline();
+                    self.indent += 1;
+                    for stmt in body {
+                        self.stmt(stmt);
+                    }
+                    self.indent -= 1;
+                }
+                SwitchCase::Cases { first, rest, body } => {
+                    for test in std::iter::once(first).chain(rest.iter()) {
+                        self.write_indent();
+                        self.spaced("case");
+                        let start = self.out.len();
+                        self.expr(test, PREC_ASSIGN);
+                        self.glue(start);
+                        self.out.push(':');
+                        self.newline();
+                    }
+                    self.indent += 1;
+                    for stmt in body {
+                        self.stmt(stmt);
+                    }
+                    self.indent -= 1;
                 }
             }
-            self.indent += 1;
-            for stmt in &case.body {
-                self.stmt(stmt);
-            }
-            self.indent -= 1;
         }
         self.indent -= 1;
         self.drop_final_semi();

@@ -5,15 +5,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::jsast::{
     self, walk_expr, walk_expr_mut, walk_stmt, BinOp, Expr, Stmt, SwitchCase, UnOp, Visit, VisitMut,
 };
 
 use super::super::super::js::ast_util::{
-    any_local_stmt, exact_u32, is_one_num, is_zero_num, rt_call, rt_member, stmts_definitely_exit,
+    any_local_stmt, exact_u32, is_one_num, is_zero_num, stmts_definitely_exit,
     visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
 };
-use super::{collect_written_locals, flip_cmp_op, match_method_call, strip_u32_wrap, FnScope};
+use super::{
+    collect_written_locals, flip_cmp_op, match_method_call, rt_shim_call, rt_shim_member,
+    strip_u32_wrap, FnScope,
+};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum IndexAtom {
@@ -341,7 +346,7 @@ fn collect_assigned_vars_stmts(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     // entries on them are conservatively killed.
     jsast::visit_each_expr(stmts, |e| {
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = e {
-            if let Expr::Member(obj, _) = lhs.as_ref() {
+            if let jsast::AssignTarget::Member(obj, _) = lhs {
                 if let Expr::Ident(n) = obj.as_ref() {
                     out.insert(n.clone());
                 }
@@ -404,7 +409,10 @@ fn try_apply_charcode_guard(
 ) -> bool {
     fn match_cc<'a>(env: &SubEnv, e: &'a Expr) -> Option<(String, &'a Expr)> {
         let (recv, args) = match_method_call(e, "charCodeAt")?;
-        (args.len() == 1).then_some((env.resolve_str(recv)?, &args[0]))
+        match args {
+            [jsast::ArgOrElem::Value(arg)] => Some((env.resolve_str(recv)?, arg)),
+            _ => None,
+        }
     }
     let (op, root_s, idx_e, k) = match (match_cc(env, l), r, l, match_cc(env, r)) {
         (Some((s, idx)), Expr::Num(k), _, _) => (eff_op, s, idx, *k),
@@ -645,38 +653,48 @@ fn try_rewrite_bstr_sub_call(
     u32_locals: &BTreeSet<String>,
     known_ascii: &BTreeSet<String>,
 ) {
-    let Some((member, args)) = rt_call(expr) else {
+    let Some((helper, raw_args)) = rt_shim_call(expr) else {
         return;
     };
-    let (tail_start, is_two_idx) = match (member, args.len()) {
-        ("bstr_sub", 4 | 5) => (3, true),
-        ("bstr_sub_from" | "bstr_sub_to", 3 | 4) => (2, false),
+    let Some(args) = raw_args
+        .iter()
+        .map(jsast::ArgOrElem::as_value)
+        .collect::<Option<Vec<&Expr>>>()
+    else {
+        return;
+    };
+    let (tail_start, is_two_idx) = match (helper, args.len()) {
+        (ShimHelper::BstrSub, 4 | 5) => (3, true),
+        (ShimHelper::BstrSubFrom | ShimHelper::BstrSubTo, 3 | 4) => (2, false),
         _ => return,
     };
-    if !args[tail_start..].iter().all(jsast::is_droppable) {
+    if !args[tail_start..]
+        .iter()
+        .all(|arg| jsast::is_droppable(arg))
+    {
         return;
     }
-    let Some(root_s) = env.resolve_str(&args[0]) else {
+    let Some(root_s) = env.resolve_str(args[0]) else {
         return;
     };
     let replacement = if is_two_idx {
         let (Some(a), Some(b)) = (
-            env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals),
-            env.resolve_u32_atom(&args[2], Some(&root_s), u32_locals),
+            env.resolve_u32_atom(args[1], Some(&root_s), u32_locals),
+            env.resolve_u32_atom(args[2], Some(&root_s), u32_locals),
         ) else {
             return;
         };
         if a == IndexAtom::Const(0)
             && b == IndexAtom::Const(0)
-            && jsast::is_droppable(&args[0])
-            && jsast::is_droppable(&args[1])
-            && jsast::is_droppable(&args[2])
+            && jsast::is_droppable(args[0])
+            && jsast::is_droppable(args[1])
+            && jsast::is_droppable(args[2])
         {
             Some(jsast::string(""))
         } else if a == IndexAtom::Const(0)
             && b == IndexAtom::StrLen(root_s.clone())
-            && jsast::is_droppable(&args[1])
-            && jsast::is_droppable(&args[2])
+            && jsast::is_droppable(args[1])
+            && jsast::is_droppable(args[2])
         {
             Some(args[0].clone())
         } else if env.is_valid_boundary_atom(known_ascii, &root_s, &a)
@@ -692,11 +710,11 @@ fn try_rewrite_bstr_sub_call(
             None
         }
     } else {
-        let Some(idx) = env.resolve_u32_atom(&args[1], Some(&root_s), u32_locals) else {
+        let Some(idx) = env.resolve_u32_atom(args[1], Some(&root_s), u32_locals) else {
             return;
         };
-        if member == "bstr_sub_from" {
-            if idx == IndexAtom::Const(0) && jsast::is_droppable(&args[1]) {
+        if helper == ShimHelper::BstrSubFrom {
+            if idx == IndexAtom::Const(0) && jsast::is_droppable(args[1]) {
                 Some(args[0].clone())
             } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
                 Some(jsast::method_call(
@@ -708,11 +726,11 @@ fn try_rewrite_bstr_sub_call(
                 None
             }
         } else if idx == IndexAtom::Const(0)
-            && jsast::is_droppable(&args[0])
-            && jsast::is_droppable(&args[1])
+            && jsast::is_droppable(args[0])
+            && jsast::is_droppable(args[1])
         {
             Some(jsast::string(""))
-        } else if idx == IndexAtom::StrLen(root_s.clone()) && jsast::is_droppable(&args[1]) {
+        } else if idx == IndexAtom::StrLen(root_s.clone()) && jsast::is_droppable(args[1]) {
             Some(args[0].clone())
         } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
             Some(jsast::method_call(
@@ -749,11 +767,11 @@ fn collect_candidate_strs_stmts(stmts: &[Stmt], env: &SubEnv, out: &mut BTreeSet
                 Expr::Call(callee, args) => match callee.as_ref() {
                     Expr::Member(obj, m) if m == "charCodeAt" => Some(obj.as_ref()),
                     _ if matches!(
-                        rt_member(callee),
-                        Some("bstr_sub" | "bstr_sub_from" | "bstr_sub_to")
+                        rt_shim_member(callee),
+                        Some(ShimHelper::BstrSub | ShimHelper::BstrSubFrom | ShimHelper::BstrSubTo)
                     ) =>
                     {
-                        args.first()
+                        args.first().and_then(jsast::ArgOrElem::as_value)
                     }
                     _ => None,
                 },
@@ -779,7 +797,7 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
         match expr {
             Expr::Assign(lhs, rhs) => {
                 self.visit_expr_mut(rhs);
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let jsast::AssignTarget::Ident(n) = lhs {
                     update_env_for_assign(
                         self.env,
                         n,
@@ -789,8 +807,8 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
                         self.mode,
                     );
                 } else {
-                    self.visit_expr_mut(lhs);
-                    if let Expr::Member(obj, _) = lhs.as_ref() {
+                    self.visit_assign_target_mut(lhs);
+                    if let jsast::AssignTarget::Member(obj, _) = lhs {
                         if let Expr::Ident(n) = obj.as_ref() {
                             self.env.range_fields.retain(|(o, _), _| o != n);
                         }
@@ -800,8 +818,8 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
             }
             Expr::CompoundAssign(_, lhs, rhs) => {
                 self.visit_expr_mut(rhs);
-                self.visit_expr_mut(lhs);
-                if let Expr::Ident(n) = lhs.as_ref() {
+                self.visit_assign_target_mut(lhs);
+                if let jsast::AssignTarget::Ident(n) = lhs {
                     if let WalkMode::VerifyInv(inv) = self.mode {
                         inv.retain(|(_, v)| v != n);
                     }
@@ -979,14 +997,14 @@ impl SubWalker<'_> {
         self.walk_expr(disc, env, mode);
         let mut modified = BTreeSet::new();
         for c in cases.iter() {
-            collect_assigned_vars_stmts(&c.body, &mut modified);
+            collect_assigned_vars_stmts(c.body(), &mut modified);
         }
         for c in cases {
-            for t in &mut c.tests {
+            for t in c.tests_mut() {
                 self.walk_expr(t, env, mode);
             }
             let mut case_env = env.clone();
-            self.walk_stmts(&mut c.body, &mut case_env, active_inv, mode);
+            self.walk_stmts(c.body_mut(), &mut case_env, active_inv, mode);
         }
         env.kill_vars_and_restore(&modified, active_inv);
     }
@@ -1085,7 +1103,7 @@ impl SubWalker<'_> {
                 Stmt::Labeled(label, inner) => {
                     self.walk_labeled(label, inner, env, active_inv, mode);
                 }
-                Stmt::LoopForever(_, loop_body) => {
+                Stmt::LoopForever(loop_body) => {
                     self.walk_loop(None, loop_body, env, active_inv, mode);
                 }
                 Stmt::While(test, loop_body) => {

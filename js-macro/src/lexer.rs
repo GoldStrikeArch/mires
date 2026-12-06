@@ -14,9 +14,63 @@
 //!    statement keywords, and no user-written reserved slot names (`_$jsN`).
 
 use std::fmt;
+use std::ops::Range;
 
 use mires_marker_abi::block;
 use mires_marker_abi::jslex::{self, Lexer, Token, TokenKind};
+
+/// Bracket delimiter kind in a `js!{}` expression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bracket {
+    /// Parentheses `(` / `)`.
+    Paren,
+    /// Square brackets `[` / `]`.
+    Square,
+    /// Curly braces `{` / `}` (including `${ ... }` template substitutions).
+    Brace,
+}
+
+impl Bracket {
+    /// Opening delimiter character.
+    #[must_use]
+    pub const fn open_char(self) -> char {
+        match self {
+            Self::Paren => '(',
+            Self::Square => '[',
+            Self::Brace => '{',
+        }
+    }
+
+    /// Closing delimiter character.
+    #[must_use]
+    pub const fn close_char(self) -> char {
+        match self {
+            Self::Paren => ')',
+            Self::Square => ']',
+            Self::Brace => '}',
+        }
+    }
+}
+
+/// String literal quote delimiter in a `js!{}` expression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuoteKind {
+    /// Single quote `'`.
+    Single,
+    /// Double quote `"`.
+    Double,
+}
+
+impl QuoteKind {
+    /// Quote delimiter character.
+    #[must_use]
+    pub const fn as_char(self) -> char {
+        match self {
+            Self::Single => '\'',
+            Self::Double => '"',
+        }
+    }
+}
 
 /// Result of extracting and validating explicit `#{expr}` holes from a raw-string `js!{}` block.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,17 +89,17 @@ pub enum LexError {
     /// A `#{...}` interpolation hole reached EOF without a matching `}`.
     UnclosedHole,
     /// An opening `(`, `[`, or `{` reached EOF without its matching closer.
-    UnclosedBracket(char),
+    UnclosedBracket(Bracket),
     /// A closing `)`, `]`, or `}` appeared with no open bracket.
-    UnopenedBracket(char),
+    UnopenedBracket(Bracket),
     /// A closing bracket did not match the innermost open bracket.
-    MismatchedBracket { open: char, close: char },
+    MismatchedBracket { open: Bracket, close: Bracket },
     /// A template literal reached EOF without a closing `` ` ``.
     UnterminatedTemplate,
     /// A `/*` block comment reached EOF without `*/`.
     UnterminatedBlockComment,
     /// A single- or double-quoted string literal reached EOF without its closing quote.
-    UnterminatedString(char),
+    UnterminatedString(QuoteKind),
     /// A regular expression literal hit a newline or EOF before its closing `/`.
     UnterminatedRegex,
     /// The source mentioned a reserved capture slot name such as `_$js0`.
@@ -61,16 +115,27 @@ impl fmt::Display for LexError {
         match self {
             Self::Empty => f.write_str("`js!{}` takes one JavaScript expression"),
             Self::UnclosedHole => f.write_str("a `#{...}` interpolation hole is never closed"),
-            Self::UnclosedBracket(open) => write!(f, "`{open}` is never closed"),
+            Self::UnclosedBracket(open) => write!(f, "`{}` is never closed", open.open_char()),
             Self::UnopenedBracket(close) => {
-                write!(f, "`{close}` closes a bracket that was never opened")
+                write!(
+                    f,
+                    "`{}` closes a bracket that was never opened",
+                    close.close_char()
+                )
             }
             Self::MismatchedBracket { open, close } => {
-                write!(f, "`{open}` is closed by `{close}`")
+                write!(
+                    f,
+                    "`{}` is closed by `{}`",
+                    open.open_char(),
+                    close.close_char()
+                )
             }
             Self::UnterminatedTemplate => f.write_str("a template literal is never closed"),
             Self::UnterminatedBlockComment => f.write_str("a block comment is never closed"),
-            Self::UnterminatedString(quote) => write!(f, "a {quote} string is never closed"),
+            Self::UnterminatedString(quote) => {
+                write!(f, "a {} string is never closed", quote.as_char())
+            }
             Self::UnterminatedRegex => f.write_str("a regular expression is never closed"),
             Self::ReservedSlotName(word) => write!(
                 f,
@@ -96,66 +161,134 @@ const STATEMENT_WORDS: [&str; 17] = [
     "return", "switch", "throw", "try", "var", "while", "with",
 ];
 
-/// Open bracket kinds tracked during validation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Bracket {
-    Paren,
-    Square,
-    Brace,
-    TemplateSubstitution,
+/// Output sink driving [`Scanner`]'s single-pass lexical walk so each mode produces its exact
+/// output type without enum tag matching or `unreachable!()`.
+trait ScanSink {
+    type Output;
+
+    /// Appends ordinary JavaScript source text to the sink (no-op when only validating).
+    fn emit(&mut self, text: &str);
+
+    /// Returns whether the reserved-slot token at `tok` was emitted by the macro itself.
+    fn is_emitted_slot(&self, tok: Token) -> bool;
+
+    /// Attempts to consume a `#{...}` interpolation hole starting at `content_start` (byte offset
+    /// immediately after `#{`), returning `Ok(Some(after_close))` when consumed or `Ok(None)` when
+    /// `#` should be scanned as ordinary JavaScript punctuation.
+    fn try_extract_hole(
+        &mut self,
+        source: &str,
+        content_start: usize,
+    ) -> Result<Option<usize>, LexError>;
+
+    /// Produces the final mode-specific output after scanning completes without error.
+    fn finish(self) -> Self::Output;
 }
 
-impl Bracket {
-    const fn open_char(self) -> char {
-        match self {
-            Self::Paren => '(',
-            Self::Square => '[',
-            Self::Brace | Self::TemplateSubstitution => '{',
-        }
+/// Sink that validates pre-substituted JS whose emitted slot names occupy `slot_ranges`.
+struct ValidateSink<'a> {
+    slot_ranges: &'a [Range<usize>],
+}
+
+impl ScanSink for ValidateSink<'_> {
+    type Output = ();
+
+    fn emit(&mut self, _text: &str) {}
+
+    fn is_emitted_slot(&self, tok: Token) -> bool {
+        self.slot_ranges.contains(&(tok.start..tok.end))
     }
 
-    const fn close_char(self) -> char {
-        match self {
-            Self::Paren => ')',
-            Self::Square => ']',
-            Self::Brace | Self::TemplateSubstitution => '}',
+    fn try_extract_hole(
+        &mut self,
+        _source: &str,
+        _content_start: usize,
+    ) -> Result<Option<usize>, LexError> {
+        Ok(None)
+    }
+
+    fn finish(self) {}
+}
+
+/// Sink that extracts `#{expr}` holes from a verbatim raw-string block while validating.
+struct ExtractRawSink {
+    out: String,
+    holes: Vec<String>,
+}
+
+impl ExtractRawSink {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            holes: Vec::new(),
         }
     }
 }
 
-/// Operating mode for the single-pass [`Scanner`].
-enum Mode<'a> {
-    /// Validate pre-substituted JS whose emitted slot names occupy `slot_ranges` (byte offsets).
-    Validate { slot_ranges: &'a [(usize, usize)] },
-    /// Extract `#{expr}` holes from a verbatim raw-string block while validating in the same pass.
-    ExtractRaw { out: String, holes: Vec<String> },
+impl ScanSink for ExtractRawSink {
+    type Output = RawExtract;
+
+    fn emit(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+
+    fn is_emitted_slot(&self, _tok: Token) -> bool {
+        false
+    }
+
+    fn try_extract_hole(
+        &mut self,
+        source: &str,
+        content_start: usize,
+    ) -> Result<Option<usize>, LexError> {
+        let (hole_src, after_close) = scan_rust_hole(source, content_start)?;
+        if self
+            .out
+            .chars()
+            .last()
+            .is_some_and(jslex::is_ident_continue)
+        {
+            self.out.push(' ');
+        }
+        self.out.push_str(&block::slot_name(self.holes.len()));
+        self.holes.push(hole_src.to_owned());
+        if source[after_close..]
+            .chars()
+            .next()
+            .is_some_and(jslex::is_ident_continue)
+        {
+            self.out.push(' ');
+        }
+        Ok(Some(after_close))
+    }
+
+    fn finish(self) -> RawExtract {
+        RawExtract {
+            text: self.out,
+            holes: self.holes,
+        }
+    }
 }
 
 /// Unified single-pass scanner and expression validator backed by [`jslex::Lexer`].
-struct Scanner<'a> {
+struct Scanner<'a, S: ScanSink> {
     source: &'a str,
     lexer: Lexer<'a>,
-    mode: Mode<'a>,
+    sink: S,
     brackets: Vec<Bracket>,
     after_member_prefix: bool,
     has_token: bool,
 }
 
-impl<'a> Scanner<'a> {
-    fn new(source: &'a str, mode: Mode<'a>) -> Self {
+impl<'a, S: ScanSink> Scanner<'a, S> {
+    fn new(source: &'a str, sink: S) -> Self {
         Self {
             source,
             lexer: Lexer::new(source),
-            mode,
+            sink,
             brackets: Vec::new(),
             after_member_prefix: false,
             has_token: false,
-        }
-    }
-
-    fn emit(&mut self, text: &str) {
-        if let Mode::ExtractRaw { out, .. } = &mut self.mode {
-            out.push_str(text);
         }
     }
 
@@ -164,75 +297,76 @@ impl<'a> Scanner<'a> {
         self.after_member_prefix = false;
     }
 
-    fn close_bracket(&mut self, ch: char) -> Result<(), LexError> {
+    fn close_bracket(&mut self, close: Bracket) -> Result<(), LexError> {
         let Some(open) = self.brackets.pop() else {
-            return Err(LexError::UnopenedBracket(ch));
+            return Err(LexError::UnopenedBracket(close));
         };
-        if ch != open.close_char() {
-            return Err(LexError::MismatchedBracket {
-                open: open.open_char(),
-                close: ch,
-            });
+        if close != open {
+            return Err(LexError::MismatchedBracket { open, close });
         }
         Ok(())
     }
 
-    fn run(mut self) -> Result<Mode<'a>, LexError> {
+    fn run(mut self) -> Result<S::Output, LexError> {
         while let Some(tok) = self.lexer.next() {
             let text = tok.text(self.source);
             match tok.kind {
                 TokenKind::Whitespace | TokenKind::Newline | TokenKind::LineComment => {
-                    self.emit(text);
+                    self.sink.emit(text);
                 }
                 TokenKind::BlockComment => {
                     if !self.lexer.last_token_terminated() {
                         return Err(LexError::UnterminatedBlockComment);
                     }
-                    self.emit(text);
+                    self.sink.emit(text);
                 }
                 TokenKind::String => {
                     if !self.lexer.last_token_terminated() {
-                        let quote = text.chars().next().unwrap_or('"');
+                        let quote = if text.starts_with('\'') {
+                            QuoteKind::Single
+                        } else {
+                            QuoteKind::Double
+                        };
                         return Err(LexError::UnterminatedString(quote));
                     }
-                    self.emit(text);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::Regex => {
                     if !self.lexer.last_token_terminated() {
                         return Err(LexError::UnterminatedRegex);
                     }
-                    self.emit(text);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::TemplateNoSub => {
                     if !self.lexer.last_token_terminated() {
                         return Err(LexError::UnterminatedTemplate);
                     }
-                    self.emit(text);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::TemplateHead => {
-                    self.brackets.push(Bracket::TemplateSubstitution);
-                    self.emit(text);
+                    self.brackets.push(Bracket::Brace);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::TemplateMiddle => {
-                    self.close_bracket('}')?;
-                    self.brackets.push(Bracket::TemplateSubstitution);
-                    self.emit(text);
+                    self.close_bracket(Bracket::Brace)?;
+                    self.brackets.push(Bracket::Brace);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::TemplateTail => {
-                    self.close_bracket('}')?;
+                    self.close_bracket(Bracket::Brace)?;
                     if !self.lexer.last_token_terminated() {
                         return Err(LexError::UnterminatedTemplate);
                     }
-                    self.emit(text);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::Number => {
-                    self.emit(text);
+                    self.sink.emit(text);
                     self.mark_non_member_token();
                 }
                 TokenKind::Ident => self.handle_ident(tok, text)?,
@@ -240,23 +374,19 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        if let Some(open) = self.brackets.last() {
-            return Err(LexError::UnclosedBracket(open.open_char()));
+        if let Some(&open) = self.brackets.last() {
+            return Err(LexError::UnclosedBracket(open));
         }
         if !self.has_token {
             return Err(LexError::Empty);
         }
-        Ok(self.mode)
+        Ok(self.sink.finish())
     }
 
     fn handle_ident(&mut self, tok: Token, text: &str) -> Result<(), LexError> {
         self.has_token = true;
         if block::is_slot_name(text) {
-            let is_emitted_slot = match &self.mode {
-                Mode::Validate { slot_ranges } => slot_ranges.contains(&(tok.start, tok.end)),
-                Mode::ExtractRaw { .. } => false,
-            };
-            if !is_emitted_slot {
+            if !self.sink.is_emitted_slot(tok) {
                 return Err(LexError::ReservedSlotName(text.to_owned()));
             }
             self.after_member_prefix = false;
@@ -272,17 +402,18 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        self.emit(text);
+        self.sink.emit(text);
         self.after_member_prefix = false;
         Ok(())
     }
 
     fn handle_punct(&mut self, tok: Token, text: &str) -> Result<(), LexError> {
-        if text == "#"
-            && matches!(self.mode, Mode::ExtractRaw { .. })
-            && self.source.as_bytes().get(tok.end) == Some(&b'{')
-        {
-            return self.extract_hole(tok.end + 1);
+        if text == "#" && self.source.as_bytes().get(tok.end) == Some(&b'{') {
+            if let Some(after_close) = self.sink.try_extract_hole(self.source, tok.end + 1)? {
+                self.lexer.skip_to_as_ident(after_close);
+                self.mark_non_member_token();
+                return Ok(());
+            }
         }
 
         self.has_token = true;
@@ -290,36 +421,14 @@ impl<'a> Scanner<'a> {
             "(" => self.brackets.push(Bracket::Paren),
             "[" => self.brackets.push(Bracket::Square),
             "{" => self.brackets.push(Bracket::Brace),
-            ")" => self.close_bracket(')')?,
-            "]" => self.close_bracket(']')?,
-            "}" => self.close_bracket('}')?,
+            ")" => self.close_bracket(Bracket::Paren)?,
+            "]" => self.close_bracket(Bracket::Square)?,
+            "}" => self.close_bracket(Bracket::Brace)?,
             ";" if self.brackets.is_empty() => return Err(LexError::TopLevelSemicolon),
             _ => {}
         }
-        self.emit(text);
+        self.sink.emit(text);
         self.after_member_prefix = matches!(text, "." | "?." | "#");
-        Ok(())
-    }
-
-    fn extract_hole(&mut self, content_start: usize) -> Result<(), LexError> {
-        let (hole_src, after_close) = scan_rust_hole(self.source, content_start)?;
-        let Mode::ExtractRaw { out, holes } = &mut self.mode else {
-            unreachable!("extract_hole is only called in ExtractRaw mode");
-        };
-        if out.chars().last().is_some_and(jslex::is_ident_continue) {
-            out.push(' ');
-        }
-        out.push_str(&block::slot_name(holes.len()));
-        holes.push(hole_src.to_owned());
-        if self.source[after_close..]
-            .chars()
-            .next()
-            .is_some_and(jslex::is_ident_continue)
-        {
-            out.push(' ');
-        }
-        self.lexer.skip_to_as_ident(after_close);
-        self.mark_non_member_token();
         Ok(())
     }
 }
@@ -532,26 +641,18 @@ fn skip_rust_char_or_lifetime(source: &str, start: usize) -> usize {
 /// unbalanced, unterminated, opens a statement, contains a top-level `;`, or spells a reserved
 /// slot name (`_$js0`, ...).
 pub fn extract_raw_holes(source: &str) -> Result<RawExtract, LexError> {
-    let mode = Mode::ExtractRaw {
-        out: String::with_capacity(source.len()),
-        holes: Vec::new(),
-    };
-    let Mode::ExtractRaw { out, holes } = Scanner::new(source, mode).run()? else {
-        unreachable!("ExtractRaw mode always returns ExtractRaw");
-    };
-    Ok(RawExtract { text: out, holes })
+    Scanner::new(source, ExtractRawSink::with_capacity(source.len())).run()
 }
 
 /// Validates a JavaScript expression string whose emitted slot names occupy `slot_ranges` (UTF-8
-/// byte `(start, end)` ranges).
+/// byte ranges).
 ///
 /// # Errors
 ///
 /// Rejects empty expressions, unbalanced brackets, unterminated strings/templates/comments/regexes,
 /// top-level `;` or statement keywords, and user-written reserved slot names (`_$js0`, ...).
-pub fn validate(source: &str, slot_ranges: &[(usize, usize)]) -> Result<(), LexError> {
-    Scanner::new(source, Mode::Validate { slot_ranges }).run()?;
-    Ok(())
+pub fn validate(source: &str, slot_ranges: &[Range<usize>]) -> Result<(), LexError> {
+    Scanner::new(source, ValidateSink { slot_ranges }).run()
 }
 
 #[cfg(test)]
@@ -686,10 +787,13 @@ mod tests {
             LexError::ReservedSlotName("_$js1".to_owned())
         );
         // Emitted slots inside `slot_ranges` pass cleanly (ASCII and after multi-byte UTF-8).
-        assert_eq!(validate("_$js0 + _$js1", &[(0, 5), (8, 13)]), Ok(()));
+        assert_eq!(validate("_$js0 + _$js1", &[0..5, 8..13]), Ok(()));
         let utf8 = "\"café\" + _$js0";
         let start = utf8.find("_$js0").unwrap();
-        assert_eq!(validate(utf8, &[(start, start + 5)]), Ok(()));
+        assert_eq!(
+            validate(utf8, std::slice::from_ref(&(start..start + 5))),
+            Ok(())
+        );
     }
 
     #[test]
@@ -739,34 +843,34 @@ mod tests {
     #[test]
     fn unterminated_and_unbalanced_constructs_are_refused() {
         for (source, expected) in [
-            ("\"a", LexError::UnterminatedString('"')),
-            ("'a", LexError::UnterminatedString('\'')),
-            ("\"a\\", LexError::UnterminatedString('"')),
-            ("\"a\\\"", LexError::UnterminatedString('"')),
-            ("'a\\", LexError::UnterminatedString('\'')),
+            ("\"a", LexError::UnterminatedString(QuoteKind::Double)),
+            ("'a", LexError::UnterminatedString(QuoteKind::Single)),
+            ("\"a\\", LexError::UnterminatedString(QuoteKind::Double)),
+            ("\"a\\\"", LexError::UnterminatedString(QuoteKind::Double)),
+            ("'a\\", LexError::UnterminatedString(QuoteKind::Single)),
             ("`a", LexError::UnterminatedTemplate),
             ("`a\\", LexError::UnterminatedTemplate),
             ("`a\\`", LexError::UnterminatedTemplate),
             ("`${a}", LexError::UnterminatedTemplate),
-            ("`${a", LexError::UnclosedBracket('{')),
+            ("`${a", LexError::UnclosedBracket(Bracket::Brace)),
             (
                 "`${f(a}`",
                 LexError::MismatchedBracket {
-                    open: '(',
-                    close: '}',
+                    open: Bracket::Paren,
+                    close: Bracket::Brace,
                 },
             ),
             ("/* a", LexError::UnterminatedBlockComment),
             ("/*/", LexError::UnterminatedBlockComment),
-            ("f(a", LexError::UnclosedBracket('(')),
+            ("f(a", LexError::UnclosedBracket(Bracket::Paren)),
             (
                 "f(a]",
                 LexError::MismatchedBracket {
-                    open: '(',
-                    close: ']',
+                    open: Bracket::Paren,
+                    close: Bracket::Square,
                 },
             ),
-            ("a)", LexError::UnopenedBracket(')')),
+            ("a)", LexError::UnopenedBracket(Bracket::Paren)),
             ("/a", LexError::UnterminatedRegex),
             ("/a\nb/", LexError::UnterminatedRegex),
             ("/a\\/", LexError::UnterminatedRegex),

@@ -104,6 +104,45 @@ pub(crate) enum AttrValue {
     BoolTrue(Span),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReactEventKind {
+    Mouse,
+    Change,
+    Form,
+    Keyboard,
+    Focus,
+    Synthetic,
+}
+
+impl ReactEventKind {
+    fn from_js_event_name(js_event_name: &str) -> Self {
+        match js_event_name {
+            "onClick" | "onDoubleClick" | "onMouseDown" | "onMouseUp" | "onMouseEnter"
+            | "onMouseLeave" | "onMouseMove" => Self::Mouse,
+            "onChange" | "onInput" => Self::Change,
+            "onSubmit" => Self::Form,
+            "onKeyDown" | "onKeyUp" | "onKeyPress" => Self::Keyboard,
+            "onFocus" | "onBlur" => Self::Focus,
+            _ => Self::Synthetic,
+        }
+    }
+
+    const fn type_name(self) -> &'static str {
+        match self {
+            Self::Mouse => "MouseEvent",
+            Self::Change => "ChangeEvent",
+            Self::Form => "FormEvent",
+            Self::Keyboard => "KeyboardEvent",
+            Self::Focus => "FocusEvent",
+            Self::Synthetic => "SyntheticEvent",
+        }
+    }
+
+    fn type_ident(self) -> Ident {
+        format_ident!("{}", self.type_name())
+    }
+}
+
 pub(crate) enum HtmlAttr {
     Prop {
         js_name: String,
@@ -111,7 +150,7 @@ pub(crate) enum HtmlAttr {
     },
     Event {
         js_name: String,
-        event_ty: Ident,
+        event_kind: ReactEventKind,
         handler: Expr,
     },
 }
@@ -121,7 +160,7 @@ pub(crate) struct ComponentProp {
     pub(crate) value: AttrValue,
 }
 
-/// Parsed tag header distinguishing HTML tags from custom Rust components.
+/// Parsed opening or closing tag header distinguishing HTML tags from custom Rust components.
 enum TagHead {
     Html {
         name: String,
@@ -135,33 +174,6 @@ enum TagHead {
 }
 
 impl TagHead {
-    fn display(&self) -> &str {
-        match self {
-            Self::Html { name, .. } => name,
-            Self::Component { display, .. } => display,
-        }
-    }
-
-    fn span(&self) -> Span {
-        match self {
-            Self::Html { span, .. } | Self::Component { span, .. } => *span,
-        }
-    }
-}
-
-enum OpenTagRef<'a> {
-    Html {
-        name: &'a str,
-        span: Span,
-    },
-    Component {
-        path: &'a Path,
-        display: &'a str,
-        span: Span,
-    },
-}
-
-impl OpenTagRef<'_> {
     fn display(&self) -> &str {
         match self {
             Self::Html { name, .. } => name,
@@ -226,12 +238,8 @@ fn parse_node(input: ParseStream<'_>) -> syn::Result<RsxNode> {
 
     let head = parse_tag_head(input, true)?;
     match head {
-        TagHead::Html { name, span } => parse_html_element(input, name, span),
-        TagHead::Component {
-            path,
-            display,
-            span,
-        } => parse_component_element(input, path, display, span),
+        TagHead::Html { .. } => parse_html_element(input, head),
+        TagHead::Component { .. } => parse_component_element(input, head),
     }
 }
 
@@ -316,20 +324,20 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
     Ok(TagHead::Html { name, span })
 }
 
-fn parse_html_element(
-    input: ParseStream<'_>,
-    tag: String,
-    open_span: Span,
-) -> syn::Result<RsxNode> {
+fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxNode> {
     let mut attrs = Vec::new();
     let mut key: Option<KeyValue> = None;
     let mut has_children_attr: Option<Span> = None;
+    let open_span = head.span();
 
     let end = loop {
         if input.is_empty() {
             return Err(syn::Error::new(
                 open_span,
-                format!("unclosed opening tag `<{tag}>`; expected `>` or `/>`"),
+                format!(
+                    "unclosed opening tag `<{}>`; expected `>` or `/>`",
+                    head.display()
+                ),
             ));
         }
         if input.peek(Token![/]) && input.peek2(Token![>]) {
@@ -356,13 +364,11 @@ fn parse_html_element(
 
     let children = match end {
         TagEnd::SelfClosing => Vec::new(),
-        TagEnd::Open => parse_element_children(
-            input,
-            &OpenTagRef::Html {
-                name: &tag,
-                span: open_span,
-            },
-        )?,
+        TagEnd::Open => parse_element_children(input, &head)?,
+    };
+
+    let TagHead::Html { name: tag, .. } = head else {
+        unreachable!("parse_html_element called with TagHead::Html");
     };
 
     if let (Some(attr_span), false) = (has_children_attr, children.is_empty()) {
@@ -403,7 +409,7 @@ fn classify_html_attr(
         *has_children_attr = Some(attr_span);
     }
 
-    if let Some((js_event_name, event_ty)) = parse_event_attr(raw_name) {
+    if let Some((js_event_name, event_kind)) = parse_event_attr(raw_name) {
         let handler = match value {
             AttrValue::Expr(expr) => expr,
             AttrValue::Lit(lit) => {
@@ -426,7 +432,7 @@ fn classify_html_attr(
         };
         attrs.push(HtmlAttr::Event {
             js_name: js_event_name,
-            event_ty,
+            event_kind,
             handler,
         });
         return Ok(());
@@ -446,22 +452,21 @@ fn classify_html_attr(
     Ok(())
 }
 
-fn parse_component_element(
-    input: ParseStream<'_>,
-    path: Path,
-    display: String,
-    open_span: Span,
-) -> syn::Result<RsxNode> {
+fn parse_component_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxNode> {
     let mut props = Vec::new();
     let mut seen_props = HashSet::new();
     let mut key: Option<KeyValue> = None;
     let mut has_children_prop: Option<Span> = None;
+    let open_span = head.span();
 
     let end = loop {
         if input.is_empty() {
             return Err(syn::Error::new(
                 open_span,
-                format!("unclosed component tag `<{display}>`; expected `>` or `/>`"),
+                format!(
+                    "unclosed component tag `<{}>`; expected `>` or `/>`",
+                    head.display()
+                ),
             ));
         }
         if input.peek(Token![/]) && input.peek2(Token![>]) {
@@ -482,7 +487,7 @@ fn parse_component_element(
             if key.is_some() {
                 return Err(syn::Error::new(
                     prop_span,
-                    format!("duplicate `key` attribute on `<{display}>`"),
+                    format!("duplicate `key` attribute on `<{}>`", head.display()),
                 ));
             }
             key = Some(attr_value_to_key(value, prop_span)?);
@@ -493,7 +498,7 @@ fn parse_component_element(
         if !seen_props.insert(prop_name.clone()) {
             return Err(syn::Error::new(
                 prop_span,
-                format!("duplicate prop `{prop_name}` on `<{display}>`"),
+                format!("duplicate prop `{prop_name}` on `<{}>`", head.display()),
             ));
         }
         if prop_ident == "children" {
@@ -507,14 +512,11 @@ fn parse_component_element(
 
     let children = match end {
         TagEnd::SelfClosing => Vec::new(),
-        TagEnd::Open => parse_element_children(
-            input,
-            &OpenTagRef::Component {
-                path: &path,
-                display: &display,
-                span: open_span,
-            },
-        )?,
+        TagEnd::Open => parse_element_children(input, &head)?,
+    };
+
+    let TagHead::Component { path, display, .. } = head else {
+        unreachable!("parse_component_element called with TagHead::Component");
     };
 
     if let (Some(prop_span), false) = (has_children_prop, children.is_empty()) {
@@ -661,10 +663,7 @@ fn parse_fragment_children(input: ParseStream<'_>, open_span: Span) -> syn::Resu
     }
 }
 
-fn parse_element_children(
-    input: ParseStream<'_>,
-    open: &OpenTagRef<'_>,
-) -> syn::Result<Vec<RsxChild>> {
+fn parse_element_children(input: ParseStream<'_>, open: &TagHead) -> syn::Result<Vec<RsxChild>> {
     let mut children = Vec::new();
     loop {
         if input.is_empty() {
@@ -696,10 +695,10 @@ fn parse_element_children(
     }
 }
 
-fn validate_closing_tag(open: &OpenTagRef<'_>, close: &TagHead) -> syn::Result<()> {
+fn validate_closing_tag(open: &TagHead, close: &TagHead) -> syn::Result<()> {
     let matched = match (open, close) {
-        (OpenTagRef::Html { name: a, .. }, TagHead::Html { name: b, .. }) => *a == b,
-        (OpenTagRef::Component { path: a, .. }, TagHead::Component { path: b, .. }) => {
+        (TagHead::Html { name: a, .. }, TagHead::Html { name: b, .. }) => a == b,
+        (TagHead::Component { path: a, .. }, TagHead::Component { path: b, .. }) => {
             paths_match(a, b)
         }
         _ => false,
@@ -766,8 +765,8 @@ fn map_html_attr_name(name: &str) -> String {
 }
 
 /// Recognizes React event handler attributes (`on_snake_case` or camelCase `onX...`) and returns
-/// `(js_event_name, event_type_ident)`.
-fn parse_event_attr(name: &str) -> Option<(String, Ident)> {
+/// `(js_event_name, event_kind)`.
+fn parse_event_attr(name: &str) -> Option<(String, ReactEventKind)> {
     if name.contains('-') {
         return None;
     }
@@ -778,8 +777,8 @@ fn parse_event_attr(name: &str) -> Option<(String, Ident)> {
     } else {
         return None;
     };
-    let event_ty = event_type_ident(&js_name);
-    Some((js_name, event_ty))
+    let event_kind = ReactEventKind::from_js_event_name(&js_name);
+    Some((js_name, event_kind))
 }
 
 fn is_camel_case_event(name: &str) -> bool {
@@ -805,19 +804,6 @@ fn snake_to_camel_event(rest: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn event_type_ident(js_event_name: &str) -> Ident {
-    let ty_name = match js_event_name {
-        "onClick" | "onDoubleClick" | "onMouseDown" | "onMouseUp" | "onMouseEnter"
-        | "onMouseLeave" | "onMouseMove" => "MouseEvent",
-        "onChange" | "onInput" => "ChangeEvent",
-        "onSubmit" => "FormEvent",
-        "onKeyDown" | "onKeyUp" | "onKeyPress" => "KeyboardEvent",
-        "onFocus" | "onBlur" => "FocusEvent",
-        _ => "SyntheticEvent",
-    };
-    format_ident!("{ty_name}")
 }
 
 const MAX_INLINE_OBJ_ENTRIES: usize = 12;
@@ -847,9 +833,10 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             }
             HtmlAttr::Event {
                 js_name,
-                event_ty,
+                event_kind,
                 handler,
             } => {
+                let event_ty = event_kind.type_ident();
                 let handler_tokens = expander.expand_expr(handler);
                 let val_fn = if is_closure_expr(handler) {
                     quote! { ::mires_react::__private::event_closure_val }

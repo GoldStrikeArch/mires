@@ -5,7 +5,7 @@
 //! exact, so the tree can be read as a partition of the scrutinee's values.
 
 use crate::cfg::BlockId;
-use crate::region::Test;
+use crate::region::{CaseValues, NonEmptyRange, Test};
 use crate::Options;
 
 /// A decision tree over the values of one scrutinee.
@@ -17,7 +17,7 @@ pub(crate) enum DTree {
     If(Test, Box<DTree>, Box<DTree>),
     /// A jump table. `default` takes every value no arm lists.
     Switch {
-        arms: Vec<(Vec<u128>, BlockId)>,
+        arms: Vec<(CaseValues, BlockId)>,
         default: BlockId,
     },
 }
@@ -72,17 +72,6 @@ enum SpanCount {
 }
 
 impl SpanCount {
-    /// Number of values in the inclusive range `lo..=hi`.
-    fn from_range(lo: u128, hi: u128) -> SpanCount {
-        match hi.checked_sub(lo) {
-            None => SpanCount::Exact(0),
-            Some(diff) => match diff.checked_add(1) {
-                Some(n) => SpanCount::Exact(n),
-                None => SpanCount::FullDomain,
-            },
-        }
-    }
-
     /// Sum of counts of two disjoint subsets of `u128`.
     fn add(self, other: SpanCount) -> SpanCount {
         match (self, other) {
@@ -95,29 +84,133 @@ impl SpanCount {
     }
 }
 
-/// A maximal run of consecutive values that share a target.
-#[derive(Clone, Debug)]
-struct Run {
+/// A validated non-empty inclusive `u128` interval `lo..=hi` (`lo <= hi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InclusiveSpan {
     lo: u128,
     hi: u128,
-    target: BlockId,
 }
 
-impl Run {
-    fn count(&self) -> SpanCount {
-        SpanCount::from_range(self.lo, self.hi)
+impl InclusiveSpan {
+    /// Constructs a single-value span `v..=v`.
+    const fn point(v: u128) -> Self {
+        Self { lo: v, hi: v }
+    }
+
+    /// Constructs `lo..=hi`, returning `None` if `lo > hi`.
+    const fn try_new(lo: u128, hi: u128) -> Option<Self> {
+        if lo <= hi {
+            Some(Self { lo, hi })
+        } else {
+            None
+        }
+    }
+
+    const fn lo(self) -> u128 {
+        self.lo
+    }
+
+    const fn hi(self) -> u128 {
+        self.hi
+    }
+
+    /// Extends `self` to include `v` if `v == self.hi + 1`.
+    fn try_extend(&mut self, v: u128) -> bool {
+        if self.hi.checked_add(1) == Some(v) {
+            self.hi = v;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Number of values in `lo..=hi` (at least 1, or `FullDomain` for `0..=u128::MAX`).
+    const fn count(self) -> SpanCount {
+        match (self.hi - self.lo).checked_add(1) {
+            Some(n) => SpanCount::Exact(n),
+            None => SpanCount::FullDomain,
+        }
+    }
+
+    /// The single value in `self` when `lo == hi`.
+    const fn single_value(self) -> Option<u128> {
+        if self.lo == self.hi {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+
+    /// Appends every value in `lo..=hi` in ascending order into `out`.
+    fn push_values(self, out: &mut Vec<u128>) {
+        let mut x = self.lo;
+        loop {
+            out.push(x);
+            if x == self.hi {
+                break;
+            }
+            x += 1;
+        }
+    }
+
+    /// Appends every value strictly after `lo` up to `hi` into `out`.
+    fn push_tail_values(self, out: &mut Vec<u128>) {
+        let mut x = self.lo;
+        while x < self.hi {
+            x += 1;
+            out.push(x);
+        }
     }
 }
 
-/// Whether a group owns an explicit non-empty list of ranges or catches every
+/// A maximal run of consecutive values that share a target.
+#[derive(Clone, Debug)]
+struct Run {
+    span: InclusiveSpan,
+    target: BlockId,
+}
+
+/// A non-empty collection of disjoint [`InclusiveSpan`]s sharing a target.
+#[derive(Clone, Debug)]
+struct BoundedGroup {
+    first: InclusiveSpan,
+    rest: Vec<InclusiveSpan>,
+    count: SpanCount,
+}
+
+impl BoundedGroup {
+    fn new(span: InclusiveSpan) -> Self {
+        Self {
+            first: span,
+            rest: Vec::new(),
+            count: span.count(),
+        }
+    }
+
+    fn push(&mut self, span: InclusiveSpan) {
+        self.rest.push(span);
+        self.count = self.count.add(span.count());
+    }
+
+    fn single_span(&self) -> Option<InclusiveSpan> {
+        self.rest.is_empty().then_some(self.first)
+    }
+
+    fn values(&self) -> CaseValues {
+        let mut rest = Vec::new();
+        self.first.push_tail_values(&mut rest);
+        for &span in &self.rest {
+            span.push_values(&mut rest);
+        }
+        CaseValues::new(self.first.lo(), rest)
+    }
+}
+
+/// Whether a group owns an explicit non-empty list of spans or catches every
 /// remaining value as the fallback.
 #[derive(Clone, Debug)]
 enum GroupKind {
-    Bounded {
-        first: (u128, u128),
-        rest: Vec<(u128, u128)>,
-        count: SpanCount,
-    },
+    Bounded(BoundedGroup),
     Fallback,
 }
 
@@ -132,11 +225,7 @@ impl Group {
     fn bounded(run: &Run) -> Group {
         Group {
             target: run.target,
-            kind: GroupKind::Bounded {
-                first: (run.lo, run.hi),
-                rest: Vec::new(),
-                count: run.count(),
-            },
+            kind: GroupKind::Bounded(BoundedGroup::new(run.span)),
         }
     }
 
@@ -148,47 +237,27 @@ impl Group {
     }
 
     fn push_run(&mut self, run: &Run) {
-        if let GroupKind::Bounded { rest, count, .. } = &mut self.kind {
-            rest.push((run.lo, run.hi));
-            *count = count.add(run.count());
+        if let GroupKind::Bounded(bounded) = &mut self.kind {
+            bounded.push(run.span);
         }
     }
 
     fn count(&self) -> Option<SpanCount> {
-        match self.kind {
-            GroupKind::Bounded { count, .. } => Some(count),
+        match &self.kind {
+            GroupKind::Bounded(bounded) => Some(bounded.count),
             GroupKind::Fallback => None,
         }
     }
 
-    fn single_range(&self) -> Option<(u128, u128)> {
+    fn single_span(&self) -> Option<InclusiveSpan> {
         match &self.kind {
-            GroupKind::Bounded { first, rest, .. } if rest.is_empty() => Some(*first),
-            _ => None,
+            GroupKind::Bounded(bounded) => bounded.single_span(),
+            GroupKind::Fallback => None,
         }
     }
 
     fn single_value(&self) -> Option<u128> {
-        self.single_range()
-            .and_then(|(lo, hi)| (lo == hi).then_some(lo))
-    }
-
-    fn values(&self) -> Vec<u128> {
-        let GroupKind::Bounded { first, rest, .. } = &self.kind else {
-            return Vec::new();
-        };
-        let mut v = Vec::new();
-        for &(lo, hi) in std::iter::once(first).chain(rest.iter()) {
-            let mut x = lo;
-            loop {
-                v.push(x);
-                if x == hi {
-                    break;
-                }
-                x += 1;
-            }
-        }
-        v
+        self.single_span().and_then(InclusiveSpan::single_value)
     }
 }
 
@@ -216,14 +285,15 @@ pub(crate) fn build_switch_sorted(
     // Group the contiguous cases that share a target.
     let mut runs: Vec<Run> = Vec::new();
     for &(v, t) in cases {
-        match runs.last_mut() {
-            Some(r) if r.target == t && r.hi.checked_add(1) == Some(v) => r.hi = v,
-            _ => runs.push(Run {
-                lo: v,
-                hi: v,
-                target: t,
-            }),
+        if let Some(r) = runs.last_mut() {
+            if r.target == t && r.span.try_extend(v) {
+                continue;
+            }
         }
+        runs.push(Run {
+            span: InclusiveSpan::point(v),
+            target: t,
+        });
     }
     if runs.is_empty() {
         return DTree::Branch(default);
@@ -265,17 +335,17 @@ fn build(
                         Box::new(DTree::Branch(a.target)),
                     );
                 }
-                if let (Some((lo1, hi1)), Some((lo2, hi2))) = (a.single_range(), b.single_range()) {
-                    if hi1 < lo2 {
+                if let (Some(s1), Some(s2)) = (a.single_span(), b.single_span()) {
+                    if s1.hi() < s2.lo() {
                         return DTree::If(
-                            Test::Lt(hi1),
+                            Test::Lt(s1.hi()),
                             Box::new(DTree::Branch(b.target)),
                             Box::new(DTree::Branch(a.target)),
                         );
                     }
-                    if hi2 < lo1 {
+                    if s2.hi() < s1.lo() {
                         return DTree::If(
-                            Test::Lt(hi2),
+                            Test::Lt(s2.hi()),
                             Box::new(DTree::Branch(a.target)),
                             Box::new(DTree::Branch(b.target)),
                         );
@@ -303,18 +373,22 @@ fn build(
         acc.saturating_add(count)
     });
     if nbcases <= opts.switch_max_case as u128 || runs.len() < 2 {
+        let arms = groups[..last]
+            .iter()
+            .filter_map(|g| match &g.kind {
+                GroupKind::Bounded(bounded) => Some((bounded.values(), g.target)),
+                GroupKind::Fallback => None,
+            })
+            .collect();
         return DTree::Switch {
-            arms: groups[..last]
-                .iter()
-                .map(|g| (g.values(), g.target))
-                .collect(),
+            arms,
             default: groups[last].target,
         };
     }
 
     // Split the runs in half and test which half the value falls in.
     let h = (runs.len() - 1) / 2;
-    let pivot = runs[h + 1].lo;
+    let pivot = runs[h + 1].span.lo();
     let left = build(&runs[..=h], default, lo, Some(pivot - 1), opts);
     let right = build(&runs[h + 1..], default, Some(pivot), hi, opts);
     DTree::If(Test::Le(pivot), Box::new(right), Box::new(left))
@@ -344,22 +418,12 @@ fn normalize(runs: &[Run], default: BlockId, lo: Option<u128>, hi: Option<u128>)
     }
     groups.sort_by(|a, b| match (&a.kind, &b.kind) {
         (GroupKind::Fallback, GroupKind::Fallback) => std::cmp::Ordering::Equal,
-        (GroupKind::Fallback, GroupKind::Bounded { .. }) => std::cmp::Ordering::Greater,
-        (GroupKind::Bounded { .. }, GroupKind::Fallback) => std::cmp::Ordering::Less,
-        (
-            GroupKind::Bounded {
-                first: first_a,
-                count: count_a,
-                ..
-            },
-            GroupKind::Bounded {
-                first: first_b,
-                count: count_b,
-                ..
-            },
-        ) => count_a
-            .cmp(count_b)
-            .then_with(|| first_a.0.cmp(&first_b.0))
+        (GroupKind::Fallback, GroupKind::Bounded(_)) => std::cmp::Ordering::Greater,
+        (GroupKind::Bounded(_), GroupKind::Fallback) => std::cmp::Ordering::Less,
+        (GroupKind::Bounded(ba), GroupKind::Bounded(bb)) => ba
+            .count
+            .cmp(&bb.count)
+            .then_with(|| ba.first.lo().cmp(&bb.first.lo()))
             .then_with(|| a.target.cmp(&b.target)),
     });
     groups
@@ -382,7 +446,9 @@ fn interval_covered(listed: SpanCount, lo: Option<u128>, hi: Option<u128>) -> bo
         return true;
     }
     match (lo, hi) {
-        (Some(lo), Some(hi)) if hi >= lo => listed >= SpanCount::from_range(lo, hi),
+        (Some(lo), Some(hi)) => {
+            InclusiveSpan::try_new(lo, hi).is_some_and(|span| listed >= span.count())
+        }
         _ => false,
     }
 }
@@ -392,16 +458,13 @@ fn interval_covered(listed: SpanCount, lo: Option<u128>, hi: Option<u128>) -> bo
 /// Returns `None` for the fallback, for multi-run groups, or for the full
 /// `u128` domain `0..=u128::MAX` (which needs no test).
 fn single_test(g: &Group) -> Option<Test> {
-    let (lo, hi) = g.single_range()?;
-    if lo == hi {
-        Some(Test::Eq(lo))
-    } else if hi == u128::MAX {
-        (lo > 0).then_some(Test::Le(lo))
+    let span = g.single_span()?;
+    if let Some(v) = span.single_value() {
+        Some(Test::Eq(v))
+    } else if span.hi() == u128::MAX {
+        (span.lo() > 0).then_some(Test::Le(span.lo()))
     } else {
-        Some(Test::InRange {
-            lo,
-            len: hi - lo + 1,
-        })
+        NonEmptyRange::from_inclusive(span.lo(), span.hi()).map(Test::InRange)
     }
 }
 
@@ -424,7 +487,7 @@ mod tests {
                     Test::Eq(n) => v == n,
                     Test::Lt(n) => n < v,
                     Test::Le(n) => n <= v,
-                    Test::InRange { lo, len } => v >= lo && v - lo < len,
+                    Test::InRange(range) => range.contains(v),
                 };
                 if holds {
                     eval(then_, v)
@@ -434,19 +497,33 @@ mod tests {
             }
             DTree::Switch { arms, default } => arms
                 .iter()
-                .find(|(vs, _)| vs.contains(&v))
+                .find(|(vs, _)| vs.contains(v))
                 .map_or(*default, |(_, b)| *b),
         }
     }
 
     #[test]
+    fn inclusive_span_enforces_order_and_full_domain_count() {
+        assert_eq!(InclusiveSpan::try_new(5, 4), None);
+        let full = InclusiveSpan::try_new(0, u128::MAX).unwrap();
+        assert_eq!(full.count(), SpanCount::FullDomain);
+        assert_eq!(full.single_value(), None);
+
+        let mut p = InclusiveSpan::point(10);
+        assert_eq!(p.single_value(), Some(10));
+        assert!(!p.try_extend(12));
+        assert!(p.try_extend(11));
+        assert_eq!(p.single_value(), None);
+        assert_eq!(p.count(), SpanCount::Exact(2));
+    }
+
+    #[test]
     fn full_u128_domain_run_does_not_overflow() {
         let run = Run {
-            lo: 0,
-            hi: u128::MAX,
+            span: InclusiveSpan::try_new(0, u128::MAX).unwrap(),
             target: BlockId(1),
         };
-        assert_eq!(run.count(), SpanCount::FullDomain);
+        assert_eq!(run.span.count(), SpanCount::FullDomain);
         assert_eq!(single_test(&Group::bounded(&run)), None);
 
         let opts = Options::default();
@@ -486,13 +563,11 @@ mod tests {
         let opts = Options::default();
         let runs = [
             Run {
-                lo: 0,
-                hi: 5,
+                span: InclusiveSpan::try_new(0, 5).unwrap(),
                 target: BlockId(1),
             },
             Run {
-                lo: 6,
-                hi: u128::MAX,
+                span: InclusiveSpan::try_new(6, u128::MAX).unwrap(),
                 target: BlockId(2),
             },
         ];
@@ -509,13 +584,11 @@ mod tests {
         let opts = Options::default();
         let runs = [
             Run {
-                lo: 0,
-                hi: u128::MAX - 2,
+                span: InclusiveSpan::try_new(0, u128::MAX - 2).unwrap(),
                 target: BlockId(1),
             },
             Run {
-                lo: u128::MAX,
-                hi: u128::MAX,
+                span: InclusiveSpan::point(u128::MAX),
                 target: BlockId(2),
             },
         ];

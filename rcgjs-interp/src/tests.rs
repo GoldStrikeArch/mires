@@ -2,6 +2,8 @@
 //! against pinned values, the same programs as JIR-R functions evaluated by the representation
 //! interpreter with equal outcomes, and the JIR-R verifier's accept/reject cases.
 
+use std::num::NonZeroU64;
+
 use mires_jir_ssa::repr::*;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::{Interns, StrId};
@@ -34,17 +36,10 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            unsized_prefix: None,
-            align: Some(size.clamp(1, 4)),
-            sized: true,
-            zst: size == 0,
-            one_zst: size == 0,
-            needs_drop: false,
-            has_own_drop: false,
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(
+            size,
+            NonZeroU64::new(size.clamp(1, 4)).expect("non-zero align"),
+        ),
         js: JsFacts {
             int: None,
             is_indirect: size == 0,
@@ -54,7 +49,6 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -62,18 +56,14 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
     }
 }
 
-fn int(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-    let mut descriptor = descriptor(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-    descriptor.js.int = Some(IntFacts {
-        signed,
-        bits,
-        repr: if bits > 32 {
-            IntRepr::BigInt
-        } else {
-            IntRepr::Number
-        },
-    });
-    descriptor.js.byte_element = bits == 8;
+fn int(id: TypeId, signed: bool, width: IntWidth) -> TypeDescriptor {
+    let mut descriptor = descriptor(
+        id,
+        TypeKind::Integer { signed, width },
+        u64::from(width.bytes()),
+    );
+    descriptor.js.int = Some(IntFacts { signed, width });
+    descriptor.js.byte_element = width == IntWidth::W8;
     descriptor
 }
 
@@ -85,9 +75,6 @@ fn variant(name: StrId, fields: Vec<(FieldKey, TypeId)>, discr: i128) -> Variant
             .map(|(key, ty)| FieldDescriptor { key, ty, offset: 0 })
             .collect(),
         logical_discr: discr,
-        physical_tag: None,
-        result_ok: false,
-        saved_local_keys: Vec::new(),
     }
 }
 
@@ -124,29 +111,33 @@ fn world() -> Interns {
 
     interns.intern_type(descriptor(UNIT, TypeKind::Tuple(Vec::new()), 0));
     interns.intern_type(descriptor(BOOL, TypeKind::Bool, 1));
-    interns.intern_type(int(I32, true, 32));
-    interns.intern_type(int(U8, false, 8));
-    interns.intern_type(int(USIZE, false, 32));
-    interns.intern_type(int(I64, true, 64));
-    interns.intern_type(descriptor(F32, TypeKind::Float { bits: 32 }, 4));
+    interns.intern_type(int(I32, true, IntWidth::W32));
+    interns.intern_type(int(U8, false, IntWidth::W8));
+    interns.intern_type(int(USIZE, false, IntWidth::W32));
+    interns.intern_type(int(I64, true, IntWidth::W64));
+    interns.intern_type(descriptor(F32, TypeKind::Float(FloatWidth::F32), 4));
 
     let mut option = descriptor(
         OPTION,
         TypeKind::Adt {
             def: def(10),
             args: vec![I32],
-            form: NominalForm::Enum,
-            variants: vec![
-                variant(none, Vec::new(), 0),
-                variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
-            ],
-            niche: None,
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(none, Vec::new(), 0),
+                    variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
         },
         8,
     );
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+    option.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
 
     let mut point_ty = descriptor(
@@ -154,13 +145,22 @@ fn world() -> Interns {
         TypeKind::Adt {
             def: def(11),
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![variant(
-                point,
-                vec![(FieldKey::Name(x), I32), (FieldKey::Name(y), I32)],
-                0,
-            )],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: point,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(x),
+                        ty: I32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(y),
+                        ty: I32,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
         },
         8,
     );
@@ -198,9 +198,7 @@ fn world() -> Interns {
     interns.intern_type(array);
 
     let mut slice = descriptor(SLICE, TypeKind::Slice(I32), 0);
-    slice.layout.sized = false;
-    slice.layout.size = None;
-    slice.layout.zst = false;
+    slice.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap());
     slice.js.is_indirect = true;
     interns.intern_type(slice);
 
@@ -231,21 +229,24 @@ fn world() -> Interns {
         TypeKind::Adt {
             def: def(12),
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                variant(less, Vec::new(), -1),
-                variant(equal, Vec::new(), 0),
-                variant(greater, Vec::new(), 1),
-            ],
-            niche: None,
+            kind: AdtKind::Enum {
+                variants: vec![
+                    variant(less, Vec::new(), -1),
+                    variant(equal, Vec::new(), 0),
+                    variant(greater, Vec::new(), 1),
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta::default(),
         },
         1,
     );
-    ordering.js.enum_repr = Some(EnumRepr::Number {
-        bits: 8,
+    ordering.js.enum_repr = Some(WireEnumRepr::Number {
+        width: IntWidth::W8,
         signed: true,
     });
-    ordering.js.is_primitive_enum = true;
     interns.intern_type(ordering);
     interns
 }
@@ -275,12 +276,8 @@ fn signature(arguments: Vec<TypeId>, result: TypeId) -> Signature {
 
 // JIR-S builders.
 
-fn local(id: u32, role: LocalRole, ty: TypeId) -> Local {
-    Local {
-        id: LocalId(id),
-        role,
-        ty,
-    }
+fn local(_id: u32, role: LocalRole, ty: TypeId) -> Local {
+    Local { role, ty }
 }
 
 fn place(local: u32, projection: Vec<Projection>, ty: TypeId) -> Place {
@@ -324,30 +321,24 @@ fn assign(destination: Place, value: Rvalue) -> Statement {
 
 fn block(statements: Vec<Statement>, terminator: Terminator) -> BasicBlock {
     BasicBlock {
-        id: BlockId(0),
         cleanup: false,
         statements,
         terminator,
     }
 }
 
-fn body(signature_of: Signature, locals: Vec<Local>, mut blocks: Vec<BasicBlock>) -> Body {
-    for (index, block) in blocks.iter_mut().enumerate() {
-        block.id = BlockId(index as u32);
-    }
-    Body {
+fn body(signature_of: Signature, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Body {
+    Body::Function(FnBody {
         item: item(1),
-        kind: BodyKind::Function {
-            locals: IndexVec::from(locals),
-            blocks: IndexVec::from(blocks),
-        },
         semantic: BodySemantic::Ordinary,
         signature: signature_of,
-    }
+        locals: IndexVec::from(locals),
+        blocks: IndexVec::from(blocks),
+    })
 }
 
 fn i32_value(value: i32) -> Value {
-    Value::int(value as u32 as u128, 32, true)
+    Value::from_int(value as u32 as u128, IntWidth::W32, true)
 }
 
 fn no_calls(interns: &Interns, body_: &Body, args: Vec<Value>) -> Outcome {
@@ -453,15 +444,15 @@ fn semantic_arith_wraps_and_asserts() {
     let trap = no_calls(&interns, &arith, vec![i32_value(i32::MAX), i32_value(1)])
         .ret
         .unwrap_err();
-    assert_eq!(trap, Trap::Assert("arithmetic overflow"));
+    assert_eq!(trap, Trap::Assert(AssertKind::Overflow));
 }
 
 #[test]
 fn integer_operators_have_rust_semantics() {
     let interns = world();
     let table = &interns.types;
-    let u8v = |v: u8| Value::int(u128::from(v), 8, false);
-    let i64v = |v: i64| Value::int(v as u64 as u128, 64, true);
+    let u8v = |v: u8| Value::from_int(u128::from(v), IntWidth::W8, false);
+    let i64v = |v: i64| Value::from_int(v as u64 as u128, IntWidth::W64, true);
     // u8 wrapping add and shift by a masked amount.
     let sum = eval::binary(BinaryOp::Add, &u8v(200), &u8v(100), U8, U8, table).unwrap();
     assert_eq!(sum, u8v(44));
@@ -537,19 +528,19 @@ fn integer_operators_have_rust_semantics() {
     let heap = Heap::new();
     let third = eval::binary(
         BinaryOp::Div,
-        &Value::float(1.0, 32),
-        &Value::float(3.0, 32),
+        &Value::Float(FloatVal::F32(1.0)),
+        &Value::Float(FloatVal::F32(3.0)),
         F32,
         F32,
         table,
     )
     .unwrap();
-    assert_eq!(third, Value::float(f64::from(1.0_f32 / 3.0_f32), 32));
+    assert_eq!(third, Value::Float(FloatVal::F32(1.0_f32 / 3.0_f32)));
     // Casts: saturating float to int, sign extension, truncation.
     assert_eq!(
         eval::cast(
             CastKind::FloatToInt,
-            &Value::float(1e10, 64),
+            &Value::Float(FloatVal::F64(1e10)),
             I32,
             table,
             &heap
@@ -560,7 +551,7 @@ fn integer_operators_have_rust_semantics() {
     assert_eq!(
         eval::cast(
             CastKind::FloatToInt,
-            &Value::float(f64::NAN, 64),
+            &Value::Float(FloatVal::F64(f64::NAN)),
             I32,
             table,
             &heap
@@ -831,7 +822,7 @@ fn semantic_slice_index_with_bounds_check() {
         no_calls(&interns, &slice, vec![Value::usize(4)])
             .ret
             .unwrap_err(),
-        Trap::Assert("bounds check")
+        Trap::Assert(AssertKind::BoundsCheck)
     );
 }
 
@@ -909,21 +900,16 @@ fn semantic_traces_calls_and_drops() {
             },
         )],
         Terminator::Call(Call {
-            function: Operand {
-                ty: UNIT,
-                kind: OperandKind::Constant(Constant::ZeroSized),
-            },
-            callee: Callee::Direct {
+            callee: Callee::Direct(DirectItemRef {
                 item: item(9),
                 link_name: link,
-            },
+            }),
             semantic: CallSemantic::Ordinary,
             arguments: vec![copy(1, I32)],
             destination: place(0, Vec::new(), I32),
             target: Some(BlockId(1)),
             unwind: Unwind::Continue,
             track_caller: CallerLocation::None,
-            host: None,
         }),
     );
     let drop = block(
@@ -934,10 +920,10 @@ fn semantic_traces_calls_and_drops() {
             unwind: Unwind::Continue,
             replace: false,
             async_drop: None,
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item(8),
                 link_name: link,
-            },
+            }),
         },
     );
     let ret = block(Vec::new(), Terminator::Return);
@@ -997,21 +983,13 @@ fn failed_hooks_remain_in_the_call_trace() {
             block(
                 Vec::new(),
                 Terminator::Call(Call {
-                    callee: Callee::Direct {
-                        item: callee.item,
-                        link_name: name,
-                    },
-                    function: Operand {
-                        ty: UNIT,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
+                    callee: Callee::Direct(callee),
                     arguments: vec![copy(1, I32)],
                     destination: place(0, vec![], I32),
                     target: Some(BlockId(1)),
                     unwind: Unwind::Unreachable,
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 }),
             ),
             block(Vec::new(), Terminator::Return),
@@ -1022,15 +1000,13 @@ fn failed_hooks_remain_in_the_call_trace() {
     let result = b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: callee.item,
                 link_name: name,
             },
-            function: None,
             args: vec![arg],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         ORIGIN,
@@ -1049,7 +1025,10 @@ fn failed_hooks_remain_in_the_call_trace() {
         &hooks,
     );
     let repr = run_func(&func, &interns.types, &interns, vec![i32_value(21)], &hooks);
-    assert_eq!(semantic, repr);
+    assert_eq!(
+        Canon::new().canonical_outcome(&semantic),
+        Canon::new().canonical_outcome(&repr)
+    );
     assert_eq!(semantic.ret, Err(Trap::Unwind));
     assert_eq!(
         semantic.trace,
@@ -1071,13 +1050,22 @@ fn memory_constants_reconstruct_transparent_wrappers() {
         TypeKind::Adt {
             def: item(18).definition,
             args: vec![OPTION],
-            form: NominalForm::Struct,
-            variants: vec![variant(
+            kind: AdtKind::Struct {
                 name,
-                vec![(FieldKey::Index(0), UNIT), (FieldKey::Index(1), OPTION)],
-                0,
-            )],
-            niche: None,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: UNIT,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: OPTION,
+                        offset: 0,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
         },
         8,
     );
@@ -1139,13 +1127,12 @@ fn heap_write_history_survives_same_values_and_restoration() {
     let id = heap.alloc(original.clone());
     let root = Location::root(id);
     let field = root.child(Step::Field(0));
+    let field_path = WritePath::root(id).child(Step::Field(0), Some((POINT, None)));
     let other = heap.alloc(i32_value(1));
     assert_eq!(heap.read(&root).unwrap(), original);
     {
-        let slot = heap
-            .slot(&field, Some((&[(POINT, None)], &interns.types)))
-            .unwrap();
-        assert_eq!(*slot, i32_value(1));
+        let slot = heap.slot_for_write(&field_path, &interns.types).unwrap();
+        assert_eq!(slot.as_value(), Some(&i32_value(1)));
     }
     assert!(!heap.was_written(id));
     heap.write(&field, i32_value(1)).unwrap();
@@ -1156,10 +1143,11 @@ fn heap_write_history_survives_same_values_and_restoration() {
     assert_eq!(heap.read(&root).unwrap(), original);
     assert!(heap.was_written(id));
 
-    let uninitialized = heap.alloc(Value::Undef);
+    let uninitialized = heap.alloc_uninit();
+    assert!(heap.read(&Location::root(uninitialized)).is_err());
     let field = Location::root(uninitialized).child(Step::Field(0));
-    heap.slot(&field, Some((&[(POINT, None)], &interns.types)))
-        .unwrap();
+    let uninit_path = WritePath::root(uninitialized).child(Step::Field(0), Some((POINT, None)));
+    heap.slot_for_write(&uninit_path, &interns.types).unwrap();
     assert!(heap.was_written(uninitialized));
     assert_eq!(heap.read(&field).unwrap(), Value::Undef);
 
@@ -1170,14 +1158,14 @@ fn heap_write_history_survives_same_values_and_restoration() {
     });
     let enum_location = Location::root(enum_id);
     {
-        let mut slot = heap.slot(&enum_location, None).unwrap();
+        let mut slot = heap.slot(&enum_location).unwrap();
         eval::set_discriminant(&mut slot, 0, OPTION, &interns.types).unwrap();
     }
     assert!(heap.was_written(enum_id));
 
     let untouched = heap.alloc(original);
     let invalid = Location::root(untouched).child(Step::Field(9));
-    assert!(heap.slot(&invalid, None).is_err());
+    assert!(heap.slot(&invalid).is_err());
     assert!(!heap.was_written(untouched));
 }
 
@@ -1227,7 +1215,7 @@ fn arith_func() -> Func {
         ORIGIN,
     );
     let rest = b.block();
-    b.terminate(entry, RTerm::Goto(rest, Vec::new()));
+    b.terminate(entry, RTerm::Goto(BlockTarget::bare(rest)));
     let value = b.op(
         rest,
         OpKind::Field {
@@ -1274,8 +1262,8 @@ fn enum_func() -> Func {
         RTerm::Switch {
             scrut: discr,
             scrut_ty: I32,
-            cases: vec![(1, some, Vec::new())],
-            default: (none, Vec::new()),
+            cases: vec![SwitchCase::bare(1, some)],
+            default: BlockTarget::bare(none),
         },
     );
     let v = b.op(
@@ -1288,7 +1276,7 @@ fn enum_func() -> Func {
         I32,
         ORIGIN,
     );
-    b.terminate(some, RTerm::Goto(join, vec![v]));
+    b.terminate(some, RTerm::Goto(BlockTarget::new(join, vec![v])));
     let minus_one = b.op(
         none,
         OpKind::Const(ConstTree::Scalar {
@@ -1298,7 +1286,7 @@ fn enum_func() -> Func {
         I32,
         ORIGIN,
     );
-    b.terminate(none, RTerm::Goto(join, vec![minus_one]));
+    b.terminate(none, RTerm::Goto(BlockTarget::new(join, vec![minus_one])));
     b.terminate(join, RTerm::Return(Some(result)));
     b.finish()
 }
@@ -1470,7 +1458,10 @@ fn repr_and_semantic_interpreters_agree() {
         for args in arg_sets {
             let semantic = no_calls(&interns, &body_, args.clone());
             let repr = no_calls_func(&interns, &func, args);
-            assert_eq!(semantic, repr);
+            assert_eq!(
+                Canon::new().canonical_outcome(&semantic),
+                Canon::new().canonical_outcome(&repr)
+            );
         }
     }
 }
@@ -1577,8 +1568,16 @@ fn repr_slice_view_and_moves() {
     let semantic = slice_body();
     for index in [0_u64, 2, 4] {
         assert_eq!(
-            no_calls_func(&interns, &func, vec![Value::usize(index)]),
-            no_calls(&interns, &semantic, vec![Value::usize(index)])
+            Canon::new().canonical_outcome(&no_calls_func(
+                &interns,
+                &func,
+                vec![Value::usize(index)]
+            )),
+            Canon::new().canonical_outcome(&no_calls(
+                &interns,
+                &semantic,
+                vec![Value::usize(index)]
+            ))
         );
     }
     // A use of the moved-from array is rejected.
@@ -1616,7 +1615,10 @@ fn repr_loop_with_block_arguments() {
     let i = b.block_param(header, I32, ORIGIN);
     let body_ = b.block();
     let exit = b.block();
-    b.terminate(entry, RTerm::Goto(header, vec![zero, zero]));
+    b.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, zero])),
+    );
     let cond = b.op(
         header,
         OpKind::Binary {
@@ -1633,8 +1635,8 @@ fn repr_loop_with_block_arguments() {
         RTerm::Switch {
             scrut: cond,
             scrut_ty: BOOL,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body_, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body_),
         },
     );
     let acc2 = b.op(
@@ -1665,7 +1667,7 @@ fn repr_loop_with_block_arguments() {
         I32,
         ORIGIN,
     );
-    b.terminate(body_, RTerm::Goto(header, vec![acc2, i2]));
+    b.terminate(body_, RTerm::Goto(BlockTarget::new(header, vec![acc2, i2])));
     b.terminate(exit, RTerm::Return(Some(acc)));
     let func = b.finish();
     func.verify(&interns.types).unwrap();
@@ -1688,7 +1690,7 @@ fn repr_loop_with_block_arguments() {
 
     // The step budget catches an endless loop.
     let mut endless = func;
-    endless.blocks[body_].term = RTerm::Goto(header, vec![acc2, i]);
+    endless.blocks[body_].term = RTerm::Goto(BlockTarget::new(header, vec![acc2, i]));
     let hook = |_: &DirectItemRef, _: Vec<Value>| -> Result<Value, Trap> {
         Err(Trap::Hook(String::new()))
     };
@@ -1749,19 +1751,19 @@ fn repr_verifier_rejects_broken_functions() {
         &|f| f.values[ValueId(2)].carrier = Carrier::HostString,
         "as Baseline to v2 as HostString",
     );
-    expect(&|f| f.params.clear(), "entry block parameters");
+    expect(&|f| f.params_mut().clear(), "JavaScript parameters");
     expect(
-        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(RBlockId(3), Vec::new()),
+        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(BlockTarget::bare(RBlockId(3))),
         "passes 0 arguments to 1",
     );
     expect(
-        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(RBlockId(9), Vec::new()),
+        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(BlockTarget::bare(RBlockId(9))),
         "missing block",
     );
     expect(
         &|f| {
             if let RTerm::Switch { cases, .. } = &mut f.blocks[RBlockId(0)].term {
-                cases.push((1, RBlockId(2), Vec::new()));
+                cases.push(SwitchCase::bare(1, RBlockId(2)));
             }
         },
         "duplicate case",
@@ -1795,7 +1797,7 @@ fn repr_verifier_rejects_broken_functions() {
                 origin: ORIGIN,
                 kind: OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
             });
-            f.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(3), vec![bad]);
+            f.blocks[RBlockId(2)].term = RTerm::Goto(BlockTarget::new(RBlockId(3), vec![bad]));
         },
         "block argument",
     );
@@ -1839,28 +1841,6 @@ fn repr_verifier_rejects_broken_functions() {
             });
         },
         "address of a direct value",
-    );
-    // An intrinsic through Call.
-    expect(
-        &|f| {
-            f.blocks[RBlockId(1)].plain_ops.push(Op {
-                result: None,
-                origin: ORIGIN,
-                kind: OpKind::Call {
-                    callee: Callee::Intrinsic {
-                        name: StrId(0),
-                        types: Vec::new(),
-                        fallback: None,
-                    },
-                    function: None,
-                    args: Vec::new(),
-                    track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Ordinary,
-                    host: None,
-                },
-            });
-        },
-        "Callee::Intrinsic",
     );
     // A value op without a result.
     expect(
@@ -1923,15 +1903,13 @@ fn repr_direct_callees_share_heap_budget_and_failures() {
         let result = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: name,
                 },
-                function: None,
                 args: vec![arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             ty,
             ORIGIN,
@@ -2083,7 +2061,10 @@ fn repr_direct_calls_resume_loop_parameters_and_void_calls() {
     let counter = b.block_param(header, I32, ORIGIN);
     let body = b.block();
     let exit = b.block();
-    b.terminate(FuncBuilder::ENTRY, RTerm::Goto(header, vec![zero]));
+    b.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(header, vec![zero])),
+    );
     let more = b.op(
         header,
         OpKind::Binary {
@@ -2100,24 +2081,22 @@ fn repr_direct_calls_resume_loop_parameters_and_void_calls() {
         RTerm::Switch {
             scrut: more,
             scrut_ty: BOOL,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let call = || OpKind::Call {
-        callee: Callee::Direct {
+        callee: RCallee::Direct {
             item: item(2),
             link_name: name,
         },
-        function: None,
         args: vec![counter],
         track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
-        host: None,
     };
     b.effect(body, call(), ORIGIN);
     let next = b.op(body, call(), I32, ORIGIN);
-    b.terminate(body, RTerm::Goto(header, vec![next]));
+    b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
     b.terminate(exit, RTerm::Return(Some(counter)));
     let caller = b.finish();
     caller.verify(&interns.types).unwrap();
@@ -2157,7 +2136,10 @@ fn repr_allows_move_of_loop_redefined_value_and_block_param_across_backedge() {
     let counter = b.block_param(header, I32, ORIGIN);
     let exit = b.block();
     let exit_val = b.block_param(exit, I32, ORIGIN);
-    b.terminate(FuncBuilder::ENTRY, RTerm::Goto(header, vec![zero]));
+    b.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(header, vec![zero])),
+    );
 
     let body_val = b.op(header, OpKind::Copy(counter), I32, ORIGIN);
     let moved_param = b.op(header, OpKind::Move(counter), I32, ORIGIN);
@@ -2178,8 +2160,8 @@ fn repr_allows_move_of_loop_redefined_value_and_block_param_across_backedge() {
         RTerm::Switch {
             scrut: more,
             scrut_ty: BOOL,
-            cases: vec![(0, exit, vec![moved_val])],
-            default: (header, vec![moved_val]),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(exit, vec![moved_val]))],
+            default: BlockTarget::new(header, vec![moved_val]),
         },
     );
     b.terminate(exit, RTerm::Return(Some(exit_val)));
@@ -2196,7 +2178,7 @@ fn repr_rejects_move_of_loop_invariant_outer_value_across_backedge() {
     let header = b.block();
     let exit = b.block();
     let exit_val = b.block_param(exit, I32, ORIGIN);
-    b.terminate(FuncBuilder::ENTRY, RTerm::Goto(header, Vec::new()));
+    b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(header)));
 
     let moved = b.op(header, OpKind::Move(outer), I32, ORIGIN);
     b.terminate(
@@ -2204,8 +2186,8 @@ fn repr_rejects_move_of_loop_invariant_outer_value_across_backedge() {
         RTerm::Switch {
             scrut: cond,
             scrut_ty: BOOL,
-            cases: vec![(0, exit, vec![moved])],
-            default: (header, Vec::new()),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(exit, vec![moved]))],
+            default: BlockTarget::bare(header),
         },
     );
     b.terminate(exit, RTerm::Return(Some(exit_val)));
@@ -2233,21 +2215,19 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     let unwind = b.block();
     let result = b.invoke_op(
         FuncBuilder::ENTRY,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: name,
             },
-            function: None,
             args: vec![arg],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         ORIGIN,
-        (normal, Vec::new()),
-        (unwind, Vec::new()),
+        BlockTarget::bare(normal),
+        BlockTarget::bare(unwind),
     );
     b.terminate(normal, RTerm::Return(Some(result)));
     b.effect(
@@ -2255,16 +2235,18 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
         OpKind::Drop {
             root: Root::Cell(cell),
             path: Vec::new(),
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item(3),
                 link_name: drop_name,
-            },
+            }),
         },
         ORIGIN,
     );
     b.terminate(unwind, RTerm::Throw(None));
     let func = b.finish();
     func.verify(&interns.types).unwrap();
+    let encoded = postcard::to_stdvec(&func).unwrap();
+    assert_eq!(postcard::from_bytes::<Func>(&encoded).unwrap(), func);
 
     // 1. Normal return skips unwind drops and delivers result in `normal`.
     let ok_hook =
@@ -2330,7 +2312,7 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     let mut interp = ReprInterpreter::new(&func, &interns.types, &interns, &hooks, &mut heap)
         .with_callees(&callees);
     let err = interp.run(vec![i32_value(-3)]).unwrap_err();
-    assert_eq!(err, Trap::Assert("bounds check"));
+    assert_eq!(err, Trap::Assert(AssertKind::BoundsCheck));
     assert_eq!(
         interp.trace,
         vec![
@@ -2340,7 +2322,7 @@ fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
                     link_name: name,
                 },
                 args: vec![i32_value(-3)],
-                result: Err(Trap::Assert("bounds check")),
+                result: Err(Trap::Assert(AssertKind::BoundsCheck)),
             },
             Event::Drop {
                 ty: I32,
@@ -2361,14 +2343,13 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
         U128,
         TypeKind::Integer {
             signed: false,
-            bits: 128,
+            width: IntWidth::W128,
         },
         16,
     );
     u128_desc.js.int = Some(IntFacts {
         signed: false,
-        bits: 128,
-        repr: IntRepr::BigInt,
+        width: IntWidth::W128,
     });
     interns.intern_type(u128_desc);
     interns.intern_type(descriptor(
@@ -2376,18 +2357,18 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
         TypeKind::Tuple(vec![U128, BOOL]),
         24,
     ));
-    interns.intern_type(descriptor(F64, TypeKind::Float { bits: 64 }, 8));
+    interns.intern_type(descriptor(F64, TypeKind::Float(FloatWidth::F64), 8));
 
-    let hi = Value::int(u128::MAX - 5, 128, false);
-    let ten = Value::int(10, 128, false);
-    let three = Value::int(3, 128, false);
-    let i128_max_plus_1 = Value::int((i128::MAX as u128) + 1, 128, false);
+    let hi = Value::from_int(u128::MAX - 5, IntWidth::W128, false);
+    let ten = Value::from_int(10, IntWidth::W128, false);
+    let three = Value::from_int(3, IntWidth::W128, false);
+    let i128_max_plus_1 = Value::from_int((i128::MAX as u128) + 1, IntWidth::W128, false);
 
     // `(i128::MAX as u128) + 1` MUST NOT overflow `u128`!
     let add_ok = eval::binary(
         BinaryOp::AddWithOverflow,
-        &Value::int(i128::MAX as u128, 128, false),
-        &Value::int(1, 128, false),
+        &Value::from_int(i128::MAX as u128, IntWidth::W128, false),
+        &Value::from_int(1, IntWidth::W128, false),
         U128,
         PAIR_U128_BOOL,
         &interns.types,
@@ -2417,7 +2398,7 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
         Value::Aggregate {
             ty: PAIR_U128_BOOL,
             variant: 0,
-            fields: vec![Value::int(4, 128, false), Value::Bool(true)],
+            fields: vec![Value::from_int(4, IntWidth::W128, false), Value::Bool(true)],
         }
     );
 
@@ -2436,7 +2417,10 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
         Value::Aggregate {
             ty: PAIR_U128_BOOL,
             variant: 0,
-            fields: vec![Value::int(u128::MAX - 8, 128, false), Value::Bool(false)],
+            fields: vec![
+                Value::from_int(u128::MAX - 8, IntWidth::W128, false),
+                Value::Bool(false)
+            ],
         }
     );
 
@@ -2444,7 +2428,7 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
     let mul_ok = eval::binary(
         BinaryOp::MulWithOverflow,
         &i128_max_plus_1,
-        &Value::int(1, 128, false),
+        &Value::from_int(1, IntWidth::W128, false),
         U128,
         PAIR_U128_BOOL,
         &interns.types,
@@ -2473,13 +2457,13 @@ fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
     let heap = Heap::new();
     let clamped = eval::cast(
         CastKind::FloatToInt,
-        &Value::float(f64::INFINITY, 64),
+        &Value::Float(FloatVal::F64(f64::INFINITY)),
         U128,
         &interns.types,
         &heap,
     )
     .unwrap();
-    assert_eq!(clamped, Value::int(u128::MAX, 128, false));
+    assert_eq!(clamped, Value::from_int(u128::MAX, IntWidth::W128, false));
 }
 
 #[test]
@@ -2489,14 +2473,13 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
         TypeId(110),
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
     );
     u32_desc.js.int = Some(IntFacts {
         signed: false,
-        bits: 32,
-        repr: IntRepr::Number,
+        width: IntWidth::W32,
     });
     const U32: TypeId = TypeId(110);
     interns.intern_type(u32_desc);
@@ -2515,95 +2498,90 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
 
     // Verify all pure bit/arithmetic intrinsics directly via `eval::intrinsic`.
     let mut heap = Heap::new();
+    let u32v = |v: u32| Value::from_int(u128::from(v), IntWidth::W32, false);
     assert_eq!(
         eval::intrinsic(
             "wrapping_add",
             &[],
-            &[
-                Value::int(u32::MAX as u128, 32, false),
-                Value::int(2, 32, false)
-            ],
+            &[u32v(u32::MAX), u32v(2)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(1, 32, false)
+        u32v(1)
     );
     assert_eq!(
         eval::intrinsic(
             "saturating_add",
             &[],
-            &[
-                Value::int(u32::MAX as u128, 32, false),
-                Value::int(5, 32, false)
-            ],
+            &[u32v(u32::MAX), u32v(5)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(u32::MAX as u128, 32, false)
+        u32v(u32::MAX)
     );
     assert_eq!(
         eval::intrinsic(
             "ctlz",
             &[],
-            &[Value::int(0x0010_0000, 32, false)],
+            &[u32v(0x0010_0000)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(11, 32, false)
+        u32v(11)
     );
     assert_eq!(
         eval::intrinsic(
             "cttz",
             &[],
-            &[Value::int(0x0010_0000, 32, false)],
+            &[u32v(0x0010_0000)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(20, 32, false)
+        u32v(20)
     );
     assert_eq!(
         eval::intrinsic(
             "ctpop",
             &[],
-            &[Value::int(0b101101, 32, false)],
+            &[u32v(0b101101)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(4, 32, false)
+        u32v(4)
     );
     assert_eq!(
         eval::intrinsic(
             "bswap",
             &[],
-            &[Value::int(0x1234_5678, 32, false)],
+            &[u32v(0x1234_5678)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(0x7856_3412, 32, false)
+        u32v(0x7856_3412)
     );
     assert_eq!(
         eval::intrinsic(
             "bitreverse",
             &[],
-            &[Value::int(0x8000_0001, 32, false)],
+            &[u32v(0x8000_0001)],
             Some(U32),
             &interns.types,
             &mut heap
         )
         .unwrap(),
-        Value::int(0x8000_0001, 32, false)
+        u32v(0x8000_0001)
     );
     let _ = (
         s_wadd, s_sadd, s_ctlz, s_cttz, s_ctpop, s_bswap, s_bitrev, s_copy,
@@ -2665,9 +2643,9 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
     let hook = |_: &DirectItemRef, _: Vec<Value>| Err(Trap::Hook("unused".to_owned()));
     let hooks = Hooks::new(&hook);
     let cases: Vec<InputCase> = vec![
-        Box::new(|_| vec![Value::int(0, 32, false)]),
-        Box::new(|_| vec![Value::int(42, 32, false)]),
-        Box::new(|_| vec![Value::int(u32::MAX as u128, 32, false)]),
+        Box::new(|_| vec![Value::from_int(0, IntWidth::W32, false)]),
+        Box::new(|_| vec![Value::from_int(42, IntWidth::W32, false)]),
+        Box::new(|_| vec![Value::from_int(u32::MAX as u128, IntWidth::W32, false)]),
     ];
     compare_funcs(
         &f_before,
@@ -2691,4 +2669,82 @@ fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
     b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
     let f_bad = b3.finish();
     assert!(compare_funcs(&f_before, &f_bad, &interns.types, &interns, &hooks, &cases).is_err());
+}
+
+#[test]
+fn typed_widths_floats_canon_and_write_paths_uphold_invariants() {
+    // 1. IntWidth covers all 5 Rust integer widths and rejects non-standard bit widths.
+    assert_eq!(IntWidth::from_bits(0), None);
+    assert_eq!(IntWidth::from_bits(24), None);
+    assert_eq!(IntWidth::W8.normalize(0xff, true), -1);
+    assert_eq!(IntWidth::W16.truncate(0x1_2345), 0x2345);
+    assert_eq!(
+        IntWidth::W128.range(false),
+        IntRange::Unsigned(0, u128::MAX)
+    );
+    assert_eq!(
+        Value::from_int(0xff, IntWidth::W8, true).int_width(),
+        Some(IntWidth::W8)
+    );
+
+    // 2. Canon distinguishes f32::NAN vs f64::NAN cleanly and produces CanonicalOutcome.
+    let nan32 = Value::from_float(FloatVal::F32(f32::NAN));
+    let nan64 = Value::from_float(FloatVal::F64(f64::NAN));
+    let out32 = Outcome {
+        ret: Ok(nan32),
+        trace: Vec::new(),
+        pointees: Vec::new(),
+    };
+    let out64 = Outcome {
+        ret: Ok(nan64),
+        trace: Vec::new(),
+        pointees: Vec::new(),
+    };
+    let canon32 = Canon::new().canonical_outcome(&out32);
+    let canon32_b = Canon::new().canonical_outcome(&out32);
+    let canon64 = Canon::new().canonical_outcome(&out64);
+    assert_eq!(canon32, canon32_b);
+    assert_ne!(canon32, canon64);
+    assert_eq!(canon32.ret, Ok(Value::Opaque(OpaqueKind::Nan32)));
+    assert_eq!(canon64.ret, Ok(Value::Opaque(OpaqueKind::Nan64)));
+
+    // 3. AssertKind Display preserves exact diagnostics.
+    assert_eq!(
+        Trap::Assert(AssertKind::Overflow).to_string(),
+        "assertion failed: arithmetic overflow"
+    );
+    assert_eq!(
+        Trap::Assert(AssertKind::BoundsCheck).to_string(),
+        "assertion failed: bounds check"
+    );
+
+    // 4. WritePath handles pre-existing prefix steps (e.g. from Deref of a field pointer)
+    //    without step-to-type length mismatch.
+    let interns = world();
+    let mut heap = Heap::new();
+    let outer = heap.alloc(Value::Aggregate {
+        ty: POINT,
+        variant: 0,
+        fields: vec![Value::Undef, i32_value(9)],
+    });
+    let nested_ptr = heap.alloc(Value::Ptr(Location::root(outer).child(Step::Field(0))));
+    let nav = heap
+        .navigate(
+            PlaceRef::Loc(Location::root(nested_ptr)),
+            REF_POINT,
+            [PathStep::Deref, PathStep::Field { field: 1 }],
+            &interns.types,
+            NavMode::WriteOrBorrow,
+        )
+        .unwrap();
+    let NavigatedPlace::Loc(write_path) = nav.place else {
+        panic!("expected Loc WritePath");
+    };
+    assert_eq!(write_path.steps.len(), 2);
+    assert_eq!(write_path.steps[0].create, None);
+    assert_eq!(write_path.steps[1].create, Some((POINT, None)));
+    heap.slot_for_write(&write_path, &interns.types)
+        .unwrap()
+        .set(i32_value(77));
+    assert_eq!(heap.read(&write_path.to_location()).unwrap(), i32_value(77));
 }

@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mires_jsast::artifact::{
-    Artifact, ArtifactKind, ArtifactManifest, Entry, RuntimeRequirement, ARTIFACT_SCHEMA,
+    Artifact, ArtifactKind, ArtifactManifest, ArtifactPath, Entry, RuntimeRequirement,
+    ValidatedManifest, ARTIFACT_SCHEMA,
 };
 
 use crate::diag::Sink;
@@ -15,26 +16,70 @@ use crate::item::{
 };
 use crate::jsast;
 use crate::jslex::TokenKind;
-use crate::opts::{Modules, Opts, RuntimeMode};
+use crate::opts::{Opts, RuntimeMode};
 
 use super::chunks::chunk_registration;
-use super::classes::synthesize_classes;
+use super::classes::{synthesize_classes, ExportWireName};
 use super::SHIM_NAMESPACE;
+
+/// Where a printed [`Unit`] is written.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum UnitDest {
+    /// Emitted directly to stdout (no path to anchor `.map`/`.d.ts` sidecars or manifest binding).
+    Stdout,
+    /// Written to a file on disk (sidecars and artifact metadata are anchored to this path).
+    File(PathBuf),
+}
+
+impl UnitDest {
+    pub(super) fn from_opt_path(path: Option<&Path>) -> Self {
+        match path {
+            Some(path) => Self::File(path.to_path_buf()),
+            None => Self::Stdout,
+        }
+    }
+}
+
+/// Kind of sidecar file emitted beside a JS unit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SidecarKind {
+    SourceMap,
+    Declarations,
+}
+
+impl SidecarKind {
+    const fn artifact_kind(self) -> ArtifactKind {
+        match self {
+            Self::SourceMap => ArtifactKind::SourceMap,
+            Self::Declarations => ArtifactKind::Declarations,
+        }
+    }
+}
+
+/// In-memory content of a written sidecar, passed directly to [`artifact_records`] so artifact
+/// hashing never re-reads the file from disk.
+struct EmittedSidecar {
+    kind: SidecarKind,
+    file_name: ArtifactPath,
+    bytes: Vec<u8>,
+}
 
 /// One output file: the items it holds, the extra names it must export, and where it goes.
 pub(super) struct Unit<'a> {
     /// What the file's header comment calls it.
     pub(super) label: String,
-    /// Where the file is written, which is what its source map is named after. `None` for a
-    /// program printed to stdout, which has no path to hang a `.map` off.
-    pub(super) path: Option<PathBuf>,
+    /// Where the file is written, which is what its source map and `.d.ts` are named after.
+    pub(super) dest: UnitDest,
     /// The items in print order: imports, then module level bindings, then the rest.
     pub(super) items: Vec<&'a LinkItem>,
     /// Names the export clause must carry beyond the items' own linkage, because another unit
     /// imports them from this one.
-    pub(super) exports: BTreeSet<&'a str>,
+    pub(super) exports: BTreeSet<&'a JsName>,
     /// The entry a named chunk publishes for a module-script loader.
-    pub(super) entry: Option<&'a str>,
+    pub(super) entry: Option<&'a JsName>,
+    /// Optional test-harness `main` symbol for which ES module output synthesizes
+    /// `export function main() { return <sym>(); }` before source-map attachment and hashing.
+    pub(super) test_main: Option<&'a str>,
 }
 
 /// The rendered text, byte accounting, and bound artifact metadata for one printed [`Unit`].
@@ -60,7 +105,7 @@ pub(super) fn build_deployment_manifest(
         object_format: FORMAT_VERSION,
         jir_schema: crate::jir::JIR_SCHEMA,
         semantic_policy: "faithful".to_owned(),
-        syntax_ceiling: match opts.ecma_target {
+        syntax_ceiling: match opts.link.ecma_target {
             crate::opts::EcmaTarget::Es2018 => "2018",
             crate::opts::EcmaTarget::Latest => "latest",
         }
@@ -72,13 +117,15 @@ pub(super) fn build_deployment_manifest(
             .unwrap_or_default(),
     };
     if !split {
-        if let Some(file) = path
-            .and_then(|path| path.file_name())
-            .and_then(|name| name.to_str())
-        {
+        if let Some(file) = path.and_then(|path| ArtifactPath::from_file_name(path).ok()) {
             let mut roots = BTreeMap::new();
             for item in unit.items.iter().filter(|item| {
-                item.linkage.root || opts.roots.iter().any(|name| name == item.name.as_str())
+                item.linkage.is_root()
+                    || opts
+                        .link
+                        .roots
+                        .iter()
+                        .any(|name| name == item.name.as_str())
             }) {
                 roots.insert(item.name.to_string(), root_identity(item));
             }
@@ -86,8 +133,8 @@ pub(super) fn build_deployment_manifest(
                 deployment.entries.insert(
                     label.to_owned(),
                     Entry {
-                        role: opts.entry_role,
-                        program: file.to_owned(),
+                        role: opts.link.entry_role,
+                        program: file.into_string(),
                         roots,
                     },
                 );
@@ -118,7 +165,9 @@ pub(super) fn finalize_deployment_manifest(
         }
     }
     let manifest_path = mires_jsast::artifact::manifest_path(path);
-    if let Err(error) = deployment.write(&manifest_path) {
+    if let Err(error) = ValidatedManifest::validate(deployment.clone())
+        .and_then(|validated| validated.write(&manifest_path))
+    {
         dcx.err(format!(
             "error writing `{}`: {error}",
             manifest_path.display()
@@ -208,14 +257,14 @@ fn minify_alloc_shim_js(item: &LinkItem, opts: &Opts) -> Option<String> {
     let mut decl = jsast::function(fn_name, params, body);
     crate::minify::shorten_locals_for_measurement(&mut decl);
     let mut stmts = Vec::with_capacity(2);
-    if opts.comments && !item.debug_path.is_empty() {
+    if opts.link.comments && !item.debug_path.is_empty() {
         stmts.push(jsast::comment(item.debug_path.clone()));
     }
     stmts.push(decl);
     Some(jsast::program_to_string_styled_for_target(
         &stmts,
         jsast::Style::Compact,
-        opts.ecma_target,
+        opts.link.ecma_target,
     ))
 }
 
@@ -237,7 +286,7 @@ pub(super) fn print_units_with_opts(
 ) -> Vec<PrintedUnit> {
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
-    let renames = match opts.minify.renames_items() {
+    let renames = match opts.link.minify.renames_items() {
         false => BTreeMap::new(),
         true => {
             let bodies: Vec<String> = units
@@ -276,15 +325,20 @@ pub(super) fn print_units_with_opts(
         // and never scanned as if it were an item's code.
         let exports_js = export_clause(dcx, opts, unit, &renames);
         let chunk_reg_js = chunk_registration(opts, unit, &renames);
+        let test_main_js = test_main_export(opts, unit);
 
-        let inline_prelude = if opts.runtime == RuntimeMode::Inline {
+        let inline_prelude = if opts.runtime_mode() == RuntimeMode::Inline {
             prepare_inline_runtime(
                 dcx,
                 opts,
                 &mut renamed,
                 &mut wide_bv_js,
                 &mut classes_js,
-                &[&exports_js, &chunk_reg_js],
+                &[
+                    &exports_js,
+                    &chunk_reg_js,
+                    test_main_js.as_deref().unwrap_or(""),
+                ],
             )
         } else {
             None
@@ -296,26 +350,37 @@ pub(super) fn print_units_with_opts(
         text.push_str(&classes_js);
         text.push_str(&exports_js);
         text.push_str(&chunk_reg_js);
+        if let Some(snippet) = &test_main_js {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(snippet);
+        }
 
         if let Some(prelude) = inline_prelude {
             prepend_prelude(&prelude, &mut text, &mut starts);
-        } else if opts.runtime != RuntimeMode::Inline {
+        } else if opts.runtime_mode() != RuntimeMode::Inline {
             check_non_inline_wasm_bindgen_members(dcx, &text);
         }
 
-        if let (true, Some(path)) = (opts.source_map, &unit.path) {
-            let comment = write_source_map(dcx, sources, path, &text, &renamed_refs, &starts);
-            text.push_str(&comment);
-        }
-        // The `.d.ts` is written here because this is where a unit's surviving items and its
-        // output path are both known, which is exactly what the file describes. It is synthesized
-        // rather than emitted: nothing about `text` changes, which is why `js-dts` is not an
-        // emit-affecting option.
-        if let (true, Some(path)) = (opts.dts, &unit.path) {
-            let path = dts_path_for(path);
-            let contents = crate::dts::module_dts(&unit.label, &unit.items);
-            if let Err(err) = fs::write(&path, contents.as_bytes()) {
-                dcx.err(format!("error writing `{}`: {err}", path.display()));
+        let mut sidecars = Vec::new();
+        if let UnitDest::File(path) = &unit.dest {
+            if opts.link.source_map {
+                if let Some((comment, sidecar)) =
+                    write_source_map(dcx, sources, path, &text, &renamed_refs, &starts)
+                {
+                    text.push_str(&comment);
+                    sidecars.push(sidecar);
+                }
+            }
+            // The `.d.ts` is written here because this is where a unit's surviving items and its
+            // output path are both known, which is exactly what the file describes. It is
+            // synthesized rather than emitted: nothing about `text` changes, which is why
+            // `js-dts` is not an emit-affecting option.
+            if opts.link.dts {
+                if let Some(sidecar) = write_declarations(dcx, path, unit) {
+                    sidecars.push(sidecar);
+                }
             }
         }
         let item_bytes: BTreeMap<JsName, usize> = renamed
@@ -327,7 +392,15 @@ pub(super) fn print_units_with_opts(
             .len()
             .checked_sub(item_total)
             .expect("renamed items are contained in their printed unit");
-        let artifacts = artifact_records(dcx, opts, unit, &text, &renames);
+        let artifacts = artifact_records(
+            dcx,
+            opts,
+            unit,
+            &text,
+            &renames,
+            &sidecars,
+            test_main_js.is_some(),
+        );
         printed.push(PrintedUnit {
             text,
             item_bytes,
@@ -348,7 +421,7 @@ fn rename_unit_items(
 ) -> Vec<LinkItem> {
     let rename_one = |item: &LinkItem| {
         let mut item = item.clone();
-        if item.kind == ItemKind::Alloc && opts.minify.is_enabled() {
+        if item.kind == ItemKind::Alloc && opts.link.minify.is_enabled() {
             if let Some(compact) = minify_alloc_shim_js(&item, opts) {
                 item.js = compact;
             }
@@ -388,7 +461,7 @@ fn rename_unit_items(
 /// or to `const` bindings). Both `"let"` and `"var"` are 3 UTF-16 code units, so `item.map`
 /// columns remain unchanged.
 fn rewrite_esm_static_let_to_var(item: &mut LinkItem, opts: &Opts) {
-    if item.kind != ItemKind::Static || opts.modules != Modules::Esm || !opts.esm_var_statics() {
+    if item.kind != ItemKind::Static || !opts.is_esm() || !opts.esm_var_statics() {
         return;
     }
     let Some(tok) = crate::jslex::Lexer::new(&item.js).find(|tok| !tok.is_trivia()) else {
@@ -487,7 +560,7 @@ fn prepare_inline_runtime(
         return None;
     }
 
-    let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
+    let minify_runtime = opts.link.minify != crate::opts::MinifyMode::Off;
     if minify_runtime {
         let has_bare = renamed
             .iter()
@@ -796,12 +869,7 @@ fn adjust_column(line: u32, original: u32, replacements: &[ColReplacement]) -> u
 }
 
 pub(super) fn root_identity(item: &LinkItem) -> String {
-    match item
-        .jir
-        .summary
-        .as_ref()
-        .and_then(|summary| summary.key.item)
-    {
+    match item.jir.summary().and_then(|summary| summary.key.item) {
         Some(item) => format!(
             "rust:{:016x}:{:016x}:{:032x}",
             item.definition.crate_id, item.definition.local_hash, item.instantiation
@@ -810,20 +878,43 @@ pub(super) fn root_identity(item: &LinkItem) -> String {
     }
 }
 
+fn test_main_export(opts: &Opts, unit: &Unit<'_>) -> Option<String> {
+    if !opts.is_esm() {
+        return None;
+    }
+    let main_sym = unit.test_main?;
+    let already_exports_main = main_sym == "main"
+        || unit.items.iter().any(|item| {
+            (item.linkage.is_exported() && export_name_of(item) == "main")
+                || item.js.contains("export function main(")
+        });
+    if already_exports_main {
+        return None;
+    }
+    Some(format!(
+        "export function main() {{ return {main_sym}(); }}\n"
+    ))
+}
+
 fn artifact_records(
     dcx: &Sink,
     opts: &Opts,
     unit: &Unit<'_>,
     text: &str,
     renames: &BTreeMap<String, String>,
+    sidecars: &[EmittedSidecar],
+    synthesized_test_main: bool,
 ) -> BTreeMap<String, Artifact> {
     let mut artifacts = BTreeMap::new();
-    let Some(path) = &unit.path else {
+    let UnitDest::File(path) = &unit.dest else {
         return artifacts;
     };
-    let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
-        dcx.err("artifact output needs a UTF-8 file name");
-        return artifacts;
+    let file = match ArtifactPath::from_file_name(path) {
+        Ok(file) => file,
+        Err(_) => {
+            dcx.err("artifact output needs a UTF-8 file name");
+            return artifacts;
+        }
     };
     let mut program = Artifact::new(ArtifactKind::Program, text.as_bytes());
     // Every compiler-generated import stores its module specifier as the item's debug path.
@@ -834,26 +925,32 @@ fn artifact_records(
         } else {
             program.items.insert(root_identity(item));
         }
-        if item.linkage.exported {
-            let export_name = export_name_of(item);
-            if let Some((raw_class_name, _)) = mires_jsast::dts::parse_class_export(export_name) {
-                if mires_jsast::dts::parse_default_export(raw_class_name).is_some() {
-                    program.exports.insert("default".to_owned());
-                } else {
-                    program.exports.insert(raw_class_name.to_owned());
+        if item.linkage.is_exported() {
+            match ExportWireName::parse(export_name_of(item)) {
+                ExportWireName::Class {
+                    is_default: true, ..
                 }
-            } else if mires_jsast::dts::parse_default_export(export_name).is_some() {
-                program.exports.insert("default".to_owned());
-            } else {
-                program.exports.insert(
-                    renames
-                        .get(item.name.as_str())
-                        .cloned()
-                        .unwrap_or_else(|| item.name.to_string()),
-                );
+                | ExportWireName::DefaultItem(_) => {
+                    program.exports.insert("default".to_owned());
+                }
+                ExportWireName::Class {
+                    name,
+                    is_default: false,
+                    ..
+                } => {
+                    program.exports.insert(name.to_owned());
+                }
+                ExportWireName::Plain(_) => {
+                    program.exports.insert(
+                        renames
+                            .get(item.name.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| item.name.to_string()),
+                    );
+                }
             }
         }
-        if unit.exports.contains(item.name.as_str()) {
+        if unit.exports.contains(&item.name) {
             program.exports.insert(
                 renames
                     .get(item.name.as_str())
@@ -862,10 +959,13 @@ fn artifact_records(
             );
         }
     }
+    if synthesized_test_main {
+        program.exports.insert("main".to_owned());
+    }
     for spec in collect_dynamic_relative_imports(text) {
         program.imports.entry(spec).or_insert(None);
     }
-    if opts.runtime != RuntimeMode::Inline {
+    if opts.runtime_mode() != RuntimeMode::Inline {
         let members = crate::plan::cost::runtime_members(text);
         if !members.is_empty() {
             let helpers = crate::plan::cost::helper_bytes();
@@ -873,8 +973,7 @@ fn artifact_records(
                 .into_iter()
                 .partition(|member| helpers.contains_key(member));
             program.runtime = Some(RuntimeRequirement {
-                module: (opts.modules == Modules::Esm && opts.runtime == RuntimeMode::External)
-                    .then(|| opts.shim_module.clone()),
+                module: opts.esm_shim_module().map(str::to_owned),
                 source_sha256: crate::plan::cost::runtime_source_sha256(),
                 closure: crate::plan::cost::helper_closure(&direct),
                 direct,
@@ -883,41 +982,21 @@ fn artifact_records(
             });
         }
     }
-    for (enabled, related, kind) in [
-        (
-            opts.source_map,
-            path.with_file_name(format!("{file}.map")),
-            ArtifactKind::SourceMap,
-        ),
-        (opts.dts, dts_path_for(path), ArtifactKind::Declarations),
-    ] {
-        if !enabled {
-            continue;
-        }
-        match fs::read(&related) {
-            Ok(bytes) => {
-                let Some(file_name) = related.file_name() else {
-                    dcx.err(format!(
-                        "cannot bind artifact `{}`: path has no file name",
-                        related.display()
-                    ));
-                    continue;
-                };
-                let name = file_name.to_string_lossy().into_owned();
-                match kind {
-                    ArtifactKind::SourceMap => program.source_map = Some(name.clone()),
-                    ArtifactKind::Declarations => program.declarations = Some(name.clone()),
-                    ArtifactKind::Program | ArtifactKind::Runtime => unreachable!(),
-                }
-                artifacts.insert(name, Artifact::new(kind, &bytes));
+    for sidecar in sidecars {
+        match sidecar.kind {
+            SidecarKind::SourceMap => {
+                program.source_map = Some(sidecar.file_name.as_str().to_owned());
             }
-            Err(error) => dcx.err(format!(
-                "cannot bind artifact `{}`: {error}",
-                related.display()
-            )),
+            SidecarKind::Declarations => {
+                program.declarations = Some(sidecar.file_name.as_str().to_owned());
+            }
         }
+        artifacts.insert(
+            sidecar.file_name.as_str().to_owned(),
+            Artifact::new(sidecar.kind.artifact_kind(), &sidecar.bytes),
+        );
     }
-    artifacts.insert(file.to_owned(), program);
+    artifacts.insert(file.into_string(), program);
     artifacts
 }
 
@@ -970,30 +1049,26 @@ fn collect_dynamic_relative_imports(text: &str) -> BTreeSet<String> {
 /// the program — [`crate::jsast::visit_idents`] walks the object of a member expression — so the
 /// reachability pass keeps this item exactly when something uses the shim, and drops it when
 /// nothing does.
-pub(super) fn shim_import(opts: &Opts) -> LinkItem {
-    let source = opts.shim_module.clone();
+pub(super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem {
+    let source = shim_module.to_owned();
     let decl = jsast::import_namespace(SHIM_NAMESPACE, source.clone());
-    let style = match opts.minify.is_enabled() {
+    let style = match opts.link.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
+    let name = JsName::new(SHIM_NAMESPACE.to_owned());
     LinkItem {
-        name: JsName::new(SHIM_NAMESPACE.to_owned()),
+        name: name.clone(),
         kind: ItemKind::Import,
         js: jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&decl),
             style,
-            opts.ecma_target,
-            opts.str_repr,
+            opts.link.ecma_target,
+            opts.link.str_repr,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
-        linkage: Linkage {
-            fixed_name: Some(SHIM_NAMESPACE.to_owned()),
-            root: false,
-            exported: false,
-            chunk: None,
-        },
+        linkage: Linkage::fixed(name),
         debug_path: source,
         crate_name: "generated".to_owned(),
         order: None,
@@ -1007,8 +1082,7 @@ pub(super) fn shim_import(opts: &Opts) -> LinkItem {
 
 pub(super) fn export_name_of(item: &LinkItem) -> &str {
     item.linkage
-        .fixed_name
-        .as_deref()
+        .fixed_name_str()
         .unwrap_or_else(|| item.name.as_str())
 }
 
@@ -1085,49 +1159,59 @@ fn export_clause(
     let mut reported_conflicts: BTreeSet<(bool, &str)> = BTreeSet::new();
 
     for item in &unit.items {
-        if !item.linkage.exported {
+        if !item.linkage.is_exported() {
             continue;
         }
-        let raw_export = export_name_of(item);
-        if let Some((raw_class_name, _)) = mires_jsast::dts::parse_class_export(raw_export) {
-            if let Some(class_name) = mires_jsast::dts::parse_default_export(raw_class_name) {
+        match ExportWireName::parse(export_name_of(item)) {
+            ExportWireName::Class {
+                name,
+                is_default: true,
+                ..
+            } => {
                 record_default_export(
                     dcx,
                     &unit.label,
                     &mut default_export,
                     &mut reported_conflicts,
-                    DefaultExport::Class(class_name),
+                    DefaultExport::Class(name),
                 );
-            } else {
-                names.insert(raw_class_name);
             }
-        } else if let Some(local_name) = mires_jsast::dts::parse_default_export(raw_export) {
-            let exported = item.name.as_str();
-            let local_ident = renames.get(exported).map_or(exported, String::as_str);
-            record_default_export(
-                dcx,
-                &unit.label,
-                &mut default_export,
-                &mut reported_conflicts,
-                DefaultExport::Item {
-                    local_ident,
-                    local_name,
-                },
-            );
-        } else {
-            let exported = item.name.as_str();
-            names.insert(renames.get(exported).map_or(exported, String::as_str));
+            ExportWireName::Class {
+                name,
+                is_default: false,
+                ..
+            } => {
+                names.insert(name);
+            }
+            ExportWireName::DefaultItem(local_name) => {
+                let exported = item.name.as_str();
+                let local_ident = renames.get(exported).map_or(exported, String::as_str);
+                record_default_export(
+                    dcx,
+                    &unit.label,
+                    &mut default_export,
+                    &mut reported_conflicts,
+                    DefaultExport::Item {
+                        local_ident,
+                        local_name,
+                    },
+                );
+            }
+            ExportWireName::Plain(_) => {
+                let exported = item.name.as_str();
+                names.insert(renames.get(exported).map_or(exported, String::as_str));
+            }
         }
     }
 
-    if opts.modules != Modules::Esm {
+    if !opts.is_esm() {
         if let Some(DefaultExport::Item {
             local_ident,
             local_name,
         }) = default_export
         {
             if !names.contains(local_name) {
-                return match opts.minify.is_enabled() {
+                return match opts.link.minify.is_enabled() {
                     true => format!(
                         "if(typeof globalThis!==\"undefined\")globalThis.{local_name}={local_ident};\n"
                     ),
@@ -1141,7 +1225,11 @@ fn export_clause(
     }
 
     for exported in &unit.exports {
-        names.insert(renames.get(*exported).map_or(*exported, String::as_str));
+        names.insert(
+            renames
+                .get(exported.as_str())
+                .map_or(exported.as_str(), String::as_str),
+        );
     }
     let default_spec = default_export.map(|def| format!("{} as default", def.local_binding()));
     let mut specs: Vec<&str> = names.into_iter().collect();
@@ -1151,7 +1239,7 @@ fn export_clause(
     if specs.is_empty() {
         return String::new();
     }
-    match opts.minify.is_enabled() {
+    match opts.link.minify.is_enabled() {
         true => format!("export{{{}}};\n", specs.join(",")),
         false => format!("export {{ {} }};\n", specs.join(", ")),
     }
@@ -1170,10 +1258,10 @@ fn export_clause(
 fn warn_short_fixed_names(dcx: &Sink, items: &[&LinkItem]) {
     let mut warned: BTreeSet<&str> = BTreeSet::new();
     for item in items {
-        let Some(name) = &item.linkage.fixed_name else {
+        let Some(name) = item.linkage.fixed_name_str() else {
             continue;
         };
-        if name.len() <= 3 && !name.starts_with('$') && warned.insert(name.as_str()) {
+        if name.len() <= 3 && !name.starts_with('$') && warned.insert(name) {
             dcx.warn(format!(
                 "`{name}` keeps its exact name and is short enough that \
                  `-Cllvm-args=js-minify=on` could give a local the same one; rename it or drop \
@@ -1183,7 +1271,8 @@ fn warn_short_fixed_names(dcx: &Sink, items: &[&LinkItem]) {
     }
 }
 
-/// Writes the `.map` beside the program and returns the comment that points at it.
+/// Writes the `.map` beside the program and returns both the trailing comment and the in-memory
+/// sidecar bytes for artifact hashing.
 ///
 /// The comment goes last, as the format requires, and a finished program carries no `rcgjs` footer
 /// for it to collide with — the footer belongs to object files, which never get a map because
@@ -1195,24 +1284,67 @@ fn write_source_map(
     program: &str,
     items: &[&LinkItem],
     starts: &[u32],
-) -> String {
+) -> Option<(String, EmittedSidecar)> {
     let Some(file_name) = path.file_name() else {
         dcx.err(format!(
             "cannot write source map for `{}`: path has no file name",
             path.display()
         ));
-        return String::new();
+        return None;
     };
     let file = file_name.to_string_lossy().into_owned();
-    let map_name = format!("{file}.map");
-    let map_path = path.with_file_name(&map_name);
+    let map_name = match ArtifactPath::parse(&format!("{file}.map")) {
+        Ok(name) => name,
+        Err(err) => {
+            dcx.err(format!(
+                "cannot write source map for `{}`: {err}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let map_path = path.with_file_name(map_name.as_str());
 
     let json = crate::sourcemap::build(sources, program, items, starts, &file);
     if let Err(err) = fs::write(&map_path, json.as_bytes()) {
         dcx.err(format!("error writing `{}`: {err}", map_path.display()));
-        return String::new();
+        return None;
     }
-    format!("//# sourceMappingURL={map_name}\n")
+    let comment = format!("//# sourceMappingURL={map_name}\n");
+    Some((
+        comment,
+        EmittedSidecar {
+            kind: SidecarKind::SourceMap,
+            file_name: map_name,
+            bytes: json.into_bytes(),
+        },
+    ))
+}
+
+/// Writes the `.d.ts` / `.d.mts` declaration sidecar beside `path` and returns its in-memory
+/// bytes for artifact hashing.
+fn write_declarations(dcx: &Sink, path: &Path, unit: &Unit<'_>) -> Option<EmittedSidecar> {
+    let dts_path = dts_path_for(path);
+    let file_name = match ArtifactPath::from_file_name(&dts_path) {
+        Ok(name) => name,
+        Err(err) => {
+            dcx.err(format!(
+                "cannot write declarations for `{}`: {err}",
+                dts_path.display()
+            ));
+            return None;
+        }
+    };
+    let contents = crate::dts::module_dts(&unit.label, &unit.items);
+    if let Err(err) = fs::write(&dts_path, contents.as_bytes()) {
+        dcx.err(format!("error writing `{}`: {err}", dts_path.display()));
+        return None;
+    }
+    Some(EmittedSidecar {
+        kind: SidecarKind::Declarations,
+        file_name,
+        bytes: contents.into_bytes(),
+    })
 }
 
 /// Declaration sidecar path for a printed program or chunk (`*.mjs` → `*.d.mts`, else `*.d.ts`).
@@ -1241,7 +1373,7 @@ const GETRANDOM_V02_CUSTOM: &str = "__getrandom_custom";
 /// - referencing `SHIM_NAMESPACE` (`__rt`) ensures external ESM runtime imports stay live when
 ///   `js_getrandom_bytes` is the only runtime helper used.
 pub(super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkItem>, opts: &Opts) {
-    let compact = opts.minify.is_enabled();
+    let compact = opts.link.minify.is_enabled();
     let specs: [(&str, &str, &str); 2] = [
         (
             GETRANDOM_V03_CUSTOM,
@@ -1427,7 +1559,9 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use mires_jsast::dts::{encode_class_export, encode_default_export, ClassExportOp};
+    use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
+
+    use crate::opts::{EsmConfig, LinkOpts, ModuleConfig, OptimizerConfig, RuntimeDelivery};
 
     fn make_exported_fn(name: String, js: String) -> LinkItem {
         LinkItem {
@@ -1436,7 +1570,7 @@ mod tests {
             js,
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -1463,7 +1597,7 @@ mod tests {
     #[test]
     fn default_export_fn_emits_esm_minified_script_and_manifest_exports() {
         let dir = temp_dir("default-fn");
-        let sym = encode_default_export("greet");
+        let sym = try_encode_default_export("greet").unwrap();
         let default_fn = make_exported_fn(
             sym.clone(),
             format!("function {sym}(who) {{ return \"hi \" + who; }}\n"),
@@ -1474,18 +1608,19 @@ mod tests {
         );
 
         let esm_path = dir.join("entry.mjs");
-        let esm_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let esm_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let unit = Unit {
             label: "entry".to_owned(),
-            path: Some(esm_path.clone()),
+            dest: UnitDest::File(esm_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
             entry: None,
+            test_main: None,
         };
         let printed = print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(dcx.errors(), 0);
@@ -1502,19 +1637,20 @@ mod tests {
 
         // Minified ESM keeps valid `as default` syntax.
         let min_path = dir.join("entry.min.mjs");
-        let min_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
+        let min_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let dcx_m = Sink::new();
         let min_unit = Unit {
             label: "entry".to_owned(),
-            path: Some(min_path.clone()),
+            dest: UnitDest::File(min_path.clone()),
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
             entry: None,
+            test_main: None,
         };
         let min_printed =
             print_units_with_opts(&dcx_m, &min_opts, &BTreeMap::new(), &[min_unit], false);
@@ -1549,18 +1685,19 @@ assert.strictEqual(helperMin(), 7);
         );
 
         // Script mode attaches globalThis.<local_name> without emitting ESM export syntax.
-        let script_opts = Opts {
-            modules: Modules::Script,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let script_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Script,
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
         let dcx_s = Sink::new();
         let script_unit = Unit {
             label: "entry".to_owned(),
-            path: None,
+            dest: UnitDest::Stdout,
             items: vec![&default_fn, &helper_fn],
             exports: BTreeSet::new(),
             entry: None,
+            test_main: None,
         };
         let script_printed = print_units_with_opts(
             &dcx_s,
@@ -1583,11 +1720,12 @@ assert.strictEqual(helperMin(), 7);
     #[test]
     fn default_export_class_emits_clean_class_esm_script_and_manifest_exports() {
         let dir = temp_dir("default-cls");
-        let wire_cls = encode_default_export("App");
-        let drop_sym = encode_class_export(&wire_cls, ClassExportOp::Drop);
-        let ctor_sym = encode_class_export(&wire_cls, ClassExportOp::Ctor);
-        let get_sym = encode_class_export(&wire_cls, ClassExportOp::Method("value"));
-        let from_sym = encode_class_export(&wire_cls, ClassExportOp::StaticCtor("fromZero"));
+        let wire_cls = try_encode_default_export("App").unwrap();
+        let drop_sym = try_encode_class_export(&wire_cls, ClassExportOp::Drop).unwrap();
+        let ctor_sym = try_encode_class_export(&wire_cls, ClassExportOp::Ctor).unwrap();
+        let get_sym = try_encode_class_export(&wire_cls, ClassExportOp::Method("value")).unwrap();
+        let from_sym =
+            try_encode_class_export(&wire_cls, ClassExportOp::StaticCtor("fromZero")).unwrap();
 
         let state = LinkItem {
             name: JsName::new("__slots".to_owned()),
@@ -1630,11 +1768,11 @@ assert.strictEqual(helperMin(), 7);
             &state, &cls_drop, &cls_ctor, &cls_get, &cls_from, &helper_fn,
         ];
         let esm_path = dir.join("app.mjs");
-        let esm_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let esm_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -1642,10 +1780,11 @@ assert.strictEqual(helperMin(), 7);
             &BTreeMap::new(),
             &[Unit {
                 label: "app".to_owned(),
-                path: Some(esm_path.clone()),
+                dest: UnitDest::File(esm_path.clone()),
                 items: items.clone(),
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1691,12 +1830,12 @@ assert.strictEqual(helper(), 42);
         );
 
         // Script + minified mode attaches globalThis.App = App without ESM export clause.
-        let script_opts = Opts {
-            modules: Modules::Script,
-            runtime: RuntimeMode::None,
+        let script_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Script,
+            runtime: RuntimeDelivery::None,
             minify: crate::opts::MinifyMode::All,
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let dcx_s = Sink::new();
         let script_printed = print_units_with_opts(
             &dcx_s,
@@ -1704,10 +1843,11 @@ assert.strictEqual(helper(), 42);
             &BTreeMap::new(),
             &[Unit {
                 label: "app".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items,
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1722,35 +1862,35 @@ assert.strictEqual(helper(), 42);
 
     #[test]
     fn duplicate_default_exports_emit_diagnostic_and_single_default_clause() {
-        let fn_a_sym = encode_default_export("alpha");
-        let fn_b_sym = encode_default_export("beta");
+        let fn_a_sym = try_encode_default_export("alpha").unwrap();
+        let fn_b_sym = try_encode_default_export("beta").unwrap();
         let fn_a = make_exported_fn(fn_a_sym.clone(), format!("function {fn_a_sym}() {{}}\n"));
         let fn_b = make_exported_fn(fn_b_sym.clone(), format!("function {fn_b_sym}() {{}}\n"));
 
-        let wire_a = encode_default_export("AppA");
-        let wire_b = encode_default_export("AppB");
+        let wire_a = try_encode_default_export("AppA").unwrap();
+        let wire_b = try_encode_default_export("AppB").unwrap();
         let cls_a_drop = make_exported_fn(
-            encode_class_export(&wire_a, ClassExportOp::Drop),
+            try_encode_class_export(&wire_a, ClassExportOp::Drop).unwrap(),
             "function __a_drop() {}\n".to_owned(),
         );
         let cls_a_ctor = make_exported_fn(
-            encode_class_export(&wire_a, ClassExportOp::Ctor),
+            try_encode_class_export(&wire_a, ClassExportOp::Ctor).unwrap(),
             "function __a_ctor() {}\n".to_owned(),
         );
         let cls_b_drop = make_exported_fn(
-            encode_class_export(&wire_b, ClassExportOp::Drop),
+            try_encode_class_export(&wire_b, ClassExportOp::Drop).unwrap(),
             "function __b_drop() {}\n".to_owned(),
         );
         let cls_b_ctor = make_exported_fn(
-            encode_class_export(&wire_b, ClassExportOp::Ctor),
+            try_encode_class_export(&wire_b, ClassExportOp::Ctor).unwrap(),
             "function __b_ctor() {}\n".to_owned(),
         );
 
-        let esm_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let esm_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
 
         // 1. Two default functions -> 1 error, only 1 `as default`.
         let dcx1 = Sink::new();
@@ -1760,10 +1900,11 @@ assert.strictEqual(helper(), 42);
             &BTreeMap::new(),
             &[Unit {
                 label: "dup_fns".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&fn_a, &fn_b],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1778,10 +1919,11 @@ assert.strictEqual(helper(), 42);
             &BTreeMap::new(),
             &[Unit {
                 label: "dup_cls".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &cls_b_drop, &cls_b_ctor],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1796,10 +1938,11 @@ assert.strictEqual(helper(), 42);
             &BTreeMap::new(),
             &[Unit {
                 label: "dup_mixed".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&cls_a_drop, &cls_a_ctor, &fn_a],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1844,26 +1987,28 @@ assert.strictEqual(helper(), 42);
             "inc".to_owned(),
             "function inc(x) { return x + 1; }\n".to_owned(),
         );
-        let opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let units = vec![
             Unit {
                 label: "entry".to_owned(),
-                path: Some(entry_path.clone()),
+                dest: UnitDest::File(entry_path.clone()),
                 items: vec![&load_fn],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             },
             Unit {
                 label: "counter".to_owned(),
-                path: Some(counter_path),
+                dest: UnitDest::File(counter_path),
                 items: vec![&counter_fn],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             },
         ];
         let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &units, false);
@@ -1932,11 +2077,11 @@ assert.strictEqual(helper(), 42);
     #[test]
     fn getrandom_weak_fallbacks_resolve_respect_overrides_and_tree_shake() {
         let dir = temp_dir("getrandom-fallbacks");
-        let inline_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::Inline,
-            ..Opts::default()
-        };
+        let inline_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            ..LinkOpts::default()
+        });
 
         // 1. Referenced `__getrandom_v03_custom` + `__getrandom_custom` with no user definition
         //    synthesize weak fallbacks and inline `__rt.js_getrandom_bytes`.
@@ -2054,12 +2199,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         caller_ext
             .refs
             .insert(JsName::new(GETRANDOM_V03_CUSTOM.to_owned()));
-        let ext_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::External,
-            shim_module: "./shim.mjs".to_owned(),
-            ..Opts::default()
-        };
+        let ext_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::External {
+                shim_module: "./shim.mjs".to_owned(),
+            },
+            ..LinkOpts::default()
+        });
         let dcx_ext = Sink::new();
         let text_ext = super::super::resolve(
             &dcx_ext,
@@ -2087,11 +2233,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             "call_wbg".to_owned(),
             "function call_wbg() { return __rt.__wbindgen_throw(1, 2); }\n".to_owned(),
         );
-        let inline_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::Inline,
-            ..Opts::default()
-        };
+        let inline_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            ..LinkOpts::default()
+        });
         let dcx_inline = Sink::new();
         let _ = print_units_with_opts(
             &dcx_inline,
@@ -2099,10 +2245,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             &BTreeMap::new(),
             &[Unit {
                 label: "program".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -2119,10 +2266,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             &BTreeMap::new(),
             &[Unit {
                 label: "program".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&mixed],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -2133,11 +2281,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         );
 
         // 2. External runtime mode also rejects `__rt.__wbg_*` symbols at link time.
-        let ext_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::External,
-            ..Opts::default()
-        };
+        let ext_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::default(),
+            ..LinkOpts::default()
+        });
         let dcx_ext = Sink::new();
         let _ = print_units_with_opts(
             &dcx_ext,
@@ -2145,10 +2293,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             &BTreeMap::new(),
             &[Unit {
                 label: "program".to_owned(),
-                path: None,
+                dest: UnitDest::Stdout,
                 items: vec![&wbg_only],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -2220,13 +2369,13 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             ],
         };
         let out_path = dir.join("direct.mjs");
-        let opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::Inline,
+        let opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
             minify: crate::opts::MinifyMode::All,
             source_map: true,
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -2234,10 +2383,11 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
             &BTreeMap::from([("src/lib.rs".to_owned(), "fn run() {}\n".to_owned())]),
             &[Unit {
                 label: "direct".to_owned(),
-                path: Some(out_path.clone()),
+                dest: UnitDest::File(out_path.clone()),
                 items: vec![&run_fn],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             true,
         );
@@ -2270,19 +2420,20 @@ assert.ok(res.a.some((v) => v !== 0) || res.b.some((v) => v !== 0));
         let dcx_b = Sink::new();
         let printed_b = print_units_with_opts(
             &dcx_b,
-            &Opts {
-                modules: Modules::Esm,
-                runtime: RuntimeMode::Inline,
+            &Opts::from_link(LinkOpts {
+                module: ModuleConfig::Esm(EsmConfig::default()),
+                runtime: RuntimeDelivery::Inline,
                 minify: crate::opts::MinifyMode::All,
-                ..Opts::default()
-            },
+                ..LinkOpts::default()
+            }),
             &BTreeMap::new(),
             &[Unit {
                 label: "bare".to_owned(),
-                path: Some(bare_path.clone()),
+                dest: UnitDest::File(bare_path.clone()),
                 items: vec![&bare_fn],
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -2350,12 +2501,12 @@ assert.strictEqual(bare('ok'), 'ok');
         let s_const = make_static("$c1", "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed (optimized) rewrites `let ` -> `var ` for `ItemKind::Static`, keeps `const `.
-        let esm_speed = Opts {
-            modules: Modules::Esm,
+        let esm_speed = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            optimizer: crate::opts::OptimizerMode::On,
-            ..Opts::default()
-        };
+            optimizer: OptimizerConfig::on(),
+            ..LinkOpts::default()
+        });
         let renamed_esm = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_speed,
@@ -2367,22 +2518,22 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_esm[2].js, "const $c1 = 42;\n");
 
         // ESM + ReleaseSpeed with optimizer off keeps `let ` (matching `esm_var_statics`).
-        let esm_speed_unopt = Opts {
-            modules: Modules::Esm,
+        let esm_speed_unopt = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            optimizer: crate::opts::OptimizerMode::Off,
-            ..Opts::default()
-        };
+            optimizer: OptimizerConfig::default(),
+            ..LinkOpts::default()
+        });
         let renamed_unopt = rename_unit_items(&[&s_let], &esm_speed_unopt, &BTreeMap::new());
         assert_eq!(renamed_unopt[0].js, "let $r1;\n");
 
         // Script + ReleaseSpeed must NEVER rewrite `let ` -> `var `.
-        let script_speed = Opts {
-            modules: Modules::Script,
+        let script_speed = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Script,
             profile: Some(crate::opts::Profile::ReleaseSpeed),
-            optimizer: crate::opts::OptimizerMode::On,
-            ..Opts::default()
-        };
+            optimizer: OptimizerConfig::on(),
+            ..LinkOpts::default()
+        });
         let renamed_script = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &script_speed,
@@ -2392,12 +2543,12 @@ assert.strictEqual(bare('ok'), 'ok');
         assert_eq!(renamed_script[1].js, "// hi\nlet $__mires_i64_hi = 0;\n");
 
         // ESM + ReleaseSize must NOT rewrite `let ` -> `var `.
-        let esm_size = Opts {
-            modules: Modules::Esm,
+        let esm_size = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
             profile: Some(crate::opts::Profile::ReleaseSize),
-            optimizer: crate::opts::OptimizerMode::On,
-            ..Opts::default()
-        };
+            optimizer: OptimizerConfig::on(),
+            ..LinkOpts::default()
+        });
         let renamed_size = rename_unit_items(
             &[&s_let, &s_let_init, &s_const],
             &esm_size,

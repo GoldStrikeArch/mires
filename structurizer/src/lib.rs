@@ -66,9 +66,9 @@
 //! and a body that defeats even that, or that nests deeper than a few hundred
 //! levels, comes back as a single [`Region::Dispatch`] over all its blocks,
 //! which expresses any graph at the cost of readability.
-//! [`StructureStats::dispatch_fallbacks`] counts the dispatches and
-//! [`StructureStats::whole_body_dispatch`] flags the flat form, so a backend
-//! can measure how often each happens.
+//! [`StructureStats::dispatch`] reports whether the output is purely structured
+//! ([`DispatchStats::None`]), used scoped dispatches ([`DispatchStats::Scoped`]),
+//! or fell back to one flat whole-body dispatch ([`DispatchStats::WholeBody`]).
 
 mod cfg;
 mod dom;
@@ -82,6 +82,7 @@ pub use cfg::*;
 pub use region::*;
 
 use std::fmt;
+use std::num::NonZeroU32;
 
 /// Knobs on the shape of the output.
 #[derive(Clone, Debug)]
@@ -110,17 +111,54 @@ impl Default for Options {
     }
 }
 
+/// How (if at all) [`Region::Dispatch`] fallback loops were used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DispatchStats {
+    /// Purely structured output: no [`Region::Dispatch`] regions were emitted.
+    #[default]
+    None,
+    /// One or more scoped [`Region::Dispatch`] regions nested inside structured
+    /// control flow (for multi-entry loops or sibling merge towers past
+    /// [`Options::merge_node_max`]).
+    Scoped(NonZeroU32),
+    /// The entire body is one flat [`Region::Dispatch`], because
+    /// [`Options::force_dispatch`] asked for it or nested structuring hit the
+    /// depth limit.
+    WholeBody,
+}
+
+impl DispatchStats {
+    /// How many [`Region::Dispatch`] regions the output holds (`0`, `n`, or `1`).
+    pub const fn count(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Scoped(n) => n.get(),
+            Self::WholeBody => 1,
+        }
+    }
+
+    /// Whether the whole body was emitted as one flat [`Region::Dispatch`].
+    pub const fn is_whole_body(self) -> bool {
+        matches!(self, Self::WholeBody)
+    }
+
+    pub(crate) fn record_scoped(&mut self) {
+        *self = match *self {
+            Self::None => Self::Scoped(NonZeroU32::MIN),
+            Self::Scoped(n) => Self::Scoped(n.saturating_add(1)),
+            Self::WholeBody => Self::WholeBody,
+        };
+    }
+}
+
 /// What the input looked like, for reporting and for measuring how often the
 /// fallbacks are needed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StructureStats {
     /// The graph has a loop with more than one entry.
     pub irreducible: bool,
-    /// How many [`Region::Dispatch`] regions the output holds.
-    pub dispatch_fallbacks: u32,
-    /// The whole body is one flat [`Region::Dispatch`], because
-    /// [`Options::force_dispatch`] asked for it or the nested form failed.
-    pub whole_body_dispatch: bool,
+    /// Whether and how [`Region::Dispatch`] fallback regions were used.
+    pub dispatch: DispatchStats,
 }
 
 /// The result of [`structure`].
@@ -146,8 +184,6 @@ pub enum StructureError {
     UnreachableBlock(BlockId),
     /// A block was placed in two different scopes.
     BlockCompiledTwice(BlockId),
-    /// Regions nested past what a backend can print.
-    TooDeep,
     /// An invariant of the algorithm did not hold.
     Internal(&'static str),
 }
@@ -162,7 +198,6 @@ impl fmt::Display for StructureError {
             },
             StructureError::UnreachableBlock(b) => write!(f, "block {} is not reachable", b.0),
             StructureError::BlockCompiledTwice(b) => write!(f, "block {} was placed twice", b.0),
-            StructureError::TooDeep => write!(f, "control flow nests too deeply"),
             StructureError::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
@@ -219,39 +254,31 @@ pub fn structure<S: Payload, C>(
     mut cfg: Cfg<S, C>,
     opts: &Options,
 ) -> Result<Structured<S, C>, StructureError> {
-    let mut order = order::Order::build(&mut cfg)?;
+    let order = order::Order::build(&mut cfg)?;
     let dom = dom::Dom::build(&order)?;
-    let stats = StructureStats {
-        irreducible: !loops::is_reducible(&order, &dom),
-        ..StructureStats::default()
-    };
+    let irreducible = !loops::is_reducible(&order, &dom);
 
     let (skeleton, stats) = if opts.force_dispatch {
-        let mut emitter = emit::Emitter::new(&cfg, &order, &dom, opts, stats);
-        let skeleton = emitter.run_dispatch()?;
-        (skeleton, emitter.stats())
+        emit::Emitter::new(&cfg, &order, &dom, opts, irreducible).run_dispatch()?
     } else {
         // Hoisting a loop continuation out changes which blocks dominate it,
-        // so the tree has to be built again afterwards when any edge was added.
-        // A graph with a multi entry loop skips the hoist: it is calibrated for
-        // loops with one entry, and the cycles it would move resolve through
-        // dispatches.
-        let dom = if !stats.irreducible && loops::shrink_loops(&cfg, &mut order, &dom, opts)? {
-            dom::Dom::build(&order)?
+        // so `shrink_loops` consumes `(order, dom)` and returns them freshly
+        // synchronized whenever any edge was added. A graph with a multi-entry
+        // loop skips the hoist: it is calibrated for single-entry loops, and
+        // multi-entry cycles resolve through dispatches.
+        let (order, dom) = if irreducible {
+            (order, dom)
         } else {
-            dom
+            loops::shrink_loops(&cfg, order, dom, opts)?
         };
-        let mut emitter = emit::Emitter::new(&cfg, &order, &dom, opts, stats);
-        match emitter.run() {
-            Ok(skeleton) => (skeleton, emitter.stats()),
-            Err(StructureError::TooDeep) => {
+        match emit::Emitter::new(&cfg, &order, &dom, opts, irreducible).run() {
+            Ok(out) => out,
+            Err(emit::EmitAbort::TooDeep) => {
                 // Nothing has been consumed yet, so a body that nests past the
                 // depth limit still has the flat dispatch to fall back on.
-                let mut emitter = emit::Emitter::new(&cfg, &order, &dom, opts, stats);
-                let skeleton = emitter.run_dispatch()?;
-                (skeleton, emitter.stats())
+                emit::Emitter::new(&cfg, &order, &dom, opts, irreducible).run_dispatch()?
             }
-            Err(err) => return Err(err),
+            Err(emit::EmitAbort::Error(err)) => return Err(err),
         }
     };
 
@@ -314,7 +341,12 @@ fn fill_region<S, C>(
             scrut: fill_scrut(conds, scrut)?,
             arms: arms
                 .into_iter()
-                .map(|(v, r)| Ok((v, fill_region(r, stmts, conds)?)))
+                .map(|arm| {
+                    Ok(SwitchArm {
+                        values: arm.values,
+                        body: fill_region(arm.body, stmts, conds)?,
+                    })
+                })
                 .collect::<Result<_, StructureError>>()?,
             default: Box::new(fill_region(*default, stmts, conds)?),
             label,
@@ -333,7 +365,7 @@ fn fill_region<S, C>(
                 .collect::<Result<_, StructureError>>()?,
             trailing_break,
         },
-        Region::SetSel(t, c) => Region::SetSel(t, c),
+        Region::SetSel { sel, case } => Region::SetSel { sel, case },
         Region::Break(l) => Region::Break(l),
         Region::Continue(l) => Region::Continue(l),
         Region::Return => Region::Return,
@@ -401,8 +433,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(out.stats.dispatch_fallbacks, 0);
-        assert!(!out.stats.whole_body_dispatch);
+        assert_eq!(out.stats.dispatch, DispatchStats::None);
     }
 
     #[test]
@@ -439,5 +470,26 @@ mod tests {
             items.iter().any(|r| matches!(r, Region::Switch { .. })),
             "200-case dense switch should stay a single Region::Switch under default options"
         );
+    }
+
+    #[test]
+    fn dispatch_stats_tracks_none_scoped_and_whole_body() {
+        let mut stats = DispatchStats::default();
+        assert_eq!(stats, DispatchStats::None);
+        assert_eq!(stats.count(), 0);
+        assert!(!stats.is_whole_body());
+
+        stats.record_scoped();
+        assert_eq!(stats, DispatchStats::Scoped(NonZeroU32::MIN));
+        assert_eq!(stats.count(), 1);
+        assert!(!stats.is_whole_body());
+
+        stats.record_scoped();
+        assert_eq!(stats.count(), 2);
+        assert!(!stats.is_whole_body());
+
+        let whole = DispatchStats::WholeBody;
+        assert_eq!(whole.count(), 1);
+        assert!(whole.is_whole_body());
     }
 }

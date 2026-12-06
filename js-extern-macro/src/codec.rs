@@ -1,8 +1,8 @@
 //! `#[derive(ToJs)]` and `#[derive(FromJs)]` zero-`serde` JS-native codec derives.
 
 use mires_marker_abi::export::{
-    encode_export_schema, ExportFieldWire, ExportSchemaWire, ExportVariantWire, RenameRule,
-    FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
+    encode_export_schema, ExportFieldWire, ExportSchemaWire, ExportVariantFieldWire,
+    ExportVariantWire, RenameRule, FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
 };
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -37,9 +37,8 @@ fn generics_with_trait_bound(generics: &Generics, trait_path: &TokenStream) -> G
 
 fn push_named_field_schema(
     fields: &FieldsNamed,
-    variant: Option<&str>,
     rename_all: Option<RenameRule>,
-    out: &mut Vec<ExportFieldWire>,
+    mut push: impl FnMut(ExportFieldWire),
 ) -> syn::Result<()> {
     for field in &fields.named {
         let fopts = parse_js_field_opts(&field.attrs)?;
@@ -53,8 +52,7 @@ fn push_named_field_schema(
         let flags = fopts.flags();
         let renamed = (js_name != rust_field).then_some(js_name);
         if renamed.is_some() || !flags.is_empty() {
-            out.push(ExportFieldWire {
-                variant: variant.map(str::to_owned),
+            push(ExportFieldWire {
                 rust_field,
                 js_name: renamed,
                 flags,
@@ -66,15 +64,13 @@ fn push_named_field_schema(
 
 fn push_unnamed_field_schema(
     fields: &FieldsUnnamed,
-    variant: Option<&str>,
-    out: &mut Vec<ExportFieldWire>,
+    mut push: impl FnMut(ExportFieldWire),
 ) -> syn::Result<()> {
     for (idx, field) in fields.unnamed.iter().enumerate() {
         let fopts = parse_js_field_opts(&field.attrs)?;
         let flags = fopts.flags();
         if !flags.is_empty() {
-            out.push(ExportFieldWire {
-                variant: variant.map(str::to_owned),
+            push(ExportFieldWire {
                 rust_field: idx.to_string(),
                 js_name: None,
                 flags,
@@ -89,22 +85,23 @@ fn build_codec_schema(
     opts: &JsContainerOpts,
 ) -> syn::Result<ExportSchemaWire> {
     let container_rename = opts.rename_all.map(|(_, r)| r);
-    let mut schema = ExportSchemaWire {
-        tag: opts.tag.as_ref().map(|(_, t)| t.clone()),
-        variants: Vec::new(),
-        fields: Vec::new(),
-    };
     match &derive.data {
-        Data::Struct(data) => match &data.fields {
-            Fields::Named(fields) => {
-                push_named_field_schema(fields, None, container_rename, &mut schema.fields)?;
+        Data::Struct(data) => {
+            let mut fields = Vec::new();
+            match &data.fields {
+                Fields::Named(named) => {
+                    push_named_field_schema(named, container_rename, |f| fields.push(f))?;
+                }
+                Fields::Unnamed(unnamed) => {
+                    push_unnamed_field_schema(unnamed, |f| fields.push(f))?;
+                }
+                Fields::Unit => {}
             }
-            Fields::Unnamed(fields) => {
-                push_unnamed_field_schema(fields, None, &mut schema.fields)?;
-            }
-            Fields::Unit => {}
-        },
+            Ok(ExportSchemaWire::for_struct(fields))
+        }
         Data::Enum(data) => {
+            let mut variants = Vec::new();
+            let mut fields = Vec::new();
             for variant in &data.variants {
                 let vopts = parse_js_variant_opts(&variant.attrs)?;
                 let rust_variant = strip_raw_ident(&variant.ident);
@@ -114,35 +111,46 @@ fn build_codec_schema(
                     container_rename,
                 );
                 if v_js_name != rust_variant {
-                    schema.variants.push(ExportVariantWire {
+                    variants.push(ExportVariantWire {
                         rust_variant: rust_variant.clone(),
                         js_name: v_js_name,
                     });
                 }
                 match &variant.fields {
-                    Fields::Named(fields) => {
+                    Fields::Named(named) => {
                         push_named_field_schema(
-                            fields,
-                            Some(&rust_variant),
+                            named,
                             vopts.rename_all.map(|(_, r)| r),
-                            &mut schema.fields,
+                            |field| {
+                                fields.push(ExportVariantFieldWire {
+                                    variant: rust_variant.clone(),
+                                    field,
+                                });
+                            },
                         )?;
                     }
-                    Fields::Unnamed(fields) => {
-                        push_unnamed_field_schema(fields, Some(&rust_variant), &mut schema.fields)?;
+                    Fields::Unnamed(unnamed) => {
+                        push_unnamed_field_schema(unnamed, |field| {
+                            fields.push(ExportVariantFieldWire {
+                                variant: rust_variant.clone(),
+                                field,
+                            });
+                        })?;
                     }
                     Fields::Unit => {}
                 }
             }
+            Ok(ExportSchemaWire::for_enum(
+                opts.tag.as_ref().map(|(_, t)| t.clone()),
+                variants,
+                fields,
+            ))
         }
-        Data::Union(u) => {
-            return Err(syn::Error::new(
-                u.union_token.span(),
-                "codec derives are not supported on unions",
-            ));
-        }
+        Data::Union(u) => Err(syn::Error::new(
+            u.union_token.span(),
+            "codec derives are not supported on unions",
+        )),
     }
-    Ok(schema)
 }
 
 /// Entry point for `#[derive(ToJs)]`.
@@ -272,7 +280,7 @@ fn expand_named_fields_to_js(
     let mut setters = Vec::with_capacity(fields.named.len());
     for field in &fields.named {
         let fopts = parse_js_field_opts(&field.attrs)?;
-        if fopts.skip.is_some() {
+        if fopts.mode.is_skip() {
             continue;
         }
         let fid = field.ident.as_ref().expect("named field has ident");
@@ -286,7 +294,7 @@ fn expand_named_fields_to_js(
         } else {
             quote! { &self.#fid }
         };
-        if fopts.skip_serializing_if_none.is_some() {
+        if fopts.mode.skip_if_none() {
             setters.push(quote! {
                 if !#rt::IsNoneCheck::__mires_is_none(#access) {
                     __mires_obj.set_typed(#js_key, #access);
@@ -313,7 +321,7 @@ fn expand_unnamed_fields_to_js(
     let mut active = Vec::new();
     for (idx, field) in fields.unnamed.iter().enumerate() {
         let fopts = parse_js_field_opts(&field.attrs)?;
-        if fopts.skip.is_none() {
+        if !fopts.mode.is_skip() {
             active.push(idx);
         }
     }
@@ -386,7 +394,7 @@ fn expand_named_fields_from_js(
     for field in &fields.named {
         let fopts = parse_js_field_opts(&field.attrs)?;
         let fid = field.ident.as_ref().expect("named field has ident");
-        if fopts.skip.is_some() {
+        if fopts.mode.is_skip() {
             inits.push(quote! { #fid: ::core::default::Default::default() });
             continue;
         }
@@ -395,7 +403,7 @@ fn expand_named_fields_from_js(
             fopts.rename.as_ref().map(|(_, s)| s.as_str()),
             rename_all,
         );
-        if fopts.default.is_some() {
+        if fopts.mode.has_default() {
             inits.push(quote! {
                 #fid: {
                     if !__mires_obj.has_own(#js_key) {
@@ -432,9 +440,9 @@ fn expand_unnamed_struct_from_js_body(
 
     if fields.unnamed.len() == 1 {
         let fopts = &parsed_opts[0];
-        return if fopts.skip.is_some() {
+        return if fopts.mode.is_skip() {
             Ok(quote! { ::core::result::Result::Ok(#ctor(::core::default::Default::default())) })
-        } else if fopts.default.is_some() {
+        } else if fopts.mode.has_default() {
             Ok(quote! {
                 let __mires_v0 = if value.is_null() || value.is_undefined() {
                     ::core::default::Default::default()
@@ -450,18 +458,18 @@ fn expand_unnamed_struct_from_js_body(
         };
     }
 
-    let expected_len = parsed_opts.iter().filter(|o| o.skip.is_none()).count();
+    let expected_len = parsed_opts.iter().filter(|o| !o.mode.is_skip()).count();
     let msg = format!("expected {expected_len}-element array");
     let mut slot = 0usize;
     let mut elem_exprs = Vec::with_capacity(fields.unnamed.len());
     for fopts in &parsed_opts {
-        if fopts.skip.is_some() {
+        if fopts.mode.is_skip() {
             elem_exprs.push(quote! { ::core::default::Default::default() });
             continue;
         }
         let idx = slot;
         slot += 1;
-        if fopts.default.is_some() {
+        if fopts.mode.has_default() {
             elem_exprs.push(quote! {{
                 let __mires_raw = __mires_arr.get(#idx);
                 if __mires_raw.is_null() || __mires_raw.is_undefined() {
@@ -597,7 +605,7 @@ fn expand_tagged_enum_to_js(
                 let mut setters = Vec::with_capacity(fields.named.len());
                 for field in &fields.named {
                     let fopts = parse_js_field_opts(&field.attrs)?;
-                    if fopts.skip.is_some() {
+                    if fopts.mode.is_skip() {
                         continue;
                     }
                     let fid = field.ident.as_ref().expect("named field has ident");
@@ -606,7 +614,7 @@ fn expand_tagged_enum_to_js(
                         fopts.rename.as_ref().map(|(_, s)| s.as_str()),
                         field_rename,
                     );
-                    if fopts.skip_serializing_if_none.is_some() {
+                    if fopts.mode.skip_if_none() {
                         setters.push(quote! {
                             if !#rt::IsNoneCheck::__mires_is_none(#fid) {
                                 __mires_obj.set_typed(#js_key, #fid);
@@ -847,16 +855,16 @@ mod tests {
         let encoded = encode_export_schema(&schema);
         let decoded = parse_export_schema(&encoded).expect("schema round-trips");
         assert_eq!(decoded, schema);
-        assert_eq!(decoded.tag, None);
+        assert_eq!(decoded.tag(), None);
         assert_eq!(decoded.field_js_name(None, "item_name"), Some("itemName"));
         assert_eq!(decoded.field_js_name(None, "quantity"), Some("qty"));
         assert_eq!(
             decoded.field_js_name(None, "coupon_code"),
             Some("couponCode")
         );
-        assert!(decoded.field_flags(None, "coupon_code").default);
-        assert!(decoded.field_flags(None, "coupon_code").skip_if_none);
-        assert!(decoded.field_flags(None, "local_only").skip);
+        assert!(decoded.field_flags(None, "coupon_code").is_default());
+        assert!(decoded.field_flags(None, "coupon_code").skip_if_none());
+        assert!(decoded.field_flags(None, "local_only").is_skip());
         assert_eq!(decoded.field(None, "type"), None);
 
         let (to_js, from_js) = derive_both(src).unwrap();
@@ -900,8 +908,8 @@ mod tests {
             &build_codec_schema(&tuple_derive, &tuple_opts).unwrap(),
         ))
         .unwrap();
-        assert!(tuple_schema.field_flags(None, "0").skip);
-        assert!(tuple_schema.field_flags(None, "1").default);
+        assert!(tuple_schema.field_flags(None, "0").is_skip());
+        assert!(tuple_schema.field_flags(None, "1").is_default());
 
         let enum_src = r#"
             #[js(tag = "type", rename_all = "kebab-case")]
@@ -921,7 +929,7 @@ mod tests {
             &build_codec_schema(&enum_derive, &enum_opts).unwrap(),
         ))
         .unwrap();
-        assert_eq!(enum_schema.tag.as_deref(), Some("type"));
+        assert_eq!(enum_schema.tag(), Some("type"));
         assert_eq!(enum_schema.variant_js_name("PingPong"), Some("ping-pong"));
         assert_eq!(
             enum_schema.variant_js_name("ResizeView"),
@@ -935,16 +943,12 @@ mod tests {
             enum_schema.field_js_name(Some("ResizeView"), "label_text"),
             Some("labelText")
         );
-        assert!(
-            enum_schema
-                .field_flags(Some("ResizeView"), "label_text")
-                .default
-        );
-        assert!(
-            enum_schema
-                .field_flags(Some("ResizeView"), "label_text")
-                .skip_if_none
-        );
+        assert!(enum_schema
+            .field_flags(Some("ResizeView"), "label_text")
+            .is_default());
+        assert!(enum_schema
+            .field_flags(Some("ResizeView"), "label_text")
+            .skip_if_none());
     }
 
     #[test]
@@ -1001,6 +1005,16 @@ mod tests {
         assert!(derive_both(r#"pub union Raw { a: u32, b: f32 }"#)
             .unwrap_err()
             .contains("not supported on unions"));
+        assert!(derive_both(
+            r#"pub struct Bad { #[js(skip, skip_serializing_if_none)] a: Option<i32> }"#
+        )
+        .unwrap_err()
+        .contains("cannot be combined with `skip`"));
+        assert!(
+            derive_both(r#"pub struct Bad { #[js(default, skip)] a: i32 }"#)
+                .unwrap_err()
+                .contains("cannot be combined with `default`")
+        );
     }
 
     #[test]

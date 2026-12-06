@@ -20,10 +20,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId, VerifiedFunc};
+use mires_jir_ssa::repr::{
+    CellId, Func, Op, OpKind, PassResult, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
+};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, Callee, CastKind, ConstTree, GlobalReference, UnaryOp,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
+    UnaryOp,
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 
@@ -112,7 +115,6 @@ fn func_mentions_type_id(
     func: &Func,
     table: &BTreeMap<JsName, LinkItem>,
     interns: &Interns,
-    std_crate_ids: &BTreeSet<u64>,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
 ) -> bool {
@@ -126,19 +128,14 @@ fn func_mentions_type_id(
                     return true;
                 }
                 OpKind::Call {
-                    callee: Callee::Direct { item, link_name },
+                    callee: RCallee::Direct { link_name, .. },
+                    semantic,
                     ..
                 } => {
                     if let Some(callee_name) = interns.str(*link_name) {
                         if const_type_id_fns.contains_key(callee_name)
                             || const_bool_fns.contains_key(callee_name)
-                            || classify_core_type_id_cmp(
-                                table,
-                                std_crate_ids,
-                                item.definition.crate_id,
-                                callee_name,
-                            )
-                            .is_some()
+                            || classify_core_type_id_cmp(semantic, table, callee_name).is_some()
                         {
                             return true;
                         }
@@ -157,7 +154,6 @@ fn program_uses_type_id<S>(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
-    std_crate_ids: &BTreeSet<u64>,
 ) -> bool {
     let empty_tid = BTreeMap::new();
     let empty_bool = BTreeMap::new();
@@ -168,7 +164,7 @@ fn program_uses_type_id<S>(
         let Some(interns) = table.get(name).and_then(|it| it.jir.interns()) else {
             continue;
         };
-        if func_mentions_type_id(func, table, interns, std_crate_ids, &empty_tid, &empty_bool) {
+        if func_mentions_type_id(func, table, interns, &empty_tid, &empty_bool) {
             return true;
         }
     }
@@ -185,50 +181,26 @@ enum CoreTypeIdCmp {
     RefNe,
 }
 
-/// Unforgeably identifies `core`'s `TypeId` equality helpers by `core`/`std` crate identity
-/// (`crate_name` or `std_crate_ids`) and `debug_path`.
+/// Identifies `core`'s `TypeId` equality helpers strictly from canonical rustc-emitted
+/// [`StandardOperation`] tags on the call site or callee body (zero `debug_path` or crate-name
+/// substring matching).
 fn classify_core_type_id_cmp(
+    semantic: &CallSemantic,
     table: &BTreeMap<JsName, LinkItem>,
-    std_crate_ids: &BTreeSet<u64>,
-    callee_crate_id: u64,
     link_name: &str,
 ) -> Option<CoreTypeIdCmp> {
-    let item = table.get(link_name)?;
-    let is_core = item.crate_name == "core"
-        || item.crate_name == "std"
-        || std_crate_ids.contains(&callee_crate_id)
-        || item
-            .jir
-            .body
-            .as_ref()
-            .is_some_and(|b| std_crate_ids.contains(&b.item.definition.crate_id));
-    if !is_core {
-        return None;
-    }
-    let path = item.debug_path.as_str();
-    if path == "intrinsics::type_id_eq"
-        || path == "core::intrinsics::type_id_eq"
-        || path == "std::intrinsics::type_id_eq"
-        || path.ends_with("::intrinsics::type_id_eq")
-    {
-        return Some(CoreTypeIdCmp::ValEq);
-    }
-    let is_type_id_partial_eq = (path.starts_with("<any::TypeId as ")
-        || path.starts_with("<core::any::TypeId as ")
-        || path.starts_with("<std::any::TypeId as ")
-        || path.contains("PartialEq for any::TypeId")
-        || path.contains("PartialEq for core::any::TypeId")
-        || path.contains("PartialEq for std::any::TypeId"))
-        && path.contains("PartialEq");
-    if is_type_id_partial_eq {
-        if path.ends_with(">::eq") {
-            return Some(CoreTypeIdCmp::RefEq);
+    let op = semantic.standard().or_else(|| {
+        match table.get(link_name)?.jir.body()?.as_fn()?.semantic {
+            BodySemantic::Standard(op) => Some(op),
+            _ => None,
         }
-        if path.ends_with(">::ne") {
-            return Some(CoreTypeIdCmp::RefNe);
-        }
+    })?;
+    match op {
+        StandardOperation::TypeIdEq => Some(CoreTypeIdCmp::ValEq),
+        StandardOperation::TypeIdPartialEq => Some(CoreTypeIdCmp::RefEq),
+        StandardOperation::TypeIdPartialNe => Some(CoreTypeIdCmp::RefNe),
+        _ => None,
     }
-    None
 }
 
 /// Identifies local cells that are written at most once and never mutably borrowed or raw-viewed.
@@ -295,11 +267,11 @@ fn collect_local_facts(
             val_tid.len() + ref_tid.len() + val_int.len() + cell_tid.len() + cell_int.len();
 
         // Propagate block parameters whose every incoming edge passes the same constant.
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             if block.params.is_empty() {
                 continue;
             }
-            let Some(edges) = incoming.get(&block.id) else {
+            let Some(edges) = incoming.get(&block_id) else {
                 continue;
             };
             if edges.is_empty() {
@@ -493,7 +465,7 @@ fn collect_local_facts(
                         }
                     }
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         args,
                         ..
                     } => {
@@ -587,7 +559,7 @@ fn is_pure_summary_op(
             matches!(interns.str(*name), Some("type_id" | "type_id_eq"))
         }
         OpKind::Call {
-            callee: Callee::Direct { link_name, .. },
+            callee: RCallee::Direct { link_name, .. },
             args,
             ..
         } if args.is_empty() => interns.str(*link_name).is_some_and(|callee| {
@@ -605,7 +577,7 @@ fn summarize_pure_zero_arg(
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
 ) -> Option<PureSummary> {
-    if !func.params.is_empty() || func.blocks.is_empty() {
+    if !func.params().is_empty() || func.blocks.is_empty() {
         return None;
     }
     let table = &interns.types;
@@ -622,7 +594,7 @@ fn summarize_pure_zero_arg(
             }
         }
         match &block.term {
-            RTerm::Goto(next, _) => cur = *next,
+            RTerm::Goto(target) => cur = target.block,
             RTerm::Return(Some(v)) => break *v,
             _ => return None,
         }
@@ -653,7 +625,6 @@ fn try_fold_op(
     op: &Op,
     table: &BTreeMap<JsName, LinkItem>,
     interns: &Interns,
-    std_crate_ids: &BTreeSet<u64>,
     facts: &LocalFacts,
     const_bool_fns: &BTreeMap<JsName, bool>,
 ) -> Option<ConstTree> {
@@ -661,7 +632,8 @@ fn try_fold_op(
     let ty_table = &interns.types;
     match &op.kind {
         OpKind::Call {
-            callee: Callee::Direct { item, link_name },
+            callee: RCallee::Direct { link_name, .. },
+            semantic,
             args,
             ..
         } => {
@@ -675,12 +647,7 @@ fn try_fold_op(
                 }
             }
             if args.len() == 2 {
-                match classify_core_type_id_cmp(
-                    table,
-                    std_crate_ids,
-                    item.definition.crate_id,
-                    callee_name,
-                )? {
+                match classify_core_type_id_cmp(semantic, table, callee_name)? {
                     CoreTypeIdCmp::ValEq => {
                         let (_, a) = *facts.val_tid.get(&args[0])?;
                         let (_, b) = *facts.val_tid.get(&args[1])?;
@@ -758,18 +725,10 @@ fn fold_function(
     func: &mut Func,
     table: &BTreeMap<JsName, LinkItem>,
     interns: &Interns,
-    std_crate_ids: &BTreeSet<u64>,
     const_type_id_fns: &BTreeMap<JsName, (TypeId, u128)>,
     const_bool_fns: &BTreeMap<JsName, bool>,
 ) -> bool {
-    if !func_mentions_type_id(
-        func,
-        table,
-        interns,
-        std_crate_ids,
-        const_type_id_fns,
-        const_bool_fns,
-    ) {
+    if !func_mentions_type_id(func, table, interns, const_type_id_fns, const_bool_fns) {
         return false;
     }
     let mut any_changed = false;
@@ -778,17 +737,13 @@ fn fold_function(
         let mut round_changed = false;
         for block in &mut func.blocks {
             for op in &mut block.plain_ops {
-                if let Some(const_tree) =
-                    try_fold_op(op, table, interns, std_crate_ids, &facts, const_bool_fns)
-                {
+                if let Some(const_tree) = try_fold_op(op, table, interns, &facts, const_bool_fns) {
                     op.kind = OpKind::Const(const_tree);
                     round_changed = true;
                 }
             }
             let invoke_action = if let RTerm::Invoke { op, .. } = &block.term {
-                if let Some(const_tree) =
-                    try_fold_op(op, table, interns, std_crate_ids, &facts, const_bool_fns)
-                {
+                if let Some(const_tree) = try_fold_op(op, table, interns, &facts, const_bool_fns) {
                     Some(Some(const_tree))
                 } else if is_pure_summary_op(op, interns, const_type_id_fns, const_bool_fns) {
                     Some(None)
@@ -800,17 +755,13 @@ fn fold_function(
             };
             if let Some(maybe_const) = invoke_action {
                 let term = std::mem::replace(&mut block.term, RTerm::Unreachable);
-                if let RTerm::Invoke {
-                    mut op,
-                    normal: (target, args),
-                    ..
-                } = term
-                {
+                if let RTerm::Invoke { op, normal, .. } = term {
+                    let mut op = op.into_op();
                     if let Some(const_tree) = maybe_const {
                         op.kind = OpKind::Const(const_tree);
                     }
-                    block.plain_ops.push(*op);
-                    block.term = RTerm::Goto(target, args);
+                    block.plain_ops.push(op);
+                    block.term = RTerm::Goto(normal);
                     round_changed = true;
                 }
             }
@@ -831,8 +782,7 @@ pub(crate) fn fold_const_type_id_branches<S>(
     live: &BTreeSet<JsName>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, rcgjs_object::jir::decline::Decline>>,
 ) {
-    let std_crate_ids = crate::analysis::byte_views::collect_std_crate_ids(table);
-    if !program_uses_type_id(table, live, funcs, &std_crate_ids) {
+    if !program_uses_type_id(table, live, funcs) {
         return;
     }
     let debug = std::env::var_os("RCGJS_TYPEID_DEBUG").is_some();
@@ -853,14 +803,7 @@ pub(crate) fn fold_const_type_id_branches<S>(
                 continue;
             };
             let allow_bool = touched_fns.contains(name)
-                || func_mentions_type_id(
-                    func,
-                    table,
-                    interns,
-                    &std_crate_ids,
-                    &const_type_id_fns,
-                    &const_bool_fns,
-                );
+                || func_mentions_type_id(func, table, interns, &const_type_id_fns, &const_bool_fns);
             if let Some(summary) =
                 summarize_pure_zero_arg(func, interns, &const_type_id_fns, &const_bool_fns)
             {
@@ -892,27 +835,31 @@ pub(crate) fn fold_const_type_id_branches<S>(
             let Some(Ok(cur)) = funcs.get(name) else {
                 continue;
             };
-            let mut candidate = cur.as_func().clone();
-            if fold_function(
-                &mut candidate,
-                table,
+            if let Ok((verified, ())) = cur.clone().try_pass_with_interns(
                 interns,
-                &std_crate_ids,
-                &const_type_id_fns,
-                &const_bool_fns,
-            ) {
-                let carriers = crate::opt::observed_carriers(&candidate);
-                if let Ok(verified) =
-                    candidate.into_verified_carriers_with_interns::<S>(interns, carriers)
-                {
-                    if debug {
-                        let path = table.get(name).map_or("", |it| it.debug_path.as_str());
-                        eprintln!("[type_id_fold] r{round} folded {path}");
+                crate::opt::observed_carriers,
+                |candidate| {
+                    if fold_function(
+                        candidate,
+                        table,
+                        interns,
+                        &const_type_id_fns,
+                        &const_bool_fns,
+                    ) {
+                        PassResult::Changed(())
+                    } else {
+                        PassResult::Abort(())
                     }
-                    funcs.insert(name.clone(), Ok(verified));
-                    touched_fns.insert(name.clone());
-                    any_fn_changed = true;
+                },
+                |_| (),
+            ) {
+                if debug {
+                    let path = table.get(name).map_or("", |it| it.debug_path.as_str());
+                    eprintln!("[type_id_fold] r{round} folded {path}");
                 }
+                funcs.insert(name.clone(), Ok(verified));
+                touched_fns.insert(name.clone());
+                any_fn_changed = true;
             }
         }
 
@@ -926,16 +873,14 @@ pub(crate) fn fold_const_type_id_branches<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mires_jir_ssa::repr::FuncBuilder;
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, SwitchCase, ThrowingOpKind};
     use rcgjs_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
         AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
     };
-    use rcgjs_object::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeMeta,
-    };
+    use rcgjs_object::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
     use rcgjs_object::object::ItemMap;
 
     const NO_ORIGIN: OriginId = OriginId(0);
@@ -945,17 +890,7 @@ mod tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.clamp(1, 4)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -965,7 +900,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -974,16 +908,13 @@ mod tests {
     }
 
     fn int_desc(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-        let mut d = base_desc(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-        d.js.int = Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        });
+        let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let mut d = base_desc(
+            id,
+            TypeKind::Integer { signed, width },
+            u64::from(width.bytes()),
+        );
+        d.js.int = Some(IntFacts { signed, width });
         d
     }
 
@@ -1028,8 +959,10 @@ mod tests {
     }
 
     fn mk_item(name: &str, crate_name: &str, debug_path: &str, interns: Interns) -> LinkItem {
-        let mut jir = LinkJir::default();
-        jir.use_interns(interns);
+        let jir = LinkJir::from_summary_with_interns(
+            crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None),
+            std::sync::Arc::new(interns),
+        );
         LinkItem {
             name: JsName::new(name.to_owned()),
             kind: ItemKind::Fn,
@@ -1130,15 +1063,13 @@ mod tests {
         let call_a = hb.op(
             e,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(1),
                     link_name: s_of_a,
                 },
-                function: None,
                 args: vec![],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             TID_TY,
             NO_ORIGIN,
@@ -1146,15 +1077,13 @@ mod tests {
         let call_b = hb.op(
             e,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(2),
                     link_name: s_of_b,
                 },
-                function: None,
                 args: vec![],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             TID_TY,
             NO_ORIGIN,
@@ -1197,21 +1126,19 @@ mod tests {
         );
         let eq_res = hb.invoke_op(
             e,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(99),
                     link_name: s_eq,
                 },
-                function: None,
                 args: vec![ra, rb],
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
-                host: None,
+                semantic: CallSemantic::Standard(StandardOperation::TypeIdPartialEq),
             },
             BOOL_TY,
             NO_ORIGIN,
-            (b_after_eq, vec![]),
-            (b_unwind, vec![]),
+            BlockTarget::bare(b_after_eq),
+            BlockTarget::bare(b_unwind),
         );
         let c_false = hb.op(
             b_after_eq,
@@ -1224,8 +1151,8 @@ mod tests {
             RTerm::Switch {
                 scrut: eq_res,
                 scrut_ty: BOOL_TY,
-                cases: vec![(0, b_merge, vec![c_false])],
-                default: (b_second, vec![]),
+                cases: vec![SwitchCase::new(0, BlockTarget::new(b_merge, vec![c_false]))],
+                default: BlockTarget::bare(b_second),
             },
         );
         let c_true = hb.op(
@@ -1234,7 +1161,10 @@ mod tests {
             BOOL_TY,
             NO_ORIGIN,
         );
-        hb.terminate(b_second, RTerm::Goto(b_merge, vec![c_true]));
+        hb.terminate(
+            b_second,
+            RTerm::Goto(BlockTarget::new(b_merge, vec![c_true])),
+        );
         hb.terminate(b_merge, RTerm::Return(Some(merge_param)));
 
         // caller(): if use_special_svd2() { Zombie } else { return 7 }
@@ -1248,15 +1178,13 @@ mod tests {
         let cond = cb_fn.op(
             ce,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(3),
                     link_name: s_helper,
                 },
-                function: None,
                 args: vec![],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             BOOL_TY,
             NO_ORIGIN,
@@ -1266,8 +1194,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL_TY,
-                cases: vec![(0, b_live, vec![])],
-                default: (b_dead, vec![]),
+                cases: vec![SwitchCase::bare(0, b_live)],
+                default: BlockTarget::bare(b_dead),
             },
         );
         cb_fn.effect(b_dead, OpKind::Zombie(s_zombie), OriginId(1));
@@ -1301,12 +1229,9 @@ mod tests {
         );
         table.insert(
             eq_name.clone(),
-            mk_item(
-                eq_name.as_str(),
-                "core",
-                "<core::any::TypeId as core::cmp::PartialEq>::eq",
-                make_interns(),
-            ),
+            // Deliberately unrelated crate_name and debug_path: folding must rely solely on
+            // canonical `StandardOperation::TypeIdPartialEq`, never string heuristics.
+            mk_item(eq_name.as_str(), "app", "app::opaque_eq", make_interns()),
         );
         table.insert(
             helper_name.clone(),

@@ -8,14 +8,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{Carrier, CellId, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{
+    Carrier, CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use crate::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, Callee, CastKind, ConstTree, GlobalReference, ItemId,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId,
     StandardOperation, TypeId,
 };
 use crate::jir::types::{PointerForm, TypeKind, TypeTable};
 
-use super::plan::{refuses, type_table, AbiPlan};
+use super::plan::{refuses, type_table, PlannedAbi};
 use super::shapes::{FlatParamKind, LaneComponent, ProductNode};
 
 /// Read-only program context passed into [`specialize_zero_offset_slices`].
@@ -47,6 +49,21 @@ enum RetZeroMode {
     AlwaysZero,
 }
 
+/// Return-value zero-offset verification state for one function body, replacing the correlated
+/// `(ret_candidate: bool, always_zero_ret: bool, returns: Vec<ValueId>)` triple.
+enum RetZeroState {
+    Disallowed,
+    AlwaysZero,
+    CheckReturns(Vec<ValueId>),
+}
+
+impl RetZeroState {
+    #[inline]
+    fn is_candidate(&self) -> bool {
+        !matches!(self, Self::Disallowed)
+    }
+}
+
 struct OffZeroBody<'a> {
     item: ItemId,
     trust_own_params: bool,
@@ -61,9 +78,7 @@ struct OffZeroBody<'a> {
     mutated_values: BTreeSet<ValueId>,
     tracked_slices: Vec<ValueId>,
     tracked_ptrs: Vec<ValueId>,
-    ret_candidate: bool,
-    always_zero_ret: bool,
-    returns: Vec<ValueId>,
+    ret_zero: RetZeroState,
 }
 
 struct CollectedBodies<'a> {
@@ -77,7 +92,7 @@ struct CollectedBodies<'a> {
 /// leaves inside `RecursiveShape` parameters) are provably called exclusively with `off === 0`.
 pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
     ctx: ZeroOffsetContext<'_, F>,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) {
     if plan.is_empty() {
         return;
@@ -96,7 +111,7 @@ pub(super) fn specialize_zero_offset_slices<F: std::borrow::Borrow<Func>>(
 
 fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'_, F>,
-    plan: &AbiPlan,
+    plan: &PlannedAbi,
 ) -> Option<BTreeSet<ItemId>> {
     if ctx.chunked {
         return None;
@@ -108,12 +123,12 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
         let func: &Func = func.borrow();
         let link_item = ctx.table.get(name);
         let semantic = link_item
-            .and_then(|it| it.jir.body.as_ref())
-            .map(|b| b.semantic);
+            .and_then(|it| it.jir.body())
+            .and_then(|b| b.semantic());
         let is_special_runtime = matches!(
             semantic,
             Some(
-                BodySemantic::DropGlue(_)
+                BodySemantic::DropGlue { .. }
                     | BodySemantic::PanicImpl
                     | BodySemantic::JsExport
                     | BodySemantic::JsExportOut
@@ -142,18 +157,20 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
         }
         let caller_sites = plan.caller_site_retargets(name);
         let callee_list = edges.entry(func.item).or_default();
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (oi, op) in block.all_ops().enumerate() {
                 if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    function: None,
-                    host: None,
+                    callee: RCallee::Direct { item, .. },
+                    semantic,
                     ..
                 } = &op.kind
                 {
+                    if semantic.is_host() {
+                        continue;
+                    }
                     callee_list.push(*item);
                     if let Some(&retarget) =
-                        caller_sites.and_then(|sites| sites.get(&(block.id, oi)))
+                        caller_sites.and_then(|sites| sites.get(&(block_id, oi)))
                     {
                         callee_list.push(retarget);
                     }
@@ -196,7 +213,7 @@ fn compute_reachable_items<F: std::borrow::Borrow<Func>>(
 
 fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     ctx: &ZeroOffsetContext<'a, F>,
-    plan: &AbiPlan,
+    plan: &PlannedAbi,
     reachable: Option<&BTreeSet<ItemId>>,
 ) -> CollectedBodies<'a> {
     let mut collected = CollectedBodies {
@@ -238,17 +255,19 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
         }
         let Some(types) = type_table(ctx.table, name) else {
             let caller_sites = plan.caller_site_retargets(name);
-            for block in &func.blocks {
+            for (block_id, block) in func.blocks.iter_enumerated() {
                 for (oi, op) in block.all_ops().enumerate() {
                     if let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        function: None,
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
                     } = &op.kind
                     {
+                        if semantic.is_host() {
+                            continue;
+                        }
                         let target = caller_sites
-                            .and_then(|sites| sites.get(&(block.id, oi)))
+                            .and_then(|sites| sites.get(&(block_id, oi)))
                             .copied()
                             .unwrap_or(*item);
                         collected.untrusted_callees.insert(target);
@@ -266,8 +285,8 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
         }
         let link_item = ctx.table.get(name);
         let semantic = link_item
-            .and_then(|it| it.jir.body.as_ref())
-            .map(|b| b.semantic);
+            .and_then(|it| it.jir.body())
+            .and_then(|b| b.semantic());
         let in_place_flat =
             plan.flat_map().contains_key(&func.item) && plan.target_name(func.item) == Some(name);
         let internal_non_flat = !plan.flat_map().contains_key(&func.item)
@@ -349,8 +368,8 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
         let source_semantic = ctx
             .table
             .get(source_name)
-            .and_then(|it| it.jir.body.as_ref())
-            .map(|b| b.semantic);
+            .and_then(|it| it.jir.body())
+            .and_then(|b| b.semantic());
         let clone_ret_mode = if ctx.excluded.contains(&clone_item)
             || ctx.excluded.contains(&func.item)
             || plan.target_name(clone_item) != Some(clone_name)
@@ -400,7 +419,7 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
 
 fn seed_fixpoint_sets(
     collected: &CollectedBodies<'_>,
-    plan: &AbiPlan,
+    plan: &PlannedAbi,
 ) -> (BTreeSet<(ItemId, SliceSlot)>, BTreeSet<ItemId>) {
     let mut param_zero: BTreeSet<(ItemId, SliceSlot)> = BTreeSet::new();
     for (&item, sig) in plan.flat_map() {
@@ -454,7 +473,7 @@ fn seed_fixpoint_sets(
         {
             continue;
         }
-        for (pos, &p) in body.func.params.iter().enumerate() {
+        for (pos, &p) in body.func.params().iter().enumerate() {
             let def = body.func.values[p];
             if def.carrier == Carrier::Baseline && slice_element_ty(body.types, def.ty).is_some() {
                 param_zero.insert((body.item, SliceSlot::Top(pos)));
@@ -465,7 +484,7 @@ fn seed_fixpoint_sets(
     let ret_zero: BTreeSet<ItemId> = collected
         .bodies
         .iter()
-        .filter(|b| b.ret_candidate)
+        .filter(|b| b.ret_zero.is_candidate())
         .map(|b| b.item)
         .collect();
     (param_zero, ret_zero)
@@ -479,7 +498,7 @@ fn solve_zero_offset_fixpoint(
     let mut item_dependents: BTreeMap<ItemId, Vec<usize>> = BTreeMap::new();
     let mut dirty: Vec<bool> = vec![false; bodies.len()];
     for (bi, body) in bodies.iter().enumerate() {
-        if body.trust_own_params || body.ret_candidate {
+        if body.trust_own_params || body.ret_zero.is_candidate() {
             item_dependents.entry(body.item).or_default().push(bi);
             dirty[bi] = true;
         }
@@ -525,13 +544,12 @@ fn solve_zero_offset_fixpoint(
             }
 
             let mut changed_items: Vec<ItemId> = Vec::new();
-            if body.ret_candidate
-                && !body.always_zero_ret
-                && ret_zero.contains(&body.item)
-                && !body.returns.iter().all(|v| slice_zero.contains(v))
-            {
-                ret_zero.remove(&body.item);
-                changed_items.push(body.item);
+            if let RetZeroState::CheckReturns(returns) = &body.ret_zero {
+                if ret_zero.contains(&body.item) && !returns.iter().all(|v| slice_zero.contains(v))
+                {
+                    ret_zero.remove(&body.item);
+                    changed_items.push(body.item);
+                }
             }
 
             for (callee, args) in &body.calls {
@@ -588,7 +606,7 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
     param_zero: &BTreeSet<(ItemId, SliceSlot)>,
     ret_zero: &BTreeSet<ItemId>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) {
     let mut updated_items: BTreeSet<ItemId> = BTreeSet::new();
     for &(item, slot) in param_zero {
@@ -602,7 +620,6 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
             updated_items.insert(item);
         }
     }
-    let mut narrowed_result = false;
     for &item in ret_zero {
         if collected.untrusted_callees.contains(&item)
             || collected.entry_targeted_items.contains(&item)
@@ -611,11 +628,7 @@ fn apply_zero_offset_results<F: std::borrow::Borrow<Func>>(
         }
         if plan.mark_zero_offset_slice_result(item) {
             updated_items.insert(item);
-            narrowed_result = true;
         }
-    }
-    if narrowed_result {
-        plan.recompute_registers();
     }
     for item in updated_items {
         plan.refresh_decision_for_item(item, funcs);
@@ -661,7 +674,7 @@ fn first_param_is_native_global_vec(
     types: &TypeTable,
 ) -> bool {
     native_vec_enabled
-        && func.params.first().is_some_and(|&p| {
+        && func.params().first().is_some_and(|&p| {
             func.ty(p)
                 .and_then(|t| ptr_pointee_ty(types, t))
                 .is_some_and(|(vt, _)| {
@@ -694,7 +707,7 @@ fn build_off_zero_body<'a>(
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
-    plan: &AbiPlan,
+    plan: &PlannedAbi,
 ) -> OffZeroBody<'a> {
     let caller_sites = plan.caller_site_retargets(name);
     let mut calls = Vec::new();
@@ -702,26 +715,23 @@ fn build_off_zero_body<'a>(
     let mut mutated_values = BTreeSet::new();
     let mut cell_stores: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
     let mut bad_cells: BTreeSet<CellId> = BTreeSet::new();
-    let mut block_index: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
     let mut returns = Vec::new();
     let mut has_void_return = false;
 
     for (bi, block) in func.blocks.iter_enumerated() {
-        block_index.insert(block.id, bi);
         for (oi, op) in block.all_ops().enumerate() {
             if let Some(res) = op.result {
                 value_defs.insert(res, (bi, oi));
             }
             match &op.kind {
                 OpKind::Call {
-                    callee: Callee::Direct { item: callee, .. },
-                    function: None,
+                    callee: RCallee::Direct { item: callee, .. },
                     args,
-                    host: None,
+                    semantic,
                     ..
-                } => {
+                } if !semantic.is_host() => {
                     let target = caller_sites
-                        .and_then(|sites| sites.get(&(block.id, oi)))
+                        .and_then(|sites| sites.get(&(bi, oi)))
                         .copied()
                         .unwrap_or(*callee);
                     calls.push((target, args.clone()));
@@ -773,8 +783,8 @@ fn build_off_zero_body<'a>(
         .collect();
 
     let mut block_param_incomings: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
-    for block in &func.blocks {
-        if block.id != RBlockId(0) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id != RBlockId(0) {
             for &param in &block.params {
                 block_param_incomings.entry(param).or_default();
             }
@@ -785,10 +795,10 @@ fn build_off_zero_body<'a>(
             if target == RBlockId(0) {
                 continue;
             }
-            let Some(&bi) = block_index.get(&target) else {
+            let Some(target_block) = func.blocks.get(target) else {
                 continue;
             };
-            for (pos, &param) in func.blocks[bi].params.iter().enumerate() {
+            for (pos, &param) in target_block.params.iter().enumerate() {
                 if let Some(&arg) = args.get(pos) {
                     block_param_incomings.entry(param).or_default().push(arg);
                 }
@@ -797,7 +807,7 @@ fn build_off_zero_body<'a>(
     }
 
     let param_indices: BTreeMap<ValueId, usize> = func
-        .params
+        .params()
         .iter()
         .enumerate()
         .map(|(i, &v)| (v, i))
@@ -816,10 +826,17 @@ fn build_off_zero_body<'a>(
         }
     }
 
-    let ret_candidate = ret_mode != RetZeroMode::Disallowed
-        && !has_void_return
-        && !returns.is_empty()
-        && slice_element_ty(types, func.sig.result).is_some();
+    let ret_zero = if ret_mode == RetZeroMode::Disallowed
+        || has_void_return
+        || returns.is_empty()
+        || slice_element_ty(types, func.sig.result).is_none()
+    {
+        RetZeroState::Disallowed
+    } else if ret_mode == RetZeroMode::AlwaysZero {
+        RetZeroState::AlwaysZero
+    } else {
+        RetZeroState::CheckReturns(returns)
+    };
 
     OffZeroBody {
         item,
@@ -835,9 +852,7 @@ fn build_off_zero_body<'a>(
         mutated_values,
         tracked_slices,
         tracked_ptrs,
-        ret_candidate,
-        always_zero_ret: ret_candidate && ret_mode == RetZeroMode::AlwaysZero,
-        returns,
+        ret_zero,
     }
 }
 
@@ -1023,12 +1038,10 @@ fn value_is_zero_offset_slice(
         }
         OpKind::Call {
             callee,
-            function: None,
             args,
             semantic,
-            host: None,
             ..
-        } => match semantic {
+        } if !semantic.is_host() && callee.indirect_function().is_none() => match semantic {
             CallSemantic::Standard(
                 StandardOperation::NativeVecAsSlice
                 | StandardOperation::NativeVecAsMutSlice
@@ -1036,7 +1049,7 @@ fn value_is_zero_offset_slice(
                 | StandardOperation::VecAsMutSlice,
             ) => receiver_is_native_global_vec(body, args),
             CallSemantic::Ordinary => match callee {
-                Callee::Direct { item, .. } => ret_zero.contains(item),
+                RCallee::Direct { item, .. } => ret_zero.contains(item),
                 _ => false,
             },
             _ => false,
@@ -1071,7 +1084,7 @@ fn value_is_zero_offset_ptr(
         OpKind::Copy(src) | OpKind::Move(src) => ptr_zero.contains(src),
         OpKind::Const(ConstTree::Address(_)) => true,
         OpKind::Const(ConstTree::Global {
-            target: GlobalReference::Static { .. },
+            target: GlobalReference::Static(_),
             offset: 0,
         }) => true,
         OpKind::Call {
@@ -1080,7 +1093,6 @@ fn value_is_zero_offset_ptr(
                 CallSemantic::Standard(
                     StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr,
                 ),
-            host: None,
             ..
         } => receiver_is_native_global_vec(body, args),
         OpKind::Cast {

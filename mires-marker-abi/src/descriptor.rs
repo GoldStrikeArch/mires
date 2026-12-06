@@ -19,11 +19,12 @@
 //!   different version is named as such rather than mis-read.
 //! * `<shape>` is one letter, [`Shape::letter`].
 //! * `<flags>` is a run of distinct letters, or `-` for none. `n` is a nullable return, `g` is a
-//!   path rooted at the global scope, and `f` catches a synchronous host throw into `Result`. `n`
-//!   and `f` are mutually exclusive.
+//!   path rooted at the global scope, `f` catches a synchronous host throw into `Result`, and `v`
+//!   spreads the trailing argument. `n` and `f` are mutually exclusive and illegal on setters.
 //! * `<slots>` is the per-slot contract, `-` where no slot is annotated: a `,` separated run of
 //!   `<key><letters>` entries in slot order, the key a decimal parameter index or `*` for the
-//!   result, the letters a run of [`Fact`]s. See [`SlotFacts`].
+//!   result, the letters a run of [`CarrierFact`]s followed by [`ObservationFact`]s. See
+//!   [`SlotFacts`].
 //! * the two lengths are byte counts, and the payload is the module specifier followed by the
 //!   JavaScript name, concatenated.
 //!
@@ -33,14 +34,9 @@
 //! # Where a path is rooted
 //!
 //! Three roots exist and every declaration has exactly one, answered by [`Descriptor::root`]: the
-//! call's first argument, a module's imported binding, or the global scope. A module specifier
-//! names the second; the `g` flag names the third; the absence of both leaves a member shape on
-//! its argument, which is the common case and so the one that needs no spelling.
-//!
-//! The flag exists because a member shape has an argument to fall back on and a call does not. A
-//! `call` or a `new` with no module is already global, because there is no receiver for it to be
-//! anything else; a `get` with no module would silently read a property of argument zero. So a
-//! global `Math.max(..)` needs no flag and a global `location.href` does.
+//! call's first argument, a module's imported binding, or the global scope. Illegal combinations
+//! (such as a module root on an indexed operation, a non-plain return kind on a setter, or a
+//! variadic flag on a property read/write/index/has) are unrepresentable in [`JsOp`].
 //!
 //! # Why lengths rather than a delimiter
 //!
@@ -63,15 +59,56 @@ pub const PREFIX: &str = "rcgjs.ext.";
 
 /// The descriptor format version. A change to the grammar above bumps this.
 ///
-/// Version 2 added the `g` flag ([`RootSpec::Global`]). Version 3 added the `<slots>` field,
-/// the per-slot host contract. New shape letters, flags and [`Fact`]s are backward compatible
-/// because older descriptors keep their exact encoding; a new FIELD is not, and is what a bump is
-/// for.
+/// Version 2 added the `g` flag (global root). Version 3 added the `<slots>` field, the per-slot
+/// host contract. New shape letters, flags and [`Fact`]s are backward compatible because older
+/// descriptors keep their exact encoding; a new FIELD is not, and is what a bump is for.
 pub const VERSION: u32 = 3;
 
 /// The versions [`Descriptor::decode`] reads, newest first. A version outside this set is named
 /// rather than read, so a mismatched macro and backend report each other.
 const READS: [u32; 2] = [3, 2];
+
+/// Non-empty ECMAScript module specifier (e.g. `"chart.js"`, `"@scope/pkg"`, `"node:fs"`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ModuleSpecifier(String);
+
+impl ModuleSpecifier {
+    /// Wraps `specifier` if non-empty.
+    #[must_use]
+    pub fn new(specifier: &str) -> Option<Self> {
+        (!specifier.is_empty()).then(|| Self(specifier.to_owned()))
+    }
+
+    /// Wraps an owned `String` if non-empty without reallocating.
+    #[must_use]
+    pub fn from_string(specifier: String) -> Option<Self> {
+        (!specifier.is_empty()).then_some(Self(specifier))
+    }
+
+    /// Borrows the non-empty specifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes this wrapper and returns the inner `String`.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for ModuleSpecifier {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ModuleSpecifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Which JavaScript operation a declaration names.
 ///
@@ -173,25 +210,110 @@ pub enum ReturnKind {
     Fallible,
 }
 
-/// Where a declaration specifies its path root, before shape defaults apply.
+/// Where a receiverless binding operation (`Call` or `New`) is rooted.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum RootSpec {
-    /// Neither `global` nor a module specifier was given.
+pub enum BindingRoot {
+    /// Rooted at the global scope without writing the explicit wire `g` flag.
     #[default]
-    Default,
-    /// Explicitly rooted at the global scope (`g` flag).
     Global,
-    /// Imported from the named JavaScript module.
-    Module(String),
+    /// Rooted at the global scope with the explicit wire `g` flag (`#[js(global, ..)]`).
+    ExplicitGlobal,
+    /// Imported from the named non-empty JavaScript module.
+    Module(ModuleSpecifier),
 }
 
-impl RootSpec {
-    /// The non-empty module specifier, if rooted at a module.
+impl BindingRoot {
+    /// Returns the non-empty module specifier if imported from a module.
     #[must_use]
     pub fn module(&self) -> Option<&str> {
         match self {
-            Self::Module(module) if !module.is_empty() => Some(module.as_str()),
-            Self::Default | Self::Global | Self::Module(_) => None,
+            Self::Module(spec) => Some(spec.as_str()),
+            Self::Global | Self::ExplicitGlobal => None,
+        }
+    }
+
+    /// Whether the explicit wire `g` flag is written.
+    #[must_use]
+    pub const fn has_global_flag(&self) -> bool {
+        matches!(self, Self::ExplicitGlobal)
+    }
+
+    /// Resolved [`Root`] kind.
+    #[must_use]
+    pub const fn root(&self) -> Root {
+        match self {
+            Self::Global | Self::ExplicitGlobal => Root::Global,
+            Self::Module(_) => Root::Module,
+        }
+    }
+}
+
+/// Where a member operation (`Method`, `Get`, or `Set`) is rooted.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum MemberRoot {
+    /// The call's first argument (receiver).
+    #[default]
+    Argument,
+    /// Explicitly rooted at the global scope (`g` flag).
+    Global,
+    /// Imported from the named non-empty JavaScript module.
+    Module(ModuleSpecifier),
+}
+
+impl MemberRoot {
+    /// Returns the non-empty module specifier if imported from a module.
+    #[must_use]
+    pub fn module(&self) -> Option<&str> {
+        match self {
+            Self::Module(spec) => Some(spec.as_str()),
+            Self::Argument | Self::Global => None,
+        }
+    }
+
+    /// Whether the explicit wire `g` flag is written.
+    #[must_use]
+    pub const fn has_global_flag(&self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// Resolved [`Root`] kind.
+    #[must_use]
+    pub const fn root(&self) -> Root {
+        match self {
+            Self::Argument => Root::Argument,
+            Self::Global => Root::Global,
+            Self::Module(_) => Root::Module,
+        }
+    }
+}
+
+/// Where an indexed or computed operation (`Index`, `IndexSet`, `Has`, or `ComputedMethod`) is
+/// rooted.
+///
+/// Module roots are unrepresentable for indexed operations: they always walk from argument 0 or
+/// an explicit global path.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IndexedRoot {
+    /// The call's first argument (receiver).
+    #[default]
+    Argument,
+    /// Explicitly rooted at the global scope (`g` flag).
+    Global,
+}
+
+impl IndexedRoot {
+    /// Whether the explicit wire `g` flag is written.
+    #[must_use]
+    pub const fn has_global_flag(self) -> bool {
+        matches!(self, Self::Global)
+    }
+
+    /// Resolved [`Root`] kind.
+    #[must_use]
+    pub const fn root(self) -> Root {
+        match self {
+            Self::Argument => Root::Argument,
+            Self::Global => Root::Global,
         }
     }
 }
@@ -205,6 +327,151 @@ pub enum Root {
     Module,
     /// A name the host already has, imported from nothing.
     Global,
+}
+
+/// Typed JavaScript operation carried by a [`Descriptor`].
+///
+/// Illegal combinations — `variadic` on non-call operations (`Get`, `Set`, `Index`, `IndexSet`,
+/// `Has`), non-`Plain` returns on setters (`Set`, `IndexSet`), `Module` roots on indexed/computed
+/// operations (`Index`, `IndexSet`, `Has`, `ComputedMethod`), and `Argument` roots on `Call`/`New`
+/// — are unrepresentable by construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum JsOp {
+    /// `name(a, b)`: a call of an imported binding or global.
+    Call {
+        root: BindingRoot,
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    /// `new name(a, b)`: construction of an imported binding or global.
+    New {
+        root: BindingRoot,
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    /// `a.name(b, c)` (or module/global-rooted method call).
+    Method {
+        root: MemberRoot,
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    /// `a.name` (or module/global-rooted property read).
+    Get {
+        root: MemberRoot,
+        return_kind: ReturnKind,
+    },
+    /// `a.name = b` (or module/global-rooted property write). Always plain return.
+    Set { root: MemberRoot },
+    /// `a[b]`: index read off argument 0 or a global path.
+    Index {
+        root: IndexedRoot,
+        return_kind: ReturnKind,
+    },
+    /// `a[b] = c`: index write off argument 0 or a global path. Always plain return.
+    IndexSet { root: IndexedRoot },
+    /// `Reflect.has(a, b)` (`b in a`) off argument 0 or a global path.
+    Has {
+        root: IndexedRoot,
+        return_kind: ReturnKind,
+    },
+    /// `a[b](c, d)`: computed method call off argument 0 or a global path.
+    ComputedMethod {
+        root: IndexedRoot,
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+}
+
+impl JsOp {
+    /// The coarse [`Shape`] tag of this operation.
+    #[must_use]
+    pub const fn shape(&self) -> Shape {
+        match self {
+            Self::Call { .. } => Shape::Call,
+            Self::New { .. } => Shape::New,
+            Self::Method { .. } => Shape::Method,
+            Self::Get { .. } => Shape::Get,
+            Self::Set { .. } => Shape::Set,
+            Self::Index { .. } => Shape::Index,
+            Self::IndexSet { .. } => Shape::IndexSet,
+            Self::Has { .. } => Shape::Has,
+            Self::ComputedMethod { .. } => Shape::ComputedMethod,
+        }
+    }
+
+    /// How the returned value is adapted at the Rust boundary.
+    #[must_use]
+    pub const fn return_kind(&self) -> ReturnKind {
+        match self {
+            Self::Call { return_kind, .. }
+            | Self::New { return_kind, .. }
+            | Self::Method { return_kind, .. }
+            | Self::Get { return_kind, .. }
+            | Self::Index { return_kind, .. }
+            | Self::Has { return_kind, .. }
+            | Self::ComputedMethod { return_kind, .. } => *return_kind,
+            Self::Set { .. } | Self::IndexSet { .. } => ReturnKind::Plain,
+        }
+    }
+
+    /// Whether the final passed argument is spread into the JS call (`...rest`).
+    #[must_use]
+    pub const fn is_variadic(&self) -> bool {
+        match self {
+            Self::Call { variadic, .. }
+            | Self::New { variadic, .. }
+            | Self::Method { variadic, .. }
+            | Self::ComputedMethod { variadic, .. } => *variadic,
+            Self::Get { .. }
+            | Self::Set { .. }
+            | Self::Index { .. }
+            | Self::IndexSet { .. }
+            | Self::Has { .. } => false,
+        }
+    }
+
+    /// Resolved [`Root`] of this operation.
+    #[must_use]
+    pub const fn root(&self) -> Root {
+        match self {
+            Self::Call { root, .. } | Self::New { root, .. } => root.root(),
+            Self::Method { root, .. } | Self::Get { root, .. } | Self::Set { root } => root.root(),
+            Self::Index { root, .. }
+            | Self::IndexSet { root }
+            | Self::Has { root, .. }
+            | Self::ComputedMethod { root, .. } => root.root(),
+        }
+    }
+
+    /// Non-empty module specifier, if rooted at an ES module import.
+    #[must_use]
+    pub fn module(&self) -> Option<&str> {
+        match self {
+            Self::Call { root, .. } | Self::New { root, .. } => root.module(),
+            Self::Method { root, .. } | Self::Get { root, .. } | Self::Set { root } => {
+                root.module()
+            }
+            Self::Index { .. }
+            | Self::IndexSet { .. }
+            | Self::Has { .. }
+            | Self::ComputedMethod { .. } => None,
+        }
+    }
+
+    /// Whether this operation writes the wire `g` flag.
+    #[must_use]
+    pub const fn has_global_flag(&self) -> bool {
+        match self {
+            Self::Call { root, .. } | Self::New { root, .. } => root.has_global_flag(),
+            Self::Method { root, .. } | Self::Get { root, .. } | Self::Set { root } => {
+                root.has_global_flag()
+            }
+            Self::Index { root, .. }
+            | Self::IndexSet { root }
+            | Self::Has { root, .. }
+            | Self::ComputedMethod { root, .. } => root.has_global_flag(),
+        }
+    }
 }
 
 /// One slot of a declaration: a parameter by position, or the result.
@@ -240,15 +507,9 @@ impl Slot {
     }
 }
 
-/// One thing a declaration says about one slot.
-///
-/// The first five are **carriers the slot accepts**: the representation planner may hand the host
-/// a value in that shape without materializing it first. The rest are **how the slot observes the
-/// value**, which is what decides whether an edge into the host may move off the baseline at all:
-/// a slot that only `reads` is a sink, one that `retains` what it `mutates` pins its edge, and one
-/// that `owns` its argument takes it over.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Fact {
+/// Carrier representation a declared host slot accepts without materializing to baseline first.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum CarrierFact {
     /// Accepts the baseline representation of the slot's Rust type.
     Baseline,
     /// Accepts a JavaScript string.
@@ -259,6 +520,119 @@ pub enum Fact {
     SliceView,
     /// Accepts the value as a plain JavaScript number, boolean or string.
     Scalar,
+}
+
+impl CarrierFact {
+    /// Every carrier fact in wire encoding order. Append only.
+    const ALL: [CarrierFact; 5] = [
+        CarrierFact::Baseline,
+        CarrierFact::HostString,
+        CarrierFact::NativeVec,
+        CarrierFact::SliceView,
+        CarrierFact::Scalar,
+    ];
+
+    /// Every carrier fact, in wire encoding order.
+    pub fn all() -> impl Iterator<Item = CarrierFact> {
+        Self::ALL.into_iter()
+    }
+
+    /// The wire letter this carrier fact is written as.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            CarrierFact::Baseline => 'b',
+            CarrierFact::HostString => 'h',
+            CarrierFact::NativeVec => 'v',
+            CarrierFact::SliceView => 's',
+            CarrierFact::Scalar => 'c',
+        }
+    }
+
+    /// The word `#[js(accepts(..))]` spells this carrier with.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            CarrierFact::Baseline => "baseline",
+            CarrierFact::HostString => "host_string",
+            CarrierFact::NativeVec => "native_vec",
+            CarrierFact::SliceView => "slice_view",
+            CarrierFact::Scalar => "scalar",
+        }
+    }
+
+    /// The carrier fact a wire letter names.
+    #[must_use]
+    pub const fn from_letter(letter: char) -> Option<CarrierFact> {
+        Some(match letter {
+            'b' => CarrierFact::Baseline,
+            'h' => CarrierFact::HostString,
+            'v' => CarrierFact::NativeVec,
+            's' => CarrierFact::SliceView,
+            'c' => CarrierFact::Scalar,
+            _ => return None,
+        })
+    }
+
+    /// The carrier fact an attribute word names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<CarrierFact> {
+        Some(match word {
+            "baseline" => CarrierFact::Baseline,
+            "host_string" => CarrierFact::HostString,
+            "native_vec" => CarrierFact::NativeVec,
+            "slice_view" => CarrierFact::SliceView,
+            "scalar" => CarrierFact::Scalar,
+            _ => return None,
+        })
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            CarrierFact::Baseline => 1 << 0,
+            CarrierFact::HostString => 1 << 1,
+            CarrierFact::NativeVec => 1 << 2,
+            CarrierFact::SliceView => 1 << 3,
+            CarrierFact::Scalar => 1 << 4,
+        }
+    }
+}
+
+/// Bitset of [`CarrierFact`]s accepted by one slot.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CarrierSet(u8);
+
+impl CarrierSet {
+    /// Empty carrier set (accepts baseline only).
+    pub const EMPTY: Self = Self(0);
+
+    /// Whether no carrier is explicitly declared.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether this set contains `carrier`.
+    #[must_use]
+    pub const fn has(self, carrier: CarrierFact) -> bool {
+        self.0 & carrier.bit() != 0
+    }
+
+    /// Returns this set with `carrier` added.
+    #[must_use]
+    pub const fn with(self, carrier: CarrierFact) -> Self {
+        Self(self.0 | carrier.bit())
+    }
+
+    /// Iterates every carrier in this set in wire encoding order.
+    pub fn iter(self) -> impl Iterator<Item = CarrierFact> {
+        CarrierFact::all().filter(move |carrier| self.has(*carrier))
+    }
+}
+
+/// How a declared host slot observes or acts on its value.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ObservationFact {
     /// Reads the value, and nothing more.
     Reads,
     /// Observes the value's JavaScript object identity.
@@ -277,207 +651,398 @@ pub enum Fact {
     Suspends,
 }
 
-impl Fact {
-    /// Every fact, in the order [`SlotFacts::letters`] writes them. Append only: an entry's
-    /// letter and bit position are part of the wire format.
-    const ALL: [Fact; 13] = [
-        Fact::Baseline,
-        Fact::HostString,
-        Fact::NativeVec,
-        Fact::SliceView,
-        Fact::Scalar,
-        Fact::Reads,
-        Fact::Identity,
-        Fact::Bytes,
-        Fact::Mutates,
-        Fact::Retains,
-        Fact::Owns,
-        Fact::Throws,
-        Fact::Suspends,
+impl ObservationFact {
+    /// Every observation fact in wire encoding order. Append only.
+    const ALL: [ObservationFact; 8] = [
+        ObservationFact::Reads,
+        ObservationFact::Identity,
+        ObservationFact::Bytes,
+        ObservationFact::Mutates,
+        ObservationFact::Retains,
+        ObservationFact::Owns,
+        ObservationFact::Throws,
+        ObservationFact::Suspends,
     ];
 
-    /// How many leading [`Fact::ALL`] entries are carriers a slot accepts.
-    const CARRIERS: usize = 5;
-
-    /// Every fact, in encoding order.
-    pub fn all() -> impl Iterator<Item = Fact> {
+    /// Every observation fact, in wire encoding order.
+    pub fn all() -> impl Iterator<Item = ObservationFact> {
         Self::ALL.into_iter()
     }
 
-    /// The carriers a slot can say it accepts, in encoding order.
-    pub fn carriers() -> impl Iterator<Item = Fact> {
-        Self::ALL[..Self::CARRIERS].iter().copied()
-    }
-
-    /// How a slot can say it observes its value, in encoding order.
-    pub fn observations() -> impl Iterator<Item = Fact> {
-        Self::ALL[Self::CARRIERS..].iter().copied()
-    }
-
-    /// Whether this fact names a carrier the slot accepts rather than an observation.
-    #[must_use]
-    pub const fn is_carrier(self) -> bool {
-        matches!(
-            self,
-            Fact::Baseline | Fact::HostString | Fact::NativeVec | Fact::SliceView | Fact::Scalar
-        )
-    }
-
-    /// The letter this fact is written as.
+    /// The wire letter this observation fact is written as.
     #[must_use]
     pub const fn letter(self) -> char {
         match self {
-            Fact::Baseline => 'b',
-            Fact::HostString => 'h',
-            Fact::NativeVec => 'v',
-            Fact::SliceView => 's',
-            Fact::Scalar => 'c',
-            Fact::Reads => 'r',
-            Fact::Identity => 'd',
-            Fact::Bytes => 'y',
-            Fact::Mutates => 'm',
-            Fact::Retains => 't',
-            Fact::Owns => 'o',
-            Fact::Throws => 'x',
-            Fact::Suspends => 'p',
+            ObservationFact::Reads => 'r',
+            ObservationFact::Identity => 'd',
+            ObservationFact::Bytes => 'y',
+            ObservationFact::Mutates => 'm',
+            ObservationFact::Retains => 't',
+            ObservationFact::Owns => 'o',
+            ObservationFact::Throws => 'x',
+            ObservationFact::Suspends => 'p',
         }
     }
 
-    /// The word `#[js(..)]` spells this fact with.
+    /// The word `#[js(..)]` spells this observation fact with.
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
-            Fact::Baseline => "baseline",
-            Fact::HostString => "host_string",
-            Fact::NativeVec => "native_vec",
-            Fact::SliceView => "slice_view",
-            Fact::Scalar => "scalar",
-            Fact::Reads => "reads",
-            Fact::Identity => "identity",
-            Fact::Bytes => "bytes",
-            Fact::Mutates => "mutates",
-            Fact::Retains => "retains",
-            Fact::Owns => "owns",
-            Fact::Throws => "throws",
-            Fact::Suspends => "suspends",
+            ObservationFact::Reads => "reads",
+            ObservationFact::Identity => "identity",
+            ObservationFact::Bytes => "bytes",
+            ObservationFact::Mutates => "mutates",
+            ObservationFact::Retains => "retains",
+            ObservationFact::Owns => "owns",
+            ObservationFact::Throws => "throws",
+            ObservationFact::Suspends => "suspends",
         }
     }
 
-    /// The fact a letter names.
+    /// The observation fact a wire letter names.
     #[must_use]
-    pub const fn from_letter(letter: char) -> Option<Fact> {
+    pub const fn from_letter(letter: char) -> Option<ObservationFact> {
         Some(match letter {
-            'b' => Fact::Baseline,
-            'h' => Fact::HostString,
-            'v' => Fact::NativeVec,
-            's' => Fact::SliceView,
-            'c' => Fact::Scalar,
-            'r' => Fact::Reads,
-            'd' => Fact::Identity,
-            'y' => Fact::Bytes,
-            'm' => Fact::Mutates,
-            't' => Fact::Retains,
-            'o' => Fact::Owns,
-            'x' => Fact::Throws,
-            'p' => Fact::Suspends,
+            'r' => ObservationFact::Reads,
+            'd' => ObservationFact::Identity,
+            'y' => ObservationFact::Bytes,
+            'm' => ObservationFact::Mutates,
+            't' => ObservationFact::Retains,
+            'o' => ObservationFact::Owns,
+            'x' => ObservationFact::Throws,
+            'p' => ObservationFact::Suspends,
             _ => return None,
         })
     }
 
-    /// The fact a word names.
+    /// The observation fact an attribute word names.
     #[must_use]
-    pub fn from_word(word: &str) -> Option<Fact> {
+    pub fn from_word(word: &str) -> Option<ObservationFact> {
         Some(match word {
-            "baseline" => Fact::Baseline,
-            "host_string" => Fact::HostString,
-            "native_vec" => Fact::NativeVec,
-            "slice_view" => Fact::SliceView,
-            "scalar" => Fact::Scalar,
-            "reads" => Fact::Reads,
-            "identity" => Fact::Identity,
-            "bytes" => Fact::Bytes,
-            "mutates" => Fact::Mutates,
-            "retains" => Fact::Retains,
-            "owns" => Fact::Owns,
-            "throws" => Fact::Throws,
-            "suspends" => Fact::Suspends,
+            "reads" => ObservationFact::Reads,
+            "identity" => ObservationFact::Identity,
+            "bytes" => ObservationFact::Bytes,
+            "mutates" => ObservationFact::Mutates,
+            "retains" => ObservationFact::Retains,
+            "owns" => ObservationFact::Owns,
+            "throws" => ObservationFact::Throws,
+            "suspends" => ObservationFact::Suspends,
             _ => return None,
         })
     }
 
-    const fn bit(self) -> u16 {
+    const fn bit(self) -> u8 {
         match self {
-            Fact::Baseline => 1 << 0,
-            Fact::HostString => 1 << 1,
-            Fact::NativeVec => 1 << 2,
-            Fact::SliceView => 1 << 3,
-            Fact::Scalar => 1 << 4,
-            Fact::Reads => 1 << 5,
-            Fact::Identity => 1 << 6,
-            Fact::Bytes => 1 << 7,
-            Fact::Mutates => 1 << 8,
-            Fact::Retains => 1 << 9,
-            Fact::Owns => 1 << 10,
-            Fact::Throws => 1 << 11,
-            Fact::Suspends => 1 << 12,
+            ObservationFact::Reads => 1 << 0,
+            ObservationFact::Identity => 1 << 1,
+            ObservationFact::Bytes => 1 << 2,
+            ObservationFact::Mutates => 1 << 3,
+            ObservationFact::Retains => 1 << 4,
+            ObservationFact::Owns => 1 << 5,
+            ObservationFact::Throws => 1 << 6,
+            ObservationFact::Suspends => 1 << 7,
         }
     }
 }
 
-/// What one declaration says about one slot: a set of [`Fact`]s.
+/// Bitset of [`ObservationFact`]s declared for one slot.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ObservationSet(u8);
+
+impl ObservationSet {
+    /// Empty observation set.
+    pub const EMPTY: Self = Self(0);
+
+    /// Whether no observation fact is declared.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether this set contains `obs`.
+    #[must_use]
+    pub const fn has(self, obs: ObservationFact) -> bool {
+        self.0 & obs.bit() != 0
+    }
+
+    /// Returns this set with `obs` added.
+    #[must_use]
+    pub const fn with(self, obs: ObservationFact) -> Self {
+        Self(self.0 | obs.bit())
+    }
+
+    /// Iterates every observation in this set in wire encoding order.
+    pub fn iter(self) -> impl Iterator<Item = ObservationFact> {
+        ObservationFact::all().filter(move |obs| self.has(*obs))
+    }
+}
+
+/// One fact about one slot: either a [`CarrierFact`] or an [`ObservationFact`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Fact {
+    /// A carrier representation the slot accepts.
+    Carrier(CarrierFact),
+    /// An observation/effect property of the slot.
+    Observation(ObservationFact),
+}
+
+impl Fact {
+    /// Every fact (carriers followed by observations), in wire encoding order.
+    pub fn all() -> impl Iterator<Item = Fact> {
+        CarrierFact::all()
+            .map(Fact::Carrier)
+            .chain(ObservationFact::all().map(Fact::Observation))
+    }
+
+    /// The wire letter this fact is written as.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            Self::Carrier(c) => c.letter(),
+            Self::Observation(o) => o.letter(),
+        }
+    }
+
+    /// The attribute word spelling this fact.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Carrier(c) => c.word(),
+            Self::Observation(o) => o.word(),
+        }
+    }
+
+    /// The fact a wire letter names.
+    #[must_use]
+    pub const fn from_letter(letter: char) -> Option<Fact> {
+        if let Some(carrier) = CarrierFact::from_letter(letter) {
+            return Some(Fact::Carrier(carrier));
+        }
+        if let Some(obs) = ObservationFact::from_letter(letter) {
+            return Some(Fact::Observation(obs));
+        }
+        None
+    }
+
+    /// The fact an attribute word names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Fact> {
+        CarrierFact::from_word(word)
+            .map(Fact::Carrier)
+            .or_else(|| ObservationFact::from_word(word).map(Fact::Observation))
+    }
+}
+
+/// What one declaration says about one slot: its accepted [`CarrierSet`] and [`ObservationSet`].
 ///
 /// Empty is the default and the thing a version 2 descriptor decodes to everywhere: the
 /// declaration says nothing, and the consumer classifies the slot from its Rust type exactly as it
 /// did before the field existed.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct SlotFacts(u16);
+pub struct SlotFacts {
+    /// Carriers the slot accepts without baseline materialization.
+    pub carriers: CarrierSet,
+    /// Observations/effects declared for the slot.
+    pub observations: ObservationSet,
+}
 
 impl SlotFacts {
+    /// Empty slot facts (no carriers or observations declared).
+    pub const EMPTY: Self = Self {
+        carriers: CarrierSet::EMPTY,
+        observations: ObservationSet::EMPTY,
+    };
+
     /// The facts `letters` spells.
     ///
     /// # Errors
     ///
     /// Returns the letter that names no fact.
     pub fn from_letters(letters: &str) -> Result<SlotFacts, char> {
-        let mut facts = SlotFacts::default();
+        let mut facts = SlotFacts::EMPTY;
         for letter in letters.chars() {
             facts = facts.with(Fact::from_letter(letter).ok_or(letter)?);
         }
         Ok(facts)
     }
 
-    /// The letters these facts are written as, in [`Fact`]'s order.
+    /// The letters these facts are written as, carriers followed by observations.
     #[must_use]
     pub fn letters(self) -> String {
-        Fact::all()
-            .filter(|fact| self.has(*fact))
-            .map(Fact::letter)
+        self.carriers
+            .iter()
+            .map(CarrierFact::letter)
+            .chain(self.observations.iter().map(ObservationFact::letter))
             .collect()
+    }
+
+    /// Whether the slot accepts `carrier`.
+    #[must_use]
+    pub const fn has_carrier(self, carrier: CarrierFact) -> bool {
+        self.carriers.has(carrier)
+    }
+
+    /// These facts plus `carrier`.
+    #[must_use]
+    pub const fn with_carrier(self, carrier: CarrierFact) -> SlotFacts {
+        SlotFacts {
+            carriers: self.carriers.with(carrier),
+            observations: self.observations,
+        }
+    }
+
+    /// Whether the slot declares `obs`.
+    #[must_use]
+    pub const fn has_observation(self, obs: ObservationFact) -> bool {
+        self.observations.has(obs)
+    }
+
+    /// These facts plus `obs`.
+    #[must_use]
+    pub const fn with_observation(self, obs: ObservationFact) -> SlotFacts {
+        SlotFacts {
+            carriers: self.carriers,
+            observations: self.observations.with(obs),
+        }
     }
 
     /// Whether the slot carries `fact`.
     #[must_use]
     pub const fn has(self, fact: Fact) -> bool {
-        self.0 & fact.bit() != 0
+        match fact {
+            Fact::Carrier(c) => self.has_carrier(c),
+            Fact::Observation(o) => self.has_observation(o),
+        }
     }
 
     /// These facts and `fact`.
     #[must_use]
     pub const fn with(self, fact: Fact) -> SlotFacts {
-        SlotFacts(self.0 | fact.bit())
+        match fact {
+            Fact::Carrier(c) => self.with_carrier(c),
+            Fact::Observation(o) => self.with_observation(o),
+        }
     }
 
     /// Whether the declaration said anything at all about the slot.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.0 == 0
+        self.carriers.is_empty() && self.observations.is_empty()
     }
 
     /// Whether the slot names any carrier it accepts. A slot that names none accepts the baseline
     /// alone, which is what saying nothing about carriers means.
     #[must_use]
-    pub fn accepts_a_carrier(self) -> bool {
-        Fact::carriers().any(|carrier| self.has(carrier))
+    pub const fn accepts_a_carrier(self) -> bool {
+        !self.carriers.is_empty()
+    }
+
+    /// Converts into [`NonEmptySlotFacts`] if at least one fact is present.
+    #[must_use]
+    pub const fn into_non_empty(self) -> Option<NonEmptySlotFacts> {
+        NonEmptySlotFacts::new(self)
+    }
+}
+
+/// Non-empty [`SlotFacts`] guaranteed to declare at least one carrier or observation fact.
+///
+/// Stored in [`Descriptor::slots`] so an unannotated slot can never appear as a silent empty entry.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NonEmptySlotFacts(SlotFacts);
+
+impl NonEmptySlotFacts {
+    /// Wraps `facts` if it carries at least one carrier or observation fact.
+    #[must_use]
+    pub const fn new(facts: SlotFacts) -> Option<Self> {
+        if facts.is_empty() {
+            None
+        } else {
+            Some(Self(facts))
+        }
+    }
+
+    /// Creates a non-empty slot fact set containing one carrier fact.
+    #[must_use]
+    pub const fn from_carrier(carrier: CarrierFact) -> Self {
+        Self(SlotFacts::EMPTY.with_carrier(carrier))
+    }
+
+    /// Creates a non-empty slot fact set containing one observation fact.
+    #[must_use]
+    pub const fn from_observation(obs: ObservationFact) -> Self {
+        Self(SlotFacts::EMPTY.with_observation(obs))
+    }
+
+    /// Creates a non-empty slot fact set containing one [`Fact`].
+    #[must_use]
+    pub const fn from_fact(fact: Fact) -> Self {
+        Self(SlotFacts::EMPTY.with(fact))
+    }
+
+    /// Returns the underlying [`SlotFacts`].
+    #[must_use]
+    pub const fn get(self) -> SlotFacts {
+        self.0
+    }
+
+    /// Returns the accepted carriers.
+    #[must_use]
+    pub const fn carriers(self) -> CarrierSet {
+        self.0.carriers
+    }
+
+    /// Returns the declared observations.
+    #[must_use]
+    pub const fn observations(self) -> ObservationSet {
+        self.0.observations
+    }
+
+    /// Whether this slot accepts `carrier`.
+    #[must_use]
+    pub const fn has_carrier(self, carrier: CarrierFact) -> bool {
+        self.0.has_carrier(carrier)
+    }
+
+    /// Whether this slot declares `obs`.
+    #[must_use]
+    pub const fn has_observation(self, obs: ObservationFact) -> bool {
+        self.0.has_observation(obs)
+    }
+
+    /// Whether this slot carries `fact`.
+    #[must_use]
+    pub const fn has(self, fact: Fact) -> bool {
+        self.0.has(fact)
+    }
+
+    /// Adds a carrier fact while preserving non-emptiness.
+    #[must_use]
+    pub const fn with_carrier(self, carrier: CarrierFact) -> Self {
+        Self(self.0.with_carrier(carrier))
+    }
+
+    /// Adds an observation fact while preserving non-emptiness.
+    #[must_use]
+    pub const fn with_observation(self, obs: ObservationFact) -> Self {
+        Self(self.0.with_observation(obs))
+    }
+
+    /// Adds a [`Fact`] while preserving non-emptiness.
+    #[must_use]
+    pub const fn with(self, fact: Fact) -> Self {
+        Self(self.0.with(fact))
+    }
+
+    /// Whether the slot names any carrier it accepts.
+    #[must_use]
+    pub const fn accepts_a_carrier(self) -> bool {
+        self.0.accepts_a_carrier()
+    }
+
+    /// The letters these facts are written as, in wire order.
+    #[must_use]
+    pub fn letters(self) -> String {
+        self.0.letters()
     }
 }
 
@@ -502,6 +1067,10 @@ pub enum DecodeErrorKind {
     ConflictingGlobalAndModule,
     /// The `v` (variadic) flag appeared on a shape that does not pass an argument list.
     VariadicOnNonCall(Shape),
+    /// The `n` (nullable) or `f` (fallible) flag appeared on a setter (`Set` or `IndexSet`).
+    ReturnKindOnSetter(Shape),
+    /// A non-empty module specifier appeared on an indexed/computed operation.
+    ModuleOnIndexedOp(Shape),
     /// A slot entry contained no fact letters.
     InvalidSlotEntry(String),
     /// A slot key was neither `*` nor a decimal parameter index.
@@ -553,6 +1122,16 @@ impl fmt::Display for DecodeErrorKind {
             Self::VariadicOnNonCall(shape) => write!(
                 f,
                 "`v` (variadic) flag is not valid on shape `{}`",
+                shape.letter()
+            ),
+            Self::ReturnKindOnSetter(shape) => write!(
+                f,
+                "`n`/`f` return flag is not valid on setter shape `{}`",
+                shape.letter()
+            ),
+            Self::ModuleOnIndexedOp(shape) => write!(
+                f,
+                "module specifier is not valid on indexed/computed shape `{}`",
                 shape.letter()
             ),
             Self::InvalidSlotEntry(entry) => write!(f, "`{entry}` is not a slot entry"),
@@ -608,96 +1187,72 @@ impl std::error::Error for DecodeError {}
 /// One declared JavaScript interface.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Descriptor {
-    pub shape: Shape,
-    /// How the returned value is adapted (`Plain`, `Nullable`, or `Fallible`).
-    pub return_kind: ReturnKind,
-    /// Whether the declaration specifies a global root, a module specifier, or neither.
-    pub root_spec: RootSpec,
-    /// Whether the final passed argument is spread into the JS call (`...rest`).
-    pub variadic: bool,
+    /// Typed JavaScript operation, carrying only valid root, return, and variadic flags.
+    pub op: JsOp,
     /// The dotted path the operation walks, from wherever [`Descriptor::root`] roots it. Empty for
     /// an index straight off its receiver.
     pub name: String,
-    /// What the declaration says about its slots, ordered by [`Slot`] and duplicate-free.
-    /// A slot absent here said nothing, which is every slot of a version 2 descriptor.
-    pub slots: BTreeMap<Slot, SlotFacts>,
+    /// What the declaration says about its slots, ordered by [`Slot`], duplicate-free, and
+    /// guaranteed non-empty per entry. A slot absent here said nothing, which is every slot of a
+    /// version 2 descriptor.
+    pub slots: BTreeMap<Slot, NonEmptySlotFacts>,
 }
 
 impl Descriptor {
+    /// The coarse [`Shape`] of this descriptor's operation.
+    #[must_use]
+    pub const fn shape(&self) -> Shape {
+        self.op.shape()
+    }
+
+    /// How the returned value is adapted (`Plain`, `Nullable`, or `Fallible`).
+    #[must_use]
+    pub const fn return_kind(&self) -> ReturnKind {
+        self.op.return_kind()
+    }
+
+    /// Whether the final passed argument is spread into the JS call (`...rest`).
+    #[must_use]
+    pub const fn is_variadic(&self) -> bool {
+        self.op.is_variadic()
+    }
+
     /// The non-empty module specifier, if rooted at a module.
     #[must_use]
     pub fn module(&self) -> Option<&str> {
-        self.root_spec.module()
+        self.op.module()
     }
 
     /// Whether a `null` or `undefined` result becomes `Option::None`.
     #[must_use]
     pub const fn is_nullable(&self) -> bool {
-        matches!(self.return_kind, ReturnKind::Nullable)
+        matches!(self.return_kind(), ReturnKind::Nullable)
     }
 
     /// Whether a synchronous host throw becomes `Result::Err`.
     #[must_use]
     pub const fn is_fallible(&self) -> bool {
-        matches!(self.return_kind, ReturnKind::Fallible)
+        matches!(self.return_kind(), ReturnKind::Fallible)
     }
 
     /// What the path walks from.
-    ///
-    /// A module specifier names a binding to import. The `g` flag names the global scope. With
-    /// neither, a member operation acts on the call's first argument, and a call or a construction
-    /// is global because it has no receiver to be anything else.
-    ///
-    /// This is what lets `instance.data.datasets`, `Chart.version` and `location.href` be the same
-    /// shape rooted three ways, which is what the three of them are.
-    ///
-    /// An index is the one shape a module specifier does not move, and deliberately: a collection
-    /// is reached THROUGH something, so `chart.data.datasets[k]` is the ordinary declaration and
-    /// the block's module says where the library came from rather than where the walk starts. An
-    /// index off a global says so with the flag.
     #[must_use]
-    pub fn root(&self) -> Root {
-        let has_module = self.root_spec.module().is_some();
-        let is_global = matches!(self.root_spec, RootSpec::Global);
-        match self.shape {
-            Shape::Index | Shape::IndexSet | Shape::Has | Shape::ComputedMethod => {
-                if is_global {
-                    Root::Global
-                } else {
-                    Root::Argument
-                }
-            }
-            Shape::Call | Shape::New => {
-                if has_module {
-                    Root::Module
-                } else {
-                    Root::Global
-                }
-            }
-            Shape::Method | Shape::Get | Shape::Set => {
-                if has_module {
-                    Root::Module
-                } else if is_global {
-                    Root::Global
-                } else {
-                    Root::Argument
-                }
-            }
-        }
+    pub const fn root(&self) -> Root {
+        self.op.root()
     }
 
     /// Whether the operation is rooted at the call's FIRST argument rather than at a module
     /// binding or a global.
     #[must_use]
-    pub fn acts_on_argument(&self) -> bool {
-        self.root() == Root::Argument
+    pub const fn acts_on_argument(&self) -> bool {
+        matches!(self.root(), Root::Argument)
     }
 
     /// How many leading arguments the operation itself consumes: the receiver where there is one,
     /// then the key and the value the shape needs. Everything after them passes through.
     #[must_use]
-    pub fn required_arguments(&self) -> usize {
-        usize::from(self.acts_on_argument()) + self.shape.operands()
+    pub const fn required_arguments(&self) -> usize {
+        self.acts_on_argument() as usize + self.shape().operands()
     }
 
     /// The path's segments, which is what the emission walks.
@@ -714,16 +1269,16 @@ impl Descriptor {
     #[must_use]
     pub fn encode(&self) -> String {
         let mut flags = String::new();
-        if self.return_kind == ReturnKind::Nullable {
+        if self.return_kind() == ReturnKind::Nullable {
             flags.push('n');
         }
-        if matches!(self.root_spec, RootSpec::Global) {
+        if self.op.has_global_flag() {
             flags.push('g');
         }
-        if self.return_kind == ReturnKind::Fallible {
+        if self.return_kind() == ReturnKind::Fallible {
             flags.push('f');
         }
-        if self.variadic {
+        if self.is_variadic() {
             flags.push('v');
         }
         if flags.is_empty() {
@@ -733,7 +1288,6 @@ impl Descriptor {
         let slots: Vec<String> = self
             .slots
             .iter()
-            .filter(|(_, facts)| !facts.is_empty())
             .map(|(slot, facts)| format!("{}{}", slot.key(), facts.letters()))
             .collect();
         let slots = if slots.is_empty() {
@@ -742,10 +1296,10 @@ impl Descriptor {
             slots.join(",")
         };
 
-        let module = self.root_spec.module().unwrap_or("");
+        let module = self.module().unwrap_or("");
         format!(
             "{PREFIX}{VERSION}.{}{flags}.{slots}.{},{}.{}{}",
-            self.shape.letter(),
+            self.shape().letter(),
             module.len(),
             self.name.len(),
             module,
@@ -755,7 +1309,7 @@ impl Descriptor {
 
     /// What the declaration says about `slot`, or nothing where it said nothing.
     #[must_use]
-    pub fn slot(&self, slot: Slot) -> Option<SlotFacts> {
+    pub fn slot(&self, slot: Slot) -> Option<NonEmptySlotFacts> {
         self.slots.get(&slot).copied()
     }
 
@@ -783,24 +1337,96 @@ impl Descriptor {
 
         let (shape, return_kind, global, variadic) = decode_kind_and_flags(kind).map_err(wrap)?;
         let slots = decode_slots(slots_field).map_err(wrap)?;
-        let (module, name) = decode_payload(lengths, payload).map_err(wrap)?;
+        let (module_raw, name) = decode_payload(lengths, payload).map_err(wrap)?;
+        let module = ModuleSpecifier::new(module_raw);
 
-        let root_spec = match (global, module.is_empty()) {
-            (true, false) => return Err(wrap(DecodeErrorKind::ConflictingGlobalAndModule)),
-            (true, true) => RootSpec::Global,
-            (false, false) => RootSpec::Module(module.to_owned()),
-            (false, true) => RootSpec::Default,
-        };
+        let op = build_js_op(shape, return_kind, global, variadic, module).map_err(wrap)?;
 
         Ok(Descriptor {
-            shape,
-            return_kind,
-            root_spec,
-            variadic,
+            op,
             name: name.to_owned(),
             slots,
         })
     }
+}
+
+fn build_js_op(
+    shape: Shape,
+    return_kind: ReturnKind,
+    global: bool,
+    variadic: bool,
+    module: Option<ModuleSpecifier>,
+) -> Result<JsOp, DecodeErrorKind> {
+    if global && module.is_some() {
+        return Err(DecodeErrorKind::ConflictingGlobalAndModule);
+    }
+    if return_kind != ReturnKind::Plain && !shape.returns_a_value() {
+        return Err(DecodeErrorKind::ReturnKindOnSetter(shape));
+    }
+
+    let binding_root = || match (global, module.clone()) {
+        (true, None) => BindingRoot::ExplicitGlobal,
+        (false, Some(spec)) => BindingRoot::Module(spec),
+        (false, None) => BindingRoot::Global,
+        (true, Some(_)) => unreachable!("checked above"),
+    };
+    let member_root = || match (global, module.clone()) {
+        (true, None) => MemberRoot::Global,
+        (false, Some(spec)) => MemberRoot::Module(spec),
+        (false, None) => MemberRoot::Argument,
+        (true, Some(_)) => unreachable!("checked above"),
+    };
+    let indexed_root = || -> Result<IndexedRoot, DecodeErrorKind> {
+        if module.is_some() {
+            return Err(DecodeErrorKind::ModuleOnIndexedOp(shape));
+        }
+        Ok(if global {
+            IndexedRoot::Global
+        } else {
+            IndexedRoot::Argument
+        })
+    };
+
+    Ok(match shape {
+        Shape::Call => JsOp::Call {
+            root: binding_root(),
+            return_kind,
+            variadic,
+        },
+        Shape::New => JsOp::New {
+            root: binding_root(),
+            return_kind,
+            variadic,
+        },
+        Shape::Method => JsOp::Method {
+            root: member_root(),
+            return_kind,
+            variadic,
+        },
+        Shape::Get => JsOp::Get {
+            root: member_root(),
+            return_kind,
+        },
+        Shape::Set => JsOp::Set {
+            root: member_root(),
+        },
+        Shape::Index => JsOp::Index {
+            root: indexed_root()?,
+            return_kind,
+        },
+        Shape::IndexSet => JsOp::IndexSet {
+            root: indexed_root()?,
+        },
+        Shape::Has => JsOp::Has {
+            root: indexed_root()?,
+            return_kind,
+        },
+        Shape::ComputedMethod => JsOp::ComputedMethod {
+            root: indexed_root()?,
+            return_kind,
+            variadic,
+        },
+    })
 }
 
 /// Decodes the leading version field without allocating on valid inputs.
@@ -880,8 +1506,8 @@ fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool, bool), 
     Ok((shape, return_kind, global, variadic))
 }
 
-/// Decodes the `<slots>` field into an ordered, duplicate-free map.
-fn decode_slots(slots: &str) -> Result<BTreeMap<Slot, SlotFacts>, DecodeErrorKind> {
+/// Decodes the `<slots>` field into an ordered, duplicate-free map of non-empty slot facts.
+fn decode_slots(slots: &str) -> Result<BTreeMap<Slot, NonEmptySlotFacts>, DecodeErrorKind> {
     let mut decoded = BTreeMap::new();
     if slots == "-" {
         return Ok(decoded);
@@ -894,6 +1520,8 @@ fn decode_slots(slots: &str) -> Result<BTreeMap<Slot, SlotFacts>, DecodeErrorKin
         let slot =
             Slot::from_key(key).ok_or_else(|| DecodeErrorKind::InvalidSlotKey(key.to_owned()))?;
         let facts = SlotFacts::from_letters(letters).map_err(DecodeErrorKind::InvalidSlotFact)?;
+        let facts = NonEmptySlotFacts::new(facts)
+            .ok_or_else(|| DecodeErrorKind::InvalidSlotEntry(entry.to_owned()))?;
         if decoded.insert(slot, facts).is_some() {
             return Err(DecodeErrorKind::DuplicateSlot(key.to_owned()));
         }
@@ -937,21 +1565,16 @@ fn decode_payload<'a>(
 mod tests {
     use super::*;
 
-    /// A descriptor with everything but the fields a test is about.
-    fn descriptor(shape: Shape, module: &str, name: &str) -> Descriptor {
-        let root_spec = if module.is_empty() {
-            RootSpec::Default
-        } else {
-            RootSpec::Module(module.to_owned())
-        };
+    fn desc(op: JsOp, name: &str) -> Descriptor {
         Descriptor {
-            shape,
-            return_kind: ReturnKind::Plain,
-            root_spec,
-            variadic: false,
+            op,
             name: name.to_owned(),
             slots: BTreeMap::new(),
         }
+    }
+
+    fn module(spec: &str) -> ModuleSpecifier {
+        ModuleSpecifier::new(spec).expect("non-empty test module")
     }
 
     const EVERY_SHAPE: [Shape; 9] = [
@@ -977,76 +1600,154 @@ mod tests {
     }
 
     #[test]
-    fn every_shape_and_flag_combination_round_trips() {
-        for shape in EVERY_SHAPE {
-            for return_kind in [
-                ReturnKind::Plain,
-                ReturnKind::Nullable,
-                ReturnKind::Fallible,
-            ] {
-                for root_spec in [
-                    RootSpec::Default,
-                    RootSpec::Global,
-                    RootSpec::Module("chart.js".to_owned()),
-                ] {
-                    let variadic_values: &[bool] = if shape.supports_variadic() {
-                        &[false, true]
-                    } else {
-                        &[false]
-                    };
-                    for &variadic in variadic_values {
-                        round_trip(&Descriptor {
-                            shape,
+    fn module_specifier_rejects_empty_and_preserves_non_empty() {
+        assert_eq!(ModuleSpecifier::new(""), None);
+        assert_eq!(ModuleSpecifier::from_string(String::new()), None);
+        let spec = ModuleSpecifier::new("chart.js").expect("non-empty");
+        assert_eq!(spec.as_str(), "chart.js");
+        assert_eq!(spec.to_string(), "chart.js");
+        assert_eq!(spec.into_string(), "chart.js");
+    }
+
+    #[test]
+    fn every_valid_js_op_combination_round_trips() {
+        let return_kinds = [
+            ReturnKind::Plain,
+            ReturnKind::Nullable,
+            ReturnKind::Fallible,
+        ];
+        let binding_roots = [
+            BindingRoot::Global,
+            BindingRoot::ExplicitGlobal,
+            BindingRoot::Module(module("chart.js")),
+        ];
+        let member_roots = [
+            MemberRoot::Argument,
+            MemberRoot::Global,
+            MemberRoot::Module(module("chart.js")),
+        ];
+        let indexed_roots = [IndexedRoot::Argument, IndexedRoot::Global];
+
+        for root in &binding_roots {
+            for return_kind in return_kinds {
+                for variadic in [false, true] {
+                    round_trip(&desc(
+                        JsOp::Call {
+                            root: root.clone(),
                             return_kind,
-                            root_spec: root_spec.clone(),
                             variadic,
-                            name: "Chart".to_owned(),
-                            slots: BTreeMap::new(),
-                        });
-                    }
+                        },
+                        "Chart",
+                    ));
+                    round_trip(&desc(
+                        JsOp::New {
+                            root: root.clone(),
+                            return_kind,
+                            variadic,
+                        },
+                        "Chart",
+                    ));
                 }
             }
+        }
+        for root in &member_roots {
+            for return_kind in return_kinds {
+                for variadic in [false, true] {
+                    round_trip(&desc(
+                        JsOp::Method {
+                            root: root.clone(),
+                            return_kind,
+                            variadic,
+                        },
+                        "update",
+                    ));
+                }
+                round_trip(&desc(
+                    JsOp::Get {
+                        root: root.clone(),
+                        return_kind,
+                    },
+                    "width",
+                ));
+            }
+            round_trip(&desc(JsOp::Set { root: root.clone() }, "width"));
+        }
+        for root in indexed_roots {
+            for return_kind in return_kinds {
+                round_trip(&desc(JsOp::Index { root, return_kind }, ""));
+                round_trip(&desc(JsOp::Has { root, return_kind }, ""));
+                for variadic in [false, true] {
+                    round_trip(&desc(
+                        JsOp::ComputedMethod {
+                            root,
+                            return_kind,
+                            variadic,
+                        },
+                        "",
+                    ));
+                }
+            }
+            round_trip(&desc(JsOp::IndexSet { root }, ""));
         }
     }
 
     #[test]
     fn the_encoding_is_the_documented_one() {
         assert_eq!(
-            descriptor(Shape::New, "chart.js", "Chart").encode(),
+            desc(
+                JsOp::New {
+                    root: BindingRoot::Module(module("chart.js")),
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                "Chart",
+            )
+            .encode(),
             "rcgjs.ext.3.n-.-.8,5.chart.jsChart",
         );
         assert_eq!(
-            Descriptor {
-                return_kind: ReturnKind::Nullable,
-                ..descriptor(Shape::Get, "", "width")
-            }
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Nullable,
+                },
+                "width",
+            )
             .encode(),
             "rcgjs.ext.3.gn.-.0,5.width",
         );
         // Both flags together, in the order `encode` writes them.
         assert_eq!(
-            Descriptor {
-                return_kind: ReturnKind::Nullable,
-                root_spec: RootSpec::Global,
-                ..descriptor(Shape::Get, "", "location.href")
-            }
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Global,
+                    return_kind: ReturnKind::Nullable,
+                },
+                "location.href",
+            )
             .encode(),
             "rcgjs.ext.3.gng.-.0,13.location.href",
         );
         assert_eq!(
-            Descriptor {
-                return_kind: ReturnKind::Fallible,
-                ..descriptor(Shape::Call, "", "JSON.parse")
-            }
+            desc(
+                JsOp::Call {
+                    root: BindingRoot::Global,
+                    return_kind: ReturnKind::Fallible,
+                    variadic: false,
+                },
+                "JSON.parse",
+            )
             .encode(),
             "rcgjs.ext.3.cf.-.0,10.JSON.parse",
         );
         assert_eq!(
-            Descriptor {
-                return_kind: ReturnKind::Fallible,
-                root_spec: RootSpec::Global,
-                ..descriptor(Shape::Get, "", "location.href")
-            }
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Global,
+                    return_kind: ReturnKind::Fallible,
+                },
+                "location.href",
+            )
             .encode(),
             "rcgjs.ext.3.ggf.-.0,13.location.href",
         );
@@ -1054,23 +1755,41 @@ mod tests {
 
     #[test]
     fn a_specifier_full_of_delimiters_survives() {
-        // The reason the lengths are there: every one of these holds a character a delimiter
-        // scheme would have had to escape.
-        for module in [
+        for spec in [
             "chart.js",
             "@scope/pkg",
             "./local.js",
             "node:fs",
             "a.b,c-d/e",
         ] {
-            round_trip(&descriptor(Shape::Call, module, "f"));
+            round_trip(&desc(
+                JsOp::Call {
+                    root: BindingRoot::Module(module(spec)),
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                "f",
+            ));
         }
     }
 
     #[test]
     fn an_empty_module_is_a_global_and_an_empty_name_is_an_index() {
-        round_trip(&descriptor(Shape::New, "", "EventSource"));
-        round_trip(&descriptor(Shape::Index, "data.js", ""));
+        round_trip(&desc(
+            JsOp::New {
+                root: BindingRoot::Global,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            "EventSource",
+        ));
+        round_trip(&desc(
+            JsOp::Index {
+                root: IndexedRoot::Argument,
+                return_kind: ReturnKind::Plain,
+            },
+            "",
+        ));
     }
 
     #[test]
@@ -1082,8 +1801,6 @@ mod tests {
         );
         let message = error.to_string();
         assert!(message.contains("version `1`"), "{message}");
-        // The refusal names every version this backend reads, so a mismatched pair reports which
-        // of the two it is.
         assert!(message.contains("version 2 or 3"), "{message}");
     }
 
@@ -1124,6 +1841,38 @@ mod tests {
                 "3.cg.-.3,1.modf",
                 DecodeErrorKind::ConflictingGlobalAndModule,
             ),
+            (
+                "3.gv.-.0,1.x",
+                DecodeErrorKind::VariadicOnNonCall(Shape::Get),
+            ),
+            (
+                "3.tn.-.0,1.x",
+                DecodeErrorKind::ReturnKindOnSetter(Shape::Set),
+            ),
+            (
+                "3.tf.-.0,1.x",
+                DecodeErrorKind::ReturnKindOnSetter(Shape::Set),
+            ),
+            (
+                "3.jn.-.0,0.",
+                DecodeErrorKind::ReturnKindOnSetter(Shape::IndexSet),
+            ),
+            (
+                "3.i-.-.7,0.data.js",
+                DecodeErrorKind::ModuleOnIndexedOp(Shape::Index),
+            ),
+            (
+                "3.j-.-.7,0.data.js",
+                DecodeErrorKind::ModuleOnIndexedOp(Shape::IndexSet),
+            ),
+            (
+                "3.h-.-.7,0.data.js",
+                DecodeErrorKind::ModuleOnIndexedOp(Shape::Has),
+            ),
+            (
+                "3.m-.-.7,0.data.js",
+                DecodeErrorKind::ModuleOnIndexedOp(Shape::ComputedMethod),
+            ),
         ] {
             let error = Descriptor::decode(body).unwrap_err();
             assert_eq!(error.kind, expected, "`{body}` reported `{error}`");
@@ -1142,7 +1891,6 @@ mod tests {
 
     #[test]
     fn a_length_that_splits_a_character_is_refused() {
-        // "\u{e9}" is two bytes; a module length of 1 lands inside it.
         let body = "3.c-.-.1,2.\u{e9}f";
         let error = Descriptor::decode(body).unwrap_err();
         assert_eq!(error.kind, DecodeErrorKind::InvalidCharBoundary);
@@ -1150,97 +1898,165 @@ mod tests {
     }
 
     #[test]
-    fn a_member_shape_is_rooted_at_its_argument_only_without_a_module_or_the_flag() {
-        // `instance.data` against `Chart.version` against `location.href`: one shape, three
-        // rootings.
-        assert_eq!(descriptor(Shape::Get, "", "x").root(), Root::Argument);
-        assert_eq!(descriptor(Shape::Get, "chart.js", "x").root(), Root::Module);
+    fn root_and_required_arguments_reflect_each_js_op() {
         assert_eq!(
-            Descriptor {
-                root_spec: RootSpec::Global,
-                ..descriptor(Shape::Get, "", "x")
-            }
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
             .root(),
-            Root::Global,
+            Root::Argument
         );
-        assert_eq!(descriptor(Shape::Method, "", "x").root(), Root::Argument);
         assert_eq!(
-            descriptor(Shape::Method, "chart.js", "x").root(),
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Module(module("chart.js")),
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .root(),
             Root::Module
         );
-        // A call and a construction are global without a module and never act on an argument.
-        assert_eq!(descriptor(Shape::Call, "", "x").root(), Root::Global);
-        assert_eq!(descriptor(Shape::New, "", "x").root(), Root::Global);
-        assert_eq!(descriptor(Shape::New, "chart.js", "x").root(), Root::Module);
-    }
-
-    #[test]
-    fn an_index_is_rooted_at_its_argument_whatever_module_it_came_from() {
-        // The chart fixture's own shape: a block module plus an index that walks from the
-        // receiver. Moving it to the module binding would change what every index vector emits.
         assert_eq!(
-            descriptor(Shape::Index, "chart.js", "data.datasets").root(),
-            Root::Argument
-        );
-        assert_eq!(
-            descriptor(Shape::IndexSet, "chart.js", "").root(),
-            Root::Argument
-        );
-        assert_eq!(
-            descriptor(Shape::Has, "chart.js", "").root(),
-            Root::Argument
-        );
-        assert_eq!(
-            descriptor(Shape::ComputedMethod, "chart.js", "").root(),
-            Root::Argument
-        );
-        // The flag is how an index off a global says so.
-        assert_eq!(
-            Descriptor {
-                root_spec: RootSpec::Global,
-                ..descriptor(Shape::Index, "", "sessionStorage")
-            }
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Global,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
             .root(),
-            Root::Global,
+            Root::Global
         );
-    }
-
-    #[test]
-    fn the_required_arguments_are_the_receiver_plus_the_shapes_operands() {
-        let count = |shape, module: &str| descriptor(shape, module, "x").required_arguments();
-        assert_eq!(count(Shape::Call, "m"), 0);
-        assert_eq!(count(Shape::New, ""), 0);
-        assert_eq!(count(Shape::Get, ""), 1);
-        assert_eq!(count(Shape::Get, "m"), 0);
-        assert_eq!(count(Shape::Set, ""), 2);
-        assert_eq!(count(Shape::Set, "m"), 1);
-        assert_eq!(count(Shape::Index, ""), 2);
-        assert_eq!(count(Shape::IndexSet, ""), 3);
-        assert_eq!(count(Shape::Has, ""), 2);
-        assert_eq!(count(Shape::ComputedMethod, ""), 2);
-        // The flag takes the receiver away exactly as a module does.
-        let global = |shape| {
-            Descriptor {
-                root_spec: RootSpec::Global,
-                ..descriptor(shape, "", "x")
-            }
-            .required_arguments()
-        };
-        assert_eq!(global(Shape::Get), 0);
-        assert_eq!(global(Shape::Set), 1);
-        assert_eq!(global(Shape::Index), 1);
-        assert_eq!(global(Shape::Has), 1);
-        assert_eq!(global(Shape::ComputedMethod), 1);
+        assert_eq!(
+            desc(
+                JsOp::Call {
+                    root: BindingRoot::Global,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                "x",
+            )
+            .required_arguments(),
+            0
+        );
+        assert_eq!(
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .required_arguments(),
+            1
+        );
+        assert_eq!(
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Module(module("m")),
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .required_arguments(),
+            0
+        );
+        assert_eq!(
+            desc(
+                JsOp::Set {
+                    root: MemberRoot::Argument,
+                },
+                "x",
+            )
+            .required_arguments(),
+            2
+        );
+        assert_eq!(
+            desc(
+                JsOp::Set {
+                    root: MemberRoot::Global,
+                },
+                "x",
+            )
+            .required_arguments(),
+            1
+        );
+        assert_eq!(
+            desc(
+                JsOp::Index {
+                    root: IndexedRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .required_arguments(),
+            2
+        );
+        assert_eq!(
+            desc(
+                JsOp::Index {
+                    root: IndexedRoot::Global,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .required_arguments(),
+            1
+        );
+        assert_eq!(
+            desc(
+                JsOp::IndexSet {
+                    root: IndexedRoot::Argument,
+                },
+                "x",
+            )
+            .required_arguments(),
+            3
+        );
+        assert_eq!(
+            desc(
+                JsOp::Has {
+                    root: IndexedRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                "x",
+            )
+            .required_arguments(),
+            2
+        );
+        assert_eq!(
+            desc(
+                JsOp::ComputedMethod {
+                    root: IndexedRoot::Global,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
+                "x",
+            )
+            .required_arguments(),
+            1
+        );
     }
 
     #[test]
     fn a_path_splits_into_the_steps_the_emission_walks() {
         let path = |name: &str| {
-            descriptor(Shape::Get, "", name)
-                .segments()
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+            desc(
+                JsOp::Get {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                },
+                name,
+            )
+            .segments()
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
         };
         assert_eq!(path("data.datasets"), ["data", "datasets"]);
         assert_eq!(path("data"), ["data"]);
@@ -1249,8 +2065,6 @@ mod tests {
 
     #[test]
     fn a_version_2_descriptor_still_decodes_and_says_nothing_about_its_slots() {
-        // The whole point of reading two versions: a declaration compiled before the field existed
-        // keeps its exact meaning, which is that every slot is classified from its Rust type.
         for (v2, v3) in [
             ("2.n-.8,5.chart.jsChart", "3.n-.-.8,5.chart.jsChart"),
             ("2.gn.0,5.width", "3.gn.-.0,5.width"),
@@ -1260,7 +2074,6 @@ mod tests {
             let decoded = Descriptor::decode(v2).expect("version 2 is read");
             assert!(decoded.slots.is_empty(), "{v2}");
             assert_eq!(Descriptor::decode(v3).as_ref(), Ok(&decoded));
-            // Re-encoding writes the version this macro speaks, and nothing else moves.
             assert_eq!(decoded.encode(), format!("{PREFIX}{v3}"));
         }
     }
@@ -1270,21 +2083,23 @@ mod tests {
         let decoded = Descriptor::decode("3.s-.0h,1bcrm,*to.0,5.write").expect("version 3 is read");
         assert_eq!(
             decoded.slot(Slot::Parameter(0)),
-            Some(SlotFacts::default().with(Fact::HostString))
+            Some(NonEmptySlotFacts::from_carrier(CarrierFact::HostString))
         );
         assert_eq!(
             decoded.slot(Slot::Parameter(1)),
             Some(
-                SlotFacts::default()
-                    .with(Fact::Baseline)
-                    .with(Fact::Scalar)
-                    .with(Fact::Reads)
-                    .with(Fact::Mutates)
+                NonEmptySlotFacts::from_carrier(CarrierFact::Baseline)
+                    .with_carrier(CarrierFact::Scalar)
+                    .with_observation(ObservationFact::Reads)
+                    .with_observation(ObservationFact::Mutates)
             )
         );
         assert_eq!(
             decoded.slot(Slot::Result),
-            Some(SlotFacts::default().with(Fact::Retains).with(Fact::Owns))
+            Some(
+                NonEmptySlotFacts::from_observation(ObservationFact::Retains)
+                    .with_observation(ObservationFact::Owns)
+            )
         );
         assert_eq!(decoded.slot(Slot::Parameter(2)), None);
         round_trip(&decoded);
@@ -1292,18 +2107,25 @@ mod tests {
 
     #[test]
     fn slot_facts_round_trip_one_at_a_time_and_all_at_once() {
-        let every = Fact::all().fold(SlotFacts::default(), SlotFacts::with);
-        for facts in Fact::all()
-            .map(|fact| SlotFacts::default().with(fact))
-            .chain([every])
-        {
-            assert_eq!(SlotFacts::from_letters(&facts.letters()), Ok(facts));
+        assert_eq!(NonEmptySlotFacts::new(SlotFacts::EMPTY), None);
+        let every = Fact::all()
+            .fold(SlotFacts::EMPTY, SlotFacts::with)
+            .into_non_empty()
+            .expect("all facts is non-empty");
+        for facts in Fact::all().map(NonEmptySlotFacts::from_fact).chain([every]) {
+            assert_eq!(SlotFacts::from_letters(&facts.letters()), Ok(facts.get()));
             round_trip(&Descriptor {
                 slots: BTreeMap::from([(Slot::Parameter(7), facts), (Slot::Result, facts)]),
-                ..descriptor(Shape::Method, "chart.js", "update")
+                ..desc(
+                    JsOp::Method {
+                        root: MemberRoot::Module(module("chart.js")),
+                        return_kind: ReturnKind::Plain,
+                        variadic: false,
+                    },
+                    "update",
+                )
             });
         }
-        // The letters and the words are each distinct, which is what makes both spellings total.
         let mut letters: Vec<char> = Fact::all().map(Fact::letter).collect();
         letters.sort_unstable();
         letters.dedup();
@@ -1316,29 +2138,23 @@ mod tests {
 
     #[test]
     fn slots_are_written_in_slot_order_whatever_order_they_arrive_in() {
-        // Determinism: the same facts encode to the same section, so a declaration's descriptor is
-        // its own identity and not the order the macro happened to collect them.
-        let reads = SlotFacts::default().with(Fact::Reads);
-        let owns = SlotFacts::default().with(Fact::Owns);
+        let reads = NonEmptySlotFacts::from_observation(ObservationFact::Reads);
+        let owns = NonEmptySlotFacts::from_observation(ObservationFact::Owns);
+        let call_f = JsOp::Call {
+            root: BindingRoot::Global,
+            return_kind: ReturnKind::Plain,
+            variadic: false,
+        };
         let forwards = Descriptor {
             slots: BTreeMap::from([(Slot::Parameter(0), reads), (Slot::Parameter(2), owns)]),
-            ..descriptor(Shape::Call, "", "f")
+            ..desc(call_f.clone(), "f")
         };
         let backwards = Descriptor {
             slots: BTreeMap::from([(Slot::Parameter(2), owns), (Slot::Parameter(0), reads)]),
-            ..descriptor(Shape::Call, "", "f")
+            ..desc(call_f, "f")
         };
         assert_eq!(forwards.encode(), backwards.encode());
         assert_eq!(forwards.encode(), "rcgjs.ext.3.c-.0r,2o.0,1.f");
-        // An empty fact set is not a slot the declaration spoke about, so it is not written.
-        assert_eq!(
-            Descriptor {
-                slots: BTreeMap::from([(Slot::Parameter(0), SlotFacts::default())]),
-                ..descriptor(Shape::Call, "", "f")
-            }
-            .encode(),
-            "rcgjs.ext.3.c-.-.0,1.f",
-        );
     }
 
     #[test]

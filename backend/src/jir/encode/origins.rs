@@ -9,45 +9,39 @@ use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::Span;
 
 use rcgjs_object::ident::Loc;
+use rcgjs_object::index_vec::IndexVec as ObjIndexVec;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{
     Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };
+use rcgjs_object::jir::semantic::{BlockId, LocalId};
 
 use crate::jir::types::TypeCx;
 
 /// Collects deduplicated [`Origin`] entries and positional tables for one item.
 pub(super) struct OriginRecorder {
-    origins: Vec<Origin>,
+    origins: ObjIndexVec<OriginId, Origin>,
     origin_index: BTreeMap<Origin, OriginId>,
     statement_origins: Vec<OriginId>,
-    terminator_origins: Vec<OriginId>,
-    local_origins: Vec<OriginId>,
+    terminator_origins: ObjIndexVec<BlockId, OriginId>,
+    local_origins: ObjIndexVec<LocalId, OriginId>,
     scope_stacks: IndexVec<mir::SourceScope, Option<Vec<OriginId>>>,
-    item_path: Option<StrId>,
+    item_path: StrId,
     root: Option<SourceFactId>,
 }
 
 impl OriginRecorder {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(item_path: StrId, root: Option<SourceFactId>) -> Self {
         Self {
-            origins: Vec::new(),
+            origins: ObjIndexVec::new(),
             origin_index: BTreeMap::new(),
             statement_origins: Vec::new(),
-            terminator_origins: Vec::new(),
-            local_origins: Vec::new(),
+            terminator_origins: ObjIndexVec::new(),
+            local_origins: ObjIndexVec::new(),
             scope_stacks: IndexVec::new(),
-            item_path: None,
-            root: None,
+            item_path,
+            root,
         }
-    }
-
-    pub(super) fn set_item_path(&mut self, path: StrId) {
-        self.item_path = Some(path);
-    }
-
-    pub(super) fn set_root(&mut self, root: Option<SourceFactId>) {
-        self.root = root;
     }
 
     pub(super) fn push_local(&mut self, id: OriginId) {
@@ -89,8 +83,7 @@ impl OriginRecorder {
         if let Some(&id) = self.origin_index.get(&origin) {
             return id;
         }
-        let id = OriginId(self.origins.len() as u32);
-        self.origins.push(origin.clone());
+        let id = self.origins.push(origin.clone());
         self.origin_index.insert(origin, id);
         id
     }
@@ -140,13 +133,13 @@ impl OriginRecorder {
         stack
     }
 
-    pub(super) fn finish(self, types: &mut TypeCx<'_, '_>) -> OriginTable {
+    pub(super) fn finish(self) -> OriginTable {
         OriginTable {
             origins: self.origins,
             statements: self.statement_origins,
             terminators: self.terminator_origins,
             locals: self.local_origins,
-            item_path: self.item_path.unwrap_or_else(|| types.str("")),
+            item_path: self.item_path,
             root: self.root,
         }
     }
@@ -164,7 +157,7 @@ pub(super) fn source_fact<'tcx>(
     });
     let location = location_of(types.tcx, span)?;
     let file = types.str(&location.file);
-    Some(types.interns.intern_source_fact(SourceFact {
+    Some(types.interns_mut().intern_source_fact(SourceFact {
         file,
         line: location.line,
         col: location.col,

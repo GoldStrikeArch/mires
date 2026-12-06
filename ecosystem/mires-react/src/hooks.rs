@@ -6,7 +6,9 @@ use alloc::string::String;
 use core::cell::RefCell;
 use core::marker::PhantomData;
 
-use mires::{js_bindings, js_opaque, HostBox, HostHandle, JsArray, JsFn, JsString, JsValue};
+use mires::{
+    js_bindings, js_opaque, HostBox, HostHandle, HostValue, JsArray, JsFn, JsString, JsValue,
+};
 
 use crate::element::{Element, IntoPropValue, IntoReactNode};
 
@@ -502,15 +504,40 @@ pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
     Ref(boxed)
 }
 
-/// A React DOM ref object (`{ current: Element | null }`) created by [`use_dom_ref`].
+/// A typed React DOM ref object (`{ current: T | null }`) created by [`use_dom_ref`] or
+/// [`use_typed_dom_ref`].
+///
+/// Defaults to `NodeRef<JsValue>` so untyped `NodeRef` code stays source-compatible while
+/// allowing typed DOM handles such as `NodeRef<mires_web::HtmlInputElement>`.
 #[js_opaque(ts = "React.RefObject<any>")]
-#[derive(Clone, Copy)]
-pub struct NodeRef(pub HostHandle);
+pub struct NodeRef<T = JsValue>(HostHandle, PhantomData<fn() -> T>);
 
-impl NodeRef {
+impl<T> Clone for NodeRef<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for NodeRef<T> {}
+
+impl<T: HostValue> NodeRef<T> {
     /// Returns the currently attached DOM node (`ref.current`), or `None` when detached.
     #[must_use]
-    pub fn current(&self) -> Option<JsValue> {
+    pub fn current(&self) -> Option<T> {
+        let raw = mires::js_prop_get(self.as_value(), "current");
+        if raw.is_null() || raw.is_undefined() {
+            None
+        } else {
+            Some(raw.read())
+        }
+    }
+}
+
+impl<T> NodeRef<T> {
+    /// Returns the currently attached DOM node (`ref.current`) as an untyped [`JsValue`], or
+    /// `None` when detached.
+    #[must_use]
+    pub fn current_raw(&self) -> Option<JsValue> {
         let raw = mires::js_prop_get(self.as_value(), "current");
         if raw.is_null() || raw.is_undefined() {
             None
@@ -520,7 +547,7 @@ impl NodeRef {
     }
 }
 
-impl IntoPropValue for NodeRef {
+impl<T> IntoPropValue for NodeRef<T> {
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
@@ -529,6 +556,13 @@ impl IntoPropValue for NodeRef {
 /// Creates a React DOM ref object initialized to `null` (`React.useRef(null)`).
 #[must_use]
 pub fn use_dom_ref() -> NodeRef {
+    use_typed_dom_ref::<JsValue>()
+}
+
+/// Creates a typed React DOM ref object (`NodeRef<T>`) initialized to `null`
+/// (`React.useRef(null)`).
+#[must_use]
+pub fn use_typed_dom_ref<T: HostValue>() -> NodeRef<T> {
     if crate::ssr::is_ssr_active() {
         return NodeRef::from_value_unchecked(
             mires::js_obj1("current", JsValue::null()).as_value(),
@@ -547,8 +581,19 @@ pub fn use_id() -> String {
 }
 
 /// A typed React Context handle created by [`create_context`].
+///
+/// The inner handle is private so callers cannot forge a `Context<T>` from another opaque handle:
+///
+/// ```compile_fail
+/// use core::marker::PhantomData;
+/// use mires_react::{Context, Element};
+///
+/// fn cannot_forge_context(el: Element) -> Context<String> {
+///     Context(el.0, PhantomData)
+/// }
+/// ```
 #[js_opaque(ts = "React.Context<any>")]
-pub struct Context<T>(pub HostHandle, PhantomData<fn() -> T>);
+pub struct Context<T>(HostHandle, PhantomData<fn() -> T>);
 
 impl<T> Clone for Context<T> {
     fn clone(&self) -> Self {

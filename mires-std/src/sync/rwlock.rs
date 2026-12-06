@@ -2,13 +2,46 @@
 
 use crate::cell::{Cell, UnsafeCell};
 use crate::fmt;
+use crate::num::NonZeroUsize;
 use crate::ops::{Deref, DerefMut};
 use crate::sync::{LockResult, PoisonError, TryLockError, TryLockResult};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RwState {
+    Unlocked,
+    Reading(NonZeroUsize),
+    Writing,
+}
+
+impl RwState {
+    #[inline]
+    fn try_acquire_read(self) -> Option<Self> {
+        match self {
+            Self::Unlocked => Some(Self::Reading(NonZeroUsize::MIN)),
+            Self::Reading(count) => Some(Self::Reading(
+                count.checked_add(1).expect("RwLock reader count overflow"),
+            )),
+            Self::Writing => None,
+        }
+    }
+
+    #[inline]
+    fn release_read(self) -> Self {
+        match self {
+            Self::Reading(count) => match NonZeroUsize::new(count.get() - 1) {
+                Some(remaining) => Self::Reading(remaining),
+                None => Self::Unlocked,
+            },
+            Self::Unlocked | Self::Writing => {
+                unreachable!("RwLockReadGuard dropped while not read-locked")
+            }
+        }
+    }
+}
+
 /// A reader-writer lock allowing multiple readers or a single writer.
 pub struct RwLock<T: ?Sized> {
-    /// `0` = unlocked, `> 0` = active reader count, `-1` = writer locked.
-    state: Cell<isize>,
+    state: Cell<RwState>,
     poisoned: Cell<bool>,
     data: UnsafeCell<T>,
 }
@@ -44,7 +77,7 @@ impl<T> RwLock<T> {
     #[inline]
     pub const fn new(t: T) -> RwLock<T> {
         RwLock {
-            state: Cell::new(0),
+            state: Cell::new(RwState::Unlocked),
             poisoned: Cell::new(false),
             data: UnsafeCell::new(t),
         }
@@ -67,14 +100,12 @@ impl<T: ?Sized> RwLock<T> {
     /// Locks this `RwLock` with shared read access.
     #[inline]
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
-        let s = self.state.get();
-        if s < 0 {
+        let Some(next) = self.state.get().try_acquire_read() else {
             panic!(
                 "cannot acquire RwLock read lock while write-locked on a single-threaded target"
             );
-        }
-        self.state
-            .set(s.checked_add(1).expect("RwLock reader count overflow"));
+        };
+        self.state.set(next);
         let guard = RwLockReadGuard {
             lock: self,
             _not_send: crate::marker::PhantomData,
@@ -89,12 +120,10 @@ impl<T: ?Sized> RwLock<T> {
     /// Attempts to acquire this `RwLock` with shared read access.
     #[inline]
     pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
-        let s = self.state.get();
-        if s < 0 {
+        let Some(next) = self.state.get().try_acquire_read() else {
             return Err(TryLockError::WouldBlock);
-        }
-        self.state
-            .set(s.checked_add(1).expect("RwLock reader count overflow"));
+        };
+        self.state.set(next);
         let guard = RwLockReadGuard {
             lock: self,
             _not_send: crate::marker::PhantomData,
@@ -109,12 +138,12 @@ impl<T: ?Sized> RwLock<T> {
     /// Locks this `RwLock` with exclusive write access.
     #[inline]
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
-        if self.state.get() != 0 {
+        if self.state.get() != RwState::Unlocked {
             panic!(
                 "cannot acquire RwLock write lock while already locked on a single-threaded target"
             );
         }
-        self.state.set(-1);
+        self.state.set(RwState::Writing);
         let guard = RwLockWriteGuard {
             lock: self,
             was_panicking: crate::panicking::panicking(),
@@ -130,10 +159,10 @@ impl<T: ?Sized> RwLock<T> {
     /// Attempts to lock this `RwLock` with exclusive write access.
     #[inline]
     pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
-        if self.state.get() != 0 {
+        if self.state.get() != RwState::Unlocked {
             return Err(TryLockError::WouldBlock);
         }
-        self.state.set(-1);
+        self.state.set(RwState::Writing);
         let guard = RwLockWriteGuard {
             lock: self,
             was_panicking: crate::panicking::panicking(),
@@ -217,8 +246,7 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
 impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        let s = self.lock.state.get();
-        self.lock.state.set(s - 1);
+        self.lock.state.set(self.lock.state.get().release_read());
     }
 }
 
@@ -258,7 +286,7 @@ impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
         if !self.was_panicking && crate::panicking::panicking() {
             self.lock.poisoned.set(true);
         }
-        self.lock.state.set(0);
+        self.lock.state.set(RwState::Unlocked);
     }
 }
 

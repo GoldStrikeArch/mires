@@ -13,18 +13,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::jsast::{
-    self, try_walk_expr, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, BinOp, CompoundOp,
-    Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
+    self, try_walk_assign_target, try_walk_expr, walk_assign_target, walk_expr, walk_expr_mut,
+    walk_stmt, walk_stmt_mut, ArgOrElem, AssignTarget, BinOp, CompoundOp, Expr, Stmt, TryVisit,
+    UnOp, Visit, VisitMut,
 };
 
 use super::super::super::js::ast_util::{
-    exact_int_lit, ident_member, rt_member, visit_local_writes_stmts_with, LocalWrite,
-    WriteScanMode,
+    exact_int_lit, ident_member, visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
 };
 use super::{
     collect_written_locals, is_ascii_str_lit, is_const_ascii_expr,
-    match_ascii_charcode0_or_emptiness_recv, match_simple_binding, unwrap_rt_unary, FnScope,
+    match_ascii_charcode0_or_emptiness_recv, match_simple_binding, rt_shim_member, unwrap_rt_unary,
+    FnScope,
 };
 
 /// Runs both ASCII-in and Known-ASCII-out elision passes using a shared [`FnScope`], returning the
@@ -121,7 +124,8 @@ impl AsciiInCtx<'_> {
                     Some(Expr::Ident(n)) if is_target(n)
                 )
             }
-            Expr::Call(callee, args) if args.len() == 1 && self.is_ascii(&args[0], flow) => {
+            Expr::Call(callee, args) if matches!(args.as_slice(), [ArgOrElem::Value(arg)] if self.is_ascii(arg, flow)) =>
+            {
                 matches!(
                     callee.as_ref(),
                     Expr::Member(obj, m)
@@ -143,6 +147,12 @@ impl AsciiInCtx<'_> {
         }
         impl TryVisit for SafeReadCheck<'_> {
             type Break = ();
+            fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+                if matches!(target, AssignTarget::Ident(n) if n == self.target) {
+                    return ControlFlow::Break(());
+                }
+                try_walk_assign_target(self, target)
+            }
             fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
                 if self
                     .ctx
@@ -152,7 +162,7 @@ impl AsciiInCtx<'_> {
                 }
                 match expr {
                     Expr::Ident(n) if n == self.target => ControlFlow::Break(()),
-                    Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) if matches!(lhs.as_ref(), Expr::Ident(n) if n == self.target) => {
+                    Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) if matches!(lhs, AssignTarget::Ident(n) if n == self.target) => {
                         ControlFlow::Break(())
                     }
                     Expr::Arrow(_, _) | Expr::Raw(_) => ControlFlow::Break(()),
@@ -177,7 +187,7 @@ fn collect_const_ascii_locals(
 ) -> BTreeSet<String> {
     let mut writes: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     let res = visit_local_writes_stmts_with(stmts, WriteScanMode::ALL, |name, kind, ctx| {
-        if !scope.locals.contains(name) || (ctx.in_closure && ctx.shadowed_in_closure) {
+        if !scope.locals.contains(name) || !ctx.scope.targets_outer() {
             return;
         }
         match kind {
@@ -185,7 +195,9 @@ fn collect_const_ascii_locals(
             LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) | LocalWrite::Assign(rhs) => {
                 let entry = writes.entry(name.to_owned()).or_insert((0, true));
                 entry.0 += 1;
-                if ctx.in_closure || !is_const_ascii_expr(rhs, ascii_statics, &scope.shadowed) {
+                if ctx.scope.in_closure()
+                    || !is_const_ascii_expr(rhs, ascii_statics, &scope.shadowed)
+                {
                     entry.1 = false;
                 }
             }
@@ -225,15 +237,15 @@ struct AsciiInScan<'a> {
 }
 
 impl AsciiInScan<'_> {
-    fn mark_bad_expr(&mut self, expr: &Expr) {
+    fn mark_bad_target(&mut self, target: &AssignTarget) {
         let prev = self.in_closure;
         self.in_closure = true;
-        self.visit_expr(expr);
+        self.visit_assign_target(target);
         self.in_closure = prev;
     }
 
     fn scan_write_arm(&mut self, lhs: &str, arm: &Expr) {
-        if let Some(arg) = unwrap_rt_unary(arm, "bstr_in") {
+        if let Some(arg) = unwrap_rt_unary(arm, ShimHelper::BstrIn) {
             self.info.entry(lhs.to_owned()).or_default().bstr_in_writes += 1;
             if !matches!(arg, Expr::Ident(n) if n == lhs) {
                 self.visit_expr(arg);
@@ -251,7 +263,7 @@ impl AsciiInScan<'_> {
 
     fn handle_local_write(&mut self, name: &str, rhs: &Expr) {
         let is_safe_arm = |e: &Expr| {
-            unwrap_rt_unary(e, "bstr_in").is_some()
+            unwrap_rt_unary(e, ShimHelper::BstrIn).is_some()
                 || self.ctx.is_ascii(e, &self.empty_flow)
                 || matches!(e, Expr::Ident(s) if self.ctx.scope.locals.contains(s))
         };
@@ -293,11 +305,9 @@ impl Visit for AsciiInScan<'_> {
                 }
             }
             Stmt::Switch(d, cases) => {
-                let all_ascii = cases.iter().all(|c| {
-                    c.tests
-                        .iter()
-                        .all(|t| self.ctx.is_ascii(t, &self.empty_flow))
-                });
+                let all_ascii = cases
+                    .iter()
+                    .all(|c| c.tests().all(|t| self.ctx.is_ascii(t, &self.empty_flow)));
                 let safe_disc = !self.in_closure
                     && all_ascii
                     && matches!(d, Expr::Ident(n) if self.ctx.scope.locals.contains(n));
@@ -306,11 +316,11 @@ impl Visit for AsciiInScan<'_> {
                 }
                 for c in cases {
                     if !safe_disc {
-                        for t in &c.tests {
+                        for t in c.tests() {
                             self.visit_expr(t);
                         }
                     }
-                    self.visit_stmts(&c.body);
+                    self.visit_stmts(c.body());
                 }
             }
             Stmt::TryCatch {
@@ -334,6 +344,15 @@ impl Visit for AsciiInScan<'_> {
         }
     }
 
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Ident(n) = target {
+            if self.ctx.scope.locals.contains(n) {
+                self.info.entry(n.clone()).or_default().bad = true;
+            }
+        }
+        walk_assign_target(self, target);
+    }
+
     fn visit_expr(&mut self, expr: &Expr) {
         if !self.in_closure
             && self.ctx.is_safe_ascii_read(expr, &self.empty_flow, |n| {
@@ -347,17 +366,17 @@ impl Visit for AsciiInScan<'_> {
                 self.info.entry(n.clone()).or_default().bad = true;
             }
             Expr::Assign(lhs, rhs) if !self.in_closure => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if self.ctx.scope.locals.contains(n) {
                         self.handle_local_write(n, rhs);
                         return;
                     }
                 }
-                self.mark_bad_expr(lhs);
+                self.mark_bad_target(lhs);
                 self.visit_expr(rhs);
             }
             Expr::CompoundAssign(_, l, r) if !self.in_closure => {
-                self.mark_bad_expr(l);
+                self.mark_bad_target(l);
                 self.visit_expr(r);
             }
             Expr::Arrow(_, _) => {
@@ -372,15 +391,15 @@ impl Visit for AsciiInScan<'_> {
 }
 
 fn unwrap_bstr_in_rhs(rhs: &mut Expr) {
-    if let Some(arg) = unwrap_rt_unary(rhs, "bstr_in").cloned() {
+    if let Some(arg) = unwrap_rt_unary(rhs, ShimHelper::BstrIn).cloned() {
         *rhs = arg;
         return;
     }
     if let Expr::Cond(_, t, f) = rhs {
-        if let Some(arg) = unwrap_rt_unary(t, "bstr_in").cloned() {
+        if let Some(arg) = unwrap_rt_unary(t, ShimHelper::BstrIn).cloned() {
             **t = arg;
         }
-        if let Some(arg) = unwrap_rt_unary(f, "bstr_in").cloned() {
+        if let Some(arg) = unwrap_rt_unary(f, ShimHelper::BstrIn).cloned() {
             **f = arg;
         }
     }
@@ -413,14 +432,14 @@ impl VisitMut for AsciiInRewriter<'_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         match e {
             Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if self.0.contains(n) {
                         unwrap_bstr_in_rhs(rhs);
                         self.visit_expr_mut(rhs);
                         return;
                     }
                 }
-                self.visit_expr_mut(lhs);
+                self.visit_assign_target_mut(lhs);
                 self.visit_expr_mut(rhs);
             }
             Expr::Arrow(_, _) => {}
@@ -528,7 +547,7 @@ fn check_tail_stmts(
             Stmt::Switch(disc, cases) => {
                 let all_ascii = cases
                     .iter()
-                    .all(|c| c.tests.iter().all(|t| ctx.is_ascii(t, flow)));
+                    .all(|c| c.tests().all(|t| ctx.is_ascii(t, flow)));
                 if !((all_ascii && matches!(disc, Expr::Ident(n) if n == target))
                     || ctx.expr_reads_safe(disc, target, flow))
                 {
@@ -536,23 +555,22 @@ fn check_tail_stmts(
                 }
                 let mut base_flow = flow.clone();
                 for c in cases {
-                    kill_written(&mut base_flow, &c.body);
+                    kill_written(&mut base_flow, c.body());
                 }
-                let mut all_killed = cases.iter().any(|c| c.tests.is_empty());
+                let mut all_killed = cases.iter().any(jsast::SwitchCase::is_default);
                 for (idx, c) in cases.iter().enumerate() {
-                    if c.body.is_empty() && idx + 1 < cases.len() {
+                    if c.body().is_empty() && idx + 1 < cases.len() {
                         continue;
                     }
                     if !all_ascii
                         && !c
-                            .tests
-                            .iter()
+                            .tests()
                             .all(|t| ctx.expr_reads_safe(t, target, &base_flow))
                     {
                         return TailOutcome::Unsafe;
                     }
                     let mut case_flow = base_flow.clone();
-                    match check_tail_stmts(ctx, target, &c.body, &mut case_flow, None) {
+                    match check_tail_stmts(ctx, target, c.body(), &mut case_flow, None) {
                         TailOutcome::Unsafe => return TailOutcome::Unsafe,
                         TailOutcome::Killed => {}
                         TailOutcome::SafeLiveOut => all_killed = false,
@@ -604,7 +622,7 @@ fn elide_live_range_bstr_in_block(
         let mut elide_action: Option<Option<Expr>> = None;
         if let Some((target, is_decl, rhs)) = match_simple_binding(&stmts[i]) {
             if ctx.scope.locals.contains(target) && !ctx.scope.captured.contains(target) {
-                if let Some(arg) = unwrap_rt_unary(rhs, "bstr_in") {
+                if let Some(arg) = unwrap_rt_unary(rhs, ShimHelper::BstrIn) {
                     let mut tail_flow = flow.clone();
                     tail_flow.remove(target);
                     let safe = match check_tail_stmts(
@@ -655,17 +673,21 @@ fn elide_live_range_bstr_in_block(
             Stmt::Block(inner) => {
                 elide_live_range_bstr_in_block(inner, ctx, in_loop, next_outer_safe);
             }
-            Stmt::Labeled(_, inner) => {
-                if let Stmt::Block(block) = inner.as_mut() {
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(block) => {
                     elide_live_range_bstr_in_block(block, ctx, in_loop, next_outer_safe);
                 }
-            }
-            Stmt::While(_, body) | Stmt::LoopForever(_, body) => {
+                Stmt::While(_, body) | Stmt::LoopForever(body) => {
+                    elide_live_range_bstr_in_block(body, ctx, true, false);
+                }
+                _ => {}
+            },
+            Stmt::While(_, body) | Stmt::LoopForever(body) => {
                 elide_live_range_bstr_in_block(body, ctx, true, false);
             }
             Stmt::Switch(_, cases) => {
                 for c in cases.iter_mut() {
-                    elide_live_range_bstr_in_block(&mut c.body, ctx, in_loop, false);
+                    elide_live_range_bstr_in_block(c.body_mut(), ctx, in_loop, false);
                 }
             }
             _ => {}
@@ -835,7 +857,10 @@ fn is_known_ascii_expr(e: &Expr, known: &[BTreeSet<String>; 2], depth: u8) -> bo
         Expr::Member(obj, prop) if prop == "text" => matches!(
             obj.as_ref(),
             Expr::Call(callee, _)
-                if matches!(rt_member(callee), Some("native_f64_to_string" | "native_f32_to_string"))
+                if matches!(
+                    rt_shim_member(callee),
+                    Some(ShimHelper::NativeF64ToString | ShimHelper::NativeF32ToString)
+                )
         ),
         Expr::Binary(BinOp::Add, l, r) => {
             let la = is_known_ascii_expr(l, known, depth + 1);
@@ -855,31 +880,44 @@ fn is_known_ascii_expr(e: &Expr, known: &[BTreeSet<String>; 2], depth: u8) -> bo
 
 fn is_known_ascii_call(
     callee: &Expr,
-    args: &[Expr],
+    args: &[ArgOrElem],
     known: &[BTreeSet<String>; 2],
     depth: u8,
 ) -> bool {
-    if let Some(member) = rt_member(callee) {
-        return match member {
-            "fmt_int_dec" | "fmt_int_hex" | "fmt_float_fixed" => true,
-            "bstr_out" | "bstr_in" | "bstr_sub" | "bstr_sub_from" | "bstr_sub_to" | "bstr_trim"
-            | "bstr_trim_start" | "bstr_trim_end" | "bstr_to_lowercase" | "bstr_to_uppercase" => {
-                args.first()
-                    .is_some_and(|a| is_known_ascii_expr(a, known, depth + 1))
-            }
+    if let Some(helper) = rt_shim_member(callee) {
+        return match helper {
+            ShimHelper::FmtIntDec | ShimHelper::FmtIntHex | ShimHelper::FmtFloatFixed => true,
+            ShimHelper::BstrOut
+            | ShimHelper::BstrIn
+            | ShimHelper::BstrSub
+            | ShimHelper::BstrSubFrom
+            | ShimHelper::BstrSubTo
+            | ShimHelper::BstrTrim
+            | ShimHelper::BstrTrimStart
+            | ShimHelper::BstrTrimEnd
+            | ShimHelper::BstrToLowercase
+            | ShimHelper::BstrToUppercase => args
+                .first()
+                .and_then(ArgOrElem::as_value)
+                .is_some_and(|a| is_known_ascii_expr(a, known, depth + 1)),
             _ => false,
         };
     }
     match callee {
-        Expr::Ident(n) if n == "String" && args.len() == 1 => {
-            is_numeric_or_bool(&args[0], 0) || is_known_ascii_expr(&args[0], known, depth + 1)
-        }
+        Expr::Ident(n) if n == "String" => match args {
+            [ArgOrElem::Value(arg)] => {
+                is_numeric_or_bool(arg, 0) || is_known_ascii_expr(arg, known, depth + 1)
+            }
+            _ => false,
+        },
         Expr::Member(obj, method) => match (obj.as_ref(), method.as_str()) {
-            (Expr::Ident(n), "fromCharCode") if n == "String" => args
-                .iter()
-                .all(|a| int_range(a, 0).is_some_and(|(lo, hi)| lo >= 0 && hi <= 127)),
+            (Expr::Ident(n), "fromCharCode") if n == "String" => args.iter().all(|a| {
+                a.as_value()
+                    .is_some_and(|e| int_range(e, 0).is_some_and(|(lo, hi)| lo >= 0 && hi <= 127))
+            }),
             (recv, "toString")
-                if args.is_empty() || (args.len() == 1 && is_numeric_or_bool(&args[0], 0)) =>
+                if args.is_empty()
+                    || matches!(args, [ArgOrElem::Value(a)] if is_numeric_or_bool(a, 0)) =>
             {
                 is_numeric_or_bool(recv, 0) || is_known_ascii_expr(recv, known, depth + 1)
             }
@@ -930,9 +968,23 @@ impl AsciiOutCollector<'_> {
         }
     }
 
-    fn record_obj_member_assign(&mut self, lhs: &Expr, rhs: &Expr, op: Option<CompoundOp>) -> bool {
-        if let Some(n) = ident_member(lhs, "s").filter(|n| self.locals.contains(*n)) {
-            let entry = self.infos[OBJ].entry(n.to_owned()).or_default();
+    fn record_obj_member_assign(
+        &mut self,
+        lhs: &AssignTarget,
+        rhs: &Expr,
+        op: Option<CompoundOp>,
+    ) -> bool {
+        let AssignTarget::Member(obj, prop) = lhs else {
+            return false;
+        };
+        let Expr::Ident(n) = obj.as_ref() else {
+            return false;
+        };
+        if !self.locals.contains(n) {
+            return false;
+        }
+        if prop == "s" {
+            let entry = self.infos[OBJ].entry(n.clone()).or_default();
             match op {
                 None => entry.plain_writes.push(rhs.clone()),
                 Some(CompoundOp::Add) => entry.append_writes.push(rhs.clone()),
@@ -941,7 +993,7 @@ impl AsciiOutCollector<'_> {
             self.visit_expr(rhs);
             return true;
         }
-        if ident_member(lhs, "cap").is_some_and(|n| self.locals.contains(n)) {
+        if prop == "cap" {
             self.visit_expr(rhs);
             return true;
         }
@@ -991,7 +1043,7 @@ impl Visit for AsciiOutCollector<'_> {
                 .or_else(|| ident_member(e, "cap"))
                 .is_some_and(|n| self.locals.contains(n)) => {}
             Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if self.locals.contains(n) {
                         self.record_init(n, rhs);
                         self.visit_expr(rhs);
@@ -999,12 +1051,12 @@ impl Visit for AsciiOutCollector<'_> {
                     }
                 }
                 if !self.record_obj_member_assign(lhs, rhs, None) {
-                    self.visit_expr(lhs);
+                    self.visit_assign_target(lhs);
                     self.visit_expr(rhs);
                 }
             }
             Expr::CompoundAssign(op, lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if self.locals.contains(n) {
                         self.infos[OBJ].entry(n.clone()).or_default().bad = true;
                         let entry = self.infos[SCALAR].entry(n.clone()).or_default();
@@ -1018,16 +1070,19 @@ impl Visit for AsciiOutCollector<'_> {
                     }
                 }
                 if !self.record_obj_member_assign(lhs, rhs, Some(*op)) {
-                    self.visit_expr(lhs);
+                    self.visit_assign_target(lhs);
                     self.visit_expr(rhs);
                 }
             }
             Expr::Call(callee, args)
-                if rt_member(callee) == Some("nstr_reserve")
-                    && args.len() == 2
-                    && matches!(&args[0], Expr::Ident(n) if self.locals.contains(n)) =>
+                if rt_shim_member(callee) == Some(ShimHelper::NstrReserve)
+                    && matches!(
+                        args.as_slice(),
+                        [ArgOrElem::Value(Expr::Ident(n)), ArgOrElem::Value(_)]
+                            if self.locals.contains(n)
+                    ) =>
             {
-                self.visit_expr(&args[1]);
+                self.visit_expr(args[1].expr());
             }
             // Closure captures (including `Arrow` expr/block) are already marked `bad` via `scope.captured`.
             Expr::Arrow(_, _) => {}
@@ -1100,22 +1155,33 @@ impl VisitMut for AsciiOutRewriter<'_> {
         let Expr::Call(callee, args) = expr else {
             return;
         };
-        let Some(member) = rt_member(callee) else {
+        let Some(helper) = rt_shim_member(callee) else {
             return;
         };
         if args
             .first()
+            .and_then(ArgOrElem::as_value)
             .is_none_or(|a| !is_known_ascii_expr(a, self.known, 0))
         {
             return;
         }
-        match (member, args.len()) {
-            ("bstr_out" | "bstr_in", 1) => {
-                *expr = args.pop().expect("one argument");
+        match (helper, args.as_slice()) {
+            (ShimHelper::BstrOut | ShimHelper::BstrIn, [ArgOrElem::Value(_)]) => {
+                *expr = args
+                    .pop()
+                    .and_then(ArgOrElem::into_value)
+                    .expect("one value argument");
             }
-            ("_bstr_is_ascii", 1) | ("_bstr_is_ascii_range", 3) => {
-                let mut seq: Vec<Expr> =
-                    args.drain(..).filter(|a| !jsast::is_droppable(a)).collect();
+            (ShimHelper::BstrIsAscii, [ArgOrElem::Value(_)])
+            | (
+                ShimHelper::BstrIsAsciiRange,
+                [ArgOrElem::Value(_), ArgOrElem::Value(_), ArgOrElem::Value(_)],
+            ) => {
+                let mut seq: Vec<Expr> = args
+                    .drain(..)
+                    .filter_map(ArgOrElem::into_value)
+                    .filter(|a| !jsast::is_droppable(a))
+                    .collect();
                 *expr = if seq.is_empty() {
                     Expr::Bool(true)
                 } else {
@@ -1123,13 +1189,23 @@ impl VisitMut for AsciiOutRewriter<'_> {
                     Expr::Seq(seq)
                 };
             }
-            ("bstr_to_lowercase", 1) => {
-                *expr =
-                    jsast::method_call(args.pop().expect("one argument"), "toLowerCase", vec![]);
+            (ShimHelper::BstrToLowercase, [ArgOrElem::Value(_)]) => {
+                *expr = jsast::method_call(
+                    args.pop()
+                        .and_then(ArgOrElem::into_value)
+                        .expect("one value argument"),
+                    "toLowerCase",
+                    vec![],
+                );
             }
-            ("bstr_to_uppercase", 1) => {
-                *expr =
-                    jsast::method_call(args.pop().expect("one argument"), "toUpperCase", vec![]);
+            (ShimHelper::BstrToUppercase, [ArgOrElem::Value(_)]) => {
+                *expr = jsast::method_call(
+                    args.pop()
+                        .and_then(ArgOrElem::into_value)
+                        .expect("one value argument"),
+                    "toUpperCase",
+                    vec![],
+                );
             }
             _ => {}
         }
@@ -1157,11 +1233,16 @@ fn elide_bstr_out(body: &mut [Stmt], scope: &FnScope) -> BTreeSet<String> {
 mod tests {
     use std::collections::BTreeSet;
 
+    use super::super::super::HostStrExpr;
     use super::elide_ascii_only_bstr_in_with_statics;
-    use crate::jsast::{self, BinOp, Stmt, SwitchCase};
+    use crate::jsast::{self, BinOp, Stmt};
 
     fn render(stmts: &[Stmt]) -> String {
         jsast::program_to_string(stmts)
+    }
+
+    fn bstr_in(expr: crate::jsast::Expr) -> crate::jsast::Expr {
+        HostStrExpr::from_host(expr).encode_to_bytes().into_expr()
     }
 
     #[test]
@@ -1176,9 +1257,12 @@ mod tests {
                 ("d".to_owned(), None),
                 ("e".to_owned(), None),
             ]),
-            jsast::assign_stmt(jsast::id("c"), jsast::member(jsast::id("a"), "type")),
             jsast::assign_stmt(
-                jsast::id("e"),
+                jsast::AssignTarget::ident("c"),
+                jsast::member(jsast::id("a"), "type"),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("e"),
                 jsast::binary(
                     BinOp::StrictEq,
                     jsast::unary(jsast::UnOp::TypeOf, jsast::id("c")),
@@ -1188,15 +1272,12 @@ mod tests {
             jsast::if_(
                 jsast::id("e"),
                 vec![
-                    jsast::assign_stmt(
-                        jsast::id("c"),
-                        jsast::rt_call("bstr_in", vec![jsast::id("c")]),
-                    ),
+                    jsast::assign_stmt(jsast::AssignTarget::ident("c"), bstr_in(jsast::id("c"))),
                     jsast::if_else(
                         jsast::binary(BinOp::StrictEq, jsast::id("c"), jsast::string("Field")),
                         vec![
                             jsast::assign_stmt(
-                                jsast::id("c"),
+                                jsast::AssignTarget::ident("c"),
                                 jsast::member(jsast::id("a"), "name"),
                             ),
                             jsast::ret(jsast::index(jsast::id("b"), jsast::id("c"))),
@@ -1204,15 +1285,15 @@ mod tests {
                         vec![jsast::switch(
                             jsast::id("c"),
                             vec![
-                                SwitchCase {
-                                    tests: vec![jsast::string("MultiSelectHash")],
-                                    body: vec![
+                                jsast::case(
+                                    jsast::string("MultiSelectHash"),
+                                    vec![
                                         jsast::assign_stmt(
-                                            jsast::id("d"),
+                                            jsast::AssignTarget::ident("d"),
                                             jsast::index(jsast::id("$H"), jsast::num(0)),
                                         ),
                                         jsast::assign_stmt(
-                                            jsast::id("e"),
+                                            jsast::AssignTarget::ident("e"),
                                             jsast::binary(
                                                 BinOp::StrictEq,
                                                 jsast::id("c"),
@@ -1220,19 +1301,19 @@ mod tests {
                                             ),
                                         ),
                                         jsast::assign_stmt(
-                                            jsast::id("d"),
+                                            jsast::AssignTarget::ident("d"),
                                             jsast::member(jsast::id("a"), "children"),
                                         ),
                                         jsast::ret(jsast::id("e")),
                                     ],
-                                },
-                                SwitchCase {
-                                    tests: vec![],
-                                    body: vec![
-                                        jsast::assign_stmt(jsast::id("c"), jsast::null()),
-                                        jsast::ret(jsast::id("c")),
-                                    ],
-                                },
+                                ),
+                                jsast::default_case(vec![
+                                    jsast::assign_stmt(
+                                        jsast::AssignTarget::ident("c"),
+                                        jsast::null(),
+                                    ),
+                                    jsast::ret(jsast::id("c")),
+                                ]),
                             ],
                         )],
                     ),
@@ -1260,17 +1341,20 @@ mod tests {
         // Case 1: `d = a.children` BEFORE `c === d`, then `d = $H[0]` AFTER.
         let mut body1 = vec![
             Stmt::Lets(vec![("c".to_owned(), None), ("d".to_owned(), None)]),
+            jsast::assign_stmt(jsast::AssignTarget::ident("c"), bstr_in(jsast::id("raw"))),
             jsast::assign_stmt(
-                jsast::id("c"),
-                jsast::rt_call("bstr_in", vec![jsast::id("raw")]),
+                jsast::AssignTarget::ident("d"),
+                jsast::member(jsast::id("a"), "children"),
             ),
-            jsast::assign_stmt(jsast::id("d"), jsast::member(jsast::id("a"), "children")),
             jsast::expr_stmt(jsast::binary(
                 BinOp::StrictEq,
                 jsast::id("c"),
                 jsast::id("d"),
             )),
-            jsast::assign_stmt(jsast::id("d"), jsast::index(jsast::id("$H"), jsast::num(0))),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("d"),
+                jsast::index(jsast::id("$H"), jsast::num(0)),
+            ),
         ];
         elide_ascii_only_bstr_in_with_statics(
             &mut body1,
@@ -1282,17 +1366,17 @@ mod tests {
         // Case 2: `c = __rt.bstr_in(c)` is live-out into `return c` on an untaken overwrite path.
         let mut body2 = vec![
             Stmt::Lets(vec![("c".to_owned(), None)]),
-            jsast::assign_stmt(jsast::id("c"), jsast::id("raw")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("c"), jsast::id("raw")),
             jsast::if_(
                 jsast::id("flag"),
                 vec![
-                    jsast::assign_stmt(
-                        jsast::id("c"),
-                        jsast::rt_call("bstr_in", vec![jsast::id("c")]),
-                    ),
+                    jsast::assign_stmt(jsast::AssignTarget::ident("c"), bstr_in(jsast::id("c"))),
                     jsast::if_(
                         jsast::binary(BinOp::StrictEq, jsast::id("c"), jsast::string("Field")),
-                        vec![jsast::assign_stmt(jsast::id("c"), jsast::string("ok"))],
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident("c"),
+                            jsast::string("ok"),
+                        )],
                     ),
                 ],
             ),

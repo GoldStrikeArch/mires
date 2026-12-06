@@ -18,7 +18,7 @@ pub(crate) fn warn_misses(
     reachable: &[JsName],
     opts: &crate::opts::Opts,
 ) {
-    if !opts.is_optimized() || !opts.optimization_warnings {
+    if !opts.is_optimized() || !opts.optimization_warnings() {
         return;
     }
 
@@ -108,13 +108,13 @@ pub(crate) fn write(input: &ReportInput<'_>) {
 
     let mut out = String::new();
     out.push_str("{\n  \"version\": 6,\n  \"optimizer\": ");
-    json_string(&mut out, opts.optimizer.as_str());
+    json_string(&mut out, opts.optimizer_mode().as_str());
     out.push_str(",\n  \"javascript_target\": {\"syntax_ceiling\": ");
-    json_string(&mut out, opts.ecma_target.as_str());
+    json_string(&mut out, opts.link.ecma_target.as_str());
     out.push_str(", \"syntax_only\": true, \"strict_runtime_compatibility_claimed\": false, ");
     out.push_str("\"raw_javascript_policy\": \"validated-by-pinned-final-artifact-parser\", ");
     out.push_str("\"selected_post_es2018_capabilities\": [");
-    if opts.ecma_target == crate::opts::EcmaTarget::Latest {
+    if opts.link.ecma_target == crate::opts::EcmaTarget::Latest {
         json_string(&mut out, "bigint-literal");
         out.push_str(", ");
         json_string(&mut out, "logical-assignment");
@@ -188,7 +188,12 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         out.push_str(&format!(
             ",\n      \"bytes\": {},\n      \"root\": {},\n      \"root_chain\": ",
             item_bytes.get(*name).copied().unwrap_or(item.js.len()),
-            item.linkage.root || opts.roots.iter().any(|root| root == item.name.as_str())
+            item.linkage.is_root()
+                || opts
+                    .link
+                    .roots
+                    .iter()
+                    .any(|root| root == item.name.as_str())
         ));
         write_strings(&mut out, &root_chain(name, parents));
         out.push_str(",\n      \"selections\": ");

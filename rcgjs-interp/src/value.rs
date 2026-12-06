@@ -9,8 +9,15 @@ use std::fmt;
 use rcgjs_object::index_vec::Idx;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::semantic::TypeId;
+pub use rcgjs_object::jir::types::{IntRange, IntWidth};
 
 /// A heap object: an index into the interpreter's [`super::heap::Heap`].
+///
+/// Intentionally does not implement `Default` so dangling sentinel heap IDs are unrepresentable:
+///
+/// ```compile_fail
+/// let _dangling: rcgjs_interp::HeapId = Default::default();
+/// ```
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct HeapId(pub u32);
 
@@ -33,7 +40,13 @@ pub enum Step {
 }
 
 /// A place: a heap object and the path of steps into it.
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+///
+/// Intentionally does not implement `Default` so dangling locations are unrepresentable:
+///
+/// ```compile_fail
+/// let _dangling: rcgjs_interp::Location = Default::default();
+/// ```
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Location {
     pub heap: HeapId,
     pub path: Vec<Step>,
@@ -57,9 +70,142 @@ impl Location {
     }
 }
 
-impl Default for HeapId {
-    fn default() -> Self {
-        Self(u32::MAX)
+/// A typed IEEE-754 floating-point value (`f32` or `f64`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FloatVal {
+    F32(f32),
+    F64(f64),
+}
+
+impl FloatVal {
+    /// Constructs a [`FloatVal`] from a `f64` rounded to `bits` (`32` or `64`).
+    pub fn from_bits(value: f64, bits: u32) -> Option<Self> {
+        match bits {
+            32 => Some(Self::F32(value as f32)),
+            64 => Some(Self::F64(value)),
+            _ => None,
+        }
+    }
+
+    /// Bit width (`32` or `64`).
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::F32(_) => 32,
+            Self::F64(_) => 64,
+        }
+    }
+
+    /// Whether this floating-point value is `NaN`.
+    pub fn is_nan(self) -> bool {
+        match self {
+            Self::F32(v) => v.is_nan(),
+            Self::F64(v) => v.is_nan(),
+        }
+    }
+
+    /// Widens the value to `f64`.
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::F32(v) => f64::from(v),
+            Self::F64(v) => v,
+        }
+    }
+
+    /// Converts this typed float into a [`Value`].
+    pub const fn to_value(self) -> Value {
+        Value::Float(self)
+    }
+}
+
+impl std::ops::Neg for FloatVal {
+    type Output = Self;
+
+    fn neg(self) -> Self {
+        match self {
+            Self::F32(v) => Self::F32(-v),
+            Self::F64(v) => Self::F64(-v),
+        }
+    }
+}
+
+/// Why an abstract value is opaque to the interpreter.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OpaqueKind {
+    /// A zero-sized function item (`TypeKind::FnDef`).
+    FnItem,
+    /// A pointer or slice argument whose pointee could not be read at snapshot time.
+    UnreadablePointee,
+    /// An implicit `#[track_caller]` location argument.
+    CallerLocation,
+    /// A canonicalized `f32::NAN` produced by [`super::Canon`].
+    Nan32,
+    /// A canonicalized `f64::NAN` produced by [`super::Canon`].
+    Nan64,
+}
+
+impl OpaqueKind {
+    /// Stable human-readable tag for this opaque value kind.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FnItem => "function item value",
+            Self::UnreadablePointee => "unreadable pointee",
+            Self::CallerLocation => "caller location",
+            Self::Nan32 => "NaN32",
+            Self::Nan64 => "NaN64",
+        }
+    }
+}
+
+impl fmt::Display for OpaqueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// One storage cell on the abstract heap: either uninitialized or holding an initialized
+/// [`Value`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum StorageCell {
+    Uninit,
+    Init(Value),
+}
+
+impl StorageCell {
+    /// Wraps `value` in a [`StorageCell`], normalizing [`Value::Undef`] to [`Self::Uninit`].
+    pub fn from_value(value: Value) -> Self {
+        match value {
+            Value::Undef => Self::Uninit,
+            other => Self::Init(other),
+        }
+    }
+
+    /// Converts this cell back into a [`Value`] (yielding [`Value::Undef`] when uninitialized).
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Uninit => Value::Undef,
+            Self::Init(value) => value,
+        }
+    }
+
+    /// Borrows the initialized value, or returns `None` when uninitialized.
+    pub fn as_init(&self) -> Option<&Value> {
+        match self {
+            Self::Uninit => None,
+            Self::Init(value) => Some(value),
+        }
+    }
+
+    /// Mutably borrows the initialized value, or returns `None` when uninitialized.
+    pub fn as_init_mut(&mut self) -> Option<&mut Value> {
+        match self {
+            Self::Uninit => None,
+            Self::Init(value) => Some(value),
+        }
+    }
+
+    /// Whether this cell is currently uninitialized.
+    pub fn is_uninit(&self) -> bool {
+        matches!(self, Self::Uninit)
     }
 }
 
@@ -74,14 +220,11 @@ pub enum Value {
     /// equal integers compare equal.
     Int {
         value: i128,
-        bits: u32,
+        width: IntWidth,
         signed: bool,
     },
-    /// An `f32` (`bits == 32`, already rounded to single precision) or `f64`.
-    Float {
-        value: f64,
-        bits: u32,
-    },
+    /// An IEEE-754 `f32` or `f64` value.
+    Float(FloatVal),
     Char(char),
     /// A `&str`: the text itself (string data is immutable and has no identity worth keeping).
     Str(String),
@@ -104,37 +247,34 @@ pub enum Value {
     /// A function value by its link name (a function item, function pointer, or closure that
     /// erases to one).
     Fn(StrId),
-    /// A value the interpreter cannot inspect, tagged with why. Comparing two opaque values is
-    /// unsupported.
-    Opaque(&'static str),
+    /// A value the interpreter cannot inspect, tagged with a typed [`OpaqueKind`].
+    Opaque(OpaqueKind),
 }
 
 impl Value {
-    /// An integer of type `(signed, bits)` from raw bits, normalized (sign-extended when signed,
+    /// An integer of type `(signed, width)` from raw bits, normalized (sign-extended when signed,
     /// zero-extended otherwise).
-    pub fn int(bits_value: u128, bits: u32, signed: bool) -> Self {
+    pub fn from_int(bits_value: u128, width: IntWidth, signed: bool) -> Self {
         Self::Int {
-            value: normalize_int(bits_value as i128, bits, signed),
-            bits,
+            value: width.normalize(bits_value as i128, signed),
+            width,
             signed,
         }
     }
 
     /// The `usize` of the interpreter's target: 32 bits (`wasm32-unknown-unknown`).
     pub fn usize(value: u64) -> Self {
-        Self::int(value as u128, 32, false)
+        Self::from_int(u128::from(value), IntWidth::W32, false)
     }
 
-    /// An `f32` value (rounded to single precision) or `f64` value.
-    pub fn float(value: f64, bits: u32) -> Self {
-        Self::Float {
-            value: if bits == 32 {
-                f64::from(value as f32)
-            } else {
-                value
-            },
-            bits,
-        }
+    /// Constructs a floating-point [`Value`] from a typed [`FloatVal`].
+    pub const fn from_float(value: FloatVal) -> Self {
+        Self::Float(value)
+    }
+
+    /// Constructs an opaque [`Value`] with a typed [`OpaqueKind`].
+    pub const fn opaque(kind: OpaqueKind) -> Self {
+        Self::Opaque(kind)
     }
 
     pub fn as_bool(&self) -> Option<bool> {
@@ -151,11 +291,27 @@ impl Value {
         }
     }
 
+    /// Returns the validated [`IntWidth`] of an integer value.
+    pub fn int_width(&self) -> Option<IntWidth> {
+        match self {
+            Self::Int { width, .. } => Some(*width),
+            _ => None,
+        }
+    }
+
+    /// Extracts a typed [`FloatVal`] when this value is an `f32` or `f64`.
+    pub fn as_float(&self) -> Option<FloatVal> {
+        match self {
+            Self::Float(float) => Some(*float),
+            _ => None,
+        }
+    }
+
     /// The raw unsigned bit pattern of an integer, `bool`, or `char`, as MIR's `SwitchInt`
     /// carries case values.
     pub fn as_switch_bits(&self) -> Option<u128> {
         match self {
-            Self::Int { value, bits, .. } => Some(truncate_bits(*value as u128, *bits)),
+            Self::Int { value, width, .. } => Some(width.truncate(*value as u128)),
             Self::Bool(b) => Some(u128::from(*b)),
             Self::Char(c) => Some(u128::from(u32::from(*c))),
             _ => None,
@@ -175,16 +331,18 @@ impl fmt::Display for Value {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Int {
                 value,
-                bits,
+                width,
                 signed,
             } => {
-                if !*signed && *bits >= 128 {
+                let bits = width.bits();
+                if !*signed && *width == IntWidth::W128 {
                     write!(f, "{}u{bits}", *value as u128)
                 } else {
                     write!(f, "{value}{}{bits}", if *signed { "i" } else { "u" })
                 }
             }
-            Self::Float { value, bits } => write!(f, "{value}f{bits}"),
+            Self::Float(FloatVal::F32(value)) => write!(f, "{value}f32"),
+            Self::Float(FloatVal::F64(value)) => write!(f, "{value}f64"),
             Self::Char(c) => write!(f, "{c:?}"),
             Self::Str(s) => write!(f, "{s:?}"),
             Self::Aggregate {
@@ -204,44 +362,5 @@ impl fmt::Display for Value {
             Self::Fn(name) => write!(f, "fn#{}", name.0),
             Self::Opaque(why) => write!(f, "opaque({why})"),
         }
-    }
-}
-
-/// Keeps the low `bits` of `value`.
-pub fn truncate_bits(value: u128, bits: u32) -> u128 {
-    if bits >= 128 {
-        value
-    } else {
-        value & ((1_u128 << bits) - 1)
-    }
-}
-
-/// Wraps `value` into the range of an integer of `(signed, bits)`.
-pub fn normalize_int(value: i128, bits: u32, signed: bool) -> i128 {
-    if bits >= 128 {
-        return value;
-    }
-    let truncated = truncate_bits(value as u128, bits);
-    if signed && truncated & (1_u128 << (bits - 1)) != 0 {
-        (truncated | !((1_u128 << bits) - 1)) as i128
-    } else {
-        truncated as i128
-    }
-}
-
-/// Exact inclusive bounds for signed (`i8..i128`) and unsigned (`u8..u128`) integers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IntRange {
-    Signed(i128, i128),
-    Unsigned(u128, u128),
-}
-
-/// The exact inclusive range of an integer type (handles `u128::MAX` without clamping to `i128::MAX`).
-pub fn int_range(bits: u32, signed: bool) -> IntRange {
-    match (signed, bits) {
-        (true, 128) => IntRange::Signed(i128::MIN, i128::MAX),
-        (false, 128) => IntRange::Unsigned(0, u128::MAX),
-        (true, bits) => IntRange::Signed(-(1_i128 << (bits - 1)), (1_i128 << (bits - 1)) - 1),
-        (false, bits) => IntRange::Unsigned(0, (1_u128 << bits) - 1),
     }
 }

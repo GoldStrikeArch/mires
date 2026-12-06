@@ -26,6 +26,26 @@ use core::marker::PhantomData;
 use crate::HostHandle;
 use crate::JsValue;
 
+/// Error returned by [`HostBox::try_with_ref`] and [`HostBox::try_with_mut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostBoxError {
+    /// The box currently has an incompatible active borrow.
+    Borrowed,
+    /// The contained value has already been taken or dropped.
+    Empty,
+}
+
+impl core::fmt::Display for HostBoxError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Borrowed => f.write_str("mires HostBox is currently borrowed"),
+            Self::Empty => f.write_str("mires HostBox value was already taken or dropped"),
+        }
+    }
+}
+
+impl core::error::Error for HostBoxError {}
+
 /// A shared, dynamically borrow-checked box owning a Rust value `T` directly on the JavaScript
 /// heap (or in an `Rc<RefCell<Option<T>>>` on native host targets).
 ///
@@ -212,6 +232,60 @@ impl<T> HostBox<T> {
                 .as_mut()
                 .expect("mires HostBox value was already taken or dropped");
             f(value)
+        }
+    }
+
+    /// Attempts to borrow the contained value immutably for the duration of `f`, returning a typed
+    /// [`HostBoxError`] instead of panicking or throwing when the box is mutably borrowed or empty.
+    pub fn try_with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R, HostBoxError> {
+        #[cfg(mires)]
+        {
+            let raw_state = crate::js_prop_get(self.as_value(), "$b");
+            if let Ok(state) = raw_state.try_read::<i32>() {
+                if state == -2 {
+                    return Err(HostBoxError::Empty);
+                }
+                if state < 0 {
+                    return Err(HostBoxError::Borrowed);
+                }
+            }
+            Ok(self.with_ref(f))
+        }
+        #[cfg(not(mires))]
+        {
+            let guard = self
+                .inner
+                .try_borrow()
+                .map_err(|_| HostBoxError::Borrowed)?;
+            let value = guard.as_ref().ok_or(HostBoxError::Empty)?;
+            Ok(f(value))
+        }
+    }
+
+    /// Attempts to borrow the contained value mutably for the duration of `f`, returning a typed
+    /// [`HostBoxError`] instead of panicking or throwing when the box is already borrowed or empty.
+    pub fn try_with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R, HostBoxError> {
+        #[cfg(mires)]
+        {
+            let raw_state = crate::js_prop_get(self.as_value(), "$b");
+            if let Ok(state) = raw_state.try_read::<i32>() {
+                if state == -2 {
+                    return Err(HostBoxError::Empty);
+                }
+                if state != 0 {
+                    return Err(HostBoxError::Borrowed);
+                }
+            }
+            Ok(self.with_mut(f))
+        }
+        #[cfg(not(mires))]
+        {
+            let mut guard = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| HostBoxError::Borrowed)?;
+            let value = guard.as_mut().ok_or(HostBoxError::Empty)?;
+            Ok(f(value))
         }
     }
 
@@ -548,7 +622,7 @@ mod tests {
     use alloc::vec;
     use core::cell::Cell;
 
-    use super::HostBox;
+    use super::{HostBox, HostBoxError};
 
     struct DropCounter {
         id: u32,
@@ -790,6 +864,36 @@ mod tests {
         });
         assert_eq!(after_mut, 20);
         assert_eq!(b.get_cloned(), 20);
+    }
+
+    #[test]
+    fn try_with_ref_and_try_with_mut_distinguish_borrowed_and_empty() {
+        let b = HostBox::new(10_i32);
+        assert_eq!(b.try_with_ref(|x| *x + 1), Ok(11));
+        assert_eq!(
+            b.try_with_mut(|x| {
+                *x += 5;
+                *x
+            }),
+            Ok(15)
+        );
+
+        // Shared borrow permits nested `try_with_ref`, rejects `try_with_mut` as `Borrowed`.
+        b.with_ref(|_| {
+            assert_eq!(b.try_with_ref(|x| *x), Ok(15));
+            assert_eq!(b.try_with_mut(|x| *x), Err(HostBoxError::Borrowed));
+        });
+
+        // Mutable borrow rejects both `try_with_ref` and `try_with_mut` as `Borrowed`.
+        b.with_mut(|_| {
+            assert_eq!(b.try_with_ref(|x| *x), Err(HostBoxError::Borrowed));
+            assert_eq!(b.try_with_mut(|x| *x), Err(HostBoxError::Borrowed));
+        });
+
+        // Empty box returns `Empty` for both.
+        assert_eq!(b.take(), Some(15));
+        assert_eq!(b.try_with_ref(|x| *x), Err(HostBoxError::Empty));
+        assert_eq!(b.try_with_mut(|x| *x), Err(HostBoxError::Empty));
     }
 
     #[test]

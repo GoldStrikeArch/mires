@@ -17,9 +17,9 @@ use crate::analysis::js_alloc::JsAllocSites;
 use crate::jir::decline::Decline;
 use crate::jir::repr::VerifiedFunc;
 use crate::jsast;
-use crate::lower::{LowerInput, LoweredItem};
+use crate::lower::{LowerInput, LoweredItem, LoweringPhase};
 use crate::opt::OptStats;
-use crate::opts::{OptimizerMode, Opts};
+use crate::opts::Opts;
 
 #[cfg(test)]
 #[allow(
@@ -53,7 +53,7 @@ pub struct MeasuredItem {
 impl Cost {
     pub fn new(opts: &Opts) -> Cost {
         Cost {
-            weight_alloc: opts.weight_alloc,
+            weight_alloc: opts.weight_alloc(),
         }
     }
 
@@ -67,24 +67,25 @@ impl Cost {
 fn lower_for_probe<'a, S>(
     input: &LowerInput<'a>,
     func: &VerifiedFunc<S>,
-    inline_sizing: bool,
+    phase: LoweringPhase<'a>,
 ) -> Result<(LoweredItem, Cow<'a, Opts>), Decline> {
     crate::profile::bump(crate::profile::Counter::LowerItem);
     let func = func.clone();
-    let opts: Cow<'a, Opts> = if input.opts.optimizer == OptimizerMode::On {
+    let opts: Cow<'a, Opts> = if input.opts.is_optimized() {
         Cow::Borrowed(input.opts)
     } else {
         let mut owned = input.opts.clone();
-        owned.optimizer = OptimizerMode::On;
+        owned.link.optimizer = owned.link.optimizer.enabled();
         Cow::Owned(owned)
     };
     let probe_input = LowerInput {
         opts: opts.as_ref(),
+        phase,
         ..*input
     };
     let mut stats = OptStats::default();
     let func = crate::profile::time("cost.opt_probe", || {
-        if inline_sizing {
+        if phase.is_inline_sizing_probe() {
             crate::opt::optimize_verified_for_inline_probe(
                 func,
                 probe_input.table,
@@ -103,13 +104,7 @@ fn lower_for_probe<'a, S>(
         }
     })?;
     let lowered = crate::profile::time("cost.lower_func", || {
-        if inline_sizing {
-            crate::lower::js::function::with_inline_sizing_probe(|| {
-                crate::lower::lower_func(&probe_input, &func)
-            })
-        } else {
-            crate::lower::lower_func(&probe_input, &func)
-        }
+        crate::lower::lower_func(&probe_input, &func)
     })?;
     Ok((lowered, opts))
 }
@@ -120,7 +115,13 @@ pub fn lower_item<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,
 ) -> Result<MeasuredItem, Decline> {
-    let (lowered, opts) = lower_for_probe(input, func, false)?;
+    let (lowered, opts) = lower_for_probe(
+        input,
+        func,
+        LoweringPhase::CostTrial {
+            abi: input.phase.abi(),
+        },
+    )?;
     let sites = JsAllocSites::of(&lowered.decl);
     let alloc_term = Cost::new(&opts).alloc_term(&sites);
     Ok(MeasuredItem {
@@ -137,7 +138,8 @@ pub fn measure_inline_item<S>(
     renames: &BTreeMap<String, String>,
 ) -> Option<(u64, BTreeSet<crate::item::JsName>)> {
     crate::profile::bump(crate::profile::Counter::LowerInline);
-    let (mut lowered, opts) = lower_for_probe(input, func, true).ok()?;
+    let (mut lowered, opts) =
+        lower_for_probe(input, func, LoweringPhase::InlineSizingProbe).ok()?;
     let bytes = crate::profile::time("cost.compact_rename", || {
         let compact = compact_decl_in_place(&mut lowered.decl, &opts);
         crate::minify::renamed_len(&compact, renames) as u64
@@ -150,8 +152,8 @@ fn compact_decl_in_place(decl: &mut jsast::Stmt, opts: &Opts) -> String {
     jsast::program_to_string_with_str_repr(
         std::slice::from_ref(decl),
         jsast::Style::Compact,
-        opts.ecma_target,
-        opts.str_repr,
+        opts.link.ecma_target,
+        opts.link.str_repr,
     )
 }
 

@@ -36,15 +36,17 @@ use mires_marker_abi::host::HostIntrinsic;
 
 use crate::jir::interns::Interns;
 use crate::jir::origin::{OriginId, OriginTable};
-use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
-use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, HostPayload, TypeId, UnaryOp,
+use crate::jir::repr::{
+    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
+use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, HostPayload, TypeId, UnaryOp};
 use crate::jir::types::{EnumRepr, PointerForm, TypeKind, TypeTable};
 use crate::jsast;
 use crate::opts::{NameStyle, Opts};
 
-use super::plan::{CopyOperand, EdgeCopy, Plan, RScrut, CALLER_LOCATION_NAME, NO_ORIGIN};
+use super::plan::{
+    origin_opt, CopyOperand, EdgeCopy, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
+};
 
 /// How freely an expression may be moved (v1 `queue.rs::Purity`).
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -124,12 +126,11 @@ pub fn op_purity(kind: &OpKind) -> Purity {
 /// (such as `__mires_math_*` and scalar numeric casts in [`crate::rt_helper`]) as [`Purity::Const`].
 fn op_purity_with_interns(kind: &OpKind, interns: &Interns) -> Purity {
     if let OpKind::Call {
-        callee: Callee::Runtime {
+        callee: RCallee::Runtime {
             member,
             sysroot: true,
         },
         semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-        host: None,
         ..
     } = kind
     {
@@ -143,18 +144,47 @@ fn op_purity_with_interns(kind: &OpKind, interns: &Interns) -> Purity {
     op_purity(kind)
 }
 
-/// Where a value is used: the block, and a position that orders it against the block's ops (an
-/// op's index; `ops.len()` for the terminator; `ops.len() + 1` for an edge copy, which runs
-/// after the terminator's scrutinee is evaluated).
+/// Exact location of a value read within a block, eliminating magic `ops.len()` / `ops.len() + 1`
+/// sentinel offsets and correlated `conditional` / `edge` flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UseSite {
+    /// Unconditional operand of the op at `index` in `block.all_ops()` (plain ops, or the
+    /// protected op of an `RTerm::Invoke` at `plain_ops.len()`).
+    Op(usize),
+    /// Operand of an `OpKind::Assert` message at `index`, evaluated only when the assertion fails:
+    /// nothing may be moved into it.
+    AssertMsg(usize),
+    /// Direct terminator operand (`Switch::scrut`, `Return(Some(v))`, `Throw(Some(v))`).
+    Terminator,
+    /// Block-argument copy on the outgoing CFG edge to `target` (runs after the terminator's
+    /// scrutinee is evaluated).
+    EdgeCopy(RBlockId),
+}
+
+impl UseSite {
+    /// Returns the op index when this use sits inside an op (either plain or assert-message).
+    const fn op_index(self) -> Option<usize> {
+        match self {
+            Self::Op(index) | Self::AssertMsg(index) => Some(index),
+            Self::Terminator | Self::EdgeCopy(_) => None,
+        }
+    }
+
+    /// Exclusive upper bound into `block.plain_ops` of operations that run strictly before this
+    /// use site.
+    fn plain_ops_end(self, plain_len: usize) -> usize {
+        match self {
+            Self::Op(index) | Self::AssertMsg(index) => index.min(plain_len),
+            Self::Terminator | Self::EdgeCopy(_) => plain_len,
+        }
+    }
+}
+
+/// Where a value is used: the block and its typed [`UseSite`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Use {
     block: RBlockId,
-    position: usize,
-    /// The use is an operand of an assert message, which is evaluated only when the assertion
-    /// fails: nothing may be moved into it.
-    conditional: bool,
-    /// The use is an edge argument (a copy source).
-    edge: Option<RBlockId>,
+    site: UseSite,
 }
 
 /// Where a value is defined.
@@ -186,7 +216,7 @@ pub fn plan(
         planner.physicalize_slices(&doms);
     } else {
         planner.inline_adjacent_place_views();
-        if opts.optimizer == rcgjs_object::opts::OptimizerMode::On {
+        if opts.is_optimized() {
             let doms = Dominators::of(func);
             planner.decide_inline(&doms);
         }
@@ -246,11 +276,11 @@ impl<'a> Planner<'a> {
             uses: vec![Vec::new(); n],
             preds: {
                 let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); func.blocks.len()];
-                for block in &func.blocks {
+                for (block_id, block) in func.blocks.iter_enumerated() {
                     for successor in block.term.successors() {
                         if let Some(list) = preds.get_mut(successor.0 as usize) {
-                            if !list.contains(&block.id) {
-                                list.push(block.id);
+                            if !list.contains(&block_id) {
+                                list.push(block_id);
                             }
                         }
                     }
@@ -278,23 +308,21 @@ impl<'a> Planner<'a> {
     }
 
     fn collect_uses(&mut self) {
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for param in &block.params {
                 if let Some(slot) = self.defs.get_mut(param.0 as usize) {
-                    *slot = Some(Def::Param(block.id));
+                    *slot = Some(Def::Param(block_id));
                 }
             }
             for (index, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     if let Some(slot) = self.defs.get_mut(result.0 as usize) {
-                        *slot = Some(Def::Op(block.id, index));
+                        *slot = Some(Def::Op(block_id, index));
                     }
                 }
                 let plain = Use {
-                    block: block.id,
-                    position: index,
-                    conditional: false,
-                    edge: None,
+                    block: block_id,
+                    site: UseSite::Op(index),
                 };
                 match &op.kind {
                     OpKind::Assert { cond, msg, .. } => {
@@ -302,8 +330,8 @@ impl<'a> Planner<'a> {
                         // when the assertion fails.
                         self.add_use(*cond, plain);
                         let conditional = Use {
-                            conditional: true,
-                            ..plain
+                            block: block_id,
+                            site: UseSite::AssertMsg(index),
                         };
                         msg.for_each_use(|v| self.add_use(v, conditional));
                     }
@@ -312,22 +340,18 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            let op_count = block.op_count();
             let terminator = Use {
-                block: block.id,
-                position: op_count,
-                conditional: false,
-                edge: None,
+                block: block_id,
+                site: UseSite::Terminator,
             };
             match &block.term {
-                RTerm::Goto(target, args) => {
-                    for v in args {
+                RTerm::Goto(target) => {
+                    for v in &target.args {
                         self.add_use(
                             *v,
                             Use {
-                                position: op_count + 1,
-                                edge: Some(*target),
-                                ..terminator
+                                block: block_id,
+                                site: UseSite::EdgeCopy(target.block),
                             },
                         );
                     }
@@ -339,11 +363,11 @@ impl<'a> Planner<'a> {
                     ..
                 } => {
                     self.add_use(*scrut, terminator);
-                    let mut edges: Vec<(RBlockId, &Vec<ValueId>)> = cases
+                    let mut edges: Vec<(RBlockId, &[ValueId])> = cases
                         .iter()
-                        .map(|(_, target, args)| (*target, args))
+                        .map(|case| (case.target.block, case.target.args.as_slice()))
                         .collect();
-                    edges.push((default.0, &default.1));
+                    edges.push((default.block, default.args.as_slice()));
                     let mut seen = BTreeSet::new();
                     for (target, args) in edges {
                         // The same target from several cases carries the same arguments: one
@@ -355,23 +379,21 @@ impl<'a> Planner<'a> {
                             self.add_use(
                                 *v,
                                 Use {
-                                    position: op_count + 1,
-                                    edge: Some(target),
-                                    ..terminator
+                                    block: block_id,
+                                    site: UseSite::EdgeCopy(target),
                                 },
                             );
                         }
                     }
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
-                    for (target, args) in [normal, unwind] {
-                        for v in args {
+                    for edge in [normal, unwind] {
+                        for v in &edge.args {
                             self.add_use(
                                 *v,
                                 Use {
-                                    position: op_count + 1,
-                                    edge: Some(*target),
-                                    ..terminator
+                                    block: block_id,
+                                    site: UseSite::EdgeCopy(edge.block),
                                 },
                             );
                         }
@@ -411,22 +433,22 @@ impl<'a> Planner<'a> {
         let mut candidates = BTreeSet::new();
         let mut work = Vec::new();
         let mut headers = BTreeSet::new();
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for (position, param) in block.params.iter().enumerate() {
                 if !is_slice(*param) {
                     continue;
                 }
-                let carried = self.preds[block.id.0 as usize].iter().any(|&pred_id| {
-                    doms.dominates(block.id, pred_id)
+                let carried = self.preds[block_id.0 as usize].iter().any(|&pred_id| {
+                    doms.dominates(block_id, pred_id)
                         && self.func.blocks[pred_id].term.edges().into_iter().any(
                             |(target, args)| {
-                                target == block.id
+                                target == block_id
                                     && args.get(position).is_some_and(|arg| *arg != *param)
                             },
                         )
                 });
                 if carried && candidates.insert(*param) {
-                    headers.insert(block.id);
+                    headers.insert(block_id);
                     work.push(*param);
                 }
             }
@@ -455,8 +477,8 @@ impl<'a> Planner<'a> {
         }
         // A short-lived slice created inside the natural loop is just as hot as its carried
         // remainder. Start it physical too; the legality closure below drops any real escape.
-        for block in &self.func.blocks {
-            if !loop_blocks.contains(&block.id) {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
+            if !loop_blocks.contains(&block_id) {
                 continue;
             }
             for op in block.all_ops() {
@@ -486,26 +508,33 @@ impl<'a> Planner<'a> {
         while let Some(value) = work.pop() {
             for use_ in &self.uses[value.0 as usize] {
                 let block = &self.func.blocks[use_.block];
-                if let Some(target) = use_.edge {
-                    for (edge_target, args) in block.term.edges() {
-                        if edge_target != target {
-                            continue;
-                        }
-                        for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
-                            if *arg == value && is_slice(*param) && candidates.insert(*param) {
-                                work.push(*param);
+                match use_.site {
+                    UseSite::EdgeCopy(target) => {
+                        for (edge_target, args) in block.term.edges() {
+                            if edge_target != target {
+                                continue;
+                            }
+                            for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
+                                if *arg == value && is_slice(*param) && candidates.insert(*param) {
+                                    work.push(*param);
+                                }
                             }
                         }
                     }
-                } else if loop_blocks.contains(&use_.block) {
-                    if let Some(op) = block.op(use_.position) {
-                        if let Some(result) = op.result.filter(|result| is_slice(*result)) {
-                            if related_source(&op.kind) == Some(value) && candidates.insert(result)
-                            {
-                                work.push(result);
+                    UseSite::Op(pos) | UseSite::AssertMsg(pos)
+                        if loop_blocks.contains(&use_.block) =>
+                    {
+                        if let Some(op) = block.op(pos) {
+                            if let Some(result) = op.result.filter(|result| is_slice(*result)) {
+                                if related_source(&op.kind) == Some(value)
+                                    && candidates.insert(result)
+                                {
+                                    work.push(result);
+                                }
                             }
                         }
                     }
+                    UseSite::Op(_) | UseSite::AssertMsg(_) | UseSite::Terminator => {}
                 }
             }
             match self.defs[value.0 as usize] {
@@ -546,7 +575,7 @@ impl<'a> Planner<'a> {
         loop {
             let before = candidates.clone();
             let mut refused = BTreeSet::new();
-            for block in &self.func.blocks {
+            for (block_id, block) in self.func.blocks.iter_enumerated() {
                 for op in block.all_ops() {
                     op.kind.for_each_use(|used| {
                         if candidates.contains(&used)
@@ -562,7 +591,7 @@ impl<'a> Planner<'a> {
                         // and is materialized on the edge. A physical parameter may receive a
                         // canonical preheader value, which is decomposed once there.
                         if candidates.contains(param) && !candidates.contains(arg) {
-                            let back_edge = doms.dominates(target, block.id);
+                            let back_edge = doms.dominates(target, block_id);
                             if back_edge {
                                 refused.insert(*param);
                             }
@@ -609,10 +638,10 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let legal_uses = self.uses[result.0 as usize].iter().all(|use_| {
-                    use_.edge.is_none()
-                        && self.func.blocks[use_.block]
-                            .op(use_.position)
-                            .is_some_and(|user| slot_use_allowed(&user.kind, result))
+                    use_.site
+                        .op_index()
+                        .and_then(|pos| self.func.blocks[use_.block].op(pos))
+                        .is_some_and(|user| slot_use_allowed(&user.kind, result))
                 });
                 if legal_uses {
                     slots.insert(result);
@@ -633,17 +662,17 @@ impl<'a> Planner<'a> {
     /// defined at the end of one block and used in the next), so a value may be inlined across
     /// it exactly as within a block.
     fn chain_next(&self, block: RBlockId) -> Option<RBlockId> {
-        let RTerm::Goto(target, _) = &self.func.blocks[block].term else {
+        let RTerm::Goto(target) = &self.func.blocks[block].term else {
             return None;
         };
-        (self.preds[target.0 as usize].as_slice() == [block]).then_some(*target)
+        (self.preds[target.block.0 as usize].as_slice() == [block]).then_some(target.block)
     }
 
     /// Synthetic views can carry a placeholder type and must remain places at their load/store.
     /// Keep every operand materialized and only fuse adjacent operations in the same block, so
     /// no evaluation crosses a protected call or a normal/exceptional edge.
     fn inline_adjacent_place_views(&mut self) {
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for (index, pair) in block.plain_ops.windows(2).enumerate() {
                 let Some(value) = pair[0].result else {
                     continue;
@@ -657,7 +686,7 @@ impl<'a> Planner<'a> {
                 let [use_] = self.uses[value.0 as usize].as_slice() else {
                     continue;
                 };
-                if use_.block != block.id || use_.position != index + 1 || use_.conditional {
+                if use_.block != block_id || use_.site != UseSite::Op(index + 1) {
                     continue;
                 }
                 if matches!(pair[1].kind,
@@ -720,7 +749,7 @@ impl<'a> Planner<'a> {
             for op in block.all_ops() {
                 let OpKind::Call {
                     args,
-                    host: Some(_),
+                    semantic: CallSemantic::Host(_),
                     ..
                 } = &op.kind
                 else {
@@ -856,7 +885,7 @@ impl<'a> Planner<'a> {
     /// counted.
     fn requires_captured_operand(&self, value: ValueId, use_: &Use, purity: Purity) -> bool {
         let block = &self.func.blocks[use_.block];
-        let Some(op) = block.op(use_.position) else {
+        let Some(op) = use_.site.op_index().and_then(|pos| block.op(pos)) else {
             return false;
         };
         if uses_as_storage(&op.kind, value) {
@@ -915,7 +944,7 @@ impl<'a> Planner<'a> {
             return true;
         }
         if let OpKind::Call {
-            host: Some(HostPayload::Marker { section, .. }),
+            semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
             ..
         } = &op.kind
         {
@@ -946,7 +975,13 @@ impl<'a> Planner<'a> {
         // Descriptor and opaque host operations may look up a member, coerce a key, or
         // enter a catch boundary before their JavaScript argument positions are reached.
         // Their Rust arguments have already run outside those operations.
-        if matches!(op.kind, OpKind::Call { host: Some(_), .. }) {
+        if matches!(
+            op.kind,
+            OpKind::Call {
+                semantic: CallSemantic::Host(_),
+                ..
+            }
+        ) {
             return true;
         }
         if let OpKind::Binary {
@@ -1110,18 +1145,25 @@ impl<'a> Planner<'a> {
             [u] => *u,
             _ => return false,
         };
-        if use_.conditional {
+        if matches!(use_.site, UseSite::AssertMsg(_)) {
             return false;
         }
         // Keep operands of the protected operation (and edge copies) materialized before `try`.
         let use_block = &self.func.blocks[use_.block];
-        if use_block.invoke_op().is_some() && use_.position >= use_block.plain_ops.len() {
+        if use_block.invoke_op().is_some()
+            && use_
+                .site
+                .op_index()
+                .is_none_or(|pos| pos >= use_block.plain_ops.len())
+        {
             return false;
         }
         if self.requires_captured_operand(result, &use_, purity) {
             return false;
         }
-        if self.func.has_invoke() && (use_.block != block || use_.edge.is_some()) {
+        if self.func.has_invoke()
+            && (use_.block != block || matches!(use_.site, UseSite::EdgeCopy(_)))
+        {
             return false;
         }
         // `Purity::Const` commutes with every intervening operation and scrutinee, so only
@@ -1145,10 +1187,12 @@ impl<'a> Planner<'a> {
             true
         };
         if use_.block == block {
-            if use_.position <= index {
+            if use_.site.op_index().is_some_and(|pos| pos <= index) {
                 return false;
             }
-            let end = use_.position.min(self.func.blocks[block].plain_ops.len());
+            let end = use_
+                .site
+                .plain_ops_end(self.func.blocks[block].plain_ops.len());
             if !check_slice(self, block, index + 1, end) {
                 return false;
             }
@@ -1166,7 +1210,7 @@ impl<'a> Planner<'a> {
                     return false;
                 };
                 if b == use_.block {
-                    let end = use_.position.min(self.func.blocks[b].plain_ops.len());
+                    let end = use_.site.plain_ops_end(self.func.blocks[b].plain_ops.len());
                     if !check_slice(self, b, 0, end) {
                         return false;
                     }
@@ -1181,7 +1225,7 @@ impl<'a> Planner<'a> {
             }
         }
         // An edge copy runs after the terminator's scrutinee is evaluated.
-        if need_commute && use_.position > self.func.blocks[use_.block].op_count() {
+        if need_commute && matches!(use_.site, UseSite::EdgeCopy(_)) {
             if let RTerm::Switch { scrut, .. } = &self.func.blocks[use_.block].term {
                 let scrut = *scrut;
                 if !commutes(purity, self.value_bound(scrut, epoch, 0)) {
@@ -1194,25 +1238,21 @@ impl<'a> Planner<'a> {
 
     // -- names --------------------------------------------------------------------------------
 
-    fn origin(&self, id: OriginId) -> Option<&'a crate::jir::origin::Origin> {
-        if id == NO_ORIGIN {
-            return None;
-        }
+    fn origin(&self, id: Option<OriginId>) -> Option<&'a crate::jir::origin::Origin> {
+        let id = id?;
         self.origins.and_then(|origins| origins.origin(id))
     }
 
     /// The MIR local an origin id belongs to (the first local whose origin it is).
-    fn local_of_origin(&self, id: OriginId) -> Option<usize> {
-        if id == NO_ORIGIN {
-            return None;
-        }
+    fn local_of_origin(&self, id: Option<OriginId>) -> Option<usize> {
+        let id = id?;
         self.origins
             .and_then(|origins| origins.locals.iter().position(|local| *local == id))
     }
 
     /// The user's name for a value or cell with origin `id`, rescued into a JavaScript name.
-    fn user_name(&self, id: OriginId) -> Option<(String, String)> {
-        if self.opts.names == NameStyle::Mangled {
+    fn user_name(&self, id: Option<OriginId>) -> Option<(String, String)> {
+        if self.opts.emit.names == NameStyle::Mangled {
             return None;
         }
         let origin = self.origin(id)?;
@@ -1261,14 +1301,22 @@ impl<'a> Planner<'a> {
         crate::profile::bump(crate::profile::Counter::CatchReserveCalls);
         self.reserve_interns = true;
         let func = self.func;
-        for block in &func.blocks {
+        let mut blocks = BTreeMap::new();
+        for (block_id, block) in func.blocks.iter_enumerated() {
             if matches!(block.term, RTerm::Invoke { .. }) {
-                let name = self.unique(format!("$invoke{}", block.id.0));
-                self.plan.invoke_names.insert(block.id, name);
+                let name = self.unique(format!("$invoke{}", block_id.0));
+                blocks.insert(block_id, name);
             }
         }
-        self.plan.exception_name = Some(self.unique("$exception".to_owned()));
-        self.plan.catch_name = Some(self.unique("$caught".to_owned()));
+        if !blocks.is_empty() {
+            let exception = self.unique("$exception".to_owned());
+            let catch = self.unique("$caught".to_owned());
+            self.plan.invoke = Some(InvokePlan {
+                blocks,
+                exception,
+                catch,
+            });
+        }
     }
 
     /// Whether the value needs a name: an entry parameter, a block parameter, or an op result
@@ -1287,7 +1335,7 @@ impl<'a> Planner<'a> {
         for op in self.func.blocks.iter().flat_map(|block| block.all_ops()) {
             let bytes = match &op.kind {
                 OpKind::Call {
-                    host: Some(HostPayload::Extern(bytes)),
+                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
                     ..
                 }
                 | OpKind::Host {
@@ -1329,12 +1377,12 @@ impl<'a> Planner<'a> {
         self.taken.insert(CALLER_LOCATION_NAME.to_owned());
         let caller_location = self.func.sig.abi.caller_location;
         // Entry parameters first, in order.
-        let params = self.func.params.clone();
+        let params = self.func.params().to_vec();
         for (index, param) in params.iter().enumerate() {
             let name = if caller_location && index + 1 == params.len() {
                 CALLER_LOCATION_NAME.to_owned()
             } else {
-                self.fresh_name(self.func.values[*param].origin, param.0)
+                self.fresh_name(origin_opt(self.func.values[*param].origin), Some(*param))
             };
             self.plan.names.insert(*param, name);
         }
@@ -1343,7 +1391,7 @@ impl<'a> Planner<'a> {
             if self.plan.names.contains_key(&v) || !self.needs_name(v) {
                 continue;
             }
-            let name = self.fresh_name(def.origin, v.0);
+            let name = self.fresh_name(origin_opt(def.origin), Some(v));
             self.plan.names.insert(v, name);
         }
         // Cells: a cell that holds an entry parameter shares the parameter's name.
@@ -1360,7 +1408,7 @@ impl<'a> Planner<'a> {
                         // parameter's local. `x = [x]` is then a rebinding nothing observes.
                         let same_local =
                             self.func.values[*v].origin == self.func.cells[*cell].origin;
-                        if self.func.params.contains(v)
+                        if self.func.params().contains(v)
                             && self.uses[v.0 as usize].len() == 1
                             && same_local
                             && !param_cells.values().any(|p| p == v)
@@ -1381,7 +1429,7 @@ impl<'a> Planner<'a> {
         for (id, cell) in self.func.cells.iter_enumerated() {
             let name = match param_cells.get(&id) {
                 Some(param) => self.plan.names[param].clone(),
-                None => self.fresh_name(cell.origin, u32::MAX),
+                None => self.fresh_name(origin_opt(cell.origin), None),
             };
             self.plan.cell_names.insert(id, name);
         }
@@ -1389,8 +1437,8 @@ impl<'a> Planner<'a> {
     }
 
     /// A fresh unique name for a value or cell with origin `origin`: the user's name when it
-    /// has one, `_N` after its MIR local when known, `$v{id}` otherwise.
-    fn fresh_name(&mut self, origin: OriginId, value: u32) -> String {
+    /// has one, `_N` after its MIR local when known, `$v{id}` (or `$cell`) otherwise.
+    fn fresh_name(&mut self, origin: Option<OriginId>, value: Option<ValueId>) -> String {
         if let Some((base, raw)) = self.user_name(origin) {
             let name = self.unique(base);
             if name != raw {
@@ -1407,10 +1455,10 @@ impl<'a> Planner<'a> {
             }
             return self.unique(base);
         }
-        if value == u32::MAX {
+        let Some(value) = value else {
             return self.unique("$cell".to_owned());
-        }
-        let base = format!("$v{value}");
+        };
+        let base = format!("$v{}", value.0);
         self.unique(base)
     }
 
@@ -1437,13 +1485,13 @@ impl<'a> Planner<'a> {
 
     fn copies(&mut self) {
         let mut edges: Vec<(RBlockId, RBlockId, Vec<ValueId>)> = Vec::new();
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             let mut seen = BTreeSet::new();
             for (target, args) in block.term.edges() {
                 if !seen.insert(target) || args.is_empty() {
                     continue;
                 }
-                edges.push((block.id, target, args.to_vec()));
+                edges.push((block_id, target, args.to_vec()));
             }
         }
         for (from, to, args) in edges {
@@ -1454,8 +1502,8 @@ impl<'a> Planner<'a> {
                     Ok(copies) => break copies,
                     Err(v) => {
                         self.plan.inline.remove(&v);
-                        let origin = self.func.values[v].origin;
-                        let name = self.fresh_name(origin, v.0);
+                        let origin = origin_opt(self.func.values[v].origin);
+                        let name = self.fresh_name(origin, Some(v));
                         self.plan.names.insert(v, name);
                     }
                 }
@@ -1564,9 +1612,7 @@ impl<'a> Planner<'a> {
                 let uses = &self.uses[result.0 as usize];
                 let all_switches = !uses.is_empty()
                     && uses.iter().all(|use_| {
-                        use_.edge.is_none()
-                            && !use_.conditional
-                            && use_.position == self.func.blocks[use_.block].op_count()
+                        use_.site == UseSite::Terminator
                             && matches!(
                                 &self.func.blocks[use_.block].term,
                                 RTerm::Switch { scrut, .. } if *scrut == result
@@ -1577,7 +1623,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             let RTerm::Switch {
                 scrut, scrut_ty, ..
             } = &block.term
@@ -1598,7 +1644,7 @@ impl<'a> Planner<'a> {
                 None
             };
             self.plan.scrutinees.insert(
-                block.id,
+                block_id,
                 RScrut::Value {
                     value: *scrut,
                     ty: *scrut_ty,
@@ -1611,7 +1657,7 @@ impl<'a> Planner<'a> {
     // -- finishing ----------------------------------------------------------------------------
 
     fn finish(mut self) -> Plan {
-        let params: BTreeSet<ValueId> = self.func.params.iter().copied().collect();
+        let params: BTreeSet<ValueId> = self.func.params().iter().copied().collect();
         for v in self.func.values.indices() {
             if params.contains(&v) || !self.plan.names.contains_key(&v) {
                 continue;
@@ -1750,7 +1796,8 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
         }
         _ => {}
     };
-    let block_need = |block: &crate::jir::repr::RBlock,
+    let block_need = |block_id: RBlockId,
+                      block: &crate::jir::repr::RBlock,
                       need_in: &[BTreeSet<CellId>],
                       fresh: &mut Option<&mut BTreeSet<(RBlockId, u32)>>| {
         let mut need = BTreeSet::new();
@@ -1762,7 +1809,7 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
         for (index, op) in block.all_ops().enumerate().rev() {
             if let (OpKind::CellAlloc(cell), Some(fresh)) = (&op.kind, fresh.as_deref_mut()) {
                 if need.contains(cell) {
-                    fresh.insert((block.id, index as u32));
+                    fresh.insert((block_id, index as u32));
                 }
             }
             transfer(&op.kind, &mut need);
@@ -1773,16 +1820,16 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
     let mut changed = true;
     while changed {
         changed = false;
-        for (index, block) in func.blocks.iter().enumerate().rev() {
-            let need = block_need(block, &need_in, &mut None);
-            if need != need_in[index] {
-                need_in[index] = need;
+        for (block_id, block) in func.blocks.iter_enumerated().rev() {
+            let need = block_need(block_id, block, &need_in, &mut None);
+            if need != need_in[block_id.0 as usize] {
+                need_in[block_id.0 as usize] = need;
                 changed = true;
             }
         }
     }
-    for block in &func.blocks {
-        block_need(block, &need_in, &mut Some(&mut fresh));
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        block_need(block_id, block, &need_in, &mut Some(&mut fresh));
     }
     fresh
 }
@@ -1853,14 +1900,10 @@ fn has_multiple_variants(table: &TypeTable, ty: TypeId) -> bool {
     };
     match &descriptor.kind {
         TypeKind::Adt {
-            variants, niche, ..
-        } => {
-            niche.is_some()
-                || variants
-                    .iter()
-                    .any(|variant| variant.physical_tag.is_some())
-        }
-        TypeKind::Coroutine { .. } => true,
+            kind: rcgjs_object::jir::types::AdtKind::Enum { tag_layout, .. },
+            ..
+        } => !tag_layout.is_untagged(),
+        TypeKind::Coroutine(_) => true,
         _ => false,
     }
 }
@@ -1941,9 +1984,9 @@ mod tests {
     /// Two `Invoke`s (blocks 0 and 1) whose unwind edges share one handler.
     fn invoking() -> Func {
         use crate::jir::origin::CallerLocation;
-        use crate::jir::repr::FuncBuilder;
+        use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, ThrowingOpKind};
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+            AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
         };
         let item = ItemId {
             definition: DefinitionId {
@@ -1967,59 +2010,57 @@ mod tests {
         let second = b.block();
         let done = b.block();
         let handler = b.block();
-        let nop_call = || OpKind::Call {
-            callee: Callee::Nop,
-            function: None,
+        let nop_call = || ThrowingOpKind::Call {
+            callee: RCallee::Nop,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         };
         b.invoke_effect(
             entry,
             nop_call(),
             OriginId(0),
-            (second, Vec::new()),
-            (handler, Vec::new()),
+            BlockTarget::bare(second),
+            BlockTarget::bare(handler),
         );
         b.invoke_effect(
             second,
             nop_call(),
             OriginId(0),
-            (done, Vec::new()),
-            (handler, Vec::new()),
+            BlockTarget::bare(done),
+            BlockTarget::bare(handler),
         );
         b.terminate(done, RTerm::Return(None));
         b.terminate(handler, RTerm::Throw(None));
         b.finish()
     }
 
-    type CatchNames = (BTreeMap<RBlockId, String>, Option<String>, Option<String>);
-
-    fn catch_names(plan: &Plan) -> CatchNames {
-        (
-            plan.invoke_names.clone(),
-            plan.exception_name.clone(),
-            plan.catch_name.clone(),
-        )
+    fn catch_names(plan: &Plan) -> Option<InvokePlan> {
+        plan.invoke.clone()
     }
 
     /// The catch-name reservation as it was before the interned strings were consulted lazily:
     /// every one of them copied into `taken`, then named through the plain `unique`.
-    fn eager_catch_names(planner: &mut Planner<'_>) -> CatchNames {
+    fn eager_catch_names(planner: &mut Planner<'_>) -> Option<InvokePlan> {
         planner
             .taken
             .extend(planner.interns.strings.iter().cloned());
         let func = planner.func;
-        for block in &func.blocks {
+        let mut blocks = BTreeMap::new();
+        for (block_id, block) in func.blocks.iter_enumerated() {
             if matches!(block.term, RTerm::Invoke { .. }) {
-                let name = planner.unique(format!("$invoke{}", block.id.0));
-                planner.plan.invoke_names.insert(block.id, name);
+                let name = planner.unique(format!("$invoke{}", block_id.0));
+                blocks.insert(block_id, name);
             }
         }
-        if !planner.plan.invoke_names.is_empty() {
-            planner.plan.exception_name = Some(planner.unique("$exception".to_owned()));
-            planner.plan.catch_name = Some(planner.unique("$caught".to_owned()));
+        if !blocks.is_empty() {
+            let exception = planner.unique("$exception".to_owned());
+            let catch = planner.unique("$caught".to_owned());
+            planner.plan.invoke = Some(InvokePlan {
+                blocks,
+                exception,
+                catch,
+            });
         }
         catch_names(&planner.plan)
     }
@@ -2074,30 +2115,32 @@ mod tests {
                     "strings {:?}, taken {taken:?}",
                     interns.strings
                 );
-                for name in expected.0.values().chain(&expected.1).chain(&expected.2) {
-                    assert!(!interns.strings.contains(name));
-                    assert!(!taken.contains(&name.as_str()));
+                if let Some(inv) = &expected {
+                    for name in inv.all_names() {
+                        assert!(!interns.strings.contains(name));
+                        assert!(!taken.contains(&name));
+                    }
                 }
             }
         }
         // Through the public entry point.
         assert_eq!(
             catch_names(&plan(&func, None, &table, &indexed, &opts)),
-            (
-                BTreeMap::from([
+            Some(InvokePlan {
+                blocks: BTreeMap::from([
                     (RBlockId(0), "$invoke0$2".to_owned()),
                     (RBlockId(1), "$invoke1".to_owned()),
                 ]),
-                Some("$exception$1".to_owned()),
-                Some("$caught$2".to_owned()),
-            )
+                exception: "$exception$1".to_owned(),
+                catch: "$caught$2".to_owned(),
+            })
         );
         let mut straight = func;
         straight.blocks.truncate(1);
         straight.blocks[RBlockId(0)].term = RTerm::Return(None);
         assert_eq!(
             catch_names(&plan(&straight, None, &table, &indexed, &opts)),
-            (BTreeMap::new(), None, None)
+            None
         );
     }
 
@@ -2112,13 +2155,11 @@ mod tests {
     #[test]
     fn scoped_fusion_fuses_inside_invoke_function_without_crossing_boundary() {
         use crate::jir::origin::OriginId;
-        use crate::jir::repr::FuncBuilder;
+        use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, ThrowingOpKind};
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
         };
-        use crate::jir::types::{
-            IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
-        };
+        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 
         let mut table = TypeTable::default();
         let u32_ty = TypeId(0);
@@ -2127,18 +2168,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -2147,7 +2183,6 @@ mod tests {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2204,21 +2239,19 @@ mod tests {
         );
         let v_call_res = b.invoke_op(
             b0,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_2,
                     link_name: target_str,
                 },
-                function: None,
                 args: vec![v_arg],
                 track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             u32_ty,
             o,
-            (b_norm, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_norm),
+            BlockTarget::bare(b_unw),
         );
         let v_after = b.op(
             b_norm,
@@ -2258,10 +2291,10 @@ mod tests {
             "OptimizerMode::Off must leave Invoke functions un-fused (except adjacent place views)"
         );
 
-        let on_opts = Opts {
-            optimizer: rcgjs_object::opts::OptimizerMode::On,
-            ..Opts::default()
-        };
+        let on_opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+            optimizer: rcgjs_object::opts::OptimizerConfig::on(),
+            ..rcgjs_object::opts::LinkOpts::default()
+        });
         let p = plan(&func, None, &table, &interns, &on_opts);
         assert!(
             p.inline.contains(&v_before),
@@ -2288,13 +2321,11 @@ mod tests {
     #[test]
     fn effectful_call_feeding_noop_drop_is_never_inlined() {
         use crate::jir::origin::OriginId;
-        use crate::jir::repr::FuncBuilder;
+        use crate::jir::repr::{FuncBuilder, RCallee};
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, DefinitionId, DropGlue, ItemId, Signature, TypeId,
+            AbiSignature, CallSemantic, DefinitionId, DropGlue, ItemId, Signature, TypeId,
         };
-        use crate::jir::types::{
-            IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
-        };
+        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 
         let mut interns = Interns::new();
         let unit_ty = TypeId(0);
@@ -2305,13 +2336,7 @@ mod tests {
             id: unit_ty,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
-            layout: LayoutFacts {
-                sized: true,
-                zst: true,
-                one_zst: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::zst(),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -2321,7 +2346,6 @@ mod tests {
                 peeled: unit_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2332,18 +2356,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -2352,7 +2371,6 @@ mod tests {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2378,7 +2396,7 @@ mod tests {
         let v_removed = b.op(
             b0,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 1,
@@ -2388,11 +2406,9 @@ mod tests {
                     },
                     link_name: callee_name,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             u32_ty,
             o,
@@ -2409,10 +2425,10 @@ mod tests {
         b.terminate(b0, RTerm::Return(None));
 
         let func = b.finish();
-        let on_opts = Opts {
-            optimizer: rcgjs_object::opts::OptimizerMode::On,
-            ..Opts::default()
-        };
+        let on_opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+            optimizer: rcgjs_object::opts::OptimizerConfig::on(),
+            ..rcgjs_object::opts::LinkOpts::default()
+        });
         let p = plan(&func, None, &table, &interns, &on_opts);
         assert!(
             !p.inline.contains(&v_removed),
@@ -2423,23 +2439,19 @@ mod tests {
     #[test]
     fn pure_sysroot_runtime_call_fuses_across_effect_while_impure_does_not() {
         use crate::jir::origin::OriginId;
-        use crate::jir::repr::FuncBuilder;
+        use crate::jir::repr::{FuncBuilder, RCallee};
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+            AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
         };
-        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta};
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 
         let mut table = TypeTable::default();
         let f64_ty = TypeId(0);
         table.insert(TypeDescriptor {
             id: f64_ty,
             name: None,
-            kind: TypeKind::Float { bits: 64 },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            kind: TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2449,7 +2461,6 @@ mod tests {
                 peeled: f64_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2482,15 +2493,13 @@ mod tests {
         let v_pure = b.op(
             b0,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: math_tan,
                     sysroot: true,
                 },
-                function: None,
                 args: vec![x],
                 track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             f64_ty,
             o,
@@ -2498,15 +2507,13 @@ mod tests {
         let v_impure = b.op(
             b0,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: rt_addr,
                     sysroot: true,
                 },
-                function: None,
                 args: vec![x],
                 track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             f64_ty,
             o,
@@ -2515,7 +2522,7 @@ mod tests {
         b.effect(
             b0,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 1,
@@ -2525,11 +2532,9 @@ mod tests {
                     },
                     link_name: side_effect,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             o,
         );

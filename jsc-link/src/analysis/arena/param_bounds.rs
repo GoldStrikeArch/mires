@@ -3,11 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
-    UnaryOp,
+    BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation, UnaryOp,
 };
 use rcgjs_object::jir::types::{TypeKind, TypeTable};
 
@@ -16,16 +17,25 @@ use crate::lower::js::value;
 
 use super::context::{
     resolve_holder_arg, value_ne_const_at, ArenaContextBuilder, ArenaScanTables, FuncArenaContext,
-    ParamArenaCandidateMap, ValueClassifier,
+    ParamArenaCandidateMap, ParamArenaKey, ValueClassifier,
 };
-use super::fixpoint::{merge_field_kind, CandidateFieldKind, CandidateFieldsMap, ValueArenaClass};
+use super::fixpoint::{
+    merge_field_kind, CandidateFieldKind, CandidateFieldsMap, FieldTargetKind, ValueArenaClass,
+};
 use super::{
     holder_vec_fields, is_empty_vec_val, is_unsigned_index_ty, propagate_cell_borrows,
     slice_elem_def, vec_elem_def, vec_ref_elem_def, ArenaFieldKind, LiveProgram, ParamArenaIndex,
     ParamSliceEqLen, ProgramBoundsFacts,
 };
 
-type ParamCallSiteMap = BTreeMap<ItemId, Vec<(usize, RBlockId, usize, Vec<ValueId>)>>;
+struct ParamCallSite {
+    caller_idx: usize,
+    block: RBlockId,
+    op_idx: usize,
+    args: Vec<ValueId>,
+}
+
+type ParamCallSiteMap = BTreeMap<ItemId, Vec<ParamCallSite>>;
 
 /// Stage 2: Propagates `ParamArenaIndex` for closed, non-root, non-exported, non-address-taken
 /// internal functions (e.g. `earcut::{filter_points_sl, is_valid_diagonal_sl, is_ear_hashed_sl,
@@ -47,7 +57,7 @@ pub(super) fn analyze_param_arena_indices(
         }
         let types = &interns.types;
         let mut arena_params: Vec<(usize, Option<u32>, DefinitionId)> = Vec::new();
-        for (pi, &pv) in func.params.iter().enumerate() {
+        for (pi, &pv) in func.params().iter().enumerate() {
             let pty = func.values[pv].ty;
             if let Some(def) = slice_elem_def(types, pty)
                 .or_else(|| vec_ref_elem_def(types, pty))
@@ -66,13 +76,22 @@ pub(super) fn analyze_param_arena_indices(
         if arena_params.is_empty() {
             continue;
         }
-        for (pi, &pv) in func.params.iter().enumerate() {
+        for (pi, &pv) in func.params().iter().enumerate() {
             if is_unsigned_index_ty(types, func.values[pv].ty).is_none() {
                 continue;
             }
             for &(ap, hf, def) in &arena_params {
                 if ap != pi {
-                    candidates.insert((func.item, pi, ap, hf, def), None);
+                    candidates.insert(
+                        ParamArenaKey {
+                            callee: func.item,
+                            idx_param: pi,
+                            arena_param: ap,
+                            holder_field: hf,
+                            elem_def: def,
+                        },
+                        None,
+                    );
                 }
             }
         }
@@ -81,40 +100,40 @@ pub(super) fn analyze_param_arena_indices(
         return;
     }
 
-    let candidate_callees: BTreeSet<ItemId> = candidates.keys().map(|k| k.0).collect();
+    let candidate_callees: BTreeSet<ItemId> = candidates.keys().map(|k| k.callee).collect();
     for (func_idx, &(_, _, func, _)) in program.live_items.iter().enumerate() {
         if !program.is_user_item(func.item) {
             continue;
         }
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (oi, op) in block.all_ops().enumerate() {
                 if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args,
                     ..
                 } = &op.kind
                 {
                     if candidate_callees.contains(item) {
-                        call_sites.entry(*item).or_default().push((
-                            func_idx,
-                            block.id,
-                            oi,
-                            args.clone(),
-                        ));
+                        call_sites.entry(*item).or_default().push(ParamCallSite {
+                            caller_idx: func_idx,
+                            block: block_id,
+                            op_idx: oi,
+                            args: args.clone(),
+                        });
                     }
                 }
             }
         }
     }
 
-    candidates.retain(|k, _| call_sites.get(&k.0).is_some_and(|v| !v.is_empty()));
+    candidates.retain(|k, _| call_sites.get(&k.callee).is_some_and(|v| !v.is_empty()));
     if candidates.is_empty() {
         return;
     }
 
     let caller_indices: BTreeSet<usize> = call_sites
         .values()
-        .flat_map(|v| v.iter().map(|(fi, _, _, _)| *fi))
+        .flat_map(|v| v.iter().map(|site| site.caller_idx))
         .collect();
     let proven_fields: BTreeMap<(DefinitionId, u32), ArenaFieldKind> = facts
         .arenas
@@ -176,8 +195,7 @@ pub(super) fn analyze_param_arena_indices(
             let Some(&cur_sentinel) = candidates.get(&key) else {
                 continue;
             };
-            let (callee_id, idx_param, arena_param, holder_field, elem_def) = key;
-            let Some(sites) = call_sites.get(&callee_id) else {
+            let Some(sites) = call_sites.get(&key.callee) else {
                 candidates.remove(&key);
                 changed = true;
                 continue;
@@ -187,21 +205,21 @@ pub(super) fn analyze_param_arena_indices(
                 Some(s) => ArenaFieldKind::ValidOrSentinel { sentinel: s },
             };
             let mut ok = true;
-            for &(caller_idx, blk, oi, ref args) in sites {
+            for site in sites {
                 let (Some(&arg_idx), Some(&arg_arena)) =
-                    (args.get(idx_param), args.get(arena_param))
+                    (site.args.get(key.idx_param), site.args.get(key.arena_param))
                 else {
                     ok = false;
                     break;
                 };
-                let (_, _, caller_func, caller_interns) = program.live_items[caller_idx];
-                let Some(ctx) = caller_ctxs.get(&caller_idx) else {
+                let (_, _, caller_func, caller_interns) = program.live_items[site.caller_idx];
+                let Some(ctx) = caller_ctxs.get(&site.caller_idx) else {
                     ok = false;
                     break;
                 };
-                let caller_handle = match holder_field {
+                let caller_handle = match key.holder_field {
                     None => ctx.val_arena[arg_arena]
-                        .filter(|&(d, _)| d == elem_def)
+                        .filter(|&(d, _)| d == key.elem_def)
                         .map(|(_, h)| h),
                     Some(hf) => resolve_holder_arg(
                         caller_func,
@@ -210,7 +228,7 @@ pub(super) fn analyze_param_arena_indices(
                         arg_arena,
                         &active_defs,
                     )
-                    .filter(|&(d, f, _)| d == elem_def && f == hf)
+                    .filter(|&(d, f, _)| d == key.elem_def && f == hf)
                     .map(|(_, _, h)| h),
                 };
                 let Some(handle) = caller_handle else {
@@ -224,19 +242,19 @@ pub(super) fn analyze_param_arena_indices(
                     func: caller_func,
                     types: &caller_interns.types,
                     ctx,
-                    elem_def,
+                    elem_def: key.elem_def,
                     handle,
                     field_state: &proven_fields,
                     ret_idx_state: &facts.return_arena_index,
                     param_candidates: Some(&candidates),
                 };
-                let mut cls = classifier.classify(blk, oi, arg_idx, None, false);
+                let mut cls = classifier.classify(site.block, site.op_idx, arg_idx, None, false);
                 if let ValueArenaClass::ValidOrSentinel(s) = cls {
-                    if value_ne_const_at(ctx, blk, arg_idx, s) {
+                    if value_ne_const_at(ctx, site.block, arg_idx, s) {
                         cls = ValueArenaClass::AlwaysValid;
                     }
                 }
-                match merge_field_kind(next_kind, cls, false) {
+                match merge_field_kind(next_kind, cls, FieldTargetKind::Scalar) {
                     Some(nk) => next_kind = nk,
                     None => {
                         ok = false;
@@ -263,16 +281,16 @@ pub(super) fn analyze_param_arena_indices(
         }
     }
 
-    for ((callee_id, idx_param, arena_param, holder_field, elem_def), sentinel) in candidates {
+    for (key, sentinel) in candidates {
         facts
             .param_arena_indices
-            .entry(callee_id)
+            .entry(key.callee)
             .or_default()
             .push(ParamArenaIndex {
-                idx_param,
-                arena_param,
-                holder_field,
-                elem_def,
+                idx_param: key.idx_param,
+                arena_param: key.arena_param,
+                holder_field: key.holder_field,
+                elem_def: key.elem_def,
                 sentinel,
             });
     }
@@ -292,7 +310,7 @@ pub(super) fn analyze_param_slice_eq_len(
         }
         let types = &interns.types;
         let slice_params: Vec<usize> = func
-            .params
+            .params()
             .iter()
             .enumerate()
             .filter_map(|(pi, &pv)| {
@@ -324,7 +342,7 @@ pub(super) fn analyze_param_slice_eq_len(
         for block in &func.blocks {
             for op in block.all_ops() {
                 if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args,
                     ..
                 } = &op.kind
@@ -377,8 +395,8 @@ pub(super) fn analyze_param_slice_eq_len(
                     return true;
                 }
                 let (_, _, cfunc, _) = program.live_items[*fi];
-                let idx_a = cfunc.params.iter().position(|&p| p == va);
-                let idx_b = cfunc.params.iter().position(|&p| p == vb);
+                let idx_a = cfunc.params().iter().position(|&p| p == va);
+                let idx_b = cfunc.params().iter().position(|&p| p == vb);
                 if let (Some(ia), Some(ib)) = (idx_a, idx_b) {
                     let (lo, hi) = if ia < ib { (ia, ib) } else { (ib, ia) };
                     return candidates.contains(&(cfunc.item, lo, hi));
@@ -415,10 +433,10 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     let doms = Dominators::of(func);
     let mut defs = IndexVec::from_elem(None, n);
     let mut canon = IndexVec::from_fn(n, |v| v);
-    for b in &func.blocks {
+    for (bid, b) in func.blocks.iter_enumerated() {
         for (i, op) in b.all_ops().enumerate() {
             if let Some(res) = op.result {
-                defs[res] = Some((b.id, i));
+                defs[res] = Some((bid, i));
             }
         }
     }
@@ -588,14 +606,14 @@ impl CountedPushLoopCx<'_> {
     fn find_single_vec_push_site(&self) -> Option<(RBlockId, RBlockId, usize)> {
         let mut store_block = None;
         let mut push_site: Option<(RBlockId, usize)> = None;
-        for b in &self.func.blocks {
+        for (bid, b) in self.func.blocks.iter_enumerated() {
             for (oi, op) in b.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } if *cell == self.cid => {
                         if store_block.is_some() || !is_empty_vec_val(self.func, self.defs, *v) {
                             return None;
                         }
-                        store_block = Some(b.id);
+                        store_block = Some(bid);
                     }
                     OpKind::BorrowView {
                         root: Root::Cell(c),
@@ -626,7 +644,7 @@ impl CountedPushLoopCx<'_> {
                                 if push_site.is_some() {
                                     return None;
                                 }
-                                push_site = Some((b.id, oi));
+                                push_site = Some((bid, oi));
                             }
                             CallSemantic::Standard(
                                 StandardOperation::VecAsSlice
@@ -713,9 +731,22 @@ impl CountedPushLoopCx<'_> {
             return None;
         }
         let (false_blk, true_blk) = match cases.as_slice() {
-            [(0, fb, _)] => (*fb, default.0),
-            [(1, tb, _)] => (default.0, *tb),
-            [(0, fb, _), (1, tb, _)] | [(1, tb, _), (0, fb, _)] => (*fb, *tb),
+            [SwitchCase { value: 0, target }] => (target.block, default.block),
+            [SwitchCase { value: 1, target }] => (default.block, target.block),
+            [SwitchCase {
+                value: 0,
+                target: fb,
+            }, SwitchCase {
+                value: 1,
+                target: tb,
+            }]
+            | [SwitchCase {
+                value: 1,
+                target: tb,
+            }, SwitchCase {
+                value: 0,
+                target: fb,
+            }] => (fb.block, tb.block),
             _ => return None,
         };
         if !self.doms.dominates(true_blk, push_blk) || self.doms.dominates(false_blk, push_blk) {
@@ -801,7 +832,7 @@ impl CountedPushLoopCx<'_> {
                 }
             }
         }
-        for b in &self.func.blocks {
+        for (bid, b) in self.func.blocks.iter_enumerated() {
             for op in b.all_ops() {
                 if let OpKind::Call {
                     semantic:
@@ -819,7 +850,7 @@ impl CountedPushLoopCx<'_> {
                     if args
                         .first()
                         .is_some_and(|a| self.cell_borrows.get(a) == Some(&self.cid))
-                        && !self.doms.dominates(false_blk, b.id)
+                        && !self.doms.dominates(false_blk, bid)
                     {
                         return false;
                     }
@@ -851,9 +882,9 @@ pub(super) fn find_counted_push_loop_details(
     let (init_blk, push_blk, push_oi) = cx.find_single_vec_push_site()?;
 
     let mut preds: Vec<Vec<(RBlockId, Vec<ValueId>)>> = vec![Vec::new(); func.blocks.len()];
-    for b in &func.blocks {
+    for (bid, b) in func.blocks.iter_enumerated() {
         for (target, args) in b.term.edges() {
-            preds[target.0 as usize].push((b.id, args.to_vec()));
+            preds[target.0 as usize].push((bid, args.to_vec()));
         }
     }
 

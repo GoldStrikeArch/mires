@@ -29,10 +29,10 @@ pub use events::{
 };
 pub use hooks::{
     create_context, use_context, use_dom_ref, use_effect, use_effect_with_cleanup, use_id,
-    use_memo, use_ref, use_state, Context, DepValue, EveryRender, IntoDeps, Memo, NodeRef, Ref,
-    State, StateSetter,
+    use_memo, use_ref, use_state, use_typed_dom_ref, Context, DepValue, EveryRender, IntoDeps,
+    Memo, NodeRef, Ref, State, StateSetter,
 };
-pub use server::{render_to_static_markup, render_to_string};
+pub use server::{render_to_static_markup, render_to_string, SsrHtml};
 
 #[cfg(test)]
 extern crate self as mires_react;
@@ -65,8 +65,16 @@ mod tests {
         assert_eq!(size_of::<KeyboardEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<FocusEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<NodeRef>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<NodeRef<Element>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Context<String>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Root>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<SsrHtml>(), size_of::<JsValue>());
+        assert_eq!(size_of::<crate::__private::DepSlot>(), size_of::<u32>());
+        assert_eq!(
+            size_of::<crate::__private::ValueSlot<Element>>(),
+            size_of::<u32>()
+        );
+        assert_eq!(size_of::<crate::__private::KeyedSlot>(), size_of::<u32>());
 
         assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
         assert_eq!(ReactNode::__MIRES_TS_TYPE, "React.ReactNode");
@@ -80,7 +88,7 @@ mod tests {
         assert_eq!(FormEvent::__MIRES_TS_TYPE, "React.FormEvent");
         assert_eq!(KeyboardEvent::__MIRES_TS_TYPE, "React.KeyboardEvent");
         assert_eq!(FocusEvent::__MIRES_TS_TYPE, "React.FocusEvent");
-        assert_eq!(NodeRef::__MIRES_TS_TYPE, "React.RefObject<any>");
+        assert_eq!(NodeRef::<JsValue>::__MIRES_TS_TYPE, "React.RefObject<any>");
         assert_eq!(Context::<i32>::__MIRES_TS_TYPE, "React.Context<any>");
         assert_eq!(Root::__MIRES_TS_TYPE, "ReactDOM.Root");
     }
@@ -95,8 +103,8 @@ mod tests {
         assert_copy::<Component<NonCopyNonClone>>();
         assert_copy::<StateSetter<NonCopyNonClone>>();
         assert_copy::<Context<NonCopyNonClone>>();
-        assert_copy::<Root>();
         assert_copy::<NodeRef>();
+        assert_copy::<NodeRef<NonCopyNonClone>>();
         assert_clone::<State<NonCopyNonClone>>();
         assert_clone::<Memo<NonCopyNonClone>>();
         assert_clone::<Ref<NonCopyNonClone>>();
@@ -364,7 +372,9 @@ mod tests {
             let r = use_ref(|| String::from("abc"));
             r.set(String::from("def"));
             let dom_ref = use_dom_ref();
-            let _ = dom_ref.current();
+            let _ = (dom_ref.current(), dom_ref.current_raw());
+            let typed_ref: NodeRef<Element> = use_typed_dom_ref::<Element>();
+            let _: Option<Element> = typed_ref.current();
             let _id = use_id();
 
             let ctx = create_context(0_i32);
@@ -564,30 +574,42 @@ mod tests {
 
         // Type-check full runtime helper surface for Phase B codegen.
         fn check_phase_b_helpers(el: Element, node: ReactNode, comp: Component<i32>) {
+            use crate::__private::{DepSlot, KeyedSlot, ValueSlot};
+
             let cache = MemoCache::new(8);
+            let dep0 = DepSlot::new(0);
             let k = MemoDepProbe(&42_i32).__mires_dep_key().unwrap();
-            let dirty = cache.is_sentinel(0) || cache.dep_changed(0, k);
+            let dirty = cache.is_dep_sentinel(dep0) || cache.dep_changed(dep0, k);
             if dirty {
-                cache.set(0, k);
+                cache.set_dep(dep0, k);
             }
-            cache.set_element(1, el);
-            let _: Element = cache.get_element(1);
+            let el_slot = ValueSlot::<Element>::new(1);
+            let _ = cache.is_sentinel(el_slot);
+            cache.set_element(el_slot, el);
+            let _: Element = cache.get_element(el_slot);
             let cb = Callback::new(|_n: i32| {});
-            cache.set_callback(2, &cb);
-            let _: Callback<i32> = cache.get_callback(2);
+            let cb_slot = ValueSlot::<Callback<i32>>::new(2);
+            cache.set_callback(cb_slot, &cb);
+            let _: Callback<i32> = cache.get_callback(cb_slot);
 
             let p_el = MemoSlotProbe::for_val(&el);
-            p_el.store_slot(cache, 3, &el);
-            let _: Element = MemoSlotProbe::<Element>::new().load_slot(cache, 3);
+            let p_el_slot = ValueSlot::<Element>::new(3);
+            p_el.store_slot(cache, p_el_slot, &el);
+            let _: Element = MemoSlotProbe::<Element>::new().load_slot(cache, p_el_slot);
 
             let custom_val = CustomStruct { _id: 7 };
             let p_custom = MemoSlotProbe::for_val(&custom_val);
-            p_custom.store_slot(cache, 4, &custom_val);
-            let _: CustomStruct = MemoSlotProbe::<CustomStruct>::new().load_slot(cache, 4);
-
-            let _: Element = memo_eval_probe(|| el).eval_slot(cache, 5, dirty);
+            let p_custom_slot = ValueSlot::<CustomStruct>::new(4);
+            p_custom.store_slot(cache, p_custom_slot, &custom_val);
             let _: CustomStruct =
-                memo_eval_probe(|| CustomStruct { _id: 8 }).eval_slot(cache, 6, dirty);
+                MemoSlotProbe::<CustomStruct>::new().load_slot(cache, p_custom_slot);
+
+            let _: Element = memo_eval_probe(|| el).eval_slot(cache, ValueSlot::new(5), dirty);
+            let _: CustomStruct = memo_eval_probe(|| CustomStruct { _id: 8 }).eval_slot(
+                cache,
+                ValueSlot::new(6),
+                dirty,
+            );
 
             let props = crate::__private::obj2(
                 "className",
@@ -622,21 +644,27 @@ mod tests {
             let _ = crate::__private::jsxs_component_unkeyed(comp, props);
             let _ = crate::__private::jsxs_component_keyed(comp, props, key);
 
-            // Breakthroughs #1-#4 runtime contracts: KeyedCache, scalar-array MemoDep, SSR helpers.
+            // Breakthroughs #1-#4 runtime contracts: KeyedCache RAII guard, scalar-array MemoDep, SsrHtml.
             let arr_dep = [1_i32, 2, 3, 4];
             assert!(MemoDepProbe(&arr_dep).__mires_dep_key().is_some());
-            let kc = crate::__private::KeyedCache::from_slot(cache, 7);
-            kc.begin_list();
-            let prev = kc.get_prev(key);
-            let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
-            kc.put_next(key, crate::__private::arr1(el.as_value()));
-            kc.finish_list();
+            let kc = crate::__private::KeyedCache::from_slot(cache, KeyedSlot::new(7));
+            {
+                let active = kc.begin_list();
+                let prev = active.get_prev(key);
+                let _sub = crate::__private::KeyedCache::entry_child_cache(prev, 0);
+                active.put_next(key, crate::__private::arr1(el.as_value()));
+            }
             let _ = crate::__private::set_fresh_element_key(el, key);
             let _ = crate::__private::clone_element_with_key(el, key);
-            let _ = crate::__private::ssr_html_element(crate::__private::ssr_add(
-                crate::__private::ssr_attr_normal(" class=\"", "a"),
-                crate::__private::ssr_child(42_i32),
-            ));
+            let frag: SsrHtml = crate::__private::ssr_add(
+                crate::__private::ssr_html_from_str("<div"),
+                crate::__private::ssr_add(
+                    crate::__private::ssr_attr_normal(" class=\"", "a"),
+                    crate::__private::ssr_child(42_i32),
+                ),
+            );
+            let _ = crate::__private::ssr_html_element(frag);
+            let _ = crate::__private::ssr_html_node(frag);
         }
         let _keep: fn(Element, ReactNode, Component<i32>) = check_phase_b_helpers;
     }
@@ -711,6 +739,28 @@ mod tests {
             )
         }
 
+        #[component]
+        fn GuardedEarlyReturn(show: bool) -> Element {
+            if !show {
+                return rsx! { <span>"hidden"</span> };
+            }
+            rsx! { <div>"visible"</div> }
+        }
+
+        #[component]
+        fn MoveClosureKeyedList(items: Vec<i32>, on_pick: Callback<i32>) -> Element {
+            let cells: Vec<Element> = items
+                .into_iter()
+                .map(move |v| {
+                    let cb = on_pick.clone();
+                    rsx! { <LeafCell key={v} cell_id={v} val={v} active={false} on_pick={cb} /> }
+                })
+                .collect();
+            rsx! { <tr>{cells}</tr> }
+        }
+
         let _keep: fn() -> Element = GridApp;
+        let _keep_guarded: fn(bool) -> Element = GuardedEarlyReturn;
+        let _keep_move: fn(Vec<i32>, Callback<i32>) -> Element = MoveClosureKeyedList;
     }
 }

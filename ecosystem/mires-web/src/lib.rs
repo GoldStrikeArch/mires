@@ -30,46 +30,56 @@ pub mod storage;
 pub mod timers;
 pub mod window;
 
-pub use canvas::{CanvasRenderingContext2D, HtmlCanvasElement, ImageData};
+pub use canvas::{
+    CanvasRenderingContext2D, HtmlCanvasElement, ImageData, LineCap, LineJoin, TextAlign,
+    TextBaseline,
+};
 pub use dom::{
     create_element, create_text_node, document, Comment, CssStyleDeclaration, Document, DomRect,
     DomTokenList, Element, HtmlCollection, HtmlFormElement, HtmlInputElement, HtmlSelectElement,
-    HtmlTextAreaElement, Node, NodeList, Text,
+    HtmlTextAreaElement, InsertPosition, Node, NodeKind, NodeList, Text,
 };
-pub use events::{Event, EventListener, InputEvent, KeyboardEvent, MouseEvent, PointerEvent};
+pub use events::{
+    Event, EventListener, EventTarget, InputEvent, KeyboardEvent, MouseEvent, PointerEvent,
+};
 pub use fetch::{
-    delete_json, fetch, fetch_with, get_json, post_json, put_json, Headers, Method, RequestInit,
-    Response,
+    delete_json, fetch, fetch_with, get_json, post_json, put_json, CacheMode, Credentials, Headers,
+    Method, NoBody, RequestInit, RequestMode, Response, WithBody,
 };
 pub use history::{history, on_popstate, History};
 pub use storage::{local_storage, session_storage, Storage};
 pub use timers::{
     performance_now, queue_microtask, request_animation_frame, request_animation_frame_mut,
-    set_interval, set_timeout, sleep, AnimationFrameHandle, IntervalHandle, TimeoutHandle,
+    schedule_interval, set_interval, set_timeout, sleep, AnimationFrameHandle, IntervalHandle,
+    ScheduledInterval, TimeoutHandle,
 };
 pub use window::{window, Location, Window};
 
 /// Common browser imports for `mires-web` applications and UI frameworks.
 pub mod prelude {
-    pub use crate::canvas::{CanvasRenderingContext2D, HtmlCanvasElement, ImageData};
+    pub use crate::canvas::{
+        CanvasRenderingContext2D, HtmlCanvasElement, ImageData, LineCap, LineJoin, TextAlign,
+        TextBaseline,
+    };
     pub use crate::console;
     pub use crate::dom::{
         create_element, create_text_node, document, Comment, CssStyleDeclaration, Document,
         DomRect, DomTokenList, Element, HtmlCollection, HtmlFormElement, HtmlInputElement,
-        HtmlSelectElement, HtmlTextAreaElement, Node, NodeList, Text,
+        HtmlSelectElement, HtmlTextAreaElement, InsertPosition, Node, NodeKind, NodeList, Text,
     };
     pub use crate::events::{
-        Event, EventListener, InputEvent, KeyboardEvent, MouseEvent, PointerEvent,
+        Event, EventListener, EventTarget, InputEvent, KeyboardEvent, MouseEvent, PointerEvent,
     };
     pub use crate::fetch::{
-        delete_json, fetch, fetch_with, get_json, post_json, put_json, Headers, Method,
-        RequestInit, Response,
+        delete_json, fetch, fetch_with, get_json, post_json, put_json, CacheMode, Credentials,
+        Headers, Method, NoBody, RequestInit, RequestMode, Response, WithBody,
     };
     pub use crate::history::{history, on_popstate, History};
     pub use crate::storage::{local_storage, session_storage, Storage};
     pub use crate::timers::{
         performance_now, queue_microtask, request_animation_frame, request_animation_frame_mut,
-        set_interval, set_timeout, sleep, AnimationFrameHandle, IntervalHandle, TimeoutHandle,
+        schedule_interval, set_interval, set_timeout, sleep, AnimationFrameHandle, IntervalHandle,
+        ScheduledInterval, TimeoutHandle,
     };
     pub use crate::window::{window, Location, Window};
 }
@@ -258,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn request_init_and_method_builders_work_on_host() {
+    fn request_init_and_typed_web_enums_work_on_host() {
         assert_eq!(Method::Get.as_str(), "GET");
         assert_eq!(Method::Post.as_str(), "POST");
         assert_eq!(Method::Put.as_str(), "PUT");
@@ -268,12 +278,94 @@ mod tests {
         assert_eq!(Method::Options.as_str(), "OPTIONS");
         assert_eq!(Method::Custom("PURGE").as_str(), "PURGE");
 
-        let _init = RequestInit::new()
-            .method(Method::Post)
+        assert_eq!(Credentials::Omit.as_str(), "omit");
+        assert_eq!(Credentials::SameOrigin.as_str(), "same-origin");
+        assert_eq!(Credentials::Include.as_str(), "include");
+
+        assert_eq!(RequestMode::Cors.as_str(), "cors");
+        assert_eq!(RequestMode::NoCors.as_str(), "no-cors");
+        assert_eq!(RequestMode::SameOrigin.as_str(), "same-origin");
+
+        assert_eq!(CacheMode::Default.as_str(), "default");
+        assert_eq!(CacheMode::NoStore.as_str(), "no-store");
+        assert_eq!(CacheMode::Reload.as_str(), "reload");
+        assert_eq!(CacheMode::NoCache.as_str(), "no-cache");
+        assert_eq!(CacheMode::ForceCache.as_str(), "force-cache");
+        assert_eq!(CacheMode::OnlyIfCached.as_str(), "only-if-cached");
+
+        assert_eq!(LineCap::Butt.as_str(), "butt");
+        assert_eq!(LineCap::Round.as_str(), "round");
+        assert_eq!(LineCap::Square.as_str(), "square");
+
+        assert_eq!(LineJoin::Bevel.as_str(), "bevel");
+        assert_eq!(LineJoin::Round.as_str(), "round");
+        assert_eq!(LineJoin::Miter.as_str(), "miter");
+
+        assert_eq!(TextAlign::Left.as_str(), "left");
+        assert_eq!(TextAlign::Right.as_str(), "right");
+        assert_eq!(TextAlign::Center.as_str(), "center");
+        assert_eq!(TextAlign::Start.as_str(), "start");
+        assert_eq!(TextAlign::End.as_str(), "end");
+
+        assert_eq!(TextBaseline::Top.as_str(), "top");
+        assert_eq!(TextBaseline::Hanging.as_str(), "hanging");
+        assert_eq!(TextBaseline::Middle.as_str(), "middle");
+        assert_eq!(TextBaseline::Alphabetic.as_str(), "alphabetic");
+        assert_eq!(TextBaseline::Ideographic.as_str(), "ideographic");
+        assert_eq!(TextBaseline::Bottom.as_str(), "bottom");
+
+        assert_eq!(InsertPosition::BeforeBegin.as_str(), "beforebegin");
+        assert_eq!(InsertPosition::AfterBegin.as_str(), "afterbegin");
+        assert_eq!(InsertPosition::BeforeEnd.as_str(), "beforeend");
+        assert_eq!(InsertPosition::AfterEnd.as_str(), "afterend");
+
+        assert_eq!(NodeKind::from_node_type(1), NodeKind::Element);
+        assert_eq!(NodeKind::from_node_type(3), NodeKind::Text);
+        assert_eq!(NodeKind::from_node_type(4), NodeKind::CdataSection);
+        assert_eq!(NodeKind::from_node_type(7), NodeKind::ProcessingInstruction);
+        assert_eq!(NodeKind::from_node_type(8), NodeKind::Comment);
+        assert_eq!(NodeKind::from_node_type(9), NodeKind::Document);
+        assert_eq!(NodeKind::from_node_type(10), NodeKind::DocumentType);
+        assert_eq!(NodeKind::from_node_type(11), NodeKind::DocumentFragment);
+        assert_eq!(NodeKind::from_node_type(99), NodeKind::Other(99));
+        assert_eq!(NodeKind::Element.as_node_type(), Node::ELEMENT_NODE);
+        assert_eq!(NodeKind::Text.as_node_type(), Node::TEXT_NODE);
+        assert_eq!(NodeKind::Comment.as_node_type(), Node::COMMENT_NODE);
+
+        let _get_init: RequestInit<NoBody> = RequestInit::get()
+            .header("accept", "application/json")
+            .credentials(Credentials::SameOrigin)
+            .mode(RequestMode::Cors)
+            .cache(CacheMode::NoCache);
+        let _head_init: RequestInit<NoBody> = RequestInit::head();
+        let _bodyless_custom: RequestInit<NoBody> =
+            RequestInit::new().method(Method::Custom("PURGE"));
+
+        let _post_init: RequestInit<WithBody> = RequestInit::post()
             .header("x-test", "1")
             .body_str("hello")
-            .credentials("same-origin")
-            .mode("cors")
-            .cache("no-store");
+            .credentials(Credentials::SameOrigin)
+            .mode(RequestMode::Cors)
+            .cache(CacheMode::NoStore);
+
+        fn check_canvas_and_dom_surface(
+            ctx: CanvasRenderingContext2D,
+            el: Element,
+            node: Node,
+            resp: Response,
+        ) {
+            ctx.with_saved(|c| {
+                c.set_line_cap(LineCap::Round);
+                c.set_line_join(LineJoin::Bevel);
+                c.set_text_align(TextAlign::Center);
+                c.set_text_baseline(TextBaseline::Middle);
+            });
+            el.insert_adjacent_html(InsertPosition::BeforeEnd, "<span>ok</span>");
+            let _: NodeKind = node.kind();
+            let _ = (resp.ok(), resp.status(), resp.redirected(), resp.headers());
+            let _cloned: Response = resp.clone_response();
+        }
+        let _keep: fn(CanvasRenderingContext2D, Element, Node, Response) =
+            check_canvas_and_dom_surface;
     }
 }

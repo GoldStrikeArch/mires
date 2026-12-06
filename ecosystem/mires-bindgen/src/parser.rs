@@ -3,11 +3,51 @@
 use std::fmt;
 
 use crate::ast::{
-    DtsFile, DtsItem, TsClass, TsClassMember, TsConst, TsEnum, TsEnumMember, TsEnumValue,
-    TsExportDirective, TsFunction, TsImport, TsInterface, TsInterfaceMember, TsLiteral, TsModule,
-    TsNamedBinding, TsNamespace, TsParam, TsPrimitive, TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
+    DtsFile, DtsItem, ExportKind, ImportBindings, ParamKind, TsClass, TsClassMember, TsConst,
+    TsEnum, TsEnumMember, TsEnumValue, TsExportDirective, TsFunction, TsImport, TsInterface,
+    TsInterfaceMember, TsLiteral, TsModule, TsNamedBinding, TsNamespace, TsParam, TsPrimitive,
+    TsType, TsTypeAlias, TsTypeParam, TsTypeRef, TypePredicate,
 };
-use crate::lexer::{Span, Token, TokenKind};
+use crate::lexer::{self, Span, Token, TokenKind};
+use crate::BindgenError;
+
+/// Phase 1 of the bindgen pipeline: a lexed and parsed single `.d.ts` file whose export
+/// directives and relative imports have not yet been resolved.
+///
+/// Must be consumed into a [`crate::ResolvedDtsProgram`] via [`ParsedDtsFile::resolve_single`]
+/// (or merged as part of a multi-file graph via [`crate::ResolvedDtsProgram::load_file`]) before
+/// indexing and Rust code generation.
+///
+/// ```compile_fail
+/// use mires_bindgen::{BindgenOptions, ParsedDtsFile};
+///
+/// let parsed = ParsedDtsFile::parse_str("export function hi(): void;").unwrap();
+/// // Cannot skip resolution and index/emit directly from an unresolved `ParsedDtsFile`:
+/// let _ = parsed.index(&BindgenOptions::default());
+/// ```
+#[derive(Clone, Debug)]
+pub struct ParsedDtsFile {
+    file: DtsFile,
+}
+
+impl ParsedDtsFile {
+    /// Lexes and parses a single TypeScript `.d.ts` source string.
+    pub fn parse_str(dts_source: &str) -> Result<Self, BindgenError> {
+        let (tokens, references) = lexer::lex_with_directives(dts_source)?;
+        let file = parse_with_directives(tokens, references)?;
+        Ok(Self { file })
+    }
+
+    /// Non-fatal diagnostics collected during parsing.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.file.warnings
+    }
+
+    pub(crate) fn into_inner(self) -> DtsFile {
+        self.file
+    }
+}
 
 /// Parse error produced when a `.d.ts` declaration is structurally unrecoverable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +83,26 @@ struct DeclModifiers {
     is_exported: bool,
     is_default: bool,
     is_abstract: bool,
+}
+
+impl DeclModifiers {
+    fn export_kind(&self) -> ExportKind {
+        if self.is_default {
+            ExportKind::Default
+        } else if self.is_exported {
+            ExportKind::Named { alias: None }
+        } else {
+            ExportKind::Local
+        }
+    }
+
+    fn type_export_kind(&self) -> ExportKind {
+        if self.is_exported {
+            ExportKind::Named { alias: None }
+        } else {
+            ExportKind::Local
+        }
+    }
 }
 
 #[derive(Default)]
@@ -338,31 +398,48 @@ impl Parser {
             return None;
         }
 
-        let mut default_binding = None;
-        let mut namespace_binding = None;
-        let mut named = Vec::new();
-
-        if self.eat(&TokenKind::Star) {
+        let bindings = if self.eat(&TokenKind::Star) {
             if self.eat_ident("as") {
-                namespace_binding = self.expect_ident().ok();
+                if let Ok(ns) = self.expect_ident() {
+                    ImportBindings::Namespace(ns)
+                } else {
+                    self.skip_statement();
+                    return None;
+                }
+            } else {
+                self.skip_statement();
+                return None;
             }
         } else if self.at(&TokenKind::LBrace) {
-            named = self.parse_named_bindings();
+            ImportBindings::Named(self.parse_named_bindings())
         } else if matches!(self.current().kind, TokenKind::Ident(_)) {
-            default_binding = self.expect_ident().ok();
+            let default = self.expect_ident().ok()?;
             if self.eat(&TokenKind::Comma) {
                 if self.eat(&TokenKind::Star) {
                     if self.eat_ident("as") {
-                        namespace_binding = self.expect_ident().ok();
+                        if let Ok(namespace) = self.expect_ident() {
+                            ImportBindings::DefaultAndNamespace { default, namespace }
+                        } else {
+                            ImportBindings::Default(default)
+                        }
+                    } else {
+                        ImportBindings::Default(default)
                     }
                 } else if self.at(&TokenKind::LBrace) {
-                    named = self.parse_named_bindings();
+                    ImportBindings::DefaultAndNamed {
+                        default,
+                        named: self.parse_named_bindings(),
+                    }
+                } else {
+                    ImportBindings::Default(default)
                 }
+            } else {
+                ImportBindings::Default(default)
             }
         } else {
             self.skip_statement();
             return None;
-        }
+        };
 
         if !self.eat_ident("from") {
             self.skip_statement();
@@ -383,9 +460,7 @@ impl Parser {
         Some(TsImport::Clause {
             specifier,
             is_type,
-            default_binding,
-            namespace_binding,
-            named,
+            bindings,
         })
     }
 
@@ -605,8 +680,7 @@ impl Parser {
         Ok(TsFunction {
             doc,
             name,
-            exported: mods.is_exported,
-            js_name: mods.is_default.then(|| "default".to_owned()),
+            export: mods.export_kind(),
             type_params,
             params,
             return_type,
@@ -643,8 +717,7 @@ impl Parser {
             results.push(TsConst {
                 doc: first_doc.take(),
                 name,
-                exported: mods.is_exported,
-                js_name: mods.is_default.then(|| "default".to_owned()),
+                export: mods.export_kind(),
                 ty,
                 mutable,
             });
@@ -698,9 +771,7 @@ impl Parser {
         Ok(TsClass {
             doc,
             name,
-            exported: mods.is_exported,
-            js_name: mods.is_default.then(|| "default".to_owned()),
-            internal_only: false,
+            export: mods.export_kind(),
             type_params,
             extends,
             implements,
@@ -826,8 +897,7 @@ impl Parser {
             let param = params.into_iter().next().unwrap_or(TsParam {
                 name: "value".to_owned(),
                 ty: TsType::Primitive(TsPrimitive::Any),
-                optional: false,
-                rest: false,
+                kind: ParamKind::Required,
             });
             return Ok((!mods.is_private).then_some(TsClassMember::Setter {
                 doc,
@@ -1011,7 +1081,7 @@ impl Parser {
         Ok(TsInterface {
             doc,
             name,
-            exported: mods.is_exported,
+            export: mods.type_export_kind(),
             type_params,
             extends,
             members,
@@ -1217,7 +1287,7 @@ impl Parser {
         Ok(TsTypeAlias {
             doc,
             name,
-            exported: mods.is_exported,
+            export: mods.type_export_kind(),
             type_params,
             ty,
         })
@@ -1263,7 +1333,7 @@ impl Parser {
         Ok(TsEnum {
             doc,
             name,
-            exported: mods.is_exported,
+            export: mods.type_export_kind(),
             members,
         })
     }
@@ -1353,8 +1423,7 @@ impl Parser {
         Ok(Some(vec![DtsItem::Namespace(TsNamespace {
             doc,
             name,
-            exported: mods.is_exported,
-            js_name: None,
+            export: mods.type_export_kind(),
             items,
         })]))
     }
@@ -1455,12 +1524,14 @@ impl Parser {
 
             // TypeScript's fake `this: Receiver` parameter is not a positional JS argument.
             if name != "this" || rest {
-                params.push(TsParam {
-                    name,
-                    ty,
-                    optional,
-                    rest,
-                });
+                let kind = if rest {
+                    ParamKind::Rest
+                } else if optional {
+                    ParamKind::Optional
+                } else {
+                    ParamKind::Required
+                };
+                params.push(TsParam { name, ty, kind });
                 idx += 1;
             }
 
@@ -1492,10 +1563,7 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(TsType::TypePredicate {
-                is_asserts: true,
-                ty,
-            });
+            return Ok(TsType::TypePredicate(TypePredicate::Asserts(ty)));
         }
 
         // `param is Type` / `this is Type`
@@ -1503,10 +1571,7 @@ impl Parser {
             let _param = self.expect_ident()?;
             self.bump(); // `is`
             let ty = self.parse_type_impl(allow_conditional)?;
-            return Ok(TsType::TypePredicate {
-                is_asserts: false,
-                ty: Some(Box::new(ty)),
-            });
+            return Ok(TsType::TypePredicate(TypePredicate::Is(Box::new(ty))));
         }
 
         self.parse_type_impl(allow_conditional)

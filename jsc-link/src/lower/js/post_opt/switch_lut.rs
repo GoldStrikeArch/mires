@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
+use mires_jsast::jsast::{
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, VisitMut,
+};
 
 use super::super::ast_util::{
     collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
@@ -45,18 +47,36 @@ impl NumKind {
     }
 }
 
+/// Mutually exclusive flow-sensitive numeric/nullability state for one tracked variable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VarNumState {
+    Num(NumKind),
+    KnownNull,
+    Nullable(NumKind),
+}
+
+impl VarNumState {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => Self::Num(a.join(b)),
+            (Self::KnownNull, Self::KnownNull) => Self::KnownNull,
+            (Self::Num(k) | Self::Nullable(k), Self::KnownNull)
+            | (Self::KnownNull, Self::Num(k) | Self::Nullable(k)) => Self::Nullable(k),
+            (Self::Num(a) | Self::Nullable(a), Self::Num(b) | Self::Nullable(b)) => {
+                Self::Nullable(a.join(b))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct NumEnv {
-    vars: HashMap<String, NumKind>,
-    known_null: HashSet<String>,
-    nullable_vars: HashMap<String, NumKind>,
+    vars: HashMap<String, VarNumState>,
 }
 
 impl NumEnv {
     fn invalidate(&mut self, var: &str) {
         self.vars.remove(var);
-        self.known_null.remove(var);
-        self.nullable_vars.remove(var);
     }
 
     fn invalidate_written_expr(&mut self, expr: &Expr) {
@@ -81,7 +101,10 @@ impl NumEnv {
 
     fn classify_expr(&self, expr: &Expr) -> Option<NumKind> {
         match expr {
-            Expr::Ident(id) => self.vars.get(id).copied(),
+            Expr::Ident(id) => match self.vars.get(id) {
+                Some(&VarNumState::Num(k)) => Some(k),
+                _ => None,
+            },
             Expr::Num(_) | Expr::RawNum(_) | Expr::Unary(UnOp::Neg, _) => {
                 Some(if let Some(v) = exact_i32(expr) {
                     if v >= 0 {
@@ -127,14 +150,14 @@ impl NumEnv {
             {
                 Some(NumKind::Numeric)
             }
-            Expr::Call(callee, args) => match (math_member(callee), args.len()) {
-                (Some("clz32"), 1) => Some(NumKind::NonNegI31),
-                (Some("imul"), 2) => Some(NumKind::I32),
+            Expr::Call(callee, args) => match (math_member(callee), args.as_slice()) {
+                (Some("clz32"), [ArgOrElem::Value(_)]) => Some(NumKind::NonNegI31),
+                (Some("imul"), [ArgOrElem::Value(_), ArgOrElem::Value(_)]) => Some(NumKind::I32),
                 _ => matches!(
                     callee.as_ref(),
                     Expr::Member(obj, prop)
                         if prop == "charCodeAt"
-                            && args.len() == 1
+                            && matches!(args.as_slice(), [ArgOrElem::Value(_)])
                             && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
                 )
                 .then_some(NumKind::NonNegI31OrNan),
@@ -148,25 +171,36 @@ impl NumEnv {
     }
 
     fn update_assign(&mut self, dst: &str, rhs: &Expr) {
-        let kind = self.classify_expr(rhs);
-        let is_null = matches!(rhs, Expr::Null)
-            || matches!(rhs, Expr::Ident(src) if self.known_null.contains(src));
-        let nullable_kind = match rhs {
-            Expr::Ident(src) => self.nullable_vars.get(src).copied(),
-            Expr::Cond(_, t, e) => match (self.classify_expr(t), self.classify_expr(e)) {
-                (Some(k), None) if matches!(e.as_ref(), Expr::Null) => Some(k),
-                (None, Some(k)) if matches!(t.as_ref(), Expr::Null) => Some(k),
+        let next = if let Some(k) = self.classify_expr(rhs) {
+            Some(VarNumState::Num(k))
+        } else {
+            match rhs {
+                Expr::Null => Some(VarNumState::KnownNull),
+                Expr::Ident(src) => match self.vars.get(src).copied() {
+                    Some(state @ (VarNumState::KnownNull | VarNumState::Nullable(_))) => {
+                        Some(state)
+                    }
+                    _ => None,
+                },
+                Expr::Cond(_, t, e) => match (self.classify_expr(t), self.classify_expr(e)) {
+                    (Some(k), None) if matches!(e.as_ref(), Expr::Null) => {
+                        Some(VarNumState::Nullable(k))
+                    }
+                    (None, Some(k)) if matches!(t.as_ref(), Expr::Null) => {
+                        Some(VarNumState::Nullable(k))
+                    }
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
+            }
         };
-        self.invalidate(dst);
-        if let Some(k) = kind {
-            self.vars.insert(dst.to_owned(), k);
-        } else if is_null {
-            self.known_null.insert(dst.to_owned());
-        } else if let Some(nk) = nullable_kind {
-            self.nullable_vars.insert(dst.to_owned(), nk);
+        match next {
+            Some(state) => {
+                self.vars.insert(dst.to_owned(), state);
+            }
+            None => {
+                self.vars.remove(dst);
+            }
         }
     }
 
@@ -176,13 +210,16 @@ impl NumEnv {
             _ => return,
         };
         if is_null_branch {
-            self.vars.remove(ident);
-            self.nullable_vars.remove(ident);
-            self.known_null.insert(ident.clone());
+            self.vars.insert(ident.clone(), VarNumState::KnownNull);
         } else {
-            self.known_null.remove(ident);
-            if let Some(nk) = self.nullable_vars.remove(ident) {
-                self.vars.insert(ident.clone(), nk);
+            match self.vars.get(ident).copied() {
+                Some(VarNumState::KnownNull) => {
+                    self.vars.remove(ident);
+                }
+                Some(VarNumState::Nullable(nk)) => {
+                    self.vars.insert(ident.clone(), VarNumState::Num(nk));
+                }
+                Some(VarNumState::Num(_)) | None => {}
             }
         }
     }
@@ -204,18 +241,20 @@ impl NumEnv {
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::StrictEq
                 ) {
                     if let Expr::Ident(v) = l.as_ref() {
-                        if self.vars.get(v) == Some(&NumKind::NonNegI31OrNan)
+                        if self.vars.get(v) == Some(&VarNumState::Num(NumKind::NonNegI31OrNan))
                             && (exact_f64_lit(r).is_some_and(|n| !n.is_nan())
                                 || matches!(r.as_ref(), Expr::Ident(v2) if v2 == v))
                         {
-                            self.vars.insert(v.clone(), NumKind::NonNegI31);
+                            self.vars
+                                .insert(v.clone(), VarNumState::Num(NumKind::NonNegI31));
                         }
                     }
                     if let Expr::Ident(v) = r.as_ref() {
-                        if self.vars.get(v) == Some(&NumKind::NonNegI31OrNan)
+                        if self.vars.get(v) == Some(&VarNumState::Num(NumKind::NonNegI31OrNan))
                             && exact_f64_lit(l).is_some_and(|n| !n.is_nan())
                         {
-                            self.vars.insert(v.clone(), NumKind::NonNegI31);
+                            self.vars
+                                .insert(v.clone(), VarNumState::Num(NumKind::NonNegI31));
                         }
                     }
                 }
@@ -235,56 +274,13 @@ impl NumEnv {
     }
 
     fn join_with(&mut self, other: &Self) {
-        let next_vars: HashMap<String, NumKind> = self
-            .vars
-            .iter()
-            .filter_map(|(k, &v1)| other.vars.get(k).map(|&v2| (k.clone(), v1.join(v2))))
-            .collect();
-        let next_null: HashSet<String> = self
-            .known_null
-            .intersection(&other.known_null)
-            .cloned()
-            .collect();
-        let mut next_nullable = HashMap::new();
-        let cand_keys: HashSet<&String> = self
-            .vars
-            .keys()
-            .chain(self.nullable_vars.keys())
-            .chain(other.vars.keys())
-            .chain(other.nullable_vars.keys())
-            .collect();
-        for k in cand_keys {
-            if next_vars.contains_key(k) {
-                continue;
+        self.vars.retain(|k, v1| match other.vars.get(k) {
+            Some(&v2) => {
+                *v1 = v1.join(v2);
+                true
             }
-            let a_num = self
-                .vars
-                .get(k)
-                .or_else(|| self.nullable_vars.get(k))
-                .copied();
-            let b_num = other
-                .vars
-                .get(k)
-                .or_else(|| other.nullable_vars.get(k))
-                .copied();
-            let merged = match (
-                a_num,
-                self.known_null.contains(k),
-                b_num,
-                other.known_null.contains(k),
-            ) {
-                (Some(ka), false, None, true) => Some(ka),
-                (None, true, Some(kb), false) => Some(kb),
-                (Some(ka), _, Some(kb), _) => Some(ka.join(kb)),
-                _ => None,
-            };
-            if let Some(mk) = merged {
-                next_nullable.insert(k.clone(), mk);
-            }
-        }
-        self.vars = next_vars;
-        self.known_null = next_null;
-        self.nullable_vars = next_nullable;
+            None => false,
+        });
     }
 
     fn merge_if_branches(
@@ -324,16 +320,17 @@ fn is_pure_range_operand(expr: &Expr) -> bool {
             l,
             r,
         ) => is_pure_index_expr(l) && is_pure_index_expr(r),
-        Expr::Call(callee, args) => match (math_member(callee), args.len()) {
-            (Some("clz32"), 1) => is_pure_index_expr(&args[0]),
-            (Some("imul"), 2) => is_pure_index_expr(&args[0]) && is_pure_index_expr(&args[1]),
+        Expr::Call(callee, args) => match (math_member(callee), args.as_slice()) {
+            (Some("clz32"), [ArgOrElem::Value(a)]) => is_pure_index_expr(a),
+            (Some("imul"), [ArgOrElem::Value(a), ArgOrElem::Value(b)]) => {
+                is_pure_index_expr(a) && is_pure_index_expr(b)
+            }
             _ => matches!(
-                callee.as_ref(),
-                Expr::Member(obj, prop)
+                (callee.as_ref(), args.as_slice()),
+                (Expr::Member(obj, prop), [ArgOrElem::Value(a)])
                     if prop == "charCodeAt"
-                        && args.len() == 1
                         && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
-                        && is_pure_index_expr(&args[0])
+                        && is_pure_index_expr(a)
             ),
         },
         _ => false,
@@ -353,7 +350,7 @@ fn build_u8_lut_test(disc: Expr, bytes: &[u8], negated: bool) -> Expr {
     for &b in bytes {
         table[b as usize] = Expr::Num(1.0);
     }
-    let lut = Expr::New(Box::new(jsast::id("Uint8Array")), vec![Expr::Array(table)]);
+    let lut = jsast::new(jsast::id("Uint8Array"), vec![jsast::array(table)]);
     let load = jsast::index(lut, disc);
     jsast::binary(
         if negated {
@@ -613,18 +610,20 @@ fn try_lower_ascii_switch_to_lut(
     let mut arms: Vec<(bool, Vec<Expr>, Vec<Stmt>)> = Vec::new();
     let mut pending_tests: Vec<Expr> = Vec::new();
     for (idx, c) in cases.iter().enumerate() {
-        let is_default = c.tests.is_empty();
-        if is_default {
-            if !pending_tests.is_empty() {
-                // Non-default case falling straight into `default:` — bail out.
-                return None;
+        match c {
+            jsast::SwitchCase::Default { body } => {
+                if !pending_tests.is_empty() {
+                    // Non-default case falling straight into `default:` — bail out.
+                    return None;
+                }
+                arms.push((true, Vec::new(), body.clone()));
             }
-            arms.push((true, Vec::new(), c.body.clone()));
-        } else {
-            pending_tests.extend(c.tests.iter().cloned());
-            let is_last = idx + 1 == cases.len();
-            if !c.body.is_empty() || is_last {
-                arms.push((false, std::mem::take(&mut pending_tests), c.body.clone()));
+            jsast::SwitchCase::Cases { body, .. } => {
+                pending_tests.extend(c.tests().cloned());
+                let is_last = idx + 1 == cases.len();
+                if !body.is_empty() || is_last {
+                    arms.push((false, std::mem::take(&mut pending_tests), body.clone()));
+                }
             }
         }
     }
@@ -685,18 +684,18 @@ fn try_lower_ascii_switch_to_lut(
     if let ([Stmt::ExprStmt(Expr::Assign(l1, r1))], [Stmt::ExprStmt(Expr::Assign(l2, r2))]) =
         (match_body.as_slice(), default_body.as_slice())
     {
-        if let (Expr::Ident(d1), Expr::Ident(d2)) = (l1.as_ref(), l2.as_ref()) {
+        if let (AssignTarget::Ident(d1), AssignTarget::Ident(d2)) = (l1, l2) {
             if d1 == d2 {
                 match (r1.as_ref(), r2.as_ref()) {
                     (Expr::Bool(true), Expr::Bool(false)) => {
                         return Some(jsast::assign_stmt(
-                            jsast::id(d1.clone()),
+                            jsast::AssignTarget::ident(d1.clone()),
                             build_u8_lut_test(disc.clone(), &bytes, false),
                         ));
                     }
                     (Expr::Bool(false), Expr::Bool(true)) => {
                         return Some(jsast::assign_stmt(
-                            jsast::id(d1.clone()),
+                            jsast::AssignTarget::ident(d1.clone()),
                             build_u8_lut_test(disc.clone(), &bytes, true),
                         ));
                     }
@@ -1079,20 +1078,31 @@ impl AsciiLutLowerer {
         }
     }
 
+    fn walk_assign_target(&mut self, target: &mut AssignTarget, env: &mut NumEnv) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(o, _) => self.walk_expr(o, env),
+            AssignTarget::Index(o, i) => {
+                self.walk_expr(o, env);
+                self.walk_expr(i, env);
+            }
+        }
+    }
+
     fn walk_expr(&mut self, expr: &mut Expr, env: &mut NumEnv) {
         match expr {
             Expr::Assign(lhs, rhs) => {
                 self.walk_expr(rhs, env);
-                if let Expr::Ident(id) = lhs.as_ref() {
+                if let AssignTarget::Ident(id) = lhs {
                     env.update_assign(id, rhs);
                 } else {
-                    self.walk_expr(lhs, env);
+                    self.walk_assign_target(lhs, env);
                 }
             }
             Expr::CompoundAssign(_, lhs, rhs) => {
-                self.walk_expr(lhs, env);
+                self.walk_assign_target(lhs, env);
                 self.walk_expr(rhs, env);
-                if let Expr::Ident(id) = lhs.as_ref() {
+                if let AssignTarget::Ident(id) = lhs {
                     env.invalidate(id);
                 }
             }
@@ -1129,10 +1139,15 @@ impl AsciiLutLowerer {
             Expr::Call(c, args) | Expr::New(c, args) => {
                 self.walk_expr(c, env);
                 for a in args {
-                    self.walk_expr(a, env);
+                    self.walk_expr(a.expr_mut(), env);
                 }
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                for x in items {
+                    self.walk_expr(x.expr_mut(), env);
+                }
+            }
+            Expr::Seq(items) => {
                 for x in items {
                     self.walk_expr(x, env);
                 }
@@ -1215,13 +1230,13 @@ impl AsciiLutLowerer {
                     self.walk_expr(disc, env);
                     let mut written = HashSet::new();
                     for c in cases.iter_mut() {
-                        for t in &mut c.tests {
+                        for t in c.tests_mut() {
                             let mut te = env.clone();
                             self.walk_expr(t, &mut te);
                         }
                         let mut ce = env.clone();
-                        self.walk_stmts(&mut c.body, &mut ce, None);
-                        collect_written_idents_stmts(&c.body, &mut written);
+                        self.walk_stmts(c.body_mut(), &mut ce, None);
+                        collect_written_idents_stmts(c.body(), &mut written);
                     }
                     if let Some(rewritten) = try_lower_ascii_switch_to_lut(disc, cases, env) {
                         stmts[i] = rewritten;
@@ -1250,7 +1265,7 @@ impl AsciiLutLowerer {
                         env.invalidate(&w);
                     }
                 }
-                Stmt::LoopForever(_, b) => {
+                Stmt::LoopForever(b) => {
                     env.invalidate_written_stmts(b);
                     let mut le = env.clone();
                     self.walk_stmts(b, &mut le, None);
@@ -1503,17 +1518,13 @@ fn try_build_chained_switch(slice: &[Stmt]) -> Option<(usize, Stmt)> {
         if !is_last_case && !stmts_definitely_exit(&body) {
             body.push(Stmt::Break(None));
         }
-        cases.push(jsast::SwitchCase {
-            tests: keys.into_iter().map(|k| k.to_expr()).collect(),
-            body,
-        });
+        let mut exprs = keys.into_iter().map(|k| k.to_expr());
+        let first = exprs.next().expect("switch arm has at least one key");
+        cases.push(jsast::SwitchCase::cases(first, exprs.collect(), body));
     }
     if let Some(def) = default_body {
         if !def.is_empty() {
-            cases.push(jsast::SwitchCase {
-                tests: Vec::new(),
-                body: def,
-            });
+            cases.push(jsast::SwitchCase::default(def));
         }
     }
 
@@ -1627,23 +1638,32 @@ mod tests {
                         "f".to_owned(),
                         Box::new(Stmt::Block(vec![
                             jsast::assign_stmt(
-                                jsast::id("g"),
+                                jsast::AssignTarget::ident("g"),
                                 jsast::binary(BinOp::UShr, jsast::id("a"), Expr::Num(0.0)),
                             ),
                             Stmt::If(
                                 jsast::binary(BinOp::Gt, jsast::id("g"), Expr::Num(255.0)),
-                                vec![jsast::assign_stmt(jsast::id("e"), Expr::Null)],
+                                vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("e"),
+                                    Expr::Null,
+                                )],
                                 Some(vec![jsast::assign_stmt(
-                                    jsast::id("e"),
+                                    jsast::AssignTarget::ident("e"),
                                     jsast::binary(BinOp::BitAnd, jsast::id("g"), Expr::Num(255.0)),
                                 )]),
                             ),
                             Stmt::If(
                                 jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
                                 vec![
-                                    jsast::assign_stmt(jsast::id("b"), jsast::id("e")),
+                                    jsast::assign_stmt(
+                                        jsast::AssignTarget::ident("b"),
+                                        jsast::id("e"),
+                                    ),
                                     make_ascii_word_char_ladder(),
-                                    jsast::assign_stmt(jsast::id("n"), Expr::Bool(true)),
+                                    jsast::assign_stmt(
+                                        jsast::AssignTarget::ident("n"),
+                                        Expr::Bool(true),
+                                    ),
                                     Stmt::Return(Some(jsast::id("n"))),
                                 ],
                                 None,
@@ -1685,14 +1705,17 @@ mod tests {
                             "f".to_owned(),
                             Box::new(Stmt::Block(vec![
                                 jsast::assign_stmt(
-                                    jsast::id("g"),
+                                    jsast::AssignTarget::ident("g"),
                                     jsast::binary(BinOp::UShr, jsast::id("a"), Expr::Num(0.0)),
                                 ),
                                 Stmt::If(
                                     jsast::binary(BinOp::Gt, jsast::id("g"), Expr::Num(255.0)),
-                                    vec![jsast::assign_stmt(jsast::id("e"), Expr::Null)],
+                                    vec![jsast::assign_stmt(
+                                        jsast::AssignTarget::ident("e"),
+                                        Expr::Null,
+                                    )],
                                     Some(vec![jsast::assign_stmt(
-                                        jsast::id("e"),
+                                        jsast::AssignTarget::ident("e"),
                                         jsast::binary(
                                             BinOp::BitAnd,
                                             jsast::id("g"),
@@ -1703,7 +1726,10 @@ mod tests {
                                 Stmt::If(
                                     jsast::binary(BinOp::StrictNe, jsast::id("e"), Expr::Null),
                                     vec![
-                                        jsast::assign_stmt(jsast::id("b"), jsast::id("e")),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("b"),
+                                            jsast::id("e"),
+                                        ),
                                         make_ascii_word_char_ladder(),
                                         Stmt::Return(Some(Expr::Num(1.0))),
                                     ],
@@ -1742,7 +1768,7 @@ mod tests {
     fn multi_range_logical_chain_lowers_to_lut_only_for_three_plus_clauses() {
         let mut hex_body = vec![
             jsast::assign_stmt(
-                jsast::id("b"),
+                jsast::AssignTarget::ident("b"),
                 jsast::binary(BinOp::BitAnd, jsast::id("x"), Expr::Num(255.0)),
             ),
             Stmt::Return(Some(jsast::binary(

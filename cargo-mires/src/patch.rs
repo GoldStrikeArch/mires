@@ -4,19 +4,48 @@
 //! identically on macOS, Linux, and Windows with zero external shell tools.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use mires_config::SafeRelPath;
 
 use crate::error::{io_err, MiresError, Result};
 
+/// Target file operation represented by a unified diff header (`---` / `+++`).
+///
+/// Makes having both paths be `/dev/null` unrepresentable at the type level.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PatchTarget {
+    /// File creation (`--- /dev/null`, `+++ b/<path>`).
+    Create(SafeRelPath),
+    /// File deletion (`--- a/<path>`, `+++ /dev/null`).
+    Delete(SafeRelPath),
+    /// In-place modification or rename (`--- a/<old>`, `+++ b/<new>`).
+    Modify { old: SafeRelPath, new: SafeRelPath },
+}
+
+impl PatchTarget {
+    /// Borrow the primary relative path targeted by this patch.
+    #[must_use]
+    pub fn primary_path(&self) -> &SafeRelPath {
+        match self {
+            Self::Create(path) | Self::Delete(path) | Self::Modify { new: path, .. } => path,
+        }
+    }
+
+    /// Borrow the source relative path read before applying hunks (`None` for [`PatchTarget::Create`]).
+    #[must_use]
+    pub fn source_path(&self) -> Option<&SafeRelPath> {
+        match self {
+            Self::Create(_) => None,
+            Self::Delete(path) | Self::Modify { old: path, .. } => Some(path),
+        }
+    }
+}
+
 /// A single parsed file-level patch inside a unified diff.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilePatch {
-    /// Original path after `-p1` stripping, or `None` for `/dev/null` (file creation).
-    pub old_path: Option<PathBuf>,
-    /// Target path after `-p1` stripping, or `None` for `/dev/null` (file deletion).
-    pub new_path: Option<PathBuf>,
+    pub target: PatchTarget,
     pub hunks: Vec<Hunk>,
 }
 
@@ -68,14 +97,20 @@ pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>> {
                 .get(index + 1)
                 .and_then(|l| l.strip_prefix("+++ "))
             {
-                let old_path = parse_header_path_p1(old_raw)?;
-                let new_path = parse_header_path_p1(new_raw)?;
-                if old_path.is_none() && new_path.is_none() {
-                    return Err(MiresError::Patch(format!(
-                        "invalid patch header at line {}: both paths are /dev/null",
-                        index + 1
-                    )));
-                }
+                let target = match (
+                    parse_header_path_p1(old_raw)?,
+                    parse_header_path_p1(new_raw)?,
+                ) {
+                    (None, None) => {
+                        return Err(MiresError::Patch(format!(
+                            "invalid patch header at line {}: both paths are /dev/null",
+                            index + 1
+                        )));
+                    }
+                    (None, Some(new)) => PatchTarget::Create(new),
+                    (Some(old), None) => PatchTarget::Delete(old),
+                    (Some(old), Some(new)) => PatchTarget::Modify { old, new },
+                };
                 index += 2;
 
                 let mut hunks = Vec::new();
@@ -97,15 +132,11 @@ pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>> {
                 if hunks.is_empty() {
                     return Err(MiresError::Patch(format!(
                         "patch header for `{}` has no hunks",
-                        display_target(old_path.as_deref(), new_path.as_deref())
+                        target.primary_path()
                     )));
                 }
 
-                files.push(FilePatch {
-                    old_path,
-                    new_path,
-                    hunks,
-                });
+                files.push(FilePatch { target, hunks });
                 continue;
             }
         }
@@ -145,7 +176,7 @@ fn is_file_boundary(lines: &[&str], index: usize) -> bool {
     false
 }
 
-fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>> {
+fn parse_header_path_p1(raw: &str) -> Result<Option<SafeRelPath>> {
     // Strip optional tab-separated timestamp (`a/foo.rs\t2026-07-29 06:36:18`).
     let path_part = raw.split('\t').next().unwrap_or(raw).trim();
     if path_part == "/dev/null" {
@@ -181,7 +212,7 @@ fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>> {
                 "patch path `{unquoted}` resolves to empty target after `-p1` stripping"
             ))
         })?;
-    Ok(Some(rel.into_path_buf()))
+    Ok(Some(rel))
 }
 
 fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize)> {
@@ -336,23 +367,21 @@ fn parse_range(spec: &str, line_num: usize) -> Result<(usize, usize)> {
 }
 
 fn apply_file_patch(root: &Path, patch: &FilePatch) -> Result<()> {
-    let rel_target = patch
-        .new_path
-        .as_deref()
-        .or(patch.old_path.as_deref())
-        .ok_or_else(|| MiresError::Patch("file patch has no target path".to_owned()))?;
-    let full_path = root.join(rel_target);
+    let rel_target = patch.target.primary_path();
+    let full_path = rel_target.join_onto(root);
 
-    let (mut lines, mut trailing_newline) = if patch.old_path.is_none() {
-        (Vec::new(), false)
-    } else {
-        let original = fs::read_to_string(&full_path).map_err(|err| {
-            io_err(
-                format!("failed to read `{}` for patching", full_path.display()),
-                err,
-            )
-        })?;
-        split_content_lines(&original)
+    let (mut lines, mut trailing_newline) = match patch.target.source_path() {
+        None => (Vec::new(), false),
+        Some(src_rel) => {
+            let src_path = src_rel.join_onto(root);
+            let original = fs::read_to_string(&src_path).map_err(|err| {
+                io_err(
+                    format!("failed to read `{}` for patching", src_path.display()),
+                    err,
+                )
+            })?;
+            split_content_lines(&original)
+        }
     };
 
     let mut line_offset: isize = 0;
@@ -362,12 +391,12 @@ fn apply_file_patch(root: &Path, patch: &FilePatch) -> Result<()> {
             &mut trailing_newline,
             &mut line_offset,
             hunk,
-            rel_target,
+            rel_target.as_path(),
             hunk_idx + 1,
         )?;
     }
 
-    if patch.new_path.is_none() {
+    if matches!(patch.target, PatchTarget::Delete(_)) {
         if full_path.exists() {
             fs::remove_file(&full_path).map_err(|err| {
                 io_err(format!("failed to remove `{}`", full_path.display()), err)
@@ -555,15 +584,10 @@ fn matches_at(file_lines: &[String], needle: &[&str], pos: usize) -> bool {
         .all(|(actual, expected)| actual.as_str() == *expected)
 }
 
-fn display_target(old_path: Option<&Path>, new_path: Option<&Path>) -> String {
-    new_path
-        .or(old_path)
-        .map_or_else(|| "<unknown>".to_owned(), |p| p.display().to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -779,9 +803,13 @@ Another prose line.
             let text = fs::read_to_string(patch_path).unwrap();
             let parsed = parse_unified_diff_p1(&text).unwrap();
             for fp in &parsed {
-                if let Some(rel) = fp.old_path.as_ref().or(fp.new_path.as_ref()) {
-                    touched_files.insert(rel.clone());
-                }
+                let rel = fp
+                    .target
+                    .source_path()
+                    .unwrap_or_else(|| fp.target.primary_path())
+                    .as_path()
+                    .to_path_buf();
+                touched_files.insert(rel);
             }
             parsed_patches.push((patch_path.clone(), text));
         }

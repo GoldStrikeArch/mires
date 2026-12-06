@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use rcgjs_interp::Value;
+use rcgjs_interp::{IntWidth, Value};
 
 use super::check::{argument_sets, compare, Verdict};
 use super::*;
 use crate::jir::semantic::{
-    AbiSignature, BasicBlock, BinaryOp, BodySemantic, DirectItemRef, DropGlue, InlineHint, Local,
-    Signature, Statement, Unwind,
+    AbiSignature, BasicBlock, BinaryOp, BodySemantic, DirectItemRef, DropGlue, FnBody, InlineHint,
+    Local, Signature, Statement, StaticBody, Unwind,
 };
 use crate::jir::types::*;
 use crate::lower::fuse;
@@ -31,17 +31,7 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            unsized_prefix: None,
-            align: Some(size.clamp(1, 4)),
-            sized: true,
-            zst: size == 0,
-            one_zst: size == 0,
-            needs_drop: false,
-            has_own_drop: false,
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: size == 0,
@@ -51,7 +41,6 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -60,12 +49,13 @@ fn descriptor(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
 }
 
 fn int(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-    let mut descriptor = descriptor(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-    descriptor.js.int = Some(IntFacts {
-        signed,
-        bits,
-        repr: IntRepr::Number,
-    });
+    let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+    let mut descriptor = descriptor(
+        id,
+        TypeKind::Integer { signed, width },
+        u64::from(width.bytes()),
+    );
+    descriptor.js.int = Some(IntFacts { signed, width });
     descriptor
 }
 
@@ -77,12 +67,6 @@ fn variant(name: StrId, fields: Vec<(FieldKey, TypeId)>, discr: i128) -> Variant
             .map(|(key, ty)| FieldDescriptor { key, ty, offset: 0 })
             .collect(),
         logical_discr: discr,
-        physical_tag: Some(NominalDiscriminant {
-            bits: discr as u128,
-            bytes: 4,
-        }),
-        result_ok: false,
-        saved_local_keys: Vec::new(),
     }
 }
 
@@ -123,35 +107,46 @@ fn world(with_refs: bool) -> Interns {
         TypeKind::Adt {
             def: def(10),
             args: vec![I32],
-            form: NominalForm::Enum,
-            variants: vec![
-                variant(none, Vec::new(), 0),
-                variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    variant(none, Vec::new(), 0),
+                    variant(some, vec![(FieldKey::Name(field_0), I32)], 1),
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W32,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
     );
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+    option.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
     let mut point_ty = descriptor(
         POINT,
         TypeKind::Adt {
             def: def(11),
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![{
-                let mut v = variant(
-                    point,
-                    vec![(FieldKey::Name(x), I32), (FieldKey::Name(y), I32)],
-                    0,
-                );
-                v.physical_tag = None;
-                v
-            }],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: point,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(x),
+                        ty: I32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(y),
+                        ty: I32,
+                        offset: 0,
+                    },
+                ],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
     );
@@ -182,9 +177,7 @@ fn world(with_refs: bool) -> Interns {
     array.js.needs_clone = true;
     interns.intern_type(array);
     let mut slice = descriptor(SLICE, TypeKind::Slice(I32), 0);
-    slice.layout.sized = false;
-    slice.layout.size = None;
-    slice.layout.zst = false;
+    slice.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
     slice.js.is_indirect = true;
     interns.intern_type(slice);
     let wrap = interns.intern_str("Wrap");
@@ -193,13 +186,15 @@ fn world(with_refs: bool) -> Interns {
         TypeKind::Adt {
             def: def(12),
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![{
-                let mut v = variant(wrap, vec![(FieldKey::Transparent, I32)], 0);
-                v.physical_tag = None;
-                v
-            }],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: wrap,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: I32,
+                    offset: 0,
+                }],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         4,
     );
@@ -227,12 +222,8 @@ fn signature(arguments: Vec<TypeId>, result: TypeId) -> Signature {
     }
 }
 
-fn local(id: u32, role: LocalRole, ty: TypeId) -> Local {
-    Local {
-        id: LocalId(id),
-        role,
-        ty,
-    }
+fn local(_id: u32, role: LocalRole, ty: TypeId) -> Local {
+    Local { role, ty }
 }
 
 fn place(local: u32, projection: Vec<Projection>, ty: TypeId) -> Place {
@@ -282,18 +273,14 @@ fn assign(destination: Place, value: Rvalue) -> Statement {
 
 fn block(statements: Vec<Statement>, terminator: Terminator) -> BasicBlock {
     BasicBlock {
-        id: BlockId(0),
         cleanup: false,
         statements,
         terminator,
     }
 }
 
-fn body(signature_of: Signature, locals: Vec<Local>, mut blocks: Vec<BasicBlock>) -> Body {
-    for (index, block) in blocks.iter_mut().enumerate() {
-        block.id = BlockId(index as u32);
-    }
-    Body {
+fn body(signature_of: Signature, locals: Vec<Local>, blocks: Vec<BasicBlock>) -> Body {
+    Body::Function(FnBody {
         item: crate::jir::semantic::ItemId {
             definition: crate::jir::semantic::DefinitionId {
                 crate_id: 1,
@@ -301,13 +288,11 @@ fn body(signature_of: Signature, locals: Vec<Local>, mut blocks: Vec<BasicBlock>
             },
             instantiation: 1,
         },
-        kind: BodyKind::Function {
-            locals: IndexVec::from(locals),
-            blocks: IndexVec::from(blocks),
-        },
+        locals: IndexVec::from(locals),
+        blocks: IndexVec::from(blocks),
         semantic: BodySemantic::Ordinary,
         signature: signature_of,
-    }
+    })
 }
 
 fn switch_bool(local: u32, then_: u32, else_: u32) -> Terminator {
@@ -327,7 +312,8 @@ fn check_body(interns: &Interns, body: &Body) -> (Func, super::super::plan::Plan
     let plan = fuse::plan(&func, None, &interns.types, interns, &Opts::default());
     let structured = structure::structure(&func, &plan, &interns.types, false).expect("structures");
     let _ = structured.stats;
-    let sets = argument_sets(&body.signature.arguments, &interns.types).expect("argument samples");
+    let sets = argument_sets(&body.as_fn().unwrap().signature.arguments, &interns.types)
+        .expect("argument samples");
     let mut agreed = 0;
     for set in &sets {
         match compare(
@@ -384,8 +370,8 @@ fn failed_execution_preserves_effects_in_differentials() {
     assert_eq!(removed, 1);
     faulty.verify(&interns.types).unwrap();
     let set = [
-        (Value::Undef, Some(Value::int(0, 32, true))),
-        (Value::int(7, 32, true), None),
+        (Value::Undef, Some(Value::from_int(0, IntWidth::W32, true))),
+        (Value::from_int(7, IntWidth::W32, true), None),
     ];
     let compare = |func| {
         super::check::compare(
@@ -412,7 +398,10 @@ fn failed_execution_preserves_effects_in_differentials() {
         ),
         Verdict::Mismatch(_)
     ));
-    let undefined = [(Value::Undef, None), (Value::int(7, 32, true), None)];
+    let undefined = [
+        (Value::Undef, None),
+        (Value::from_int(7, IntWidth::W32, true), None),
+    ];
     assert!(matches!(
         super::check::compare_funcs(
             &original,
@@ -460,15 +449,13 @@ fn failed_execution_keeps_call_order_and_multiplicity() {
         b.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: crate::jir::repr::RCallee::Direct {
                     item,
                     link_name: name,
                 },
-                function: None,
                 args: vec![arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             origin,
         );
@@ -478,8 +465,8 @@ fn failed_execution_keeps_call_order_and_multiplicity() {
     original.verify(&interns.types).unwrap();
     let results = BTreeMap::from([(name, I32)]);
     let set = [
-        (Value::int(1, 32, true), None),
-        (Value::int(2, 32, true), None),
+        (Value::from_int(1, IntWidth::W32, true), None),
+        (Value::from_int(2, IntWidth::W32, true), None),
     ];
     let compare = |func| {
         super::check::compare_funcs(
@@ -717,7 +704,7 @@ fn a_write_into_a_copy_that_shares_its_source_value_writes_a_value_of_its_own() 
     // `a` reach one value; the write into `b.0` must not land in it, or `a.0` reads 99.
     let interns = world(true);
     let (func, _) = check_body(&interns, &transparent_write_body());
-    let a = func.params[0];
+    let a = func.params()[0];
     let written: Vec<ValueId> = func.blocks[RBlockId(0)]
         .plain_ops
         .iter()
@@ -853,8 +840,8 @@ fn an_address_taken_primitive_is_a_boxed_cell() {
     assert!(func.cells[CellId(0)].boxed);
     // Without origins the cell cannot be told apart from the parameter's own, and the
     // parameter is read nowhere else: the cell shares its name (`a = [a]`).
-    assert_eq!(plan.param_cells.get(&CellId(0)), Some(&func.params[0]));
-    assert_eq!(plan.cell_names[&CellId(0)], plan.names[&func.params[0]]);
+    assert_eq!(plan.param_cells.get(&CellId(0)), Some(&func.params()[0]));
+    assert_eq!(plan.cell_names[&CellId(0)], plan.names[&func.params()[0]]);
     // The write through the reference is a `StoreThrough` on the borrowed cell.
     assert!(func.blocks[RBlockId(0)]
         .plain_ops
@@ -920,7 +907,7 @@ fn drop_flag_body() -> Body {
             unwind: Unwind::Continue,
             replace: false,
             async_drop: None,
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: crate::jir::semantic::ItemId {
                     definition: crate::jir::semantic::DefinitionId {
                         crate_id: 1,
@@ -929,7 +916,7 @@ fn drop_flag_body() -> Body {
                     instantiation: 99,
                 },
                 link_name: StrId(0),
-            },
+            }),
         },
     );
     let exit = block(vec![], Terminator::Return);
@@ -1017,11 +1004,13 @@ fn a_discriminant_only_switched_on_reads_the_tag() {
 #[test]
 fn a_static_body_declines() {
     let interns = world(true);
-    let mut static_body = abs_body();
-    static_body.kind = BodyKind::Static {
+    let abs = abs_body();
+    let static_body = Body::Static(StaticBody {
+        item: abs.item(),
+        ty: UNIT,
         init: ConstTree::Unit,
         mutable: false,
-    };
+    });
     assert!(build(&static_body, None, &interns.types, &interns).is_err());
 }
 
@@ -1077,11 +1066,7 @@ fn a_read_is_not_inlined_past_a_call() {
             Rvalue::Use(copy_place(place(1, vec![Projection::Deref, x(I32)], I32))),
         )],
         Terminator::Call(Call {
-            function: Operand {
-                ty: I32,
-                kind: OperandKind::Constant(Constant::ZeroSized),
-            },
-            callee: Callee::Direct {
+            callee: Callee::Direct(DirectItemRef {
                 item: crate::jir::semantic::ItemId {
                     definition: crate::jir::semantic::DefinitionId {
                         crate_id: 1,
@@ -1090,14 +1075,13 @@ fn a_read_is_not_inlined_past_a_call() {
                     instantiation: 51,
                 },
                 link_name: StrId(0),
-            },
+            }),
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             arguments: vec![],
             destination: place(3, vec![], UNIT),
             target: Some(BlockId(1)),
             unwind: Unwind::Continue,
             track_caller: CallerLocation::None,
-            host: None,
         }),
     );
     let rest = block(
@@ -1160,7 +1144,7 @@ fn a_runtime_check_switch_folds_when_asked() {
     folded.verify(&interns.types).expect("verifies");
     assert!(matches!(
         folded.blocks[RBlockId(0)].term,
-        RTerm::Goto(RBlockId(2), _)
+        RTerm::Goto(ref t) if t.block == RBlockId(2)
     ));
     assert!(folded.blocks[RBlockId(1)].plain_ops.is_empty());
     assert!(matches!(
@@ -1210,21 +1194,13 @@ fn a_direct_call_result_flows_to_its_destination() {
     let entry = block(
         vec![],
         Terminator::Call(Call {
-            function: Operand {
-                ty: I32,
-                kind: OperandKind::Constant(Constant::ZeroSized),
-            },
-            callee: Callee::Direct {
-                item: callee.item,
-                link_name: callee.link_name,
-            },
+            callee: Callee::Direct(callee),
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             arguments: vec![copy(1, I32)],
             destination: place(2, vec![], I32),
             target: Some(BlockId(1)),
             unwind: Unwind::Continue,
             track_caller: CallerLocation::None,
-            host: None,
         }),
     );
     let rest = block(
@@ -1334,7 +1310,8 @@ pub(crate) mod check {
     use std::collections::BTreeMap;
 
     use rcgjs_interp::{
-        Canon, Heap, Hooks, Location, Outcome, ReprInterpreter, SemanticInterpreter, Trap, Value,
+        Canon, CanonicalOutcome, FloatVal, Heap, Hooks, Location, OpaqueKind, Outcome,
+        ReprInterpreter, SemanticInterpreter, Trap, Value,
     };
 
     use crate::jir::interns::Interns;
@@ -1364,8 +1341,13 @@ pub(crate) mod check {
             TypeKind::Pattern(inner) => zero_value(*inner, table)?,
             TypeKind::Bool => Value::Bool(false),
             TypeKind::Char => Value::Char('\0'),
-            TypeKind::Integer { signed, bits } => Value::int(0, *bits, *signed),
-            TypeKind::Float { bits } => Value::float(0.0, *bits),
+            TypeKind::Integer { signed, width } => Value::from_int(0, *width, *signed),
+            TypeKind::Float(width) => {
+                let float = FloatVal::from_bits(0.0, width.bits()).ok_or_else(|| {
+                    Trap::Hook(format!("unsupported float width {}", width.bits()))
+                })?;
+                Value::from_float(float)
+            }
             TypeKind::Str => Value::Str(String::new()),
             TypeKind::Tuple(elements) => {
                 if elements.is_empty() {
@@ -1386,15 +1368,23 @@ pub(crate) mod check {
                 variant: 0,
                 fields: vec![zero_value(*element, table)?; *length as usize],
             },
-            TypeKind::Adt { variants, .. } => {
-                let variant = variants
-                    .first()
-                    .ok_or(Trap::Hook("uninhabited".to_owned()))?;
+            TypeKind::Adt { kind, .. } => {
+                let adt_fields = match kind {
+                    rcgjs_object::jir::types::AdtKind::Struct { fields, .. }
+                    | rcgjs_object::jir::types::AdtKind::Union { fields, .. } => fields.as_slice(),
+                    rcgjs_object::jir::types::AdtKind::Enum { variants, .. } => variants
+                        .first()
+                        .ok_or(Trap::Hook("uninhabited".to_owned()))?
+                        .fields
+                        .as_slice(),
+                    rcgjs_object::jir::types::AdtKind::Opaque => {
+                        return Err(Trap::Hook("uninhabited".to_owned()));
+                    }
+                };
                 Value::Aggregate {
                     ty,
                     variant: 0,
-                    fields: variant
-                        .fields
+                    fields: adt_fields
                         .iter()
                         .map(|field| zero_value(field.ty, table))
                         .collect::<Result<_, _>>()?,
@@ -1408,7 +1398,7 @@ pub(crate) mod check {
                     .map(|upvar| zero_value(*upvar, table))
                     .collect::<Result<_, _>>()?,
             },
-            TypeKind::FnDef { .. } => Value::Opaque("function item value"),
+            TypeKind::FnDef { .. } => Value::Opaque(OpaqueKind::FnItem),
             _ => return Err(Trap::Hook(format!("no zero for {:?}", descriptor.kind))),
         })
     }
@@ -1461,14 +1451,19 @@ pub(crate) mod check {
             Value::Undef => mix(seed, 1),
             Value::Unit => mix(seed, 2),
             Value::Bool(bit) => mix(seed, 3 + u64::from(*bit)),
-            Value::Int { value, bits, .. } => {
+            Value::Int { value, width, .. } => {
                 mix(seed, *value as u64);
-                mix(seed, u64::from(*bits));
+                mix(seed, u64::from(width.bits()));
             }
             // Every `NaN` folds the same way, as it normalizes the same way.
-            Value::Float { value, .. } => {
-                mix(seed, if value.is_nan() { 5 } else { value.to_bits() })
-            }
+            Value::Float(float) => mix(
+                seed,
+                if float.is_nan() {
+                    5
+                } else {
+                    float.as_f64().to_bits()
+                },
+            ),
             Value::Char(c) => mix(seed, u64::from(u32::from(*c))),
             Value::Str(text) => {
                 for byte in text.as_bytes() {
@@ -1501,10 +1496,16 @@ pub(crate) mod check {
             TypeKind::Pattern(inner) => stub_value(*inner, seed, table)?,
             TypeKind::Bool => Value::Bool(seed & 1 == 1),
             TypeKind::Char => Value::Char(char::from(b'a' + (seed % 26) as u8)),
-            TypeKind::Integer { signed, bits } => {
-                Value::int(u128::from(seed % 251 + 1), *bits, *signed)
+            TypeKind::Integer { signed, width } => {
+                Value::from_int(u128::from(seed % 251 + 1), *width, *signed)
             }
-            TypeKind::Float { bits } => Value::float((seed % 251) as f64 + 0.5, *bits),
+            TypeKind::Float(width) => {
+                let float = FloatVal::from_bits((seed % 251) as f64 + 0.5, width.bits())
+                    .ok_or_else(|| {
+                        Trap::Hook(format!("unsupported float width {}", width.bits()))
+                    })?;
+                Value::from_float(float)
+            }
             TypeKind::Str => Value::Str(format!("s{}", seed % 251)),
             TypeKind::Tuple(elements) if elements.is_empty() => Value::Unit,
             TypeKind::Tuple(elements) => {
@@ -1516,29 +1517,35 @@ pub(crate) mod check {
             TypeKind::Closure { upvars, .. } => {
                 stub_aggregate(ty, 0, upvars.iter().copied(), seed, table)?
             }
-            TypeKind::Adt { variants, .. } => {
-                if variants.is_empty() {
+            TypeKind::Adt { kind, .. } => match kind {
+                rcgjs_object::jir::types::AdtKind::Struct { fields, .. }
+                | rcgjs_object::jir::types::AdtKind::Union { fields, .. } => {
+                    stub_aggregate(ty, 0, fields.iter().map(|f| f.ty), seed, table)?
+                }
+                rcgjs_object::jir::types::AdtKind::Enum { variants, .. } => {
+                    if variants.is_empty() {
+                        return Err(Trap::Hook("uninhabited".to_owned()));
+                    }
+                    let start = (seed % variants.len() as u64) as usize;
+                    (0..variants.len())
+                        .map(|offset| (start + offset) % variants.len())
+                        .find_map(|index| {
+                            stub_aggregate(
+                                ty,
+                                index as u32,
+                                variants[index].fields.iter().map(|field| field.ty),
+                                seed,
+                                table,
+                            )
+                            .ok()
+                        })
+                        .ok_or(Trap::Hook("no representable variant".to_owned()))?
+                }
+                rcgjs_object::jir::types::AdtKind::Opaque => {
                     return Err(Trap::Hook("uninhabited".to_owned()));
                 }
-                // Cycle from the variant the seed picks. A payload the harness cannot build (a
-                // recursive variant behind a pointer) falls through to the next one, so an enum
-                // still lands on a variant rather than declining the whole call.
-                let start = (seed % variants.len() as u64) as usize;
-                (0..variants.len())
-                    .map(|offset| (start + offset) % variants.len())
-                    .find_map(|index| {
-                        stub_aggregate(
-                            ty,
-                            index as u32,
-                            variants[index].fields.iter().map(|field| field.ty),
-                            seed,
-                            table,
-                        )
-                        .ok()
-                    })
-                    .ok_or(Trap::Hook("no representable variant".to_owned()))?
-            }
-            TypeKind::FnDef { .. } => Value::Opaque("function item value"),
+            },
+            TypeKind::FnDef { .. } => Value::Opaque(OpaqueKind::FnItem),
             _ => return Err(Trap::Hook(format!("no stub for {:?}", descriptor.kind))),
         })
     }
@@ -1570,16 +1577,22 @@ pub(crate) mod check {
         Some(match &descriptor.kind {
             TypeKind::Bool => vec![Value::Bool(false), Value::Bool(true)],
             TypeKind::Char => vec![Value::Char('a'), Value::Char('\u{1F600}')],
-            TypeKind::Integer { signed, bits } => {
-                let mut out = vec![Value::int(0, *bits, *signed), Value::int(1, *bits, *signed)];
-                out.push(Value::int(3, *bits, *signed));
+            TypeKind::Integer { signed, width } => {
+                let mut out = vec![
+                    Value::from_int(0, *width, *signed),
+                    Value::from_int(1, *width, *signed),
+                ];
+                out.push(Value::from_int(3, *width, *signed));
                 if *signed {
-                    out.push(Value::int((-2i128) as u128, *bits, *signed));
+                    out.push(Value::from_int((-2i128) as u128, *width, *signed));
                 }
-                out.push(Value::int(u128::MAX, *bits, *signed));
+                out.push(Value::from_int(u128::MAX, *width, *signed));
                 out
             }
-            TypeKind::Float { bits } => vec![Value::float(0.0, *bits), Value::float(2.5, *bits)],
+            TypeKind::Float(width) => vec![
+                Value::from_float(FloatVal::from_bits(0.0, width.bits())?),
+                Value::from_float(FloatVal::from_bits(2.5, width.bits())?),
+            ],
             TypeKind::Str => vec![Value::Str(String::new()), Value::Str("hi".to_owned())],
             TypeKind::Tuple(elements) if elements.is_empty() => vec![Value::Unit],
             TypeKind::Tuple(_)
@@ -1598,9 +1611,9 @@ pub(crate) mod check {
         match value {
             Value::Int {
                 value,
-                bits,
+                width,
                 signed,
-            } => Value::int((*value + 1) as u128, *bits, *signed),
+            } => Value::from_int((*value + 1) as u128, *width, *signed),
             Value::Bool(_) => Value::Bool(true),
             Value::Aggregate {
                 ty,
@@ -1719,23 +1732,11 @@ pub(crate) mod check {
     /// arguments share a backing buffer or they do not. So each event, and the result, gets its
     /// own numbering. (The single-model harnesses — PEA, DCE — number per run instead, and see
     /// the whole alias graph.)
-    fn canonical(outcome: &Outcome) -> Outcome {
-        Outcome {
-            ret: Canon::new().result(&outcome.ret),
-            trace: outcome
-                .trace
-                .iter()
-                .map(|event| Canon::new().event(event))
-                .collect(),
-            pointees: outcome
-                .pointees
-                .iter()
-                .map(|pointee| Canon::new().value(pointee))
-                .collect(),
-        }
+    fn canonical(outcome: &Outcome) -> CanonicalOutcome {
+        Canon::canonical_outcome_per_observation(outcome)
     }
 
-    fn compare_outcomes(before: Outcome, after: Outcome) -> Verdict {
+    fn compare_outcomes(before: CanonicalOutcome, after: CanonicalOutcome) -> Verdict {
         match (&before.ret, &after.ret) {
             (Err(Trap::Malformed(_)), _) | (_, Err(Trap::Malformed(_))) => Verdict::Mismatch(
                 format!("malformed execution: before {before:?} vs after {after:?}"),
@@ -1783,7 +1784,7 @@ pub(crate) mod check {
                 let mut interpreter = ReprInterpreter::new(func, table, interns, &hooks, &mut heap);
                 (interpreter.run(args), interpreter.trace)
             };
-            Canon::new().outcome(&Outcome {
+            Canon::new().canonical_outcome(&Outcome {
                 ret,
                 trace,
                 pointees: rcgjs_interp::pointee_snapshots(&tracked, &heap),
@@ -1819,7 +1820,11 @@ pub(crate) mod check {
         // A host marker call reads its arguments at lowering time (`ssa.rs`, consumed
         // arguments): the two sides pass them differently on purpose.
         if body.function_blocks().iter().any(|block| {
-            matches!(&block.terminator, crate::jir::semantic::Terminator::Call(call) if call.host.is_some())
+            matches!(
+                &block.terminator,
+                crate::jir::semantic::Terminator::Call(call)
+                    if matches!(call.semantic, crate::jir::semantic::CallSemantic::Host(_))
+            )
         }) {
             return Verdict::Skipped("host marker call".to_owned());
         }
@@ -1865,12 +1870,13 @@ pub(crate) mod check {
             .cloned()
             .collect();
         // A spread tuple arrives at the function as its elements.
-        if let Some(spread) = body.signature.abi.spread {
-            let position = body
-                .function_locals()
-                .iter()
-                .filter(|local| local.role == LocalRole::Argument)
-                .position(|local| local.id == spread.local);
+        let fn_body = body.as_fn().expect("compare expects a function body");
+        if let Some(spread) = fn_body.signature.abi.spread {
+            let position = fn_body
+                .locals
+                .iter_enumerated()
+                .filter(|(_, local)| local.role == LocalRole::Argument)
+                .position(|(id, _)| id == spread.local);
             if let Some(position) = position {
                 if let Some(Value::Aggregate { fields, .. }) = args_r.get(position).cloned() {
                     args_r.remove(position);
@@ -1880,8 +1886,8 @@ pub(crate) mod check {
                 }
             }
         }
-        if body.signature.abi.caller_location {
-            args_r.push(Value::Opaque("caller location"));
+        if fn_body.signature.abi.caller_location {
+            args_r.push(Value::Opaque(OpaqueKind::CallerLocation));
         }
         let repr = {
             let (ret, trace) = {
@@ -1909,7 +1915,7 @@ mod fixtures {
 
     use super::check::{argument_sets, compare, Verdict};
     use crate::jir::interns::StrId;
-    use crate::jir::semantic::{BodyKind, TypeId};
+    use crate::jir::semantic::TypeId;
     use crate::lower::{fuse, structure};
     use crate::opts::Opts;
     use rcgjs_object::object;
@@ -2008,12 +2014,12 @@ mod fixtures {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function { .. }) {
+            let Some(fn_body) = body.as_fn() else {
                 continue;
-            }
-            let link_name = interns.str_id(&item.key.link_name);
+            };
+            let link_name = interns.str_id(item.key.link_name.as_str());
             if let Some(link_name) = link_name {
-                results.insert(link_name, body.signature.result);
+                results.insert(link_name, fn_body.signature.result);
             }
             decoded.push((item.key.link_name.clone(), body, origins));
         }
@@ -2090,7 +2096,8 @@ mod fixtures {
                 Ok(_) => counts.structured += 1,
                 Err(_) => counts.structure_declined += 1,
             }
-            let Some(sets) = argument_sets(&body.signature.arguments, table) else {
+            let Some(sets) = argument_sets(&body.as_fn().unwrap().signature.arguments, table)
+            else {
                 counts.no_arguments += 1;
                 continue;
             };

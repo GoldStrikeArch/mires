@@ -3,6 +3,7 @@
 //! storage ([`MemoSlot`] / [`MemoSlotProbe`] / [`MemoEvalProbe`]).
 
 use alloc::string::String;
+use core::fmt;
 use core::marker::PhantomData;
 
 use mires::{js_bindings, HostBox, HostHandle, JsObject, JsString, JsValue};
@@ -27,6 +28,91 @@ pub fn memo_sentinel() -> JsValue {
     mires::js_once(|| symbol_for("react.memo_cache_sentinel"))
 }
 
+/// Zero-cost typed index identifying a dependency slot inside a [`MemoCache`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepSlot(u32);
+
+impl DepSlot {
+    /// Creates a typed dependency slot token for `index`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// Returns the raw zero-based slot index.
+    #[inline(always)]
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Zero-cost typed index identifying a cached output slot of type `T` inside a [`MemoCache`].
+#[repr(transparent)]
+pub struct ValueSlot<T>(u32, PhantomData<fn() -> T>);
+
+impl<T> Clone for ValueSlot<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for ValueSlot<T> {}
+
+impl<T> PartialEq for ValueSlot<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for ValueSlot<T> {}
+
+impl<T> fmt::Debug for ValueSlot<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ValueSlot").field(&self.0).finish()
+    }
+}
+
+impl<T> ValueSlot<T> {
+    /// Creates a typed value slot token for `index`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index, PhantomData)
+    }
+
+    /// Returns the raw zero-based slot index.
+    #[inline(always)]
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// Zero-cost typed index identifying a [`KeyedCache`] slot inside a [`MemoCache`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyedSlot(u32);
+
+impl KeyedSlot {
+    /// Creates a typed keyed-cache slot token for `index`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// Returns the raw zero-based slot index.
+    #[inline(always)]
+    #[must_use]
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
 /// Wrapper around the slot array returned by `react/compiler-runtime`'s `c(size)` (`useMemoCache`).
 #[derive(Clone, Copy)]
 pub struct MemoCache(JsValue);
@@ -42,72 +128,98 @@ impl MemoCache {
     /// Reads `$[slot]`.
     #[inline(always)]
     #[must_use]
-    pub fn get(&self, slot: u32) -> JsValue {
+    pub(crate) fn get_raw(&self, slot: u32) -> JsValue {
         mires::js_slot_get(self.0, slot)
     }
 
     /// Writes `$[slot] = val`.
     #[inline(always)]
-    pub fn set(&self, slot: u32, val: JsValue) {
+    pub(crate) fn set_raw(&self, slot: u32, val: JsValue) {
         mires::js_slot_set(self.0, slot, val);
     }
 
-    /// Returns `true` when `$[slot] === Symbol.for("react.memo_cache_sentinel")`.
+    /// Returns `true` when value `$[slot] === Symbol.for("react.memo_cache_sentinel")`.
     #[inline(always)]
     #[must_use]
-    pub fn is_sentinel(&self, slot: u32) -> bool {
-        self.get(slot).strictly_equals(memo_sentinel())
+    pub fn is_sentinel<T>(&self, slot: ValueSlot<T>) -> bool {
+        self.get_raw(slot.index()).strictly_equals(memo_sentinel())
     }
 
-    /// Returns `true` when `$[slot] !== next`.
+    /// Returns `true` when dependency `$[slot] === Symbol.for("react.memo_cache_sentinel")`.
     #[inline(always)]
     #[must_use]
-    pub fn dep_changed(&self, slot: u32, next: JsValue) -> bool {
-        !self.get(slot).strictly_equals(next)
+    pub fn is_dep_sentinel(&self, slot: DepSlot) -> bool {
+        self.get_raw(slot.index()).strictly_equals(memo_sentinel())
+    }
+
+    /// Returns `true` when dependency `$[slot] !== next`.
+    #[inline(always)]
+    #[must_use]
+    pub fn dep_changed(&self, slot: DepSlot, next: JsValue) -> bool {
+        !self.get_raw(slot.index()).strictly_equals(next)
     }
 
     /// Returns `true` when `next` is `None` (untracked type) or `$[slot] !== next`.
     #[inline(always)]
     #[must_use]
-    pub fn dep_key_changed(&self, slot: u32, next: Option<JsValue>) -> bool {
+    pub fn dep_key_changed(&self, slot: DepSlot, next: Option<JsValue>) -> bool {
         match next {
             Some(val) => self.dep_changed(slot, val),
             None => true,
         }
     }
 
-    /// Writes `$[slot] = val` when `next` is `Some(val)`.
+    /// Writes dependency `$[slot] = val`.
     #[inline(always)]
-    pub fn set_dep_key(&self, slot: u32, next: Option<JsValue>) {
+    pub fn set_dep(&self, slot: DepSlot, val: JsValue) {
+        self.set_raw(slot.index(), val);
+    }
+
+    /// Writes dependency `$[slot] = val` when `next` is `Some(val)`.
+    #[inline(always)]
+    pub fn set_dep_key(&self, slot: DepSlot, next: Option<JsValue>) {
         if let Some(val) = next {
-            self.set(slot, val);
+            self.set_dep(slot, val);
         }
+    }
+
+    /// Reads a cached raw [`JsValue`] from a [`ValueSlot<JsValue>`].
+    #[inline(always)]
+    #[must_use]
+    pub fn get_value(&self, slot: ValueSlot<JsValue>) -> JsValue {
+        self.get_raw(slot.index())
+    }
+
+    /// Writes a cached raw [`JsValue`] into a [`ValueSlot<JsValue>`].
+    #[inline(always)]
+    pub fn set_value(&self, slot: ValueSlot<JsValue>, val: JsValue) {
+        self.set_raw(slot.index(), val);
     }
 
     /// Reads a cached [`Element`] directly from `$[slot]` without `HostBox` boxing.
     #[inline(always)]
     #[must_use]
-    pub fn get_element(&self, slot: u32) -> Element {
-        Element::from_value_unchecked(self.get(slot))
+    pub fn get_element(&self, slot: ValueSlot<Element>) -> Element {
+        Element::from_value_unchecked(self.get_raw(slot.index()))
     }
 
     /// Stores an [`Element`] directly into `$[slot]` without `HostBox` boxing.
     #[inline(always)]
-    pub fn set_element(&self, slot: u32, el: Element) {
-        self.set(slot, el.as_value());
+    pub fn set_element(&self, slot: ValueSlot<Element>, el: Element) {
+        self.set_raw(slot.index(), el.as_value());
     }
 
     /// Reads a cached [`Callback<T>`] directly from `$[slot]` without double boxing.
     #[inline(always)]
     #[must_use]
-    pub fn get_callback<T: 'static>(&self, slot: u32) -> Callback<T> {
-        Callback::from_raw_value(self.get(slot))
+    pub fn get_callback<T: 'static>(&self, slot: ValueSlot<Callback<T>>) -> Callback<T> {
+        Callback::from_raw_value(self.get_raw(slot.index()))
     }
 
     /// Stores a [`Callback<T>`] handle directly into `$[slot]` without double boxing.
     #[inline(always)]
-    pub fn set_callback<T: 'static>(&self, slot: u32, cb: &Callback<T>) {
-        self.set(slot, cb.dep_value());
+    pub fn set_callback<T: 'static>(&self, slot: ValueSlot<Callback<T>>, cb: &Callback<T>) {
+        self.set_raw(slot.index(), cb.dep_value());
     }
 
     /// Returns the raw underlying JS slot array value.
@@ -119,11 +231,11 @@ impl MemoCache {
 }
 
 /// Parent-owned double-buffered keyed element cache (`{ p: Map, n: Map }`) stored in a single
-/// [`MemoCache`] slot for flattened pure hook-free components rendered in keyed lists.
+/// [`MemoCache`] [`KeyedSlot`] for flattened pure hook-free components rendered in keyed lists.
 ///
-/// Swapping `p` and `n` after each render automatically evicts unmounted keys on the next render
-/// (preventing unbounded memory growth) while preserving O(1) hits across re-sorts and cursor
-/// moves and short-circuiting initial mounts via `p.size === 0`.
+/// Calling [`begin_list`](Self::begin_list) returns an RAII [`ActiveKeyedList`] guard whose `Drop`
+/// implementation swaps `p` and `n` and clears unmounted keys automatically, even across early
+/// returns or panics.
 #[derive(Clone, Copy)]
 pub struct KeyedCache(JsValue);
 
@@ -131,11 +243,11 @@ impl KeyedCache {
     /// Loads (or lazily allocates) the `KeyedCache` stored at `$[slot]`.
     #[inline(always)]
     #[must_use]
-    pub fn from_slot(cache: MemoCache, slot: u32) -> Self {
-        let raw = cache.get(slot);
+    pub fn from_slot(cache: MemoCache, slot: KeyedSlot) -> Self {
+        let raw = cache.get_raw(slot.index());
         if raw.strictly_equals(memo_sentinel()) {
             let fresh = Self::new_detached();
-            cache.set(slot, fresh.0);
+            cache.set_raw(slot.index(), fresh.0);
             fresh
         } else {
             Self(raw)
@@ -150,18 +262,20 @@ impl KeyedCache {
         Self(mires::js_obj2("p", js_map_new(), "n", js_map_new()).as_value())
     }
 
-    /// Ensures the staging `next` map is empty before iterating a keyed list.
+    /// Ensures the staging `next` map is empty and returns an RAII [`ActiveKeyedList`] guard that
+    /// automatically promotes `next` to `prev` when dropped.
     #[inline(always)]
-    pub fn begin_list(&self) {
+    pub fn begin_list(&self) -> ActiveKeyedList<'_> {
         let next = mires::js_prop_get(self.0, "n");
         if js_map_size(next) != 0 {
             js_map_clear(next);
         }
+        ActiveKeyedList(self)
     }
 
     /// Promotes `next` to `prev` and clears the old `prev` map so unmounted keys are reclaimed.
     #[inline(always)]
-    pub fn finish_list(&self) {
+    fn finish_list(&self) {
         let old_prev = mires::js_prop_get(self.0, "p");
         let next = mires::js_prop_get(self.0, "n");
         mires::js_prop_set(self.0, "p", next);
@@ -169,26 +283,6 @@ impl KeyedCache {
             js_map_clear(old_prev);
         }
         mires::js_prop_set(self.0, "n", old_prev);
-    }
-
-    /// Looks up the previous render's cached entry for `key`, returning `undefined` immediately on
-    /// initial mount (`p.size === 0`).
-    #[inline(always)]
-    #[must_use]
-    pub fn get_prev(&self, key: JsValue) -> JsValue {
-        let prev = mires::js_prop_get(self.0, "p");
-        if js_map_size(prev) == 0 {
-            JsValue::undefined()
-        } else {
-            js_map_get(prev, key)
-        }
-    }
-
-    /// Stores `entry` in the active render's `next` map under `key`.
-    #[inline(always)]
-    pub fn put_next(&self, key: JsValue, entry: JsValue) {
-        let next = mires::js_prop_get(self.0, "n");
-        let _ = js_map_set(next, key, entry);
     }
 
     /// Extracts the cached [`Element`] at slot `0` of a cache entry array.
@@ -230,6 +324,43 @@ impl KeyedCache {
     #[must_use]
     pub fn as_value(&self) -> JsValue {
         self.0
+    }
+}
+
+/// RAII guard for an active keyed-list pass over a [`KeyedCache`].
+///
+/// Created by [`KeyedCache::begin_list`]. Automatically swaps the `prev` / `next` buffers and
+/// evicts unmounted keys when dropped, so forgetting to finish or unwinding early can never
+/// corrupt double-buffered state.
+#[must_use = "ActiveKeyedList swaps the keyed cache buffers on drop; keep it alive for the list pass"]
+pub struct ActiveKeyedList<'a>(&'a KeyedCache);
+
+impl ActiveKeyedList<'_> {
+    /// Looks up the previous render's cached entry for `key`, returning `undefined` immediately on
+    /// initial mount (`p.size === 0`).
+    #[inline(always)]
+    #[must_use]
+    pub fn get_prev(&self, key: JsValue) -> JsValue {
+        let prev = mires::js_prop_get(self.0 .0, "p");
+        if js_map_size(prev) == 0 {
+            JsValue::undefined()
+        } else {
+            js_map_get(prev, key)
+        }
+    }
+
+    /// Stores `entry` in the active render's `next` map under `key`.
+    #[inline(always)]
+    pub fn put_next(&self, key: JsValue, entry: JsValue) {
+        let next = mires::js_prop_get(self.0 .0, "n");
+        let _ = js_map_set(next, key, entry);
+    }
+}
+
+impl Drop for ActiveKeyedList<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.finish_list();
     }
 }
 
@@ -346,7 +477,21 @@ macro_rules! impl_memo_dep_as_value {
     };
 }
 
-impl_memo_dep_as_value!(JsString, JsObject, Element, ReactNode, NodeRef, HostHandle);
+impl_memo_dep_as_value!(JsString, JsObject, Element, ReactNode, HostHandle);
+
+impl<T> MemoDep for NodeRef<T> {
+    #[inline(always)]
+    fn to_memo_dep(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            host_stub_value()
+        }
+    }
+}
 
 impl MemoDep for JsValue {
     #[inline(always)]
@@ -688,15 +833,15 @@ impl<T> MemoSlotProbe<T> {
 impl<T: MemoSlot> MemoSlotProbe<T> {
     /// Priority-1 direct JS slot write (`$[slot] = val.to_memo_slot()`).
     #[inline(always)]
-    pub fn store_slot(&self, cache: MemoCache, slot: u32, val: &T) {
-        cache.set(slot, val.to_memo_slot());
+    pub fn store_slot(&self, cache: MemoCache, slot: ValueSlot<T>, val: &T) {
+        cache.set_raw(slot.index(), val.to_memo_slot());
     }
 
     /// Priority-1 direct JS slot read (`T::from_memo_slot($[slot])`).
     #[inline(always)]
     #[must_use]
-    pub fn load_slot(&self, cache: MemoCache, slot: u32) -> T {
-        T::from_memo_slot(cache.get(slot))
+    pub fn load_slot(&self, cache: MemoCache, slot: ValueSlot<T>) -> T {
+        T::from_memo_slot(cache.get_raw(slot.index()))
     }
 
     /// Priority-1 direct conversion to a slot [`JsValue`].
@@ -725,10 +870,10 @@ impl<T: MemoSlot> MemoSlotProbe<T> {
 /// [`HostBox`].
 pub trait MemoSlotBoxed<T> {
     /// Boxes `val.clone()` into a [`HostBox`] and writes it to `$[slot]`.
-    fn store_slot(&self, cache: MemoCache, slot: u32, val: &T);
+    fn store_slot(&self, cache: MemoCache, slot: ValueSlot<T>, val: &T);
 
     /// Loads and clones `T` from the [`HostBox`] stored at `$[slot]`.
-    fn load_slot(&self, cache: MemoCache, slot: u32) -> T;
+    fn load_slot(&self, cache: MemoCache, slot: ValueSlot<T>) -> T;
 
     /// Encodes `val.clone()` into a [`HostBox`] [`JsValue`].
     fn encode_slot(&self, val: &T) -> JsValue;
@@ -742,13 +887,13 @@ pub trait MemoSlotBoxed<T> {
 
 impl<T: Clone + 'static> MemoSlotBoxed<T> for MemoSlotProbe<T> {
     #[inline(always)]
-    fn store_slot(&self, cache: MemoCache, slot: u32, val: &T) {
-        cache.set(slot, HostBox::new(val.clone()).as_value());
+    fn store_slot(&self, cache: MemoCache, slot: ValueSlot<T>, val: &T) {
+        cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
     }
 
     #[inline(always)]
-    fn load_slot(&self, cache: MemoCache, slot: u32) -> T {
-        HostBox::<T>::from_value_unchecked(cache.get(slot)).get_cloned()
+    fn load_slot(&self, cache: MemoCache, slot: ValueSlot<T>) -> T {
+        HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
     }
 
     #[inline(always)]
@@ -783,13 +928,13 @@ impl<F: FnOnce() -> T, T: MemoSlot> MemoEvalProbe<F, T> {
     /// directly from `$[slot]` without `HostBox`.
     #[inline(always)]
     #[must_use]
-    pub fn eval_slot(self, cache: MemoCache, slot: u32, dirty: bool) -> T {
+    pub fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
         if dirty {
             let val = (self.0)();
-            cache.set(slot, val.to_memo_slot());
+            cache.set_raw(slot.index(), val.to_memo_slot());
             val
         } else {
-            T::from_memo_slot(cache.get(slot))
+            T::from_memo_slot(cache.get_raw(slot.index()))
         }
     }
 
@@ -805,7 +950,7 @@ impl<F: FnOnce() -> T, T: MemoSlot> MemoEvalProbe<F, T> {
 pub trait MemoEvalBoxed<T> {
     /// Recomputes and stores `HostBox::new(val.clone())` when `dirty`, otherwise clones from the
     /// boxed slot.
-    fn eval_slot(self, cache: MemoCache, slot: u32, dirty: bool) -> T;
+    fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T;
 
     /// Reports `false` (boxed fallback path).
     fn is_direct_eval(&self) -> bool;
@@ -813,13 +958,13 @@ pub trait MemoEvalBoxed<T> {
 
 impl<F: FnOnce() -> T, T: Clone + 'static> MemoEvalBoxed<T> for MemoEvalProbe<F, T> {
     #[inline(always)]
-    fn eval_slot(self, cache: MemoCache, slot: u32, dirty: bool) -> T {
+    fn eval_slot(self, cache: MemoCache, slot: ValueSlot<T>, dirty: bool) -> T {
         if dirty {
             let val = (self.0)();
-            cache.set(slot, HostBox::new(val.clone()).as_value());
+            cache.set_raw(slot.index(), HostBox::new(val.clone()).as_value());
             val
         } else {
-            HostBox::<T>::from_value_unchecked(cache.get(slot)).get_cloned()
+            HostBox::<T>::from_value_unchecked(cache.get_raw(slot.index())).get_cloned()
         }
     }
 

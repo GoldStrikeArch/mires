@@ -7,13 +7,13 @@ use super::*;
 use crate::analysis::heap::HeapPlan;
 use crate::item::LinkJir;
 use crate::jir::repr::FuncBuilder;
-use crate::jir::semantic::{AbiSignature, BinaryOp, Body, BodyKind, Signature, UnaryOp};
+use crate::jir::semantic::{AbiSignature, BinaryOp, Body, FnBody, Signature, UnaryOp};
 use crate::jir::types::{
-    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
-    PointerForm, RepresentationCandidate, TypeDescriptor, TypeMeta, VariantDescriptor,
+    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
+    RepresentationCandidate, TypeDescriptor,
 };
 use crate::jir::{CallerLocation, OriginId};
-use mires_jir_ssa::repr::{RAssertMessage, RTerm};
+use mires_jir_ssa::repr::{BlockTarget, RAssertMessage, RCallee, RTerm, SwitchCase};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::object::Linkage;
@@ -44,27 +44,21 @@ const VEC_DEF: DefinitionId = DefinitionId {
 
 fn make_desc(id: TypeId, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let int = match kind {
-        TypeKind::Integer { signed, bits } => Some(IntFacts {
-            signed,
-            bits,
-            repr: IntRepr::Number,
-        }),
+        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
         _ => None,
     };
     let sized = !matches!(kind, TypeKind::Slice(_));
+    let align = std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap();
+    let layout = if sized {
+        LayoutFacts::sized(size, align)
+    } else {
+        LayoutFacts::unsized_layout(0, align)
+    };
     TypeDescriptor {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            align: Some(size.clamp(1, 8)),
-            sized,
-            zst: size == 0,
-            needs_drop: false,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout,
         js: JsFacts {
             int,
             is_indirect,
@@ -74,7 +68,6 @@ fn make_desc(id: TypeId, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDe
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -98,7 +91,7 @@ fn make_arena_interns() -> Interns {
         U32,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -110,9 +103,8 @@ fn make_arena_interns() -> Interns {
         NODE,
         TypeKind::Adt {
             def: NODE_DEF,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: node_k,
                 fields: vec![
                     FieldDescriptor {
@@ -126,12 +118,8 @@ fn make_arena_interns() -> Interns {
                         offset: 4,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -141,27 +129,22 @@ fn make_arena_interns() -> Interns {
         VEC_NODE,
         TypeKind::Adt {
             def: VEC_DEF,
-            form: NominalForm::Struct,
             args: vec![NODE],
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: vec_k,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(len_k),
                     ty: U32,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    vec_node.meta.candidate = RepresentationCandidate::Vec;
-    vec_node.meta.allocator = AllocatorIdentity::Global;
+    vec_node.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+    vec_node.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
     interns.types.insert(vec_node);
 
     let mut ref_mut_vec_node = make_desc(
@@ -231,27 +214,22 @@ fn make_arena_interns() -> Interns {
         VEC_U32,
         TypeKind::Adt {
             def: VEC_DEF,
-            form: NominalForm::Struct,
             args: vec![U32],
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: vec_k,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(len_k),
                     ty: U32,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    vec_u32.meta.candidate = RepresentationCandidate::Vec;
-    vec_u32.meta.allocator = AllocatorIdentity::Global;
+    vec_u32.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+    vec_u32.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
     interns.types.insert(vec_u32);
 
     let mut ref_mut_vec_u32 = make_desc(
@@ -276,19 +254,28 @@ fn make_link_item(
     interns: Interns,
     sig: Signature,
 ) -> LinkItem {
-    let mut jir = LinkJir::default();
-    jir.use_interns(interns);
-    jir.body = Some(Body {
+    let linkage = if root {
+        Linkage::rooted(name.into())
+    } else {
+        Linkage::internal()
+    };
+    let body = Body::Function(FnBody {
         item: item_id,
-        kind: BodyKind::Function {
-            locals: IndexVec::new(),
-            blocks: IndexVec::new(),
-        },
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
         semantic: BodySemantic::Ordinary,
         signature: sig,
     });
-    let mut linkage = Linkage::internal();
-    linkage.root = root;
+    let summary =
+        crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), Some(item_id))
+            .with_linkage(linkage.clone());
+    let jir = LinkJir::from_decoded(
+        summary,
+        body,
+        crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+        std::sync::Arc::new(interns),
+        crate::opts::StrRepr::Bytes,
+    );
     LinkItem {
         name: JsName::new(name.to_owned()),
         kind: ItemKind::Fn,
@@ -315,7 +302,7 @@ fn std_call_op(
     ret_ty: Option<TypeId>,
 ) -> Option<ValueId> {
     let kind = OpKind::Call {
-        callee: Callee::Direct {
+        callee: RCallee::Direct {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 2,
@@ -325,11 +312,9 @@ fn std_call_op(
             },
             link_name: rcgjs_object::jir::StrId(5),
         },
-        function: None,
         args,
         track_caller: CallerLocation::None,
         semantic: CallSemantic::Standard(std_op),
-        host: None,
     };
     if let Some(ty) = ret_ty {
         Some(b.op(blk, kind, ty, NO_ORIGIN))
@@ -752,8 +737,8 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
         RTerm::Switch {
             scrut: flag,
             scrut_ty: BOOL,
-            cases: vec![(0, b_false, Vec::new())],
-            default: (b_true, Vec::new()),
+            cases: vec![SwitchCase::bare(0, b_false)],
+            default: BlockTarget::bare(b_true),
         },
     );
     let one_t = b2.op(

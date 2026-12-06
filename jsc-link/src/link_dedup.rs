@@ -115,7 +115,7 @@ pub(crate) fn merge_duplicates(
     }
 
     let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
-    let mut groups = duplicate_groups(table, &live, pinned, &opts.roots);
+    let mut groups = duplicate_groups(table, &live, pinned, &opts.link.roots);
     if groups.is_empty() {
         return summary;
     }
@@ -135,7 +135,7 @@ pub(crate) fn merge_duplicates(
 
     for _ in 0..MAX_ROUNDS {
         commit(table, &groups, &mut live, &mut summary, conflicts);
-        groups = duplicate_groups(table, &live, pinned, &opts.roots);
+        groups = duplicate_groups(table, &live, pinned, &opts.link.roots);
         if groups.is_empty() {
             break;
         }
@@ -246,8 +246,7 @@ fn choose_alias_body(
     duplicate: &LinkItem,
     conflicts: &mut Vec<ConflictRecord>,
 ) {
-    let (Some(left), Some(right)) = (winner.jir.summary.as_ref(), duplicate.jir.summary.as_ref())
-    else {
+    let (Some(left), Some(right)) = (winner.jir.summary(), duplicate.jir.summary()) else {
         // A format 19 object on one side. Keep whichever body exists; there is nothing to compare.
         if !winner.jir.has_body() && duplicate.jir.has_body() {
             winner.jir = duplicate.jir.clone();
@@ -274,31 +273,20 @@ fn alias_conflict(winner: &LinkItem, duplicate: &LinkItem) -> ConflictRecord {
     let entry = |item: &LinkItem| conflict::ConflictEntry {
         origin: item.crate_name.clone(),
         path: item.debug_path.clone(),
-        blob: item
-            .jir
-            .summary
-            .as_ref()
-            .and_then(|summary| summary.body_hash),
-        normalized: item
-            .jir
-            .summary
-            .as_ref()
-            .and_then(|summary| summary.semantic_hash),
+        hashes: item.jir.summary().and_then(|summary| {
+            conflict::BodyHashes::from_options(summary.body_hash(), summary.semantic_hash())
+        }),
     };
     let entries = vec![entry(winner), entry(duplicate)];
     let name = winner.name.as_str().to_owned();
     let normalized = |item: &LinkItem| {
-        let body = item.jir.body.as_ref()?;
+        let body = item.jir.body()?;
         let interns = item.jir.interns()?;
         Some(crate::jir::summary::NormalizedBody::of(body, interns))
     };
     match (normalized(winner), normalized(duplicate)) {
         (Some(left), Some(right)) => {
-            let origins = winner
-                .jir
-                .origins
-                .as_ref()
-                .zip(duplicate.jir.origins.as_ref());
+            let origins = winner.jir.origins().zip(duplicate.jir.origins());
             ConflictRecord::of(&name, ConflictRelation::Alias, &left, &right, origins)
                 .with_entries(entries)
         }
@@ -398,9 +386,7 @@ fn is_mergeable(
     pinned: &BTreeSet<JsName>,
     extra_roots: &[String],
 ) -> bool {
-    item.linkage.fixed_name.is_none()
-        && !item.linkage.root
-        && !item.linkage.exported
+    item.linkage.is_internal()
         // A declaration whose position is part of what it means cannot be moved onto another one.
         && item.order.is_none()
         && !pinned.contains(name)
@@ -673,9 +659,9 @@ mod tests {
     #[test]
     fn a_named_item_survives_and_absorbs_the_others() {
         let mut exported = item("dup_z$h2", "function dup_z$h2(x) { return x; }\n");
-        exported.linkage = Linkage::exported("dup_z$h2".to_owned());
+        exported.linkage = Linkage::exported("dup_z$h2".into());
         let mut rooted = item("dup_y$h3", "function dup_y$h3(x) { return x; }\n");
-        rooted.linkage = Linkage::rooted("dup_y$h3".to_owned());
+        rooted.linkage = Linkage::rooted("dup_y$h3".into());
         let table = table(vec![
             exported,
             rooted,
@@ -784,11 +770,11 @@ mod tests {
             caller,
         ]);
         let reachable: Vec<JsName> = table.keys().cloned().collect();
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerMode::On,
+        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             source_map: true,
-            ..crate::opts::Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
 
         let summary = merge_duplicates(
             &mut table,

@@ -7,11 +7,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::ast::{
-    DtsFile, DtsItem, TsClass, TsExportDirective, TsImport, TsNamespace, TsType, TsTypeAlias,
-    TsTypeParam, TsTypeRef,
+    DtsFile, DtsItem, ExportKind, TsClass, TsExportDirective, TsImport, TsNamespace, TsType,
+    TsTypeAlias, TsTypeParam, TsTypeRef,
 };
 use crate::emit::collect_item_type_refs;
-use crate::{infer_module_specifier, lexer, parser, BindgenError};
+use crate::parser::ParsedDtsFile;
+use crate::{infer_module_specifier, BindgenError};
 
 /// Resolved `.d.ts` entry point and inferred ES module specifier.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -433,12 +434,59 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
 // Multi-file `.d.ts` graph loading & scope-aware merging
 // ============================================================================
 
+/// Phase 2 of the bindgen pipeline: a single-file or multi-file TypeScript declaration program
+/// whose export directives and relative module imports have been resolved and merged.
+///
+/// Consumed into an immutable [`crate::IndexedProgram`] via [`ResolvedDtsProgram::index`] before
+/// Rust code emission.
+///
+/// ```compile_fail
+/// use mires_bindgen::ParsedDtsFile;
+///
+/// let resolved = ParsedDtsFile::parse_str("export function hi(): void;")
+///     .unwrap()
+///     .resolve_single();
+/// // Cannot skip symbol indexing and call `.emit()` directly on `ResolvedDtsProgram`:
+/// let _ = resolved.emit();
+/// ```
+#[derive(Clone, Debug)]
+pub struct ResolvedDtsProgram {
+    file: DtsFile,
+}
+
+impl ParsedDtsFile {
+    /// Applies single-file export directives (`export default Ident`, `export = Ident`,
+    /// `export { foo as bar }`) and consumes this parsed file into a [`ResolvedDtsProgram`].
+    #[must_use]
+    pub fn resolve_single(self) -> ResolvedDtsProgram {
+        let mut file = self.into_inner();
+        apply_single_file_export_directives(&mut file);
+        ResolvedDtsProgram { file }
+    }
+}
+
+impl ResolvedDtsProgram {
+    /// Loads `entry_path`, optionally follows relative imports/re-exports/triple-slash
+    /// references, and returns one scope-merged [`ResolvedDtsProgram`] ready for indexing.
+    pub fn load_file(entry_path: &Path, follow_imports: bool) -> Result<Self, BindgenError> {
+        let file = load_and_merge_file(entry_path, follow_imports)?;
+        Ok(Self { file })
+    }
+
+    /// Non-fatal diagnostics collected during parsing and module resolution.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.file.warnings
+    }
+
+    pub(crate) fn into_inner(self) -> DtsFile {
+        self.file
+    }
+}
+
 /// Loads `entry_path`, optionally follows relative imports/re-exports/triple-slash references,
 /// and returns one scope-merged [`DtsFile`] ready for code generation.
-pub(crate) fn load_and_merge_file(
-    entry_path: &Path,
-    follow_imports: bool,
-) -> Result<DtsFile, BindgenError> {
+fn load_and_merge_file(entry_path: &Path, follow_imports: bool) -> Result<DtsFile, BindgenError> {
     if !follow_imports {
         let mut parsed = read_and_parse_dts(entry_path)?;
         apply_single_file_export_directives(&mut parsed);
@@ -473,13 +521,12 @@ fn read_and_parse_dts(path: &Path) -> Result<DtsFile, BindgenError> {
         path: path.to_path_buf(),
         source,
     })?;
-    let (tokens, references) = lexer::lex_with_directives(&source)?;
-    Ok(parser::parse_with_directives(tokens, references)?)
+    Ok(ParsedDtsFile::parse_str(&source)?.into_inner())
 }
 
 /// Applies local export directives (`export default Foo`, `export = Foo`, `export { Foo as default }`,
 /// `export { foo as bar }`) to a single parsed [`DtsFile`].
-pub(crate) fn apply_single_file_export_directives(file: &mut DtsFile) {
+fn apply_single_file_export_directives(file: &mut DtsFile) {
     let mut default_targets: HashSet<String> = HashSet::new();
     let mut renamed_exports: Vec<(String, String)> = Vec::new();
 
@@ -855,8 +902,7 @@ impl<'a> GraphMerger<'a> {
                         out.push(DtsItem::Namespace(TsNamespace {
                             doc: None,
                             name: alias.clone(),
-                            exported: true,
-                            js_name: None,
+                            export: ExportKind::Named { alias: None },
                             items: sub_exports,
                         }));
                     }
@@ -919,15 +965,13 @@ impl<'a> GraphMerger<'a> {
             match imp {
                 TsImport::Clause {
                     specifier,
-                    default_binding,
-                    namespace_binding,
-                    named,
+                    bindings,
                     ..
                 } => {
                     let Some(target_canon) = self.resolve_target(file_canon, specifier) else {
                         continue;
                     };
-                    if default_binding.as_deref() == Some(local_name) {
+                    if bindings.default_binding() == Some(local_name) {
                         let sub = self.collect_module_exports(&target_canon, active_stack);
                         let matched: Vec<DtsItem> =
                             sub.into_iter().filter(DtsItem::is_default_export).collect();
@@ -935,17 +979,16 @@ impl<'a> GraphMerger<'a> {
                             return matched;
                         }
                     }
-                    if namespace_binding.as_deref() == Some(local_name) {
+                    if bindings.namespace_binding() == Some(local_name) {
                         let sub = self.collect_module_exports(&target_canon, active_stack);
                         return vec![DtsItem::Namespace(TsNamespace {
                             doc: None,
                             name: local_name.to_owned(),
-                            exported: true,
-                            js_name: None,
+                            export: ExportKind::Named { alias: None },
                             items: sub,
                         })];
                     }
-                    for b in named {
+                    for b in bindings.named() {
                         if b.alias == local_name {
                             let sub = self.collect_module_exports(&target_canon, active_stack);
                             let matched: Vec<DtsItem> = sub
@@ -1002,9 +1045,7 @@ impl<'a> GraphMerger<'a> {
             for imp in &file.imports {
                 let TsImport::Clause {
                     specifier,
-                    default_binding,
-                    namespace_binding,
-                    named,
+                    bindings,
                     ..
                 } = imp
                 else {
@@ -1017,7 +1058,7 @@ impl<'a> GraphMerger<'a> {
                     continue;
                 };
 
-                if let Some(ns_alias) = namespace_binding {
+                if let Some(ns_alias) = bindings.namespace_binding() {
                     if !pool.contains_key(ns_alias) {
                         let type_items: Vec<DtsItem> = target_file
                             .items
@@ -1026,12 +1067,11 @@ impl<'a> GraphMerger<'a> {
                             .collect();
                         if !type_items.is_empty() {
                             pool.insert(
-                                ns_alias.clone(),
+                                ns_alias.to_owned(),
                                 vec![DtsItem::Namespace(TsNamespace {
                                     doc: None,
-                                    name: ns_alias.clone(),
-                                    exported: false,
-                                    js_name: None,
+                                    name: ns_alias.to_owned(),
+                                    export: ExportKind::Local,
                                     items: type_items,
                                 })],
                             );
@@ -1039,7 +1079,7 @@ impl<'a> GraphMerger<'a> {
                     }
                 }
 
-                if let Some(def_alias) = default_binding {
+                if let Some(def_alias) = bindings.default_binding() {
                     if !pool.contains_key(def_alias) {
                         if let Some(def_item) = target_file
                             .items
@@ -1050,7 +1090,7 @@ impl<'a> GraphMerger<'a> {
                             if let Some(src_name) = def_item.name() {
                                 if src_name != def_alias {
                                     pool.insert(
-                                        def_alias.clone(),
+                                        def_alias.to_owned(),
                                         vec![make_type_alias_redirect(
                                             def_alias,
                                             src_name,
@@ -1063,7 +1103,7 @@ impl<'a> GraphMerger<'a> {
                     }
                 }
 
-                for b in named {
+                for b in bindings.named() {
                     if b.alias != b.source_name && !pool.contains_key(&b.alias) {
                         let type_params = target_file
                             .items
@@ -1104,7 +1144,7 @@ fn to_supporting_type_item(item: &DtsItem) -> Option<DtsItem> {
         DtsItem::Interface(_) | DtsItem::TypeAlias(_) | DtsItem::Enum(_) => Some(item.clone()),
         DtsItem::Class(cls) => {
             let mut copy: TsClass = cls.clone();
-            copy.internal_only = true;
+            copy.export = ExportKind::InternalTypeOnly;
             Some(DtsItem::Class(copy))
         }
         DtsItem::Namespace(ns) => {
@@ -1119,8 +1159,7 @@ fn to_supporting_type_item(item: &DtsItem) -> Option<DtsItem> {
                 Some(DtsItem::Namespace(TsNamespace {
                     doc: ns.doc.clone(),
                     name: ns.name.clone(),
-                    exported: false,
-                    js_name: ns.js_name.clone(),
+                    export: ExportKind::Local,
                     items: inner,
                 }))
             }
@@ -1155,7 +1194,7 @@ fn make_type_alias_redirect(
     DtsItem::TypeAlias(TsTypeAlias {
         doc: None,
         name: alias.to_owned(),
-        exported: false,
+        export: ExportKind::Local,
         type_params,
         ty: TsType::Reference(TsTypeRef {
             path: vec![target_name.to_owned()],
@@ -1166,32 +1205,27 @@ fn make_type_alias_redirect(
 
 fn mark_item_exported(item: &mut DtsItem) {
     match item {
-        DtsItem::Function(f) => f.exported = true,
-        DtsItem::Const(c) => c.exported = true,
-        DtsItem::Class(c) => {
-            c.exported = true;
-            c.internal_only = false;
-        }
-        DtsItem::Interface(i) => i.exported = true,
-        DtsItem::TypeAlias(t) => t.exported = true,
-        DtsItem::Enum(e) => e.exported = true,
-        DtsItem::Namespace(n) => n.exported = true,
+        DtsItem::Function(f) => f.export.mark_exported(),
+        DtsItem::Const(c) => c.export.mark_exported(),
+        DtsItem::Class(c) => c.export.mark_exported(),
+        DtsItem::Interface(i) => i.export.mark_exported(),
+        DtsItem::TypeAlias(t) => t.export.mark_exported(),
+        DtsItem::Enum(e) => e.export.mark_exported(),
+        DtsItem::Namespace(n) => n.export.mark_exported(),
         DtsItem::Module(_) | DtsItem::Global(_) => {}
     }
 }
 
 fn set_item_default_export(item: &mut DtsItem) {
-    mark_item_exported(item);
     match item {
-        DtsItem::Function(f) => f.js_name = Some("default".to_owned()),
-        DtsItem::Const(c) => c.js_name = Some("default".to_owned()),
-        DtsItem::Class(c) => c.js_name = Some("default".to_owned()),
-        DtsItem::Namespace(n) => n.js_name = Some("default".to_owned()),
-        DtsItem::Interface(_)
-        | DtsItem::TypeAlias(_)
-        | DtsItem::Enum(_)
-        | DtsItem::Module(_)
-        | DtsItem::Global(_) => {}
+        DtsItem::Function(f) => f.export = ExportKind::Default,
+        DtsItem::Const(c) => c.export = ExportKind::Default,
+        DtsItem::Class(c) => c.export = ExportKind::Default,
+        DtsItem::Namespace(n) => n.export = ExportKind::Default,
+        DtsItem::Interface(i) => i.export.mark_exported(),
+        DtsItem::TypeAlias(t) => t.export.mark_exported(),
+        DtsItem::Enum(e) => e.export.mark_exported(),
+        DtsItem::Module(_) | DtsItem::Global(_) => {}
     }
 }
 
@@ -1200,48 +1234,51 @@ fn clone_item_with_export_alias(item: &DtsItem, alias: &str) -> Option<DtsItem> 
         DtsItem::Function(f) => {
             let mut c = f.clone();
             c.name = alias.to_owned();
-            c.exported = true;
-            c.js_name = Some(alias.to_owned());
+            c.export = ExportKind::Named {
+                alias: Some(alias.to_owned()),
+            };
             Some(DtsItem::Function(c))
         }
         DtsItem::Const(k) => {
             let mut c = k.clone();
             c.name = alias.to_owned();
-            c.exported = true;
-            c.js_name = Some(alias.to_owned());
+            c.export = ExportKind::Named {
+                alias: Some(alias.to_owned()),
+            };
             Some(DtsItem::Const(c))
         }
         DtsItem::Class(cls) => {
             let mut c = cls.clone();
             c.name = alias.to_owned();
-            c.exported = true;
-            c.internal_only = false;
-            c.js_name = Some(alias.to_owned());
+            c.export = ExportKind::Named {
+                alias: Some(alias.to_owned()),
+            };
             Some(DtsItem::Class(c))
         }
         DtsItem::Interface(iface) => {
             let mut c = iface.clone();
             c.name = alias.to_owned();
-            c.exported = true;
+            c.export = ExportKind::Named { alias: None };
             Some(DtsItem::Interface(c))
         }
         DtsItem::TypeAlias(ta) => {
             let mut c = ta.clone();
             c.name = alias.to_owned();
-            c.exported = true;
+            c.export = ExportKind::Named { alias: None };
             Some(DtsItem::TypeAlias(c))
         }
         DtsItem::Enum(e) => {
             let mut c = e.clone();
             c.name = alias.to_owned();
-            c.exported = true;
+            c.export = ExportKind::Named { alias: None };
             Some(DtsItem::Enum(c))
         }
         DtsItem::Namespace(ns) => {
             let mut c = ns.clone();
             c.name = alias.to_owned();
-            c.exported = true;
-            c.js_name = Some(alias.to_owned());
+            c.export = ExportKind::Named {
+                alias: Some(alias.to_owned()),
+            };
             Some(DtsItem::Namespace(c))
         }
         DtsItem::Module(_) | DtsItem::Global(_) => None,

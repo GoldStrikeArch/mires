@@ -5,19 +5,35 @@ use std::num::NonZeroU128;
 
 use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
-use crate::jir::repr::{Func, Op, OpKind, RBlockId, ValueId};
-use crate::jir::semantic::{BinaryOp, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue};
+use crate::jir::repr::{Func, Op, OpKind, RBlockId, RCallee, ValueId};
+use crate::jir::semantic::{BinaryOp, CallSemantic, ConstTree, DefinitionId, DropGlue};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::mask;
-use super::super::witness::{ArenaIndexSource, BoundsFact, SentinelGuard, SubOffset};
+use super::super::witness::{
+    ArenaIndexSource, BoundsFact, GuardSite, NumericBound, SentinelGuard, SubOffset,
+};
+use super::gvn::LenOrigin;
 use super::{
-    is_vec_len_preserving_call, Analysis, Bound, Direction, LocalElemBound, RangeInputs, Rel, Site,
+    is_vec_len_preserving_call, Analysis, Bound, Direction, DownwardOrigin, LocalElemBound, OpSite,
+    RangeInputs, Rel, Site,
 };
 
+impl Site {
+    fn guard(self) -> GuardSite {
+        match self {
+            Site::Edge { target, cond } => GuardSite {
+                block: target,
+                cond,
+            },
+            Site::Assert { block, cond, .. } => GuardSite { block, cond },
+        }
+    }
+}
+
 impl Analysis {
-    /// Tries to prove the assert at `(block, index)` with condition `cond`; `deleted` names the
+    /// Tries to prove the assert at `site` with condition `cond`; `deleted` names the
     /// asserts already removed, whose fact sites are no longer usable evidence.
     ///
     /// Returns the proven comparison operands `(cond_idx, cond_len)` alongside the [`BoundsFact`]
@@ -28,10 +44,11 @@ impl Analysis {
         &self,
         ctx: RangeInputs<'_>,
         cond: ValueId,
-        block: RBlockId,
-        index: usize,
-        deleted: &BTreeSet<(u32, usize)>,
+        site: OpSite,
+        deleted: &BTreeSet<OpSite>,
     ) -> Option<(ValueId, ValueId, BoundsFact)> {
+        let block = site.block;
+        let index = site.index;
         let func = ctx.func;
         let table = ctx.table;
         let Some(OpKind::Binary {
@@ -47,7 +64,6 @@ impl Analysis {
             return None;
         }
 
-        let b = block.0 as usize;
         let local: Vec<usize> = self
             .facts
             .iter()
@@ -56,12 +72,12 @@ impl Analysis {
                 matches!(
                     fact.site,
                     Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < index && !deleted.contains(&(fb.0, fi))
+                        if fb == block && fi < index && !deleted.contains(&OpSite { block: fb, index: fi })
                 )
                 .then_some(i)
             })
             .collect();
-        let active_facts: Vec<usize> = self.entry_facts[b]
+        let active_facts: Vec<usize> = self.entry_facts[block]
             .iter()
             .copied()
             .filter(|&i| match self.facts[i].site {
@@ -69,12 +85,15 @@ impl Analysis {
                     block: fb,
                     index: fi,
                     ..
-                } => !deleted.contains(&(fb.0, fi)),
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
                 Site::Edge { .. } => true,
             })
             .chain(local.iter().copied())
             .collect();
-        let active_ne: Vec<usize> = self.entry_ne_facts[b]
+        let active_ne: Vec<usize> = self.entry_ne_facts[block]
             .iter()
             .copied()
             .filter(|&i| match self.ne_facts[i].site {
@@ -82,14 +101,17 @@ impl Analysis {
                     block: fb,
                     index: fi,
                     ..
-                } => !deleted.contains(&(fb.0, fi)),
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
                 Site::Edge { .. } => true,
             })
             .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
                 matches!(
                     nf.site,
                     Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < index && !deleted.contains(&(fb.0, fi))
+                        if fb == block && fi < index && !deleted.contains(&OpSite { block: fb, index: fi })
                 )
                 .then_some(i)
             }))
@@ -101,15 +123,8 @@ impl Analysis {
             self.interval_under(*idx, &active_facts, &active_ne),
             self.interval_under(*len, &active_facts, &active_ne),
         ) {
-            if iv_idx.hi < iv_len.lo {
-                return Some((
-                    *idx,
-                    *len,
-                    BoundsFact::Numeric {
-                        index_hi: iv_idx.hi,
-                        length_lo: iv_len.lo,
-                    },
-                ));
+            if let Some(bound) = NumericBound::try_new(iv_idx.hi(), iv_len.lo()) {
+                return Some((*idx, *len, BoundsFact::Numeric(bound)));
             }
         }
 
@@ -124,7 +139,10 @@ impl Analysis {
                 ..
             } = fact.site
             {
-                if deleted.contains(&(fb.0, fi)) {
+                if deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }) {
                     continue;
                 }
             }
@@ -159,10 +177,10 @@ impl Analysis {
                         self.interval_under(vx, &active_facts, &active_ne),
                     ) {
                         let implied = match fact.rel {
-                            Rel::Lt => iv_idx.hi <= iv_fact.lo,
-                            Rel::Le => iv_idx.hi < iv_fact.lo,
+                            Rel::Lt => iv_idx.hi() <= iv_fact.lo(),
+                            Rel::Le => iv_idx.hi() < iv_fact.lo(),
                         };
-                        implied.then_some((iv_idx.hi, iv_fact.lo))
+                        implied.then_some((iv_idx.hi(), iv_fact.lo()))
                     } else {
                         None
                     }
@@ -171,10 +189,10 @@ impl Analysis {
                     .interval_under(*idx, &active_facts, &active_ne)
                     .and_then(|iv_idx| {
                         let implied = match fact.rel {
-                            Rel::Lt => iv_idx.hi <= c_fact,
-                            Rel::Le => iv_idx.hi < c_fact,
+                            Rel::Lt => iv_idx.hi() <= c_fact,
+                            Rel::Le => iv_idx.hi() < c_fact,
                         };
-                        implied.then_some((iv_idx.hi, c_fact))
+                        implied.then_some((iv_idx.hi(), c_fact))
                     }),
             };
             let Some((offset_index, offset_fact)) = offsets else {
@@ -183,16 +201,11 @@ impl Analysis {
             if self.effect_between(ctx, fact.site, block, index) {
                 continue;
             }
-            let (fact_block, fact_cond) = match fact.site {
-                Site::Edge { target, cond } => (target, cond),
-                Site::Assert { block, cond, .. } => (block, cond),
-            };
             return Some((
                 *idx,
                 *len,
                 BoundsFact::Dominating {
-                    block: fact_block,
-                    cond: fact_cond,
+                    guard: fact.site.guard(),
                     offset_index,
                     offset_fact,
                     strict: fact.rel == Rel::Lt,
@@ -209,22 +222,33 @@ impl Analysis {
             if !self.doms.dominates(db.header, block) {
                 continue;
             }
-            let implied = if db.strict { k_index <= 0 } else { k_index < 0 };
-            if !implied {
-                continue;
-            }
-            // Pick a live dominating `(fact_block, fact_cond)` witness site, skipping any
-            // `Site::Assert` that `range` already deleted earlier in RPO order.
-            let witness_site = match db.fact_site {
-                Some(Site::Edge { target, cond }) => Some((target, cond)),
-                Some(Site::Assert {
-                    block: fb,
-                    index: fi,
-                    cond,
-                }) => (!deleted.contains(&(fb.0, fi))).then_some((fb, cond)),
-                None => {
+            let (strict, witness_guard) = match db.origin {
+                DownwardOrigin::EntryFact { site, rel } => {
+                    let strict = rel == Rel::Lt;
+                    let implied = if strict { k_index <= 0 } else { k_index < 0 };
+                    if !implied {
+                        continue;
+                    }
+                    let guard = match site {
+                        Site::Edge { .. } => Some(site.guard()),
+                        Site::Assert {
+                            block: fb,
+                            index: fi,
+                            ..
+                        } => (!deleted.contains(&OpSite {
+                            block: fb,
+                            index: fi,
+                        }))
+                        .then_some(site.guard()),
+                    };
+                    (strict, guard)
+                }
+                DownwardOrigin::EntryEqualsLen => {
+                    if k_index >= 0 {
+                        continue;
+                    }
                     // For `k <= len` with `k_index < 0`, find a dominating guard proving `k >= 1`!
-                    active_facts
+                    let guard = active_facts
                         .iter()
                         .find_map(|&fi| {
                             let f = &self.facts[fi];
@@ -234,26 +258,21 @@ impl Analysis {
                                     (Bound::Const(c), Rel::Le) => c >= 1,
                                     (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
                                     (Bound::Value(x), Rel::Le) => {
-                                        self.interval(x).is_some_and(|iv| iv.lo >= 1)
+                                        self.interval(x).is_some_and(|iv| iv.lo() >= 1)
                                     }
                                 };
-                            proves_pos.then_some(match f.site {
-                                Site::Edge { target, cond } => (target, cond),
-                                Site::Assert { block: b, cond, .. } => (b, cond),
-                            })
+                            proves_pos.then_some(f.site.guard())
                         })
                         .or_else(|| {
                             active_ne.iter().find_map(|&ni| {
                                 let nf = &self.ne_facts[ni];
-                                (self.canon(nf.v) == base && nf.c == 0).then_some(match nf.site {
-                                    Site::Edge { target, cond } => (target, cond),
-                                    Site::Assert { block: b, cond, .. } => (b, cond),
-                                })
+                                (self.canon(nf.v) == base && nf.c == 0).then_some(nf.site.guard())
                             })
-                        })
+                        });
+                    (false, guard)
                 }
             };
-            if let Some((fb, fc)) = witness_site {
+            if let Some(guard) = witness_guard {
                 if let Ok(sub_offset) = u128::try_from(-k_index) {
                     return Some((
                         *idx,
@@ -261,10 +280,9 @@ impl Analysis {
                         BoundsFact::DownwardLoop {
                             header: db.header,
                             param: db.param,
-                            guard_block: fb,
-                            guard_cond: fc,
+                            guard,
                             sub_offset,
-                            strict: db.strict,
+                            strict,
                         },
                     ));
                 }
@@ -320,12 +338,8 @@ impl Analysis {
         }
         let one_shl_shift = |v: ValueId| -> Option<ValueId> {
             let vc = self.canon(v);
-            if let Some(&(sh, _)) = self
-                .vec_one_shl_len
-                .get(&vc)
-                .or_else(|| self.vec_one_shl_len.get(&v))
-            {
-                return Some(sh);
+            if let Some(LenOrigin::OneShl { shift, .. }) = self.exact_len_origin(v) {
+                return Some(shift);
             }
             if let Some(OpKind::Binary {
                 op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
@@ -372,20 +386,17 @@ impl Analysis {
             // Verify `sub_l >= 1`!
             let iv_lo = self
                 .interval_under(sub_l_c, active_facts, active_ne)
-                .map_or(0, |iv| iv.lo);
+                .map_or(0, |iv| iv.lo());
             if iv_lo < 1 {
                 continue;
             }
             // Find an optional dominating nonzero guard site if `sub_l` isn't statically `1 << k`,
             // constant `>= 1`, or a positive doubling loop.
-            let nonzero_site = active_ne
+            let nonzero_guard = active_ne
                 .iter()
                 .find_map(|&ni| {
                     let nf = &self.ne_facts[ni];
-                    (self.canon(nf.v) == sub_l_c && nf.c == 0).then_some(match nf.site {
-                        Site::Edge { target, cond } => (target, cond),
-                        Site::Assert { block: b, cond, .. } => (b, cond),
-                    })
+                    (self.canon(nf.v) == sub_l_c && nf.c == 0).then_some(nf.site.guard())
                 })
                 .or_else(|| {
                     active_facts.iter().find_map(|&fi| {
@@ -396,20 +407,17 @@ impl Analysis {
                                 (Bound::Const(c), Rel::Le) => c >= 1,
                                 (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
                                 (Bound::Value(x), Rel::Le) => {
-                                    self.interval(x).is_some_and(|iv| iv.lo >= 1)
+                                    self.interval(x).is_some_and(|iv| iv.lo() >= 1)
                                 }
                             };
-                        proves_pos.then_some(match f.site {
-                            Site::Edge { target, cond } => (target, cond),
-                            Site::Assert { block: b, cond, .. } => (b, cond),
-                        })
+                        proves_pos.then_some(f.site.guard())
                     })
                 });
             return Some(BoundsFact::Bitmask {
                 and_val: idx_c,
                 mask_val: mc,
                 len_val: sub_l_c,
-                nonzero_site,
+                nonzero_guard,
             });
         }
         None
@@ -476,20 +484,17 @@ impl Analysis {
         }
         if !self
             .interval_under(lc, active_facts, active_ne)
-            .is_some_and(|iv| iv.lo >= k)
+            .is_some_and(|iv| iv.lo() >= k)
         {
             return None;
         }
         let offset = NonZeroU128::new(k)?;
         // Locate dominating guard ensuring `lc >= k` (either `!= (k - 1)` or `<`/`<=` fact).
-        let (guard_block, guard_cond) = active_ne
+        let guard = active_ne
             .iter()
             .find_map(|&ni| {
                 let nf = &self.ne_facts[ni];
-                (self.canon(nf.v) == lc && nf.c == k - 1).then_some(match nf.site {
-                    Site::Edge { target, cond } => (target, cond),
-                    Site::Assert { block: b, cond, .. } => (b, cond),
-                })
+                (self.canon(nf.v) == lc && nf.c == k - 1).then_some(nf.site.guard())
             })
             .or_else(|| {
                 active_facts.iter().find_map(|&fi| {
@@ -500,23 +505,16 @@ impl Analysis {
                             (Bound::Const(c), Rel::Le) => c >= 1,
                             (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
                             (Bound::Value(x), Rel::Le) => {
-                                self.interval(x).is_some_and(|iv| iv.lo >= 1)
+                                self.interval(x).is_some_and(|iv| iv.lo() >= 1)
                             }
                         };
-                    proves_pos.then_some(match f.site {
-                        Site::Edge { target, cond } => (target, cond),
-                        Site::Assert { block: b, cond, .. } => (b, cond),
-                    })
+                    proves_pos.then_some(f.site.guard())
                 })
             })?;
         Some(BoundsFact::LocalBoundedVec {
             vec_root: info.vec_root,
             load_val: lc,
-            sub_offset: SubOffset::Guarded {
-                offset,
-                block: guard_block,
-                cond: guard_cond,
-            },
+            sub_offset: SubOffset::Guarded { offset, guard },
         })
     }
 
@@ -560,16 +558,13 @@ impl Analysis {
                 source: orig.source,
             }),
             Some(value) => {
-                let (block, cond) = active_ne.iter().find_map(|&ni| {
+                let guard = active_ne.iter().find_map(|&ni| {
                     let nf = &self.ne_facts[ni];
-                    (self.canon(nf.v) == idx_c && nf.c == value).then_some(match nf.site {
-                        Site::Edge { target, cond } => (target, cond),
-                        Site::Assert { block: b, cond, .. } => (b, cond),
-                    })
+                    (self.canon(nf.v) == idx_c && nf.c == value).then_some(nf.site.guard())
                 })?;
                 Some(BoundsFact::MonotoneArena {
                     elem_def: orig.elem_def,
-                    sentinel: Some(SentinelGuard { value, block, cond }),
+                    sentinel: Some(SentinelGuard { value, guard }),
                     source: orig.source,
                 })
             }
@@ -647,26 +642,22 @@ impl Analysis {
             | OpKind::CellAlloc(_)
             | OpKind::SetDiscriminant { .. } => true,
             OpKind::Drop {
-                glue: DropGlue::Direct { link_name, .. },
+                glue: DropGlue::Direct(target),
                 ..
-            } => is_read_only_callee(*link_name),
+            } => is_read_only_callee(target.link_name),
             OpKind::CellStore { cell, .. } => !is_global_vec_ty(table, func.cells[*cell].ty),
             OpKind::SetField { base, .. } => !is_global_vec_ty(table, func.values[*base].ty),
             OpKind::StoreThrough { ptr, .. } => table
                 .pointee(func.values[*ptr].ty)
                 .is_none_or(|pt| !is_global_vec_ty(table, pt)),
             OpKind::Call {
-                callee,
-                semantic,
-                host,
-                ..
+                callee, semantic, ..
             } => {
-                is_vec_len_preserving_call(*semantic)
-                    || (host.is_none()
-                        && matches!(semantic, CallSemantic::Ordinary)
+                is_vec_len_preserving_call(semantic)
+                    || (matches!(semantic, CallSemantic::Ordinary)
                         && match callee {
-                            Callee::Nop => true,
-                            Callee::Direct { link_name, .. } => is_read_only_callee(*link_name),
+                            RCallee::Nop => true,
+                            RCallee::Direct { link_name, .. } => is_read_only_callee(*link_name),
                             _ => false,
                         })
             }
@@ -687,11 +678,11 @@ impl Analysis {
         }
         let forward = self.flood(func, start, Direction::Forward(start));
         let backward = self.flood(func, start, Direction::Backward(block));
-        for candidate in forward.intersection(&backward) {
-            if *candidate == block.0 {
+        for &candidate in forward.intersection(&backward) {
+            if candidate == block {
                 continue;
             }
-            if func.blocks[RBlockId(*candidate)].all_ops().any(effectful) {
+            if func.blocks[candidate].all_ops().any(effectful) {
                 return true;
             }
         }
@@ -703,7 +694,7 @@ impl Analysis {
         // ops run between two executions of the assert.
         if self
             .flood(func, start, Direction::Forward(block))
-            .contains(&block.0)
+            .contains(&block)
         {
             return assert_block.all_ops().skip(index).any(effectful);
         }
@@ -712,32 +703,33 @@ impl Analysis {
 
     /// Flood fill that never traverses `avoid`: forward over successors starting after `from`'s
     /// terminator, or backward over predecessors starting at `from` itself.
-    fn flood(&self, func: &Func, avoid: RBlockId, direction: Direction) -> BTreeSet<u32> {
-        let mut seen: BTreeSet<u32> = BTreeSet::new();
-        let mut queue: VecDeque<u32> = VecDeque::new();
-        let push = |next: u32, seen: &mut BTreeSet<u32>, queue: &mut VecDeque<u32>| {
-            if next != avoid.0 && seen.insert(next) {
-                queue.push_back(next);
-            }
-        };
+    fn flood(&self, func: &Func, avoid: RBlockId, direction: Direction) -> BTreeSet<RBlockId> {
+        let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
+        let mut queue: VecDeque<RBlockId> = VecDeque::new();
+        let push =
+            |next: RBlockId, seen: &mut BTreeSet<RBlockId>, queue: &mut VecDeque<RBlockId>| {
+                if next != avoid && seen.insert(next) {
+                    queue.push_back(next);
+                }
+            };
         match direction {
             Direction::Forward(from) => {
                 for successor in func.blocks[from].term.successors() {
-                    push(successor.0, &mut seen, &mut queue);
+                    push(successor, &mut seen, &mut queue);
                 }
                 while let Some(at) = queue.pop_front() {
-                    for successor in func.blocks[RBlockId(at)].term.successors() {
-                        push(successor.0, &mut seen, &mut queue);
+                    for successor in func.blocks[at].term.successors() {
+                        push(successor, &mut seen, &mut queue);
                     }
                 }
             }
             Direction::Backward(from) => {
                 if from != avoid {
-                    seen.insert(from.0);
-                    queue.push_back(from.0);
+                    seen.insert(from);
+                    queue.push_back(from);
                 }
                 while let Some(at) = queue.pop_front() {
-                    for &pred in &self.preds[at as usize] {
+                    for &pred in &self.preds[at] {
                         push(pred, &mut seen, &mut queue);
                     }
                 }
@@ -756,14 +748,11 @@ mod tests {
     use crate::jir::decline::Decline;
     use crate::jir::interns::Interns;
     use crate::jir::origin::{CallerLocation, OriginId};
-    use crate::jir::repr::{Func, FuncBuilder, OpKind, RAssertMessage, RTerm};
+    use crate::jir::repr::{Func, FuncBuilder, OpKind, RAssertMessage, RCallee, RTerm};
     use crate::jir::semantic::{
-        AbiSignature, BinaryOp, CallSemantic, Callee, DefinitionId, ItemId, Signature, TypeId,
-        UnaryOp,
+        AbiSignature, BinaryOp, CallSemantic, DefinitionId, ItemId, Signature, TypeId, UnaryOp,
     };
-    use crate::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
-    };
+    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
     use crate::opt::range::run_with_interns_facts_and_effects;
     use crate::opt::witness;
 
@@ -795,7 +784,6 @@ mod tests {
             peeled,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -808,12 +796,7 @@ mod tests {
             id: BOOL,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: base_js(BOOL),
         });
         interns.intern_type(TypeDescriptor {
@@ -821,19 +804,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 ..base_js(USIZE)
             },
@@ -843,19 +820,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
-            layout: LayoutFacts {
-                size: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 8,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W8,
                 }),
                 byte_element: true,
                 ..base_js(U8)
@@ -866,7 +837,6 @@ mod tests {
             name: None,
             kind: TypeKind::Slice(U8),
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: base_js(SLICE_U8),
         });
         interns.intern_type(TypeDescriptor {
@@ -876,12 +846,7 @@ mod tests {
                 pointee: SLICE_U8,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
             js: base_js(REF_SLICE_U8),
         });
         interns.intern_type(TypeDescriptor {
@@ -891,12 +856,7 @@ mod tests {
                 pointee: USIZE,
                 mutable: true,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: base_js(MUT_REF_USIZE),
         });
         interns
@@ -987,8 +947,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cmp1,
                 scrut_ty: BOOL,
-                cases: vec![(0, exit, Vec::new())],
-                default: (in_bounds, Vec::new()),
+                cases: vec![crate::jir::repr::SwitchCase::bare(0, exit)],
+                default: crate::jir::repr::BlockTarget::bare(in_bounds),
             },
         );
         let call_args = if pass_mut_ptr {
@@ -999,15 +959,13 @@ mod tests {
         let res = b.op(
             in_bounds,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: callee_item,
                     link_name: callee_link,
                 },
-                function: None,
                 args: call_args,
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             USIZE,
             O,
@@ -1223,12 +1181,7 @@ mod tests {
                 id,
                 name: None,
                 kind,
-                layout: LayoutFacts {
-                    size: Some(size),
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(size, std::num::NonZeroU64::MIN),
                 js: base_js(id),
             });
         }
@@ -1408,12 +1361,7 @@ mod tests {
                 id,
                 name: None,
                 kind,
-                layout: LayoutFacts {
-                    size: Some(size),
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(size, std::num::NonZeroU64::MIN),
                 js: base_js(id),
             });
         }
@@ -1442,8 +1390,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(0, b_else, Vec::new())],
-                default: (b_then, Vec::new()),
+                cases: vec![crate::jir::repr::SwitchCase::bare(0, b_else)],
+                default: crate::jir::repr::BlockTarget::bare(b_then),
             },
         );
         let c2 = b3.op(
@@ -1458,7 +1406,10 @@ mod tests {
             MUT_REF_SLICE_U8,
             O,
         );
-        b3.terminate(b_then, RTerm::Goto(b_join, vec![sv2]));
+        b3.terminate(
+            b_then,
+            RTerm::Goto(crate::jir::repr::BlockTarget::new(b_join, vec![sv2])),
+        );
         let c3 = b3.op(
             b_else,
             OpKind::Const(crate::jir::semantic::ConstTree::Scalar { bits: 3, bytes: 4 }),
@@ -1471,7 +1422,10 @@ mod tests {
             MUT_REF_SLICE_U8,
             O,
         );
-        b3.terminate(b_else, RTerm::Goto(b_join, vec![sv3]));
+        b3.terminate(
+            b_else,
+            RTerm::Goto(crate::jir::repr::BlockTarget::new(b_join, vec![sv3])),
+        );
         push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 0);
         push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 1);
         push_const_bounds_assert(&mut b3, b_join, joined_slice, MUT_REF_SLICE_U8, 2);

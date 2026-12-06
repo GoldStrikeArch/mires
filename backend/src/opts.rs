@@ -37,6 +37,10 @@ pub(crate) fn init(sess: &Session) {
 }
 
 /// The options this compilation runs with.
+///
+/// # Panics
+///
+/// Panics if called before [`init`] installs the parsed session options.
 pub(crate) fn get() -> &'static Opts {
-    OPTS.get_or_init(Opts::default)
+    OPTS.get().expect("backend opts initialized")
 }

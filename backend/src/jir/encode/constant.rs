@@ -11,11 +11,12 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 
 use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::semantic::{ConstTree, Constant, GlobalReference};
+use rcgjs_object::jir::semantic::{ConstTree, Constant, GlobalReference, NonEmpty, StaticRef};
 
 use super::{EncodeCore, FnEncoder};
+use crate::const_raw::{PointerMeta, PtrWord, ReadPointer};
 use crate::jir::types::{definition_id, type_name};
-use crate::value::typing_env;
+use crate::value::{typing_env, PeeledOffset};
 
 /// The largest anonymous constant allocation decoded into an owned constant tree (16 MiB).
 pub(super) const MAX_CONST_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
@@ -104,13 +105,10 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                                     .const_memory_pointer(allocation, offset, pointee, None, 0)?,
                             ));
                         }
-                        match self.core.static_pointer_const_tree(
-                            provenance.alloc_id(),
-                            def_id,
-                            offset,
-                            pointee,
-                            ty,
-                        )? {
+                        match self
+                            .core
+                            .static_pointer_const_tree(def_id, offset, pointee, ty)?
+                        {
                             ConstTree::Global { target, offset } => {
                                 Ok(Constant::Pointer { target, offset })
                             }
@@ -149,11 +147,17 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         let pointee = crate::value::peel_transparent(tcx, ty)
                             .builtin_deref(true)
                             .unwrap_or_else(|| ty.peel_refs());
-                        let (peeled, offset) = crate::value::peel_transparent_at(tcx, pointee);
+                        let PeeledOffset { ty: peeled, offset } =
+                            crate::value::peel_transparent_with_offset(tcx, pointee).map_err(
+                                |stop| EncodeDecline::ConstantNoLayout {
+                                    ty: type_name(stop.ty()),
+                                },
+                            )?;
                         if let ty::Slice(element) = peeled.kind() {
-                            return Ok(Constant::Memory(self.core.static_slice_const_tree(
-                                alloc_id, def_id, offset, *element, meta, ty,
-                            )?));
+                            return Ok(Constant::Memory(
+                                self.core
+                                    .static_slice_const_tree(def_id, offset, *element, meta, ty)?,
+                            ));
                         }
                         return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
                     }
@@ -169,7 +173,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     .unwrap_or_else(|| ty.peel_refs());
                 // A transparent wrapper over the slice (`CStr` over `[c_char]`) is the slice it
                 // wraps, at the wrapper's field offset.
-                let (peeled, offset) = crate::value::peel_transparent_at(tcx, pointee);
+                let PeeledOffset { ty: peeled, offset } =
+                    crate::value::peel_transparent_with_offset(tcx, pointee).map_err(|stop| {
+                        EncodeDecline::ConstantNoLayout {
+                            ty: type_name(stop.ty()),
+                        }
+                    })?;
                 if let ty::Slice(element) = peeled.kind() {
                     return Ok(Constant::Memory(
                         self.core
@@ -216,7 +225,14 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         meta: Option<u64>,
         depth: u32,
     ) -> Result<ConstTree, EncodeDecline> {
-        let (peeled, inner_offset) = crate::value::peel_transparent_at(self.tcx(), pointee);
+        let PeeledOffset {
+            ty: peeled,
+            offset: inner_offset,
+        } = crate::value::peel_transparent_with_offset(self.tcx(), pointee).map_err(|stop| {
+            EncodeDecline::ConstantNoLayout {
+                ty: type_name(stop.ty()),
+            }
+        })?;
         let target_offset = offset + inner_offset;
         if peeled.is_str() {
             let length = meta.ok_or(EncodeDecline::StrConstantNoLength)?;
@@ -265,11 +281,8 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
 
     /// Preserves the full backing constant element array for a thin pointer into a multi-element
     /// anonymous immutable allocation (e.g. `hashbrown`'s `EMPTY_CTRL` pointing at element 0 of
-    /// `[Tag::EMPTY; Group::WIDTH]`, or interior/one-past-the-end constant array pointers).
-    ///
-    /// Encodes offset 0 as `ConstTree::Slice(elements)` and non-zero element index `idx` as
-    /// `ConstTree::Variant { variant: idx, fields: elements }` at the thin pointer type — both
-    /// unambiguously distinct from wide slices and enums without altering `JIR_SCHEMA`.
+    /// `[Tag::EMPTY; Group::WIDTH]`, or interior/one-past-the-end constant array pointers) as
+    /// [`ConstTree::ConstSlot`].
     fn try_const_memory_slot(
         &mut self,
         allocation: &Allocation,
@@ -331,14 +344,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         let Ok(elements) = self.const_slice(allocation, Size::ZERO, pointee, count, depth) else {
             return Ok(None);
         };
-        if index == 0 {
-            Ok(Some(ConstTree::Slice(elements)))
-        } else {
-            Ok(Some(ConstTree::Variant {
-                variant: index,
-                fields: elements,
-            }))
-        }
+        Ok(Some(ConstTree::ConstSlot { index, elements }))
     }
 
     /// A struct with an unsized tail (`CStr`, `Path`'s inner) at `offset`: its sized fields
@@ -713,36 +719,45 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         let tcx = self.tcx();
         let pointee = ty.builtin_deref(true);
         let wide = pointee.is_some_and(|pointee| crate::const_raw::is_wide_pointee(tcx, pointee));
-        let pointer = crate::const_raw::read_pointer(tcx, allocation, offset, wide);
+        let (data, meta) = match crate::const_raw::read_pointer(tcx, allocation, offset, wide) {
+            ReadPointer::Uninitialized => {
+                return Err(EncodeDecline::ConstantUninitialized { ty: type_name(ty) });
+            }
+            ReadPointer::Thin(data) => (data, None),
+            ReadPointer::Wide { data, meta } => (data, Some(meta)),
+        };
         if let Some(pointee) = pointee {
             let peeled_pointee = crate::value::peel_transparent(tcx, pointee);
             if matches!(peeled_pointee.kind(), ty::Dynamic(..)) {
-                return self.const_dyn_pointer_field(&pointer, ty, depth);
+                let Some(meta) = meta else {
+                    return Err(EncodeDecline::VtablePointerConstant);
+                };
+                return self.const_dyn_pointer_field(data, meta, ty, depth);
             }
         }
-        let Some(alloc_id) = pointer.alloc_id() else {
-            let Some(ptr_offset) = pointer.offset else {
-                return Err(EncodeDecline::ConstantUninitialized { ty: type_name(ty) });
-            };
-            if wide {
-                if let (Some(pointee), Some(length)) = (pointee, pointer.meta_len()) {
-                    let peeled = crate::value::peel_transparent(tcx, pointee);
-                    let address = ptr_offset.bytes();
-                    match peeled.kind() {
-                        ty::Slice(_) => {
-                            return Ok(ConstTree::SliceAddress { address, length });
+        let meta_len = meta.and_then(PointerMeta::scalar_len);
+        let (alloc_id, ptr_offset) = match data {
+            PtrWord::BareAddress(ptr_offset) => {
+                if wide {
+                    if let (Some(pointee), Some(length)) = (pointee, meta_len) {
+                        let peeled = crate::value::peel_transparent(tcx, pointee);
+                        let address = ptr_offset.bytes();
+                        match peeled.kind() {
+                            ty::Slice(_) => {
+                                return Ok(ConstTree::SliceAddress { address, length });
+                            }
+                            ty::Str if length == 0 && address != 0 => {
+                                return Ok(ConstTree::Str(self.types.str("")));
+                            }
+                            _ => {}
                         }
-                        ty::Str if length == 0 && address != 0 => {
-                            return Ok(ConstTree::Str(self.types.str("")));
-                        }
-                        _ => {}
                     }
+                    return Err(EncodeDecline::ConstantAddressNoProvenance { ty: type_name(ty) });
                 }
-                return Err(EncodeDecline::ConstantAddressNoProvenance { ty: type_name(ty) });
+                return Ok(ConstTree::Address(ptr_offset.bytes()));
             }
-            return Ok(ConstTree::Address(ptr_offset.bytes()));
+            PtrWord::Provenance { prov, offset } => (prov.alloc_id(), offset),
         };
-        let ptr_offset = pointer.offset.unwrap_or(Size::ZERO);
         match tcx.global_alloc(alloc_id) {
             GlobalAlloc::Memory(target) => {
                 let pointee = pointee.ok_or_else(|| {
@@ -750,7 +765,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 })?;
                 let target = target.inner();
                 check_const_memory(target)?;
-                self.const_memory_pointer(target, ptr_offset, pointee, pointer.meta_len(), depth)
+                self.const_memory_pointer(target, ptr_offset, pointee, meta_len, depth)
             }
             GlobalAlloc::VTable(concrete_ty, dyn_existential) => {
                 if wide {
@@ -766,17 +781,15 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     nested_static_memory(tcx, def_id).expect("checked is_nested_static")?;
                 let target = target.inner();
                 check_const_memory(target)?;
-                self.const_memory_pointer(target, ptr_offset, pointee, pointer.meta_len(), depth)
+                self.const_memory_pointer(target, ptr_offset, pointee, meta_len, depth)
             }
             GlobalAlloc::Static(def_id) if wide => {
                 let pointee = pointee.ok_or_else(|| {
                     EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
                 })?;
                 let peeled = crate::value::peel_transparent(tcx, pointee);
-                if let (Some(length), ty::Slice(element)) = (pointer.meta_len(), peeled.kind()) {
-                    return self.static_slice_const_tree(
-                        alloc_id, def_id, ptr_offset, *element, length, ty,
-                    );
+                if let (Some(length), ty::Slice(element)) = (meta_len, peeled.kind()) {
+                    return self.static_slice_const_tree(def_id, ptr_offset, *element, length, ty);
                 }
                 Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) })
             }
@@ -785,7 +798,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 let pointee = pointee.ok_or_else(|| {
                     EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
                 })?;
-                self.static_pointer_const_tree(alloc_id, def_id, ptr_offset, pointee, ty)
+                self.static_pointer_const_tree(def_id, ptr_offset, pointee, ty)
             }
             _ => Ok(ConstTree::Global {
                 target: self.global_reference(alloc_id)?,
@@ -810,7 +823,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         let principal =
             principal.map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
         self.pending_vtables.push((concrete_ty, principal));
-        let vtable_name = self.cgu.namer.vtable_name(concrete_ty, principal);
+        let vtable_name = self.types.namer.vtable_name(concrete_ty, principal);
         self.extra_refs.insert(vtable_name.clone());
         let vtable = self.types.str(vtable_name.as_str());
         let concrete = self.type_id(concrete_ty)?;
@@ -825,28 +838,27 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
     /// constant memory.
     fn const_dyn_pointer_field(
         &mut self,
-        pointer: &crate::const_raw::Pointer,
+        data: PtrWord,
+        meta: PointerMeta,
         ty: Ty<'tcx>,
         depth: u32,
     ) -> Result<ConstTree, EncodeDecline> {
         let tcx = self.tcx();
-        let Some((concrete_ty, principal)) = crate::const_raw::read_vtable(tcx, pointer) else {
+        let Some((concrete_ty, principal)) = crate::const_raw::read_vtable(tcx, meta) else {
             return Err(EncodeDecline::VtablePointerConstant);
         };
         self.pending_vtables.push((concrete_ty, principal));
-        let vtable_name = self.cgu.namer.vtable_name(concrete_ty, principal);
+        let vtable_name = self.types.namer.vtable_name(concrete_ty, principal);
         self.extra_refs.insert(vtable_name.clone());
         let vtable = self.types.str(vtable_name.as_str());
         let concrete = self.type_id(concrete_ty)?;
-        let data = match pointer.alloc_id() {
-            None => {
-                let Some(ptr_offset) = pointer.offset else {
-                    return Err(EncodeDecline::ConstantUninitialized { ty: type_name(ty) });
-                };
-                ConstTree::Address(ptr_offset.bytes())
-            }
-            Some(alloc_id) => {
-                let ptr_offset = pointer.offset.unwrap_or(Size::ZERO);
+        let data = match data {
+            PtrWord::BareAddress(ptr_offset) => ConstTree::Address(ptr_offset.bytes()),
+            PtrWord::Provenance {
+                prov,
+                offset: ptr_offset,
+            } => {
+                let alloc_id = prov.alloc_id();
                 match tcx.global_alloc(alloc_id) {
                     GlobalAlloc::Memory(target) => {
                         let target = target.inner();
@@ -870,13 +882,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                                 depth,
                             )?))
                         } else {
-                            self.static_pointer_const_tree(
-                                alloc_id,
-                                def_id,
-                                ptr_offset,
-                                concrete_ty,
-                                ty,
-                            )?
+                            self.static_pointer_const_tree(def_id, ptr_offset, concrete_ty, ty)?
                         }
                     }
                     _ => {
@@ -892,12 +898,19 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         })
     }
 
+    fn static_ref(&mut self, definition: DefId) -> StaticRef {
+        let name = self.types.namer.static_name(definition);
+        StaticRef {
+            definition: definition_id(self.tcx(), definition),
+            link_name: self.types.str(name.as_str()),
+        }
+    }
+
     /// Resolves a pointer constant into `static` `def_id` at `offset` for target type `pointee`,
     /// returning `ConstTree::Global` for the whole static, `ConstTree::StaticField` for a valid
     /// struct/tuple/array projection, or declining fail-closed otherwise.
     fn static_pointer_const_tree(
         &mut self,
-        alloc_id: AllocId,
         def_id: DefId,
         offset: Size,
         pointee: Ty<'tcx>,
@@ -911,10 +924,11 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 ty: type_name(outer_ty),
             });
         }
+        let namer = self.types.namer;
         let Some(path) = crate::const_raw::resolve_static_path(
             tcx,
-            &self.cgu.namer,
-            self.types.interns,
+            namer,
+            self.types.interns_mut(),
             def_id,
             offset,
             pointee,
@@ -923,17 +937,18 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 ty: type_name(outer_ty),
             });
         };
-        let target = self.global_reference(alloc_id)?;
-        if path.is_empty() {
-            Ok(ConstTree::Global { target, offset: 0 })
-        } else {
-            Ok(ConstTree::StaticField { target, path })
+        let target = self.static_ref(def_id);
+        match NonEmpty::from_vec(path) {
+            None => Ok(ConstTree::Global {
+                target: GlobalReference::Static(target),
+                offset: 0,
+            }),
+            Some(path) => Ok(ConstTree::StaticField { target, path }),
         }
     }
 
     fn static_slice_const_tree(
         &mut self,
-        alloc_id: AllocId,
         def_id: DefId,
         offset: Size,
         element_ty: Ty<'tcx>,
@@ -948,10 +963,11 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 ty: type_name(outer_ty),
             });
         }
+        let namer = self.types.namer;
         let Some((path, start)) = crate::const_raw::resolve_static_slice(
             tcx,
-            &self.cgu.namer,
-            self.types.interns,
+            namer,
+            self.types.interns_mut(),
             def_id,
             offset,
             element_ty,
@@ -961,7 +977,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 ty: type_name(outer_ty),
             });
         };
-        let target = self.global_reference(alloc_id)?;
+        let target = self.static_ref(def_id);
         Ok(ConstTree::StaticSlice {
             target,
             path,
@@ -974,18 +990,9 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         let tcx = self.tcx();
         Ok(match tcx.global_alloc(allocation) {
             GlobalAlloc::Function { instance } => {
-                let item = self.direct_item(instance);
-                GlobalReference::Function {
-                    item: item.item,
-                    link_name: item.link_name,
-                }
+                GlobalReference::Function(self.direct_item(instance))
             }
-            GlobalAlloc::Static(definition) => GlobalReference::Static {
-                definition: definition_id(tcx, definition),
-                link_name: self
-                    .types
-                    .str(self.cgu.namer.static_name(definition).as_str()),
-            },
+            GlobalAlloc::Static(definition) => GlobalReference::Static(self.static_ref(definition)),
             GlobalAlloc::TypeId { ty } => GlobalReference::Type(self.type_id(ty)?),
             GlobalAlloc::Memory(_) => return Err(EncodeDecline::AnonymousPointerConstant),
             GlobalAlloc::VTable(..) => return Err(EncodeDecline::VtablePointerConstantYet),

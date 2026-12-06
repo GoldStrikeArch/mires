@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId, RTerm, ValueId};
 
 /// Precomputed control-flow graph structure for a [`Func`]: dominators together with the
@@ -69,10 +71,10 @@ impl Cfg {
     pub(crate) fn incoming_edges(func: &Func) -> Vec<Vec<(RBlockId, &[ValueId])>> {
         let n = func.blocks.len();
         let mut incoming: Vec<Vec<(RBlockId, &[ValueId])>> = vec![Vec::new(); n];
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (target, args) in block.term.edges() {
                 if let Some(slot) = incoming.get_mut(target.0 as usize) {
-                    slot.push((block.id, args));
+                    slot.push((block_id, args));
                 }
             }
         }
@@ -126,44 +128,46 @@ impl Cfg {
 const MAX_REACH_VISITS: usize = 2_048;
 
 /// Precomputed SCC condensation + reusable stamp-array DFS workspace for allocation-free
-/// [`CfgReach::can_reach_without`] queries across a [`Cfg`].
-pub(crate) struct CfgReach {
+/// [`CfgReach::can_reach_without`] queries bound to a single [`Cfg`].
+pub(crate) struct CfgReach<'a> {
+    cfg: &'a Cfg,
     /// Reverse topological SCC id for each block (`scc_id[u] >= scc_id[v]` for every edge `u -> v`).
-    scc_id: Vec<u32>,
+    scc_id: IndexVec<RBlockId, u32>,
     /// Whether a block lies on at least one non-empty directed cycle in the CFG.
-    in_cycle: Vec<bool>,
+    in_cycle: IndexVec<RBlockId, bool>,
     /// Reusable visit stamps indexed by `RBlockId`.
-    stamps: Vec<u32>,
+    stamps: IndexVec<RBlockId, u32>,
     epoch: u32,
     /// Reusable DFS work stack.
     stack: Vec<RBlockId>,
 }
 
-impl CfgReach {
+impl<'a> CfgReach<'a> {
     /// Builds reverse-topological SCC IDs and cycle membership in O(V + E) via
     /// [`crate::analysis::graph::tarjan_scc`].
-    pub(crate) fn new(cfg: &Cfg) -> Self {
+    pub(crate) fn new(cfg: &'a Cfg) -> Self {
         let n = cfg.doms.succs.len();
         let sccs = crate::analysis::graph::tarjan_scc(n, |v| {
             cfg.doms.succs[RBlockId(v as u32)]
                 .iter()
                 .map(|s| s.0 as usize)
         });
-        let mut scc_id = vec![0u32; n];
-        let mut in_cycle = vec![false; n];
+        let mut scc_id: IndexVec<RBlockId, u32> = IndexVec::from_elem(0, n);
+        let mut in_cycle: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n);
         for (id, scc) in sccs.into_iter().enumerate() {
             let id = id as u32;
             let multi = scc.len() > 1;
             for w in scc {
                 let wb = RBlockId(w as u32);
-                scc_id[w] = id;
-                in_cycle[w] = multi || cfg.doms.succs[wb].contains(&wb);
+                scc_id[wb] = id;
+                in_cycle[wb] = multi || cfg.doms.succs[wb].contains(&wb);
             }
         }
         Self {
+            cfg,
             scc_id,
             in_cycle,
-            stamps: vec![0; n],
+            stamps: IndexVec::from_elem(0, n),
             epoch: 0,
             stack: Vec::with_capacity(n.min(64)),
         }
@@ -174,7 +178,6 @@ impl CfgReach {
     /// [`MAX_REACH_VISITS`].
     pub(crate) fn can_reach_without(
         &mut self,
-        cfg: &Cfg,
         from_bb: RBlockId,
         target_bb: RBlockId,
         stop_bb: RBlockId,
@@ -182,22 +185,20 @@ impl CfgReach {
         if target_bb == stop_bb {
             return false;
         }
-        let from = from_bb.0 as usize;
-        let target = target_bb.0 as usize;
-        if from == target && !self.in_cycle[from] {
+        if from_bb == target_bb && !self.in_cycle[from_bb] {
             return false;
         }
-        let target_scc = self.scc_id[target];
-        if self.scc_id[from] < target_scc {
+        let target_scc = self.scc_id[target_bb];
+        if self.scc_id[from_bb] < target_scc {
             return false;
         }
-        let from_succs = &cfg.doms.succs[from_bb];
+        let from_succs = &self.cfg.doms.succs[from_bb];
         if from_succs.is_empty() {
             return false;
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamps.fill(0);
+            self.stamps.as_mut_slice().fill(0);
             self.epoch = 1;
         }
         let epoch = self.epoch;
@@ -209,12 +210,11 @@ impl CfgReach {
             if succ == target_bb {
                 return true;
             }
-            let si = succ.0 as usize;
-            if self.scc_id[si] < target_scc {
+            if self.scc_id[succ] < target_scc {
                 continue;
             }
-            if self.stamps[si] != epoch {
-                self.stamps[si] = epoch;
+            if self.stamps[succ] != epoch {
+                self.stamps[succ] = epoch;
                 self.stack.push(succ);
             }
         }
@@ -224,19 +224,18 @@ impl CfgReach {
             if visited > MAX_REACH_VISITS {
                 return true;
             }
-            for &succ in &cfg.doms.succs[cur] {
+            for &succ in &self.cfg.doms.succs[cur] {
                 if succ == stop_bb {
                     continue;
                 }
                 if succ == target_bb {
                     return true;
                 }
-                let si = succ.0 as usize;
-                if self.scc_id[si] < target_scc {
+                if self.scc_id[succ] < target_scc {
                     continue;
                 }
-                if self.stamps[si] != epoch {
-                    self.stamps[si] = epoch;
+                if self.stamps[succ] != epoch {
+                    self.stamps[succ] = epoch;
                     self.stack.push(succ);
                 }
             }
@@ -245,63 +244,81 @@ impl CfgReach {
     }
 }
 
+/// How an SSA [`ValueId`] is defined in a [`Func`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ValueDef {
+    Undefined,
+    Op { block: RBlockId, index: usize },
+    Param { block: RBlockId, index: usize },
+}
+
 /// Precomputed SSA def-site and use-count index for a [`Func`].
 #[derive(Clone, Debug)]
 pub(crate) struct DefUse {
-    /// For values defined by an op: `Some((block, op_index))`.
-    pub def_op: Vec<Option<(RBlockId, usize)>>,
-    /// For values defined as a block parameter: `Some((block, param_index))`.
-    pub def_param: Vec<Option<(RBlockId, usize)>>,
+    /// Defining site for each value (mutually exclusive: op, block parameter, or undefined).
+    pub defs: IndexVec<ValueId, ValueDef>,
     /// Total operand uses (across ops and terminators) per value.
-    pub use_counts: Vec<u32>,
+    pub use_counts: IndexVec<ValueId, u32>,
 }
 
 impl DefUse {
     /// Indexes every value definition (op or block parameter) and use count in one linear pass.
     pub(crate) fn of(func: &Func) -> Self {
         let n = func.values.len();
-        let mut def_op = vec![None; n];
-        let mut def_param = vec![None; n];
-        let mut use_counts = vec![0u32; n];
+        let mut defs: IndexVec<ValueId, ValueDef> = IndexVec::from_elem(ValueDef::Undefined, n);
+        let mut use_counts: IndexVec<ValueId, u32> = IndexVec::from_elem(0, n);
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (pos, &param) in block.params.iter().enumerate() {
-                if let Some(slot) = def_param.get_mut(param.0 as usize) {
-                    *slot = Some((block_id, pos));
+                if let Some(slot) = defs.get_mut(param) {
+                    *slot = ValueDef::Param {
+                        block: block_id,
+                        index: pos,
+                    };
                 }
             }
             for (oi, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
-                    if let Some(slot) = def_op.get_mut(result.0 as usize) {
-                        *slot = Some((block_id, oi));
+                    if let Some(slot) = defs.get_mut(result) {
+                        *slot = ValueDef::Op {
+                            block: block_id,
+                            index: oi,
+                        };
                     }
                 }
                 op.kind.for_each_use(|v| {
-                    if let Some(count) = use_counts.get_mut(v.0 as usize) {
+                    if let Some(count) = use_counts.get_mut(v) {
                         *count += 1;
                     }
                 });
             }
             block.term.for_each_use(|v| {
-                if let Some(count) = use_counts.get_mut(v.0 as usize) {
+                if let Some(count) = use_counts.get_mut(v) {
                     *count += 1;
                 }
             });
         }
-        Self {
-            def_op,
-            def_param,
-            use_counts,
-        }
+        Self { defs, use_counts }
+    }
+
+    /// How `v` is defined in the function.
+    pub(crate) fn def(&self, v: ValueId) -> ValueDef {
+        self.defs.get(v).copied().unwrap_or(ValueDef::Undefined)
     }
 
     /// The `(block, op_index)` defining `v`, if `v` is defined by an op.
     pub(crate) fn def_site(&self, v: ValueId) -> Option<(RBlockId, usize)> {
-        self.def_op.get(v.0 as usize).copied().flatten()
+        match self.def(v) {
+            ValueDef::Op { block, index } => Some((block, index)),
+            ValueDef::Param { .. } | ValueDef::Undefined => None,
+        }
     }
 
     /// The `(block, param_index)` defining `v`, if `v` is a block parameter.
     pub(crate) fn param_site(&self, v: ValueId) -> Option<(RBlockId, usize)> {
-        self.def_param.get(v.0 as usize).copied().flatten()
+        match self.def(v) {
+            ValueDef::Param { block, index } => Some((block, index)),
+            ValueDef::Op { .. } | ValueDef::Undefined => None,
+        }
     }
 
     /// The defining [`Op`] of `v`, if `v` is defined by an op.
@@ -317,9 +334,10 @@ impl DefUse {
 
     /// The block defining `v`, whether `v` is defined by an op or a block parameter.
     pub(crate) fn def_block(&self, v: ValueId) -> Option<RBlockId> {
-        self.def_site(v)
-            .map(|(bb, _)| bb)
-            .or_else(|| self.param_site(v).map(|(bb, _)| bb))
+        match self.def(v) {
+            ValueDef::Op { block, .. } | ValueDef::Param { block, .. } => Some(block),
+            ValueDef::Undefined => None,
+        }
     }
 
     /// Follows a chain of `OpKind::Copy` / `OpKind::Move` definitions back to the underlying value
@@ -336,7 +354,7 @@ impl DefUse {
 
     /// Number of operand uses of `v` across ops and terminators.
     pub(crate) fn use_count(&self, v: ValueId) -> u32 {
-        self.use_counts.get(v.0 as usize).copied().unwrap_or(0)
+        self.use_counts.get(v).copied().unwrap_or(0)
     }
 }
 
@@ -435,9 +453,11 @@ pub(crate) fn collapse_forwarders(func: &mut Func) {
         if !forwarder.plain_ops.is_empty() || forwarder.params.is_empty() {
             continue;
         }
-        let RTerm::Goto(target, args) = &forwarder.term else {
+        let RTerm::Goto(goto_target) = &forwarder.term else {
             continue;
         };
+        let target = &goto_target.block;
+        let args = &goto_target.args;
         if target.0 as usize == index {
             continue;
         }
@@ -493,12 +513,12 @@ pub(crate) fn collapse_forwarders(func: &mut Func) {
         };
         for pred in 0..n {
             match &mut func.blocks[RBlockId(pred as u32)].term {
-                RTerm::Goto(t, a) => retarget(pred, t, a),
+                RTerm::Goto(target) => retarget(pred, &mut target.block, &mut target.args),
                 RTerm::Switch { cases, default, .. } => {
-                    for (_, t, a) in cases.iter_mut() {
-                        retarget(pred, t, a);
+                    for case in cases.iter_mut() {
+                        retarget(pred, &mut case.target.block, &mut case.target.args);
                     }
-                    retarget(pred, &mut default.0, &mut default.1);
+                    retarget(pred, &mut default.block, &mut default.args);
                 }
                 // Keep the private normal entry where the call result is defined.
                 RTerm::Invoke { .. } | RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
@@ -528,21 +548,21 @@ pub(crate) fn fuse_straight_lines(func: &mut Func) {
     }
     for index in 0..n {
         let block_id = RBlockId(index as u32);
-        while let RTerm::Goto(target, args) = &func.blocks[block_id].term {
-            let target_id = *target;
-            let target = target_id.0 as usize;
-            if target == index
-                || target == 0
-                || target >= n
-                || !args.is_empty()
+        while let RTerm::Goto(target) = &func.blocks[block_id].term {
+            let target_id = target.block;
+            let target_idx = target_id.0 as usize;
+            if target_idx == index
+                || target_idx == 0
+                || target_idx >= n
+                || !target.args.is_empty()
                 || !func.blocks[target_id].params.is_empty()
-                || preds[target] != 1
+                || preds[target_idx] != 1
             {
                 break;
             }
             let ops = std::mem::take(&mut func.blocks[target_id].plain_ops);
             let term = std::mem::replace(&mut func.blocks[target_id].term, RTerm::Unreachable);
-            preds[target] = 0;
+            preds[target_idx] = 0;
             func.blocks[block_id].plain_ops.extend(ops);
             func.blocks[block_id].term = term;
         }
@@ -582,7 +602,7 @@ pub(crate) fn sign_extend(bits: u128, width: u32) -> i128 {
 mod tests {
     use super::*;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{FuncBuilder, RTerm};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId};
 
     const I32: TypeId = TypeId(1);
@@ -638,7 +658,7 @@ mod tests {
             I32,
             O,
         );
-        b.terminate(entry, RTerm::Goto(header, vec![p0]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![p0])));
 
         let h_param = b.block_param(header, I32, O);
         b.terminate(
@@ -646,13 +666,13 @@ mod tests {
             RTerm::Switch {
                 scrut: h_param,
                 scrut_ty: I32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
             },
         );
-        b.terminate(body, RTerm::Goto(header, vec![c0]));
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![c0])));
         b.terminate(exit, RTerm::Return(Some(h_param)));
-        b.terminate(dead_self, RTerm::Goto(dead_self, Vec::new()));
+        b.terminate(dead_self, RTerm::Goto(BlockTarget::bare(dead_self)));
 
         let func = b.finish();
         let cfg = Cfg::of(&func);
@@ -677,9 +697,9 @@ mod tests {
         assert_eq!(du.use_count(c0), 1);
 
         let mut reach = CfgReach::new(&cfg);
-        assert!(reach.can_reach_without(&cfg, body, body, entry));
-        assert!(!reach.can_reach_without(&cfg, body, body, header));
-        assert!(!reach.can_reach_without(&cfg, exit, header, entry));
+        assert!(reach.can_reach_without(body, body, entry));
+        assert!(!reach.can_reach_without(body, body, header));
+        assert!(!reach.can_reach_without(exit, header, entry));
     }
 
     #[test]
@@ -700,16 +720,16 @@ mod tests {
             RTerm::Switch {
                 scrut: c2,
                 scrut_ty: I32,
-                cases: vec![(0, left, Vec::new())],
-                default: (right, Vec::new()),
+                cases: vec![SwitchCase::bare(0, left)],
+                default: BlockTarget::bare(right),
             },
         );
-        b.terminate(left, RTerm::Goto(fwd, vec![p0]));
-        b.terminate(right, RTerm::Goto(merge, vec![p0]));
+        b.terminate(left, RTerm::Goto(BlockTarget::new(fwd, vec![p0])));
+        b.terminate(right, RTerm::Goto(BlockTarget::new(merge, vec![p0])));
         let fp = b.block_param(fwd, I32, O);
-        b.terminate(fwd, RTerm::Goto(merge, vec![fp]));
+        b.terminate(fwd, RTerm::Goto(BlockTarget::new(merge, vec![fp])));
         let mp = b.block_param(merge, I32, O);
-        b.terminate(merge, RTerm::Goto(tail, Vec::new()));
+        b.terminate(merge, RTerm::Goto(BlockTarget::bare(tail)));
         b.terminate(tail, RTerm::Return(Some(mp)));
 
         let mut func = b.finish();
@@ -719,7 +739,10 @@ mod tests {
         assert_eq!(cfg.dom_lca(left, right), Some(entry));
 
         collapse_forwarders(&mut func);
-        assert_eq!(func.blocks[left].term, RTerm::Goto(merge, vec![p0]));
+        assert_eq!(
+            func.blocks[left].term,
+            RTerm::Goto(BlockTarget::new(merge, vec![p0]))
+        );
         assert_eq!(func.blocks[merge].term, RTerm::Return(Some(mp)));
     }
 
@@ -736,12 +759,12 @@ mod tests {
             RTerm::Switch {
                 scrut: x,
                 scrut_ty: I32,
-                cases: vec![(0, left, Vec::new())],
-                default: (right, Vec::new()),
+                cases: vec![SwitchCase::bare(0, left)],
+                default: BlockTarget::bare(right),
             },
         );
-        b.terminate(left, RTerm::Goto(merge, vec![x]));
-        b.terminate(right, RTerm::Goto(merge, vec![x]));
+        b.terminate(left, RTerm::Goto(BlockTarget::new(merge, vec![x])));
+        b.terminate(right, RTerm::Goto(BlockTarget::new(merge, vec![x])));
         let m = b.block_param(merge, I32, O);
         b.terminate(merge, RTerm::Return(Some(m)));
 

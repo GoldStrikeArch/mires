@@ -50,6 +50,9 @@
 //! is 1, which is the honest floor rather than a guess.
 
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
+
+use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::graph;
 use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId};
@@ -86,14 +89,14 @@ impl AllocKind {
     }
 }
 
-/// One allocation the function performs.
+/// One in-loop allocation the function performs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllocSite {
     /// Where it is, as `b<block>:<op index>` of the final `Func`.
     pub site: String,
     pub kind: AllocKind,
-    /// How many natural loops contain the site. `0` is "runs at most once per call".
-    pub depth: u32,
+    /// How many natural loops (or irreducible cycles) contain the site (`>= 1`).
+    pub depth: NonZeroU32,
     /// The allocated type: the path rustc prints it by when the producer recorded one, and its
     /// id as `#<hex>` otherwise, so two sites in one loop can at least be told apart. Empty for
     /// an allocator call, which has no type of its own.
@@ -125,8 +128,8 @@ impl AllocSites {
         let table = &interns.types;
         let depths = loop_depths(func);
         let mut sites = Self::default();
-        for block in &func.blocks {
-            let depth = depths.get(block.id.0 as usize).copied().unwrap_or_default();
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            let depth = depths.get(block_id).copied().unwrap_or_default();
             for (index, op) in block.all_ops().enumerate() {
                 let Some((kind, ty)) = classify(func, op, table) else {
                     continue;
@@ -138,10 +141,10 @@ impl AllocSites {
                     AllocKind::View => sites.view += 1,
                     AllocKind::Alloc => sites.alloc += 1,
                 }
-                if depth > 0 {
+                if let Some(depth) = NonZeroU32::new(depth) {
                     sites.in_loop += 1;
                     sites.sites.push(AllocSite {
-                        site: format!("b{}:{index}", block.id.0),
+                        site: format!("b{}:{index}", block_id.0),
                         kind,
                         depth,
                         origin: ty.map(|ty| type_name(interns, ty)).unwrap_or_default(),
@@ -273,10 +276,10 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
     match &descriptor.kind {
         TypeKind::Bool => "bool".to_owned(),
         TypeKind::Char => "char".to_owned(),
-        TypeKind::Integer { signed, bits } => {
-            format!("{}{}", if *signed { 'i' } else { 'u' }, bits)
+        TypeKind::Integer { signed, width } => {
+            format!("{}{}", if *signed { 'i' } else { 'u' }, width.bits())
         }
-        TypeKind::Float { bits } => format!("f{bits}"),
+        TypeKind::Float(width) => format!("f{}", width.bits()),
         TypeKind::Str => "str".to_owned(),
         TypeKind::Never => "!".to_owned(),
         TypeKind::Tuple(fields) => {
@@ -312,7 +315,7 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
 /// header make one loop, and an unreachable block is in none. A block on a cycle that has no back
 /// edge at all — an irreducible loop, entered at two blocks — is then lifted to 1, so that "depth
 /// 0" means "not on any cycle" and never "on a cycle rustc's loop finder cannot name".
-pub(crate) fn loop_depths(func: &Func) -> Vec<u32> {
+pub(crate) fn loop_depths(func: &Func) -> IndexVec<RBlockId, u32> {
     let count = func.blocks.len();
     let doms = Dominators::of(func);
     let mut depths = graph::natural_loops(count, &doms).depths;
@@ -330,7 +333,8 @@ pub(crate) fn loop_depths(func: &Func) -> Vec<u32> {
             .filter(move |&s| doms_ref.is_reachable(s))
             .map(|s| s.0 as usize)
     });
-    for (block, on_cycle) in cyclic.into_iter().enumerate() {
+    for (idx, on_cycle) in cyclic.into_iter().enumerate() {
+        let block = RBlockId(idx as u32);
         if on_cycle && depths[block] == 0 {
             depths[block] = 1;
         }
@@ -341,9 +345,9 @@ pub(crate) fn loop_depths(func: &Func) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jir::repr::{FuncBuilder, RTerm};
-    use crate::jir::semantic::{AbiSignature, Callee, ConstTree, DefinitionId, ItemId, Signature};
-    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, RTerm, SwitchCase};
+    use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
     use crate::jir::{CallerLocation, InlineHint, OriginId};
 
     const U32: TypeId = TypeId(1);
@@ -359,12 +363,11 @@ mod tests {
             id,
             name: Some(crate::jir::StrId(0)),
             kind,
-            layout: LayoutFacts {
-                zst,
-                sized: true,
-                ..LayoutFacts::default()
+            layout: if zst {
+                LayoutFacts::zst()
+            } else {
+                LayoutFacts::unknown(true)
             },
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: !zst,
@@ -374,7 +377,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -388,7 +390,7 @@ mod tests {
             id,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             false,
@@ -405,7 +407,7 @@ mod tests {
                 U32,
                 TypeKind::Integer {
                     signed: false,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
                 false,
                 false,
@@ -491,14 +493,14 @@ mod tests {
             UNIT,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(header, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(header)));
         b.terminate(
             header,
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
             },
         );
         let inside = b.op(body, pair(vec![zero, zero]), PAIR, NO_ORIGIN);
@@ -517,7 +519,7 @@ mod tests {
         b.effect(
             body,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 0,
@@ -527,15 +529,13 @@ mod tests {
                     },
                     link_name: crate::jir::StrId(0),
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::GlobalAllocator,
-                host: None,
             },
             NO_ORIGIN,
         );
-        b.terminate(body, RTerm::Goto(header, Vec::new()));
+        b.terminate(body, RTerm::Goto(BlockTarget::bare(header)));
         b.terminate(exit, RTerm::Return(Some(zero)));
         let func = b.finish();
 
@@ -549,7 +549,7 @@ mod tests {
             sites.in_loop, 4,
             "everything in the body, and nothing before it"
         );
-        assert!(sites.sites.iter().all(|site| site.depth == 1));
+        assert!(sites.sites.iter().all(|site| site.depth.get() == 1));
         assert_eq!(sites.sites[0].site, "b2:0");
         assert_eq!(sites.sites[0].origin, "Pair");
         assert!(sites
@@ -634,19 +634,19 @@ mod tests {
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, left, Vec::new())],
-                default: (right, Vec::new()),
+                cases: vec![SwitchCase::bare(0, left)],
+                default: BlockTarget::bare(right),
             },
         );
         let inside = b.op(left, pair(vec![zero, zero]), PAIR, NO_ORIGIN);
-        b.terminate(left, RTerm::Goto(right, Vec::new()));
+        b.terminate(left, RTerm::Goto(BlockTarget::bare(right)));
         b.terminate(
             right,
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (left, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(left),
             },
         );
         b.terminate(exit, RTerm::Return(Some(inside)));
@@ -658,7 +658,7 @@ mod tests {
             sites.in_loop, 1,
             "the cycle has no back edge, but it is a cycle"
         );
-        assert_eq!(sites.sites[0].depth, 1);
+        assert_eq!(sites.sites[0].depth.get(), 1);
     }
 
     /// Two back edges to one header are one loop, and the inner loop's blocks are at depth 2.
@@ -676,14 +676,14 @@ mod tests {
             U32,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(outer, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(outer)));
         b.terminate(
             outer,
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (inner, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(inner),
             },
         );
         // The inner loop has two back edges to `inner`: the direct one and the one through
@@ -694,18 +694,19 @@ mod tests {
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, inner, Vec::new()), (1, latch, Vec::new())],
-                default: (outer, Vec::new()),
+                cases: vec![SwitchCase::bare(0, inner), SwitchCase::bare(1, latch)],
+                default: BlockTarget::bare(outer),
             },
         );
-        b.terminate(latch, RTerm::Goto(inner, Vec::new()));
+        b.terminate(latch, RTerm::Goto(BlockTarget::bare(inner)));
         b.terminate(exit, RTerm::Return(Some(deep)));
         let func = b.finish();
 
         let sites = AllocSites::of(&func, &interns());
         assert_eq!(sites.sites.len(), 1);
         assert_eq!(
-            sites.sites[0].depth, 2,
+            sites.sites[0].depth.get(),
+            2,
             "the inner loop nests in the outer one"
         );
     }

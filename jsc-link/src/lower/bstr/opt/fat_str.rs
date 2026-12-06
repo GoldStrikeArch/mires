@@ -13,21 +13,53 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::ptr;
 
 use crate::jsast::{
-    self, walk_block_mut, walk_expr, walk_expr_mut, ArrowBody, BinOp, CompoundOp, Expr, Stmt, UnOp,
-    Visit, VisitMut,
+    self, walk_assign_target, walk_assign_target_mut, walk_block_mut, walk_expr, walk_expr_mut,
+    ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 
 use super::super::super::js::ast_util::{
-    exact_u32, expr_has_side_effect, expr_mentions_ident, ident_member, is_zero_num, rt_call,
-    rt_member, tally_ident_mentions,
+    exact_u32, expr_has_side_effect, expr_mentions_ident, ident_member, is_zero_num,
+    tally_ident_mentions,
 };
-use super::super::byte_string;
+use super::super::{
+    byte_string, rt_call as shim_rt_call, rt_member_expr, ByteStrExpr, FatStrSliceExpr,
+};
 use super::{
-    collect_fn_locals, is_pure_atom_or_prop, match_method_call, match_simple_binding, FnScope,
+    collect_fn_locals, is_pure_atom_or_prop, match_method_call, match_simple_binding, rt_shim_call,
+    rt_shim_member, FnScope,
 };
+
+/// Canonical semantic role of a fat-str helper function recognized by [`rewrite_decl`].
+///
+/// Replaces parallel per-role sets/maps on [`FatStrOptCtx`] so each JS function symbol maps to at
+/// most one mutually exclusive role and every dispatch site matches exhaustively.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FatStrFnRole {
+    /// `NativeStrAsStr` / `StringAsStr`: projects `{ s, cap }` to a fat `&str` slice.
+    NstrAsStr,
+    /// `NativeStrFromStr`: constructs `{ s, cap }` from a fat `&str` slice.
+    NstrFromStr,
+    /// `NativeStrPushStr`: appends a fat `&str` slice into a `{ s, cap }` string.
+    NstrPushStr,
+    /// `BstrEq`: string equality predicate.
+    StrEq,
+    /// `BstrCmp`: three-way comparison returning the lowered `(Less, Equal, Greater)` values.
+    StrCmp {
+        less: Expr,
+        equal: Expr,
+        greater: Expr,
+    },
+    /// `BstrStartsWith`: prefix predicate.
+    StrStartsWith,
+    /// `BstrEndsWith`: suffix predicate.
+    StrEndsWith,
+    /// Authenticated `core::char::encode_utf8_raw*` function (and `$fstr` clones).
+    EncodeUtf8,
+}
 
 /// Whole-program metadata supplied by `driver.rs` for fat-str post-lowering AST rewrites.
 #[derive(Clone, Debug, Default)]
@@ -37,24 +69,40 @@ pub struct FatStrOptCtx {
     /// True when `!byte_views.raw_byte_derefs && !heap.non_rc_raw_alloc_reachable`, so plain
     /// fat-slice `Uint8Array` buffers are never byte-retyped views.
     pub fast_direct_bytes: bool,
-    /// Resolved JS function names for `NativeStrAsStr` / `StringAsStr`.
-    pub nstr_as_str: BTreeSet<String>,
-    /// Resolved JS function names for `NativeStrFromStr`.
-    pub nstr_from_str: BTreeSet<String>,
-    /// Resolved JS function names for `NativeStrPushStr`.
-    pub nstr_push_str: BTreeSet<String>,
-    /// Resolved JS function names for `BstrEq`.
-    pub str_eq: BTreeSet<String>,
-    /// Resolved JS function names for `BstrCmp` mapped to `(Less, Equal, Greater)` enum values.
-    pub str_cmp: BTreeMap<String, (Expr, Expr, Expr)>,
-    /// Resolved JS function names for `BstrStartsWith`.
-    pub str_starts_with: BTreeSet<String>,
-    /// Resolved JS function names for `BstrEndsWith`.
-    pub str_ends_with: BTreeSet<String>,
+    /// Single-source map from resolved JS function symbol to its mutually exclusive
+    /// [`FatStrFnRole`].
+    pub fn_roles: BTreeMap<String, FatStrFnRole>,
     /// Shared vtable / fn-ptr identifier remappings (`orig` -> `orig$fstr`) inside `fat_str = true` items.
     pub vtable_remaps: BTreeMap<String, String>,
-    /// Authenticated `core::char::encode_utf8_raw*` function names (and `$fstr` clones).
-    pub encode_utf8: BTreeSet<String>,
+}
+
+impl FatStrOptCtx {
+    /// Registers the canonical [`FatStrFnRole`] of a resolved JS function symbol.
+    pub fn register_role(&mut self, name: String, role: FatStrFnRole) {
+        self.fn_roles.insert(name, role);
+    }
+
+    fn role_of(&self, name: &str) -> Option<&FatStrFnRole> {
+        self.fn_roles.get(name)
+    }
+
+    fn has_encode_utf8(&self) -> bool {
+        self.fn_roles
+            .values()
+            .any(|role| matches!(role, FatStrFnRole::EncodeUtf8))
+    }
+
+    fn has_nstr_as_str(&self) -> bool {
+        self.fn_roles
+            .values()
+            .any(|role| matches!(role, FatStrFnRole::NstrAsStr))
+    }
+
+    fn has_nstr_push_str(&self) -> bool {
+        self.fn_roles
+            .values()
+            .any(|role| matches!(role, FatStrFnRole::NstrPushStr))
+    }
 }
 
 /// Rewrites `__rt.box(x)` -> `{ $b: [x], $o: 0 }` when whole-program heap analysis proves
@@ -62,8 +110,13 @@ pub struct FatStrOptCtx {
 pub fn rewrite_plain_boxes(stmt: &mut Stmt) {
     jsast::visit_each_expr_mut(std::slice::from_mut(stmt), |expr| {
         if let Expr::Call(callee, args) = expr {
-            if rt_member(callee) == Some("box") && args.len() == 1 {
-                let inner = args.remove(0);
+            if rt_shim_member(callee) == Some(ShimHelper::Box)
+                && matches!(args.as_slice(), [ArgOrElem::Value(_)])
+            {
+                let inner = args
+                    .remove(0)
+                    .into_value()
+                    .expect("checked single value arg");
                 *expr = ptr::slot(jsast::array(vec![inner]), jsast::num(0));
             }
         }
@@ -91,8 +144,8 @@ pub fn rewrite_decl(stmt: &mut Stmt, ctx: &FatStrOptCtx) {
 pub fn rewrite_bytes_str_to_bstr_of(stmts: &mut [Stmt]) {
     jsast::visit_each_expr_mut(stmts, |expr| {
         if let Expr::Call(callee, args) = expr {
-            if rt_member(callee) == Some("bytes_str") && args.len() == 3 {
-                **callee = jsast::member(jsast::id("__rt"), "bstr_of");
+            if rt_shim_member(callee) == Some(ShimHelper::BytesStr) && args.len() == 3 {
+                **callee = rt_member_expr(ShimHelper::BstrOf);
             }
         }
     });
@@ -108,7 +161,7 @@ struct FatStrRewriter<'a> {
 
 impl VisitMut for FatStrRewriter<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
-        if !self.in_arrow && !self.ctx.encode_utf8.is_empty() && self.ctx.fast_direct_bytes {
+        if !self.in_arrow && self.ctx.has_encode_utf8() && self.ctx.fast_direct_bytes {
             fold_encode_utf8_const_char(
                 stmts,
                 self.ctx,
@@ -119,8 +172,8 @@ impl VisitMut for FatStrRewriter<'_> {
         }
         walk_block_mut(self, stmts);
         if !self.in_arrow
-            && (!self.ctx.nstr_as_str.is_empty()
-                || !self.ctx.nstr_push_str.is_empty()
+            && (self.ctx.has_nstr_as_str()
+                || self.ctx.has_nstr_push_str()
                 || !self.ctx.const_bytes.is_empty())
         {
             fold_nstr_as_str_temps(
@@ -150,6 +203,18 @@ impl VisitMut for FatStrRewriter<'_> {
             return;
         }
         jsast::walk_stmt_mut(self, stmt);
+    }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        if let AssignTarget::Ident(name) = target {
+            if !self.shadowed.contains(name) {
+                if let Some(remapped) = self.ctx.vtable_remaps.get(name) {
+                    *name = remapped.clone();
+                }
+            }
+            return;
+        }
+        walk_assign_target_mut(self, target);
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
@@ -199,22 +264,28 @@ fn rewrite_inline_str_bytes(expr: &mut Expr) -> bool {
     let Expr::Call(callee, args) = expr else {
         return false;
     };
-    match (rt_member(callee), args.as_mut_slice()) {
-        (Some(m @ ("str_bytes" | "str_bytes_mut")), [Expr::Str(text)]) => {
-            let target = if m == "str_bytes_mut" {
-                "bstr_bytes_mut"
+    match (rt_shim_member(callee), args.as_mut_slice()) {
+        (
+            Some(helper @ (ShimHelper::StrBytes | ShimHelper::StrBytesMut)),
+            [ArgOrElem::Value(Expr::Str(text))],
+        ) => {
+            let target = if helper == ShimHelper::StrBytesMut {
+                ShimHelper::BstrBytesMut
             } else {
-                "bstr_bytes"
+                ShimHelper::BstrBytes
             };
             let encoded = byte_string(text);
-            **callee = jsast::member(jsast::id("__rt"), target);
+            **callee = rt_member_expr(target);
             *text = encoded;
             true
         }
-        (Some("parse_f64" | "parse_f32"), [Expr::Call(inner_callee, inner_args)])
-            if rt_member(inner_callee) == Some("bytes_str") && inner_args.len() == 3 =>
+        (
+            Some(ShimHelper::ParseF64 | ShimHelper::ParseF32),
+            [ArgOrElem::Value(Expr::Call(inner_callee, inner_args))],
+        ) if rt_shim_member(inner_callee) == Some(ShimHelper::BytesStr)
+            && inner_args.len() == 3 =>
         {
-            **inner_callee = jsast::member(jsast::id("__rt"), "bstr_of");
+            **inner_callee = rt_member_expr(ShimHelper::BstrOf);
             true
         }
         _ => false,
@@ -268,8 +339,15 @@ fn match_nstr_as_str_call<'a>(
     let Expr::Ident(name) = callee.as_ref() else {
         return None;
     };
-    (args.len() == 1 && !shadowed.contains(name) && ctx.nstr_as_str.contains(name))
-        .then(|| &args[0])
+    match args.as_slice() {
+        [ArgOrElem::Value(arg)]
+            if !shadowed.contains(name)
+                && matches!(ctx.role_of(name), Some(FatStrFnRole::NstrAsStr)) =>
+        {
+            Some(arg)
+        }
+        _ => None,
+    }
 }
 
 /// Resolves an expression known to denote a byte string (`nstr_as_str(x)` or `$fs_k`), returning
@@ -278,11 +356,15 @@ fn match_nstr_or_lit(
     expr: &Expr,
     ctx: &FatStrOptCtx,
     shadowed: &BTreeSet<String>,
-) -> Option<(Expr, bool)> {
+) -> Option<(ByteStrExpr, bool)> {
     if let Some(src) = match_nstr_as_str_call(expr, ctx, shadowed) {
-        return Some((jsast::member(src.clone(), "s"), is_pure_atom_or_prop(src)));
+        return Some((
+            ByteStrExpr::from_nstr_field(src.clone()),
+            is_pure_atom_or_prop(src),
+        ));
     }
-    match_const_fat_str(expr, ctx, shadowed).map(|lit| (jsast::string(lit), true))
+    match_const_fat_str(expr, ctx, shadowed)
+        .map(|lit| (ByteStrExpr::from_encoded_literal(lit), true))
 }
 
 fn try_fold_nstr_and_str_expr(
@@ -300,60 +382,71 @@ fn try_fold_nstr_and_str_expr(
         return None;
     }
 
-    // `nstr_from_str($fs_k)` / `nstr_from_str(nstr_as_str(src))`
-    if ctx.nstr_from_str.contains(name) && args.len() == 1 {
-        if let Some(lit) = match_const_fat_str(&args[0], ctx, shadowed) {
-            return Some(jsast::object_of(vec![
-                ("s", jsast::string(lit)),
-                ("cap", jsast::num(lit.chars().count() as f64)),
-            ]));
-        }
-        if let Some(src) = match_nstr_as_str_call(&args[0], ctx, shadowed) {
+    match ctx.role_of(name)? {
+        FatStrFnRole::NstrFromStr => {
+            let [ArgOrElem::Value(arg0)] = args.as_slice() else {
+                return None;
+            };
+            if let Some(lit) = match_const_fat_str(arg0, ctx, shadowed) {
+                return Some(jsast::object_of(vec![
+                    ("s", ByteStrExpr::from_encoded_literal(lit).into_expr()),
+                    ("cap", jsast::num(lit.chars().count() as f64)),
+                ]));
+            }
+            let src = match_nstr_as_str_call(arg0, ctx, shadowed)?;
             if is_pure_atom_or_prop(src) {
-                let s_field = jsast::member(src.clone(), "s");
+                let s_field = ByteStrExpr::from_nstr_field(src.clone()).into_expr();
                 return Some(jsast::object_of(vec![
                     ("s", s_field.clone()),
                     ("cap", jsast::member(s_field, "length")),
                 ]));
             }
+            None
         }
-    }
-
-    if args.len() != 2 {
-        return None;
-    }
-
-    // `str_eq(...)`
-    if ctx.str_eq.contains(name) {
-        if let (Some((a, _)), Some((b, _))) = (
-            match_nstr_or_lit(&args[0], ctx, shadowed),
-            match_nstr_or_lit(&args[1], ctx, shadowed),
-        ) {
-            return Some(jsast::binary(BinOp::StrictEq, a, b));
-        }
-        if ctx.fast_direct_bytes {
-            let pair = match (
-                match_const_fat_str(&args[0], ctx, shadowed),
-                match_const_fat_str(&args[1], ctx, shadowed),
-            ) {
-                (None, Some(lit)) if is_pure_atom_or_prop(&args[0]) => Some((&args[0], lit)),
-                (Some(lit), None) if is_pure_atom_or_prop(&args[1]) => Some((&args[1], lit)),
-                _ => None,
+        FatStrFnRole::StrEq => {
+            let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args.as_slice() else {
+                return None;
             };
-            if let Some((h, lit)) = pair {
-                let bytes: Vec<u8> = lit.chars().map(|c| c as u8).collect();
-                return try_fold_const_byte_pred(h, &bytes, ByteSlicePred::Eq, expr);
+            if let (Some((a, _)), Some((b, _))) = (
+                match_nstr_or_lit(arg0, ctx, shadowed),
+                match_nstr_or_lit(arg1, ctx, shadowed),
+            ) {
+                return Some(jsast::binary(BinOp::StrictEq, a.into_expr(), b.into_expr()));
             }
+            if ctx.fast_direct_bytes {
+                let pair = match (
+                    match_const_fat_str(arg0, ctx, shadowed),
+                    match_const_fat_str(arg1, ctx, shadowed),
+                ) {
+                    (None, Some(lit)) if is_pure_atom_or_prop(arg0) => Some((arg0, lit)),
+                    (Some(lit), None) if is_pure_atom_or_prop(arg1) => Some((arg1, lit)),
+                    _ => None,
+                };
+                if let Some((h, lit)) = pair {
+                    let bytes: Vec<u8> = lit.chars().map(|c| c as u8).collect();
+                    let slice = FatStrSliceExpr::from_slice(h.clone());
+                    return try_fold_const_byte_pred(&slice, &bytes, ByteSlicePred::Eq, expr);
+                }
+            }
+            None
         }
-    }
-
-    // `str_cmp(...)`
-    if let Some((less, equal, greater)) = ctx.str_cmp.get(name) {
-        if let (Some((lhs, true)), Some((rhs, true))) = (
-            match_nstr_or_lit(&args[0], ctx, shadowed),
-            match_nstr_or_lit(&args[1], ctx, shadowed),
-        ) {
-            return Some(jsast::cond(
+        FatStrFnRole::StrCmp {
+            less,
+            equal,
+            greater,
+        } => {
+            let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args.as_slice() else {
+                return None;
+            };
+            let (Some((lhs, true)), Some((rhs, true))) = (
+                match_nstr_or_lit(arg0, ctx, shadowed),
+                match_nstr_or_lit(arg1, ctx, shadowed),
+            ) else {
+                return None;
+            };
+            let lhs = lhs.into_expr();
+            let rhs = rhs.into_expr();
+            Some(jsast::cond(
                 jsast::binary(BinOp::Lt, lhs.clone(), rhs.clone()),
                 less.clone(),
                 jsast::cond(
@@ -361,42 +454,44 @@ fn try_fold_nstr_and_str_expr(
                     equal.clone(),
                     greater.clone(),
                 ),
-            ));
+            ))
         }
-    }
-
-    // `str_starts_with(h, needle)` / `str_ends_with(h, needle)`
-    let is_starts = ctx.str_starts_with.contains(name);
-    if is_starts || ctx.str_ends_with.contains(name) {
-        if let (Some(h), Some((n, _))) = (
-            match_nstr_as_str_call(&args[0], ctx, shadowed),
-            match_nstr_or_lit(&args[1], ctx, shadowed),
-        ) {
-            let method = if is_starts { "startsWith" } else { "endsWith" };
-            return Some(jsast::method_call(
-                jsast::member(h.clone(), "s"),
-                method,
-                vec![n],
-            ));
-        }
-        if ctx.fast_direct_bytes && is_pure_atom_or_prop(&args[0]) {
-            if let Some(lit) = match_const_fat_str(&args[1], ctx, shadowed) {
-                let bytes: Vec<u8> = lit.chars().map(|c| c as u8).collect();
-                let pred = if is_starts {
-                    ByteSlicePred::StartsWith
-                } else {
-                    ByteSlicePred::EndsWith
-                };
-                return try_fold_const_byte_pred(&args[0], &bytes, pred, expr);
+        role @ (FatStrFnRole::StrStartsWith | FatStrFnRole::StrEndsWith) => {
+            let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args.as_slice() else {
+                return None;
+            };
+            let is_starts = matches!(role, FatStrFnRole::StrStartsWith);
+            if let (Some(h), Some((n, _))) = (
+                match_nstr_as_str_call(arg0, ctx, shadowed),
+                match_nstr_or_lit(arg1, ctx, shadowed),
+            ) {
+                let method = if is_starts { "startsWith" } else { "endsWith" };
+                return Some(jsast::method_call(
+                    ByteStrExpr::from_nstr_field(h.clone()).into_expr(),
+                    method,
+                    vec![n.into_expr()],
+                ));
             }
+            if ctx.fast_direct_bytes && is_pure_atom_or_prop(arg0) {
+                if let Some(lit) = match_const_fat_str(arg1, ctx, shadowed) {
+                    let bytes: Vec<u8> = lit.chars().map(|c| c as u8).collect();
+                    let pred = if is_starts {
+                        ByteSlicePred::StartsWith
+                    } else {
+                        ByteSlicePred::EndsWith
+                    };
+                    let slice = FatStrSliceExpr::from_slice(arg0.clone());
+                    return try_fold_const_byte_pred(&slice, &bytes, pred, expr);
+                }
+            }
+            None
         }
+        FatStrFnRole::NstrAsStr | FatStrFnRole::NstrPushStr | FatStrFnRole::EncodeUtf8 => None,
     }
-
-    None
 }
 
-fn byte_match_chain(h: &Expr, base_off: Expr, bytes: &[u8]) -> Expr {
-    let buf = ptr::slot_buf(h.clone());
+fn byte_match_chain(h: &FatStrSliceExpr, base_off: Expr, bytes: &[u8]) -> Expr {
+    let buf = h.buf();
     let mut cond = jsast::binary(
         BinOp::StrictEq,
         jsast::index(buf.clone(), base_off.clone()),
@@ -422,7 +517,7 @@ enum ByteSlicePred {
 }
 
 fn try_fold_const_byte_pred(
-    h: &Expr,
+    h: &FatStrSliceExpr,
     bytes: &[u8],
     pred: ByteSlicePred,
     fallback: &Expr,
@@ -433,9 +528,7 @@ fn try_fold_const_byte_pred(
     };
     if bytes.is_empty() {
         return Some(match pred {
-            ByteSlicePred::Eq => {
-                jsast::binary(BinOp::StrictEq, ptr::slot_len(h.clone()), jsast::num(0))
-            }
+            ByteSlicePred::Eq => jsast::binary(BinOp::StrictEq, h.len(), jsast::num(0)),
             ByteSlicePred::StartsWith | ByteSlicePred::EndsWith => jsast::boolean(true),
         });
     }
@@ -446,29 +539,17 @@ fn try_fold_const_byte_pred(
         ByteSlicePred::Eq => BinOp::StrictEq,
         ByteSlicePred::StartsWith | ByteSlicePred::EndsWith => BinOp::Ge,
     };
-    let len_ok = jsast::binary(
-        len_op,
-        ptr::slot_len(h.clone()),
-        jsast::num(bytes.len() as f64),
-    );
+    let len_ok = jsast::binary(len_op, h.len(), jsast::num(bytes.len() as f64));
     let base_off = match pred {
-        ByteSlicePred::Eq | ByteSlicePred::StartsWith => ptr::slot_off(h.clone()),
+        ByteSlicePred::Eq | ByteSlicePred::StartsWith => h.off(),
         ByteSlicePred::EndsWith => jsast::binary(
             BinOp::Sub,
-            jsast::binary(
-                BinOp::Add,
-                ptr::slot_off(h.clone()),
-                ptr::slot_len(h.clone()),
-            ),
+            jsast::binary(BinOp::Add, h.off(), h.len()),
             jsast::num(bytes.len() as f64),
         ),
     };
     let bytes_ok = byte_match_chain(h, base_off, bytes);
-    let unscaled = jsast::binary(
-        BinOp::StrictEq,
-        ptr::slot_scale(h.clone()),
-        jsast::undefined(),
-    );
+    let unscaled = jsast::binary(BinOp::StrictEq, h.scale(), jsast::undefined());
     Some(jsast::cond(
         unscaled,
         jsast::binary(BinOp::And, len_ok, bytes_ok),
@@ -543,11 +624,12 @@ fn simplify_cond_offset(cond: &Expr, then_off: &Expr, else_off: &Expr) -> Expr {
 ///
 /// Safe in both `fat_str = true` and `fat_str = false` items.
 pub(super) fn try_fold_positive_len_sfp(expr: &Expr) -> Option<Expr> {
-    let ("sfp", [ptr_arg, len]) = rt_call(expr)? else {
+    let (ShimHelper::Sfp, [ArgOrElem::Value(ptr_arg), ArgOrElem::Value(len)]) = rt_shim_call(expr)?
+    else {
         return None;
     };
     if let Some((b, o)) = match_positive_len_slot_obj(ptr_arg) {
-        return Some(ptr::fat_slice(b.clone(), o.clone(), len.clone()));
+        return Some(FatStrSliceExpr::from_parts(b.clone(), o.clone(), len.clone()).into_expr());
     }
     if let Expr::Cond(cond, t, f) = ptr_arg {
         if is_pure_simple(cond)
@@ -559,7 +641,9 @@ pub(super) fn try_fold_positive_len_sfp(expr: &Expr) -> Option<Expr> {
             {
                 if b1 == b2 && is_pure_simple(b1) && is_pure_simple(o1) && is_pure_simple(o2) {
                     let off = simplify_cond_offset(cond, o1, o2);
-                    return Some(ptr::fat_slice(b1.clone(), off, len.clone()));
+                    return Some(
+                        FatStrSliceExpr::from_parts(b1.clone(), off, len.clone()).into_expr(),
+                    );
                 }
             }
         }
@@ -585,7 +669,8 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
     if let Some(folded) = try_fold_positive_len_sfp(expr) {
         return Some(folded);
     }
-    let ("sfp", [ptr_arg, len]) = rt_call(expr)? else {
+    let (ShimHelper::Sfp, [ArgOrElem::Value(ptr_arg), ArgOrElem::Value(len)]) = rt_shim_call(expr)?
+    else {
         return None;
     };
     if !is_pure_simple(len) {
@@ -593,7 +678,7 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
     }
     if let Some((b, o)) = match_plain_slot_obj(ptr_arg) {
         if is_pure_atom_or_prop(b) && is_pure_simple(o) {
-            let fast = ptr::fat_slice(b.clone(), o.clone(), len.clone());
+            let fast = FatStrSliceExpr::from_parts(b.clone(), o.clone(), len.clone()).into_expr();
             return Some(jsast::cond(
                 is_object_non_null(b.clone()),
                 fast,
@@ -611,8 +696,12 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
     if let (Some((b1, o1)), Some((b2, o2))) = (match_plain_slot_obj(t), match_plain_slot_obj(f)) {
         if b1 == b2 && is_pure_atom_or_prop(b1) && is_pure_simple(o1) && is_pure_simple(o2) {
             let off = simplify_cond_offset(cond, o1, o2);
-            let fast = ptr::fat_slice(b1.clone(), off.clone(), len.clone());
-            let fallback = jsast::rt_call("sfp", vec![ptr::slot(b1.clone(), off), len.clone()]);
+            let fast =
+                FatStrSliceExpr::from_parts(b1.clone(), off.clone(), len.clone()).into_expr();
+            let fallback = shim_rt_call(
+                ShimHelper::Sfp,
+                vec![ptr::slot(b1.clone(), off), len.clone()],
+            );
             return Some(jsast::cond(is_object_non_null(b1.clone()), fast, fallback));
         }
     }
@@ -634,7 +723,7 @@ fn try_fold_sfp(expr: &Expr) -> Option<Expr> {
         jsast::cond(cond.as_ref().clone(), o.clone(), x_off)
     };
     let guard = jsast::binary(BinOp::And, jsast::id(x), is_object_non_null(x_buf.clone()));
-    let fast = ptr::fat_slice(x_buf, off, len.clone());
+    let fast = FatStrSliceExpr::from_parts(x_buf, off, len.clone()).into_expr();
     Some(jsast::cond(guard, fast, expr.clone()))
 }
 
@@ -644,7 +733,8 @@ fn try_fold_inline_addr_diff(expr: &Expr, shadowed: &BTreeSet<String>) -> Option
     if shadowed.contains("ArrayBuffer") || shadowed.contains("Uint8Array") {
         return None;
     }
-    let ("addr_diff", [a, b]) = rt_call(expr)? else {
+    let (ShimHelper::AddrDiff, [ArgOrElem::Value(a), ArgOrElem::Value(b)]) = rt_shim_call(expr)?
+    else {
         return None;
     };
     let (b1, o1) = match_plain_slot_obj(a)?;
@@ -760,7 +850,7 @@ fn fold_nstr_as_str_temps(
     fn_params: &BTreeSet<String>,
     fn_ident_uses: &HashMap<String, usize>,
 ) {
-    if ctx.nstr_as_str.is_empty() || stmts.len() < 2 {
+    if !ctx.has_nstr_as_str() || stmts.len() < 2 {
         return;
     }
     let mut i = 0;
@@ -850,24 +940,27 @@ fn try_fold_push_str_call(
     let Expr::Ident(name) = callee.as_ref() else {
         return None;
     };
-    if args.len() != 2 || shadowed.contains(name) || !ctx.nstr_push_str.contains(name) {
+    let [ArgOrElem::Value(dst), ArgOrElem::Value(rhs)] = args.as_slice() else {
+        return None;
+    };
+    if shadowed.contains(name) || !matches!(ctx.role_of(name), Some(FatStrFnRole::NstrPushStr)) {
         return None;
     }
-    if let Some(lit) = match_const_fat_str(&args[1], ctx, shadowed) {
+    if let Some(lit) = match_const_fat_str(rhs, ctx, shadowed) {
         if lit.is_empty() {
-            return Some(expr_has_side_effect(&args[0]).then(|| jsast::expr_stmt(args[0].clone())));
+            return Some(expr_has_side_effect(dst).then(|| jsast::expr_stmt(dst.clone())));
         }
         return Some(Some(jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Add,
-            jsast::member(args[0].clone(), "s"),
-            jsast::string(lit),
+            AssignTarget::member(dst.clone(), "s"),
+            ByteStrExpr::from_encoded_literal(lit).into_expr(),
         ))));
     }
-    let src = match_nstr_as_str_call(&args[1], ctx, shadowed)?;
+    let src = match_nstr_as_str_call(rhs, ctx, shadowed)?;
     Some(Some(jsast::expr_stmt(jsast::compound_assign(
         CompoundOp::Add,
-        jsast::member(args[0].clone(), "s"),
-        jsast::member(src.clone(), "s"),
+        AssignTarget::member(dst.clone(), "s"),
+        ByteStrExpr::from_nstr_field(src.clone()).into_expr(),
     ))))
 }
 
@@ -906,7 +999,7 @@ fn try_fold_consumer_stmt(
 /// Rewrites `nstr_push_str(dst, $fs_k)` -> `dst.s += "<lit>"` (or drops if `lit` is empty)
 /// and `nstr_push_str(dst, nstr_as_str(src))` -> `dst.s += src.s`.
 fn rewrite_push_str_stmts(stmts: &mut Vec<Stmt>, ctx: &FatStrOptCtx, shadowed: &BTreeSet<String>) {
-    if ctx.nstr_push_str.is_empty() {
+    if !ctx.has_nstr_push_str() {
         return;
     }
     let mut i = 0;
@@ -932,16 +1025,22 @@ fn rewrite_push_str_stmts(stmts: &mut Vec<Stmt>, ctx: &FatStrOptCtx, shadowed: &
 fn match_zero_array_alloc(stmt: &Stmt) -> Option<(String, bool, u32)> {
     let (name, is_decl, rhs) = match_simple_binding(stmt)?;
     let (new_arr, fill_args) = match_method_call(rhs, "fill")?;
-    if fill_args.len() != 1 || !is_zero_num(&fill_args[0]) {
+    let [ArgOrElem::Value(fill_arg)] = fill_args else {
+        return None;
+    };
+    if !is_zero_num(fill_arg) {
         return None;
     }
     let Expr::New(ctor, ctor_args) = new_arr else {
         return None;
     };
-    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Array") || ctor_args.len() != 1 {
+    let [ArgOrElem::Value(len_arg)] = ctor_args.as_slice() else {
+        return None;
+    };
+    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Array") {
         return None;
     }
-    let n = exact_u32(&ctor_args[0])?;
+    let n = exact_u32(len_arg)?;
     (4..=64).contains(&n).then(|| (name.to_owned(), is_decl, n))
 }
 
@@ -960,11 +1059,15 @@ fn match_encode_utf8_call(
     let Expr::Ident(fn_name) = callee.as_ref() else {
         return None;
     };
-    if args.len() != 2 || shadowed.contains(fn_name) || !ctx.encode_utf8.contains(fn_name) {
+    let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args.as_slice() else {
+        return None;
+    };
+    if shadowed.contains(fn_name) || !matches!(ctx.role_of(fn_name), Some(FatStrFnRole::EncodeUtf8))
+    {
         return None;
     }
-    let ch = char::from_u32(exact_u32(&args[0])?)?;
-    let (b, o) = match_positive_len_slot_obj(&args[1])?;
+    let ch = char::from_u32(exact_u32(arg0)?)?;
+    let (b, o) = match_positive_len_slot_obj(arg1)?;
     if !matches!(b, Expr::Ident(id) if id == expected_buf) || !is_zero_num(o) {
         return None;
     }
@@ -981,7 +1084,7 @@ enum NeedleCall<'a> {
 
 fn classify_needle_call<'a>(
     callee: &Expr,
-    args: &'a [Expr],
+    args: &'a [ArgOrElem],
     target: &str,
     ctx: &FatStrOptCtx,
     shadowed: &BTreeSet<String>,
@@ -989,35 +1092,43 @@ fn classify_needle_call<'a>(
     let Expr::Ident(fn_name) = callee else {
         return None;
     };
-    if args.len() != 2 || shadowed.contains(fn_name) {
+    let [ArgOrElem::Value(arg0), ArgOrElem::Value(arg1)] = args else {
+        return None;
+    };
+    if shadowed.contains(fn_name) {
         return None;
     }
     let is_target = |e: &Expr| matches!(e, Expr::Ident(id) if id == target);
-    if ctx.str_starts_with.contains(fn_name)
-        && is_target(&args[1])
-        && is_pure_atom_or_prop(&args[0])
-    {
-        return Some(NeedleCall::StartsWith(&args[0]));
-    }
-    if ctx.str_ends_with.contains(fn_name) && is_target(&args[1]) && is_pure_atom_or_prop(&args[0])
-    {
-        return Some(NeedleCall::EndsWith(&args[0]));
-    }
-    if ctx.str_eq.contains(fn_name) {
-        if is_target(&args[1]) && is_pure_atom_or_prop(&args[0]) {
-            return Some(NeedleCall::Eq {
-                h: &args[0],
-                h_first: true,
-            });
+    match ctx.role_of(fn_name)? {
+        FatStrFnRole::StrStartsWith if is_target(arg1) && is_pure_atom_or_prop(arg0) => {
+            Some(NeedleCall::StartsWith(arg0))
         }
-        if is_target(&args[0]) && is_pure_atom_or_prop(&args[1]) {
-            return Some(NeedleCall::Eq {
-                h: &args[1],
-                h_first: false,
-            });
+        FatStrFnRole::StrEndsWith if is_target(arg1) && is_pure_atom_or_prop(arg0) => {
+            Some(NeedleCall::EndsWith(arg0))
         }
+        FatStrFnRole::StrEq => {
+            if is_target(arg1) && is_pure_atom_or_prop(arg0) {
+                Some(NeedleCall::Eq {
+                    h: arg0,
+                    h_first: true,
+                })
+            } else if is_target(arg0) && is_pure_atom_or_prop(arg1) {
+                Some(NeedleCall::Eq {
+                    h: arg1,
+                    h_first: false,
+                })
+            } else {
+                None
+            }
+        }
+        FatStrFnRole::NstrAsStr
+        | FatStrFnRole::NstrFromStr
+        | FatStrFnRole::NstrPushStr
+        | FatStrFnRole::StrCmp { .. }
+        | FatStrFnRole::StrStartsWith
+        | FatStrFnRole::StrEndsWith
+        | FatStrFnRole::EncodeUtf8 => None,
     }
-    None
 }
 
 /// Eliminates constant-char `encode_utf8_raw` scratch array allocations inside fat-slice functions
@@ -1038,6 +1149,17 @@ fn fold_encode_utf8_const_char(
         invalid: bool,
     }
     impl Visit for UseValidator<'_> {
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.invalid {
+                return;
+            }
+            if matches!(target, AssignTarget::Ident(id) if id == self.target) {
+                self.invalid = true;
+                return;
+            }
+            walk_assign_target(self, target);
+        }
+
         fn visit_expr(&mut self, expr: &Expr) {
             if self.invalid {
                 return;
@@ -1084,7 +1206,7 @@ fn fold_encode_utf8_const_char(
                 if let Some(call) =
                     classify_needle_call(callee, args, self.target, self.ctx, self.shadowed)
                 {
-                    let fb_slice = ptr::fat_slice(
+                    let fb_slice = FatStrSliceExpr::from_parts(
                         jsast::array(
                             self.bytes
                                 .iter()
@@ -1093,7 +1215,8 @@ fn fold_encode_utf8_const_char(
                         ),
                         jsast::num(0),
                         jsast::num(self.bytes.len() as f64),
-                    );
+                    )
+                    .into_expr();
                     let (h, pred, fb_args) = match call {
                         NeedleCall::StartsWith(h) => {
                             (h, ByteSlicePred::StartsWith, vec![h.clone(), fb_slice])
@@ -1112,7 +1235,9 @@ fn fold_encode_utf8_const_char(
                         ),
                     };
                     let fb = jsast::call(callee.as_ref().clone(), fb_args);
-                    if let Some(new_expr) = try_fold_const_byte_pred(h, self.bytes, pred, &fb) {
+                    let slice = FatStrSliceExpr::from_slice(h.clone());
+                    if let Some(new_expr) = try_fold_const_byte_pred(&slice, self.bytes, pred, &fb)
+                    {
                         *expr = new_expr;
                         return;
                     }

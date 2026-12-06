@@ -1,11 +1,12 @@
 //! Phase 5 universal native `{ s: byteString, cap: number }` `String` hooks and
 //! `str::to_{lower,upper}case` lowering.
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::ValueId;
 use mires_jsast::jsast;
 use rcgjs_object::jir::semantic::StandardOperation;
 
-use super::super::{JsCx, Res};
+use super::super::{shim_call, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
@@ -72,8 +73,8 @@ impl JsCx<'_> {
                     }
                 }
                 let cap = self.expr_of(*cap_v)?;
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nstr_with_cap",
+                Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::NstrWithCap,
                     vec![cap],
                 ))))
             }
@@ -138,7 +139,11 @@ impl JsCx<'_> {
                 let s = self.expr_of(*s_v)?;
                 let rhs = self.expr_of(*rhs_v)?;
                 Ok(Some(Lowered::Done(vec![jsast::expr_stmt(
-                    jsast::compound_assign(jsast::CompoundOp::Add, jsast::member(s, "s"), rhs),
+                    jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::member(s, "s"),
+                        rhs,
+                    ),
                 )])))
             }
             StandardOperation::NativeStrPush => {
@@ -156,7 +161,7 @@ impl JsCx<'_> {
                         return Ok(Some(Lowered::Done(vec![jsast::expr_stmt(
                             jsast::compound_assign(
                                 jsast::CompoundOp::Add,
-                                jsast::member(s, "s"),
+                                jsast::AssignTarget::member(s, "s"),
                                 piece,
                             ),
                         )])));
@@ -169,11 +174,11 @@ impl JsCx<'_> {
                 let piece = jsast::cond(
                     jsast::binary(jsast::BinOp::Lt, ch.clone(), jsast::num(128)),
                     jsast::method_call(jsast::id("String"), "fromCharCode", vec![ch.clone()]),
-                    jsast::rt_call("bstr_char", vec![ch]),
+                    shim_call(ShimHelper::BstrChar, vec![ch]),
                 );
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    jsast::member(s, "s"),
+                    jsast::AssignTarget::member(s, "s"),
                     piece,
                 )));
                 Ok(Some(Lowered::Done(setup)))
@@ -184,7 +189,7 @@ impl JsCx<'_> {
                 };
                 let s = self.expr_of(*s_v)?;
                 Ok(Some(Lowered::Done(vec![jsast::assign_stmt(
-                    jsast::member(s, "s"),
+                    jsast::AssignTarget::member(s, "s"),
                     jsast::string(""),
                 )])))
             }
@@ -197,7 +202,7 @@ impl JsCx<'_> {
                 let s = self.bind_atom(s_expr, &mut setup);
                 let new_len_expr = self.expr_of(*len_v)?;
                 let new_len = self.bind_atom(new_len_expr, &mut setup);
-                let field = jsast::member(s, "s");
+                let field = jsast::member(s.clone(), "s");
                 setup.push(jsast::if_(
                     jsast::binary(
                         jsast::BinOp::Lt,
@@ -205,7 +210,7 @@ impl JsCx<'_> {
                         jsast::member(field.clone(), "length"),
                     ),
                     vec![jsast::assign_stmt(
-                        field.clone(),
+                        jsast::AssignTarget::member(s, "s"),
                         jsast::method_call(field, "slice", vec![jsast::num(0), new_len]),
                     )],
                 ));
@@ -224,15 +229,18 @@ impl JsCx<'_> {
                 let end = self.bind_atom(end_expr, &mut setup);
                 let rep_expr = self.expr_of(*rep_v)?;
                 let rep = self.bind_atom(rep_expr, &mut setup);
-                let field = jsast::member(s, "s");
+                let field = jsast::member(s.clone(), "s");
                 let head = jsast::method_call(field.clone(), "slice", vec![jsast::num(0), start]);
-                let tail = jsast::method_call(field.clone(), "slice", vec![end]);
+                let tail = jsast::method_call(field, "slice", vec![end]);
                 let concat = jsast::binary(
                     jsast::BinOp::Add,
                     jsast::binary(jsast::BinOp::Add, head, rep),
                     tail,
                 );
-                setup.push(jsast::assign_stmt(field, concat));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(s, "s"),
+                    concat,
+                ));
                 Ok(Some(Lowered::Done(setup)))
             }
             StandardOperation::NativeStrExtendWithin => {
@@ -246,11 +254,11 @@ impl JsCx<'_> {
                 let start = self.bind_atom(start_expr, &mut setup);
                 let end_expr = self.expr_of(*end_v)?;
                 let end = self.bind_atom(end_expr, &mut setup);
-                let field = jsast::member(s, "s");
-                let sub = jsast::method_call(field.clone(), "slice", vec![start, end]);
+                let sub =
+                    jsast::method_call(jsast::member(s.clone(), "s"), "slice", vec![start, end]);
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    field,
+                    jsast::AssignTarget::member(s, "s"),
                     sub,
                 )));
                 Ok(Some(Lowered::Done(setup)))
@@ -266,14 +274,17 @@ impl JsCx<'_> {
                 let src = self.bind_atom(src_expr, &mut setup);
                 let src_s = jsast::member(src, "s");
                 setup.push(jsast::assign_stmt(
-                    jsast::member(dst.clone(), "s"),
+                    jsast::AssignTarget::member(dst.clone(), "s"),
                     src_s.clone(),
                 ));
-                let dst_cap = jsast::member(dst, "cap");
+                let dst_cap = jsast::member(dst.clone(), "cap");
                 let src_len = jsast::member(src_s, "length");
                 setup.push(jsast::if_(
-                    jsast::binary(jsast::BinOp::Gt, src_len.clone(), dst_cap.clone()),
-                    vec![jsast::assign_stmt(dst_cap, src_len)],
+                    jsast::binary(jsast::BinOp::Gt, src_len.clone(), dst_cap),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::member(dst, "cap"),
+                        src_len,
+                    )],
                 ));
                 Ok(Some(Lowered::Done(setup)))
             }
@@ -293,8 +304,8 @@ impl JsCx<'_> {
                 };
                 let s = self.expr_of(*s_v)?;
                 let add = self.expr_of(*add_v)?;
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::rt_call(
-                    "nstr_reserve",
+                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::NstrReserve,
                     vec![s, add],
                 ))])))
             }
@@ -316,10 +327,13 @@ impl JsCx<'_> {
                     len,
                 ));
                 setup.push(b_t);
-                let cap_field = jsast::member(s, "cap");
+                let cap_field = jsast::member(s.clone(), "cap");
                 setup.push(jsast::if_(
-                    jsast::binary(jsast::BinOp::Lt, target.clone(), cap_field.clone()),
-                    vec![jsast::assign_stmt(cap_field, target)],
+                    jsast::binary(jsast::BinOp::Lt, target.clone(), cap_field),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::member(s, "cap"),
+                        target,
+                    )],
                 ));
                 Ok(Some(Lowered::Done(setup)))
             }
@@ -336,7 +350,7 @@ impl JsCx<'_> {
                     let s_expr = jsast::cond(
                         jsast::binary(jsast::BinOp::StrictEq, len.clone(), jsast::num(0)),
                         jsast::string(""),
-                        jsast::rt_call("bstr_of", vec![buf.clone(), jsast::num(0), len]),
+                        shim_call(ShimHelper::BstrOf, vec![buf.clone(), jsast::num(0), len]),
                     );
                     let obj = jsast::object_of(vec![
                         ("s", s_expr),
@@ -349,8 +363,8 @@ impl JsCx<'_> {
                 let s_expr = jsast::cond(
                     jsast::binary(jsast::BinOp::StrictEq, len.clone(), jsast::num(0)),
                     jsast::string(""),
-                    jsast::rt_call(
-                        "bstr_of",
+                    shim_call(
+                        ShimHelper::BstrOf,
                         vec![
                             jsast::member(ptr.clone(), mires_jsast::ptr::BUF),
                             jsast::member(ptr, mires_jsast::ptr::OFF),
@@ -368,11 +382,11 @@ impl JsCx<'_> {
                 };
                 let s = self.expr_of(*s_v)?;
                 let helper = if self.heap().native_vec_enabled {
-                    "nstr_into_nvec"
+                    ShimHelper::NstrIntoNvec
                 } else {
-                    "nstr_into_vec"
+                    ShimHelper::NstrIntoVec
                 };
-                Ok(Some(Lowered::value(jsast::rt_call(helper, vec![s]))))
+                Ok(Some(Lowered::value(shim_call(helper, vec![s]))))
             }
             _ => unreachable!("matched in lower_native_string_call"),
         }
@@ -389,8 +403,8 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nstr_ascii_lower",
+                Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::NstrAsciiLower,
                     vec![s],
                 ))))
             }
@@ -399,8 +413,8 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nstr_ascii_upper",
+                Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::NstrAsciiUpper,
                     vec![s],
                 ))))
             }
@@ -410,8 +424,8 @@ impl JsCx<'_> {
                 };
                 let s = self.expr_of(*s_v)?;
                 let n = self.expr_of(*n_v)?;
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nstr_repeat",
+                Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::NstrRepeat,
                     vec![s, n],
                 ))))
             }
@@ -429,11 +443,11 @@ impl JsCx<'_> {
                     jsast::method_call(s, method, Vec::new())
                 } else {
                     let helper = if operation == StandardOperation::StrToLowercase {
-                        "bstr_to_lowercase"
+                        ShimHelper::BstrToLowercase
                     } else {
-                        "bstr_to_uppercase"
+                        ShimHelper::BstrToUppercase
                     };
-                    jsast::rt_call(helper, vec![s])
+                    shim_call(helper, vec![s])
                 };
                 let (bind, t) = self.temp(converted);
                 let obj =

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
-use crate::jsast::{self, walk_expr, walk_stmt, ArrowBody, Expr, Stmt, Visit};
+use crate::jsast::{self, walk_expr, walk_stmt, ArgOrElem, ArrowBody, Expr, Stmt, Visit};
 use crate::lower::js::ast_util;
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
@@ -51,6 +51,145 @@ pub(super) type LoweredRow = (
     Option<String>,
 );
 
+/// Borrowed read-only view over one entry in the lowered-item slice passed to [`run`].
+#[derive(Clone, Copy)]
+pub(super) struct LoweredEntry<'a> {
+    pub(super) name: &'a JsName,
+    pub(super) outcome: &'a Result<LoweredItem, Decline>,
+}
+
+impl<'a> LoweredEntry<'a> {
+    pub(super) fn from_row(row: &'a LoweredRow) -> Self {
+        Self {
+            name: &row.0,
+            outcome: &row.1,
+        }
+    }
+
+    pub(super) fn item(self) -> Option<&'a LoweredItem> {
+        self.outcome.as_ref().ok()
+    }
+}
+
+/// Borrowed mutable view over one entry in the lowered-item slice passed to [`run`].
+pub(super) struct LoweredEntryMut<'a> {
+    pub(super) name: &'a JsName,
+    pub(super) outcome: &'a mut Result<LoweredItem, Decline>,
+}
+
+impl<'a> LoweredEntryMut<'a> {
+    pub(super) fn from_row(row: &'a mut LoweredRow) -> Self {
+        Self {
+            name: &row.0,
+            outcome: &mut row.1,
+        }
+    }
+
+    pub(super) fn item_mut(&mut self) -> Option<&mut LoweredItem> {
+        self.outcome.as_mut().ok()
+    }
+}
+
+/// Runs `f` in parallel across every successfully lowered item in `lowered`.
+pub(super) fn par_for_each_lowered_mut<F>(lowered: &mut [LoweredRow], f: F)
+where
+    F: Fn(&JsName, &mut LoweredItem) + Sync,
+{
+    crate::par::for_each_mut(lowered, |row| {
+        let mut entry = LoweredEntryMut::from_row(row);
+        let name = entry.name;
+        if let Some(item) = entry.item_mut() {
+            f(name, item);
+        }
+    });
+}
+
+/// State machine for a single-declaration local binding analyzed across a function body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum LocalBindingState<T> {
+    /// Declared once (`let x;`), not yet bound to a validated value.
+    Declared,
+    /// Declared once and observed in a verified read before its binding in AST order.
+    DeclaredRead,
+    /// Declared once and bound to `T`, with no verified read observed yet.
+    Bound(T),
+    /// Declared once, bound to `T`, and observed in at least one verified read.
+    VerifiedRead(T),
+    /// Violated single-declaration, value, shadowing, or read-only invariants.
+    Disqualified,
+}
+
+impl<T> LocalBindingState<T> {
+    pub(super) const fn is_disqualified(&self) -> bool {
+        matches!(self, Self::Disqualified)
+    }
+
+    /// Transitions on a verified read of the binding.
+    pub(super) fn record_read(&mut self) {
+        let prev = std::mem::replace(self, Self::Disqualified);
+        *self = match prev {
+            Self::Declared | Self::DeclaredRead => Self::DeclaredRead,
+            Self::Bound(val) | Self::VerifiedRead(val) => Self::VerifiedRead(val),
+            Self::Disqualified => Self::Disqualified,
+        };
+    }
+
+    /// Binds a single-write local: any second write disqualifies the binding.
+    pub(super) fn bind_once(&mut self, value: T) {
+        let prev = std::mem::replace(self, Self::Disqualified);
+        *self = match prev {
+            Self::Declared => Self::Bound(value),
+            Self::DeclaredRead => Self::VerifiedRead(value),
+            Self::Bound(_) | Self::VerifiedRead(_) | Self::Disqualified => Self::Disqualified,
+        };
+    }
+
+    /// Binds a consistent-value local: repeated identical writes keep the bound state; a differing
+    /// write disqualifies the binding.
+    pub(super) fn bind_consistent(&mut self, value: T)
+    where
+        T: PartialEq,
+    {
+        let prev = std::mem::replace(self, Self::Disqualified);
+        *self = match prev {
+            Self::Declared => Self::Bound(value),
+            Self::DeclaredRead => Self::VerifiedRead(value),
+            Self::Bound(prev_val) if prev_val == value => Self::Bound(prev_val),
+            Self::VerifiedRead(prev_val) if prev_val == value => Self::VerifiedRead(prev_val),
+            Self::Bound(_) | Self::VerifiedRead(_) | Self::Disqualified => Self::Disqualified,
+        };
+    }
+
+    /// Borrows the bound value only if at least one verified read was observed.
+    pub(super) fn verified_read(&self) -> Option<&T> {
+        match self {
+            Self::VerifiedRead(val) => Some(val),
+            Self::Declared | Self::DeclaredRead | Self::Bound(_) | Self::Disqualified => None,
+        }
+    }
+
+    /// Extracts the bound value whether or not a read was observed.
+    pub(super) fn into_bound(self) -> Option<T> {
+        match self {
+            Self::Bound(val) | Self::VerifiedRead(val) => Some(val),
+            Self::Declared | Self::DeclaredRead | Self::Disqualified => None,
+        }
+    }
+}
+
+/// Records a `let <name>` declaration in a per-function binding-state table, disqualifying
+/// duplicates or prior uses.
+pub(super) fn declare_binding<T>(map: &mut BTreeMap<String, LocalBindingState<T>>, name: &str) {
+    match map.entry(name.to_owned()) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(LocalBindingState::Declared);
+        }
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            entry.insert(LocalBindingState::Disqualified);
+        }
+    }
+}
+
 /// Balanced chunk ranges for parallel read-only scans over `lowered` or item slices.
 pub(super) fn par_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
     if len == 0 {
@@ -64,7 +203,19 @@ pub(super) fn par_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
         .collect()
 }
 
-pub(super) use crate::par::for_each_mut as par_for_each_mut;
+/// Typed key identifying a hoistable constant expression across collection, deduplication, and
+/// AST rewriting.
+///
+/// Variant declaration order matches the canonical lexical sort order of hoisted constants so
+/// generated `$hc_*` names stay deterministic.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum HoistKey {
+    ScalarArr(String),
+    PureFactory(String),
+    Loc(String),
+    Bstr(String),
+    U8Lut(String),
+}
 
 fn is_pure_factory_expr(expr: &Expr, allow_bigint: bool) -> bool {
     if is_pure_scalar_lit(expr, allow_bigint) {
@@ -74,14 +225,17 @@ fn is_pure_factory_expr(expr: &Expr, allow_bigint: bool) -> bool {
         Expr::Call(callee, args) => {
             allow_bigint
                 && matches!(&**callee, Expr::Ident(n) if n == "BigInt")
-                && args.len() == 1
-                && matches!(&args[0], Expr::Str(_) | Expr::Num(_))
+                && matches!(
+                    args.as_slice(),
+                    [ArgOrElem::Value(Expr::Str(_) | Expr::Num(_))]
+                )
         }
         Expr::Array(items) => {
             items.len() <= 32
-                && items
-                    .iter()
-                    .all(|item| is_pure_factory_expr(item, allow_bigint))
+                && items.iter().all(|item| {
+                    item.as_value()
+                        .is_some_and(|e| is_pure_factory_expr(e, allow_bigint))
+                })
         }
         Expr::Object(entries) => {
             entries.len() <= 32
@@ -100,16 +254,18 @@ fn is_u8_lut_lit(expr: &Expr) -> bool {
     let Expr::New(ctor, args) = expr else {
         return false;
     };
-    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array") || args.len() != 1 {
+    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array") {
         return false;
     }
-    let Expr::Array(elems) = &args[0] else {
+    let [ArgOrElem::Value(Expr::Array(elems))] = args.as_slice() else {
         return false;
     };
     elems.len() >= 8
-        && elems
-            .iter()
-            .all(|elem| exact_int_lit(elem).is_some_and(|v| (0..=255).contains(&v)))
+        && elems.iter().all(|elem| {
+            elem.as_value()
+                .and_then(exact_int_lit)
+                .is_some_and(|v| (0..=255).contains(&v))
+        })
 }
 
 fn is_location_filename_expr(expr: &Expr) -> bool {
@@ -118,7 +274,7 @@ fn is_location_filename_expr(expr: &Expr) -> bool {
             ast_util::rt_call(expr),
             Some((
                 "str_bytes" | "bstr_bytes" | "bstr_bytes_const",
-                [Expr::Str(_)]
+                [ArgOrElem::Value(Expr::Str(_))]
             ))
         )
 }
@@ -141,13 +297,15 @@ fn is_location_object(expr: &Expr) -> bool {
 }
 
 fn is_unreachable_abort_expr(expr: &Expr) -> bool {
-    let Some(("abort_error", [Expr::New(err_ctor, err_args)])) = ast_util::rt_call(expr) else {
+    let Some(("abort_error", [ArgOrElem::Value(Expr::New(err_ctor, err_args))])) =
+        ast_util::rt_call(expr)
+    else {
         return false;
     };
     matches!(err_ctor.as_ref(), Expr::Ident(id) if id == "Error")
         && matches!(
             err_args.as_slice(),
-            [Expr::Str(msg)] if msg == "rustc_codegen_js: entered unreachable code"
+            [ArgOrElem::Value(Expr::Str(msg))] if msg == "rustc_codegen_js: entered unreachable code"
         )
 }
 
@@ -166,59 +324,18 @@ struct HoistCollector {
     bstr_strings: bool,
     allow_u8_lut: bool,
     in_loop: bool,
-    counts: BTreeMap<String, (Expr, ConstUsage)>,
+    counts: BTreeMap<HoistKey, (Expr, ConstUsage)>,
     unreachable_throws: usize,
 }
 
 impl HoistCollector {
-    fn record(&mut self, key: String, expr: &Expr) {
+    fn record(&mut self, key: HoistKey, expr: &Expr) {
         let entry = self
             .counts
             .entry(key)
             .or_insert_with(|| (expr.clone(), ConstUsage::default()));
         entry.1.count += 1;
         entry.1.in_loop |= self.in_loop;
-    }
-
-    fn scan_expr(&mut self, expr: &Expr, is_assign_target: bool) {
-        if !is_assign_target {
-            if is_location_object(expr) {
-                self.record(format!("loc:{expr}"), expr);
-                return;
-            }
-            if let Expr::Index(obj, idx) = expr {
-                if self.allow_u8_lut && is_u8_lut_lit(obj) {
-                    self.record(format!("u8lut:{obj}"), obj);
-                    self.scan_expr(idx, false);
-                    return;
-                }
-                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
-                    self.record(format!("arr:{obj}"), obj);
-                    self.scan_expr(idx, false);
-                    return;
-                }
-            }
-            if let Expr::Arrow(params, ArrowBody::Expr(inner)) = expr {
-                if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) {
-                    self.record(format!("fn:{expr}"), expr);
-                    return;
-                }
-            }
-            if self.bstr_strings {
-                if let Expr::Str(s) = expr {
-                    if is_hoistable_bstr(s) {
-                        self.record(format!("str:{s}"), expr);
-                        return;
-                    }
-                }
-            }
-        }
-        if let Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) = expr {
-            self.scan_expr(l, true);
-            self.scan_expr(r, false);
-            return;
-        }
-        walk_expr(self, expr);
     }
 }
 
@@ -229,10 +346,10 @@ impl Visit for HoistCollector {
                 if is_unreachable_abort_expr(e) {
                     self.unreachable_throws += 1;
                 } else {
-                    self.scan_expr(e, false);
+                    self.visit_expr(e);
                 }
             }
-            Stmt::LoopForever(_, body) => {
+            Stmt::LoopForever(body) => {
                 let prev = self.in_loop;
                 self.in_loop = true;
                 self.visit_stmts(body);
@@ -241,7 +358,7 @@ impl Visit for HoistCollector {
             Stmt::While(test, body) => {
                 let prev = self.in_loop;
                 self.in_loop = true;
-                self.scan_expr(test, false);
+                self.visit_expr(test);
                 self.visit_stmts(body);
                 self.in_loop = prev;
             }
@@ -250,7 +367,37 @@ impl Visit for HoistCollector {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
-        self.scan_expr(expr, false);
+        if is_location_object(expr) {
+            self.record(HoistKey::Loc(expr.to_string()), expr);
+            return;
+        }
+        if let Expr::Index(obj, idx) = expr {
+            if self.allow_u8_lut && is_u8_lut_lit(obj) {
+                self.record(HoistKey::U8Lut(obj.to_string()), obj);
+                self.visit_expr(idx);
+                return;
+            }
+            if is_scalar_array_lit(obj, 2, self.allow_bigint) {
+                self.record(HoistKey::ScalarArr(obj.to_string()), obj);
+                self.visit_expr(idx);
+                return;
+            }
+        }
+        if let Expr::Arrow(params, ArrowBody::Expr(inner)) = expr {
+            if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) {
+                self.record(HoistKey::PureFactory(expr.to_string()), expr);
+                return;
+            }
+        }
+        if self.bstr_strings {
+            if let Expr::Str(s) = expr {
+                if is_hoistable_bstr(s) {
+                    self.record(HoistKey::Bstr(s.clone()), expr);
+                    return;
+                }
+            }
+        }
+        walk_expr(self, expr);
     }
 }
 
@@ -258,7 +405,7 @@ struct HoistRewriter<'a> {
     allow_bigint: bool,
     bstr_strings: bool,
     allow_u8_lut: bool,
-    const_map: &'a BTreeMap<String, JsName>,
+    const_map: &'a BTreeMap<HoistKey, JsName>,
     unreachable_fn: Option<&'a JsName>,
     changed: bool,
 }
@@ -266,66 +413,6 @@ struct HoistRewriter<'a> {
 impl HoistRewriter<'_> {
     fn rewrite_stmt(&mut self, stmt: &mut Stmt) {
         jsast::VisitMut::visit_stmt_mut(self, stmt);
-    }
-
-    fn rewrite_expr(&mut self, expr: &mut Expr, is_assign_target: bool) {
-        if !is_assign_target {
-            if is_location_object(expr) {
-                let key = format!("loc:{expr}");
-                if let Some(hoisted) = self.const_map.get(&key) {
-                    *expr = Expr::Ident(hoisted.as_str().to_owned());
-                    self.changed = true;
-                    return;
-                }
-            }
-            if let Expr::Index(obj, idx) = expr {
-                if self.allow_u8_lut && is_u8_lut_lit(obj) {
-                    let key = format!("u8lut:{obj}");
-                    if let Some(hoisted) = self.const_map.get(&key) {
-                        **obj = Expr::Ident(hoisted.as_str().to_owned());
-                        self.changed = true;
-                        self.rewrite_expr(idx, false);
-                        return;
-                    }
-                }
-                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
-                    let key = format!("arr:{obj}");
-                    if let Some(hoisted) = self.const_map.get(&key) {
-                        **obj = Expr::Ident(hoisted.as_str().to_owned());
-                        self.changed = true;
-                        self.rewrite_expr(idx, false);
-                        return;
-                    }
-                }
-            }
-            if let Expr::Arrow(params, ArrowBody::Expr(inner)) = expr {
-                if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) {
-                    let key = format!("fn:{expr}");
-                    if let Some(hoisted) = self.const_map.get(&key) {
-                        *expr = Expr::Ident(hoisted.as_str().to_owned());
-                        self.changed = true;
-                        return;
-                    }
-                }
-            }
-            if self.bstr_strings {
-                if let Expr::Str(s) = expr {
-                    if is_hoistable_bstr(s) {
-                        if let Some(hoisted) = self.const_map.get(&format!("str:{s}")) {
-                            *expr = Expr::Ident(hoisted.as_str().to_owned());
-                            self.changed = true;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        if let Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) = expr {
-            self.rewrite_expr(l, true);
-            self.rewrite_expr(r, false);
-            return;
-        }
-        jsast::walk_expr_mut(self, expr);
     }
 }
 
@@ -350,7 +437,56 @@ impl jsast::VisitMut for HoistRewriter<'_> {
         if self.const_map.is_empty() {
             return;
         }
-        self.rewrite_expr(expr, false);
+        if is_location_object(expr) {
+            let key = HoistKey::Loc(expr.to_string());
+            if let Some(hoisted) = self.const_map.get(&key) {
+                *expr = Expr::Ident(hoisted.as_str().to_owned());
+                self.changed = true;
+                return;
+            }
+        }
+        if let Expr::Index(obj, idx) = expr {
+            if self.allow_u8_lut && is_u8_lut_lit(obj) {
+                let key = HoistKey::U8Lut(obj.to_string());
+                if let Some(hoisted) = self.const_map.get(&key) {
+                    **obj = Expr::Ident(hoisted.as_str().to_owned());
+                    self.changed = true;
+                    self.visit_expr_mut(idx);
+                    return;
+                }
+            }
+            if is_scalar_array_lit(obj, 2, self.allow_bigint) {
+                let key = HoistKey::ScalarArr(obj.to_string());
+                if let Some(hoisted) = self.const_map.get(&key) {
+                    **obj = Expr::Ident(hoisted.as_str().to_owned());
+                    self.changed = true;
+                    self.visit_expr_mut(idx);
+                    return;
+                }
+            }
+        }
+        if let Expr::Arrow(params, ArrowBody::Expr(inner)) = expr {
+            if params.is_empty() && is_pure_factory_expr(inner, self.allow_bigint) {
+                let key = HoistKey::PureFactory(expr.to_string());
+                if let Some(hoisted) = self.const_map.get(&key) {
+                    *expr = Expr::Ident(hoisted.as_str().to_owned());
+                    self.changed = true;
+                    return;
+                }
+            }
+        }
+        if self.bstr_strings {
+            if let Expr::Str(s) = expr {
+                if is_hoistable_bstr(s) {
+                    if let Some(hoisted) = self.const_map.get(&HoistKey::Bstr(s.clone())) {
+                        *expr = Expr::Ident(hoisted.as_str().to_owned());
+                        self.changed = true;
+                        return;
+                    }
+                }
+            }
+        }
+        jsast::walk_expr_mut(self, expr);
     }
 }
 
@@ -378,9 +514,16 @@ pub(super) fn build_synthesized_link_item_for(
 ) -> LinkItem {
     let refs = super::lane::refs_of(&decl, &name);
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
-    let (js, mappings) =
-        jsast::render_item_mapped(&decl, kind, debug_path, None, &names, opts.comments, opts);
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.link.minify);
+    let (js, mappings) = jsast::render_item_mapped(
+        &decl,
+        kind,
+        debug_path,
+        None,
+        &names,
+        opts.link.comments,
+        opts,
+    );
     LinkItem {
         name,
         kind,
@@ -454,13 +597,13 @@ struct TableHoistState<'a> {
     allow_bigint: bool,
     counter: &'a mut usize,
     synthesized: &'a mut Vec<LinkItem>,
-    table_dedup: &'a mut BTreeMap<String, JsName>,
+    table_dedup: &'a mut BTreeMap<HoistKey, JsName>,
 }
 
 struct DiscoveredFnTables {
     idx: usize,
     shadowed: BTreeSet<String>,
-    candidates: Vec<(String, String, Expr)>,
+    candidates: Vec<(String, HoistKey, Expr)>,
 }
 
 struct FnTableRewrite {
@@ -505,7 +648,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
     let discovered_chunks: Vec<Vec<DiscoveredFnTables>> = crate::par::map(&chunks, |range| {
         let mut out = Vec::new();
         for idx in range.clone() {
-            let Ok(lowered_item) = &lowered[idx].1 else {
+            let Some(lowered_item) = LoweredEntry::from_row(&lowered[idx]).item() else {
                 continue;
             };
             let Stmt::FunctionDecl {
@@ -529,7 +672,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                 shadowed: &shadowed,
             };
 
-            let mut candidates: Vec<(String, String, Expr)> = Vec::new();
+            let mut candidates: Vec<(String, HoistKey, Expr)> = Vec::new();
             for local in &declared_locals {
                 if !potential.contains(local) {
                     continue;
@@ -568,7 +711,7 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
                     } else {
                         arr_expr
                     };
-                    let key = format!("arr:{arr_expr}");
+                    let key = HoistKey::ScalarArr(arr_expr.to_string());
                     candidates.push((local.clone(), key, arr_expr));
                 }
             }
@@ -623,8 +766,11 @@ fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_
     ));
 
     for rewrite in rewrites {
-        let (item_name, res, _, _) = &mut lowered[rewrite.idx];
-        let Ok(lowered_item) = res else { continue };
+        let mut entry = LoweredEntryMut::from_row(&mut lowered[rewrite.idx]);
+        let item_name = entry.name;
+        let Some(lowered_item) = entry.item_mut() else {
+            continue;
+        };
         let Stmt::FunctionDecl { body, .. } = &mut lowered_item.decl else {
             continue;
         };
@@ -668,8 +814,8 @@ pub(crate) fn run(
 
     let mut counter = 0usize;
     let mut synthesized: Vec<LinkItem> = Vec::new();
-    let mut table_dedup: BTreeMap<String, JsName> = BTreeMap::new();
-    let allow_bigint = opts.ecma_target != EcmaTarget::Es2018;
+    let mut table_dedup: BTreeMap<HoistKey, JsName> = BTreeMap::new();
+    let allow_bigint = opts.link.ecma_target != EcmaTarget::Es2018;
     let const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
 
     let mut added_any = hoist_local_tables(
@@ -701,15 +847,15 @@ pub(crate) fn run(
             counts: BTreeMap::new(),
             unreachable_throws: 0,
         };
-        for (_, res, _, _) in &lowered[range.clone()] {
-            if let Ok(lowered_item) = res {
+        for row in &lowered[range.clone()] {
+            if let Some(lowered_item) = LoweredEntry::from_row(row).item() {
                 collector.allow_u8_lut = !decl_binds_any(&lowered_item.decl, &["Uint8Array"]);
                 collector.visit_stmt(&lowered_item.decl);
             }
         }
         collector
     });
-    let mut counts: BTreeMap<String, (Expr, ConstUsage)> = BTreeMap::new();
+    let mut counts: BTreeMap<HoistKey, (Expr, ConstUsage)> = BTreeMap::new();
     let mut unreachable_throws = 0usize;
     for part in collector_partials {
         unreachable_throws += part.unreachable_throws;
@@ -722,34 +868,32 @@ pub(crate) fn run(
         }
     }
 
-    let mut const_map: BTreeMap<String, JsName> = BTreeMap::new();
+    let mut const_map: BTreeMap<HoistKey, JsName> = BTreeMap::new();
     let mut pending_const_synth: Vec<(JsName, Stmt)> = Vec::new();
     for (key, (expr, usage)) in &counts {
-        let qualify = if key.starts_with("u8lut:") || key.starts_with("loc:") {
-            true
-        } else if key.starts_with("str:") {
-            usage.in_loop || usage.count >= 2
-        } else if key.starts_with("arr:") {
-            let len = match expr {
-                Expr::Array(elems) => elems.len(),
-                _ => 0,
-            };
-            usage.in_loop || usage.count >= 2 || len >= 4
-        } else {
-            key.starts_with("fn:")
+        let qualify = match key {
+            HoistKey::U8Lut(_) | HoistKey::Loc(_) | HoistKey::PureFactory(_) => true,
+            HoistKey::Bstr(_) => usage.in_loop || usage.count >= 2,
+            HoistKey::ScalarArr(_) => {
+                let len = match expr {
+                    Expr::Array(elems) => elems.len(),
+                    _ => 0,
+                };
+                usage.in_loop || usage.count >= 2 || len >= 4
+            }
         };
         if !qualify {
             continue;
         }
-        let init_expr = if key.starts_with("arr:") {
-            wrap_typed_num_array(expr.clone(), 2)
-        } else {
-            expr.clone()
+        let init_expr = match key {
+            HoistKey::ScalarArr(_) => wrap_typed_num_array(expr.clone(), 2),
+            _ => expr.clone(),
         };
-        let dedup_key = if key.starts_with("arr:") || key.starts_with("u8lut:") {
-            format!("arr:{init_expr}")
-        } else {
-            key.clone()
+        let dedup_key = match key {
+            HoistKey::ScalarArr(_) | HoistKey::U8Lut(_) => {
+                HoistKey::ScalarArr(init_expr.to_string())
+            }
+            other => other.clone(),
         };
         let hc_name = if let Some(existing) = table_dedup.get(&dedup_key) {
             existing.clone()
@@ -760,7 +904,7 @@ pub(crate) fn run(
             let mut decl = jsast::const_(new_name.as_str(), init_expr);
             if bstr_strings {
                 crate::lower::bstr::rewrite(&mut decl, opts);
-                if key.starts_with("loc:") {
+                if matches!(key, HoistKey::Loc(_)) {
                     if let Stmt::Const(_, Expr::Object(entries)) = &mut decl {
                         if let Some((_, Expr::Call(callee, _))) = entries.first_mut() {
                             if let Expr::Member(ns, method) = callee.as_mut() {
@@ -792,16 +936,11 @@ pub(crate) fn run(
         let ur_name = fresh_item_name("$ur", &mut counter, table, defined);
         defined.insert(ur_name.clone());
         live.insert(ur_name.clone());
-        let abort_expr = Expr::Call(
-            Box::new(Expr::Member(
-                Box::new(Expr::Ident("__rt".to_owned())),
-                "abort_error".to_owned(),
-            )),
-            vec![Expr::New(
-                Box::new(Expr::Ident("Error".to_owned())),
-                vec![Expr::Str(
-                    "rustc_codegen_js: entered unreachable code".to_owned(),
-                )],
+        let abort_expr = jsast::rt_call(
+            "abort_error",
+            vec![jsast::new(
+                jsast::id("Error"),
+                vec![jsast::string("rustc_codegen_js: entered unreachable code")],
             )],
         );
         let decl = jsast::function(
@@ -824,8 +963,7 @@ pub(crate) fn run(
     };
 
     if !const_map.is_empty() || unreachable_fn.is_some() {
-        par_for_each_mut(lowered, |(item_name, res, _, _)| {
-            let Ok(lowered_item) = res else { return };
+        par_for_each_lowered_mut(lowered, |item_name, lowered_item| {
             let allow_u8_lut = !decl_binds_any(&lowered_item.decl, &["Uint8Array"]);
             let mut rewriter = HoistRewriter {
                 allow_bigint,

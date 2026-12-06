@@ -233,6 +233,36 @@ impl<T> JsArray<T> {
     }
 }
 
+/// Error returned by [`JsArray::try_get_checked`] when an element cannot be read as `T`.
+#[derive(Clone, Copy)]
+pub enum JsArrayGetError {
+    /// The requested index is greater than or equal to the array's length.
+    OutOfBounds,
+    /// An element exists at `index`, but its runtime JavaScript value failed [`HostValue`]
+    /// validation for `T`.
+    TypeMismatch(JsValue),
+}
+
+impl core::fmt::Debug for JsArrayGetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OutOfBounds => f.write_str("JsArrayGetError::OutOfBounds"),
+            Self::TypeMismatch(_) => f.write_str("JsArrayGetError::TypeMismatch(..)"),
+        }
+    }
+}
+
+impl core::fmt::Display for JsArrayGetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OutOfBounds => f.write_str("JavaScript array index out of bounds"),
+            Self::TypeMismatch(_) => f.write_str("JavaScript array element has unexpected type"),
+        }
+    }
+}
+
+impl core::error::Error for JsArrayGetError {}
+
 impl<T: HostValue> JsArray<T> {
     /// Reads an index as `T`.
     ///
@@ -253,6 +283,17 @@ impl<T: HostValue> JsArray<T> {
         } else {
             raw.try_read().ok()
         }
+    }
+
+    /// Reads an index as `T`, distinguishing out-of-bounds indices ([`JsArrayGetError::OutOfBounds`])
+    /// from elements whose runtime JavaScript value does not match `T`
+    /// ([`JsArrayGetError::TypeMismatch`]).
+    pub fn try_get_checked(&self, index: usize) -> Result<T, JsArrayGetError> {
+        if index >= self.len() {
+            return Err(JsArrayGetError::OutOfBounds);
+        }
+        let raw = array_get(self.as_untyped(), index);
+        raw.try_read().map_err(JsArrayGetError::TypeMismatch)
     }
 
     /// Writes an index using JavaScript array semantics.

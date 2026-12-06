@@ -1,4 +1,4 @@
-//! The object file: format 31.
+//! The object file: format 32.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib. It
 //! has two halves. The **text section** comes first: the codegen unit's prologue and every item's
@@ -26,9 +26,9 @@
 //! | S7 | sources | Independently deflated source text, retained for later source-map emission. |
 //!
 //! [`ItemSummary::fallback`] addresses the text section (`offset` from the start of the file),
-//! [`ItemSummary::body`] a blob in S3 and [`ItemSummary::origin`] a blob in S5, both relative to
-//! their section's start. A reader inflates a body only when it asks for it, which is what makes
-//! "decode only the reachable bodies" a property of the reader rather than of the writer.
+//! [`ItemSummary::body_blob`] a blob in S3 and [`ItemSummary::origin_blob`] a blob in S5, both
+//! relative to their section's start. A reader inflates a body only when it asks for it, which is
+//! what makes "decode only the reachable bodies" a property of the reader rather than of the writer.
 //!
 //! [`FORMAT_VERSION`] is bumped whenever any of this changes shape; postcard is not
 //! self-describing, so an object written in another shape would parse into something else rather
@@ -38,19 +38,22 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Deref;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ident::JsName;
 use crate::jir::codec::{self, Codec, CodecError};
+use crate::jir::decline::Decline;
 use crate::jir::hash::{Hash128, HashAlgorithm};
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
 use crate::jir::semantic::Body;
-use crate::jir::summary::{self, Availability, ItemClass, ItemSummary, SemanticKey};
+use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayload};
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 31;
+pub const FORMAT_VERSION: u16 = 32;
 
 /// The marker that opens the member and the trailer.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -125,49 +128,50 @@ pub struct ChunkTarget {
     pub role: crate::artifact::EntryRole,
 }
 
-/// How an item joins the program: its name, its rooting and its visibility.
+/// How an item joins the program: its name, its rooting, and its visibility.
 ///
-/// The three are separate facts and only look like one because a `#[no_mangle]` item in the crate
-/// being linked has all three. The same item read back out of a dependency's rlib keeps its exact
-/// name, because something outside the program may still call it by that name, but is neither a
-/// root nor part of this program's interface: a static archive hands out members that are asked
-/// for, it does not push its own exports into the program.
+/// The four legal combinations are represented directly as variants, making illegal boolean
+/// matrices (such as `exported && !root`, `exported && fixed_name.is_none()`, or
+/// `chunk.is_some() && !exported`) unrepresentable at compile time.
+///
+/// A `#[no_mangle]` item in the crate being linked is [`Linkage::Exported`]. When the same item is
+/// read back out of a dependency's rlib, [`Linkage::demote`] lowers it to [`Linkage::Fixed`] so it
+/// keeps its exact name (preventing minification renames) while ceasing to root or export itself.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Linkage {
-    /// The exact name the item must be emitted under. Minification never renames it.
-    pub fixed_name: Option<String>,
-    /// Whether the item is a dead-code-elimination root.
-    pub root: bool,
-    /// Whether the module's export clause names it. Only ES module output has one.
-    pub exported: bool,
-    /// Optional attribute-declared code-split chunk target (e.g. `#[js_export(chunk = "...")]`).
-    pub chunk: Option<ChunkTarget>,
+pub enum Linkage {
+    /// An item only this program refers to, under a minifiable name only this program sees.
+    #[default]
+    Internal,
+    /// An item emitted under an exact `name` that is neither a DCE root nor exported.
+    ///
+    /// Used for allocator shims, extern imports, and demoted dependency exports.
+    Fixed { name: JsName },
+    /// An item emitted under an exact `name` that is a DCE root, but not part of the module's
+    /// export interface (e.g. `global_asm!` poison items).
+    Rooted { name: JsName },
+    /// An item exposed to the host under `name` (`#[no_mangle]`, `#[export_name]`, `#[js_export]`):
+    /// fixed name, DCE root, and named in ES module export clauses, optionally targeting a
+    /// code-split chunk.
+    Exported {
+        name: JsName,
+        chunk: Option<ChunkTarget>,
+    },
 }
 
 impl Linkage {
     /// An item only this program refers to, under a name only this program sees.
     pub fn internal() -> Linkage {
-        Linkage::default()
+        Linkage::Internal
     }
 
     /// An item the program exposes to its host under `name`: `#[no_mangle]`, `#[export_name]`.
-    pub fn exported(name: String) -> Linkage {
-        Linkage {
-            fixed_name: Some(name),
-            root: true,
-            exported: true,
-            chunk: None,
-        }
+    pub fn exported(name: JsName) -> Linkage {
+        Linkage::Exported { name, chunk: None }
     }
 
     /// An item that keeps `name` and is a root, but is no part of the program's interface.
-    pub fn rooted(name: String) -> Linkage {
-        Linkage {
-            fixed_name: Some(name),
-            root: true,
-            exported: false,
-            chunk: None,
-        }
+    pub fn rooted(name: JsName) -> Linkage {
+        Linkage::Rooted { name }
     }
 
     /// An item that must be emitted under `name` and is nothing else: not a root, not exported.
@@ -175,19 +179,95 @@ impl Linkage {
     /// The allocator shim is the case. Its name is fixed because the calls to it are compiled into
     /// `library/alloc` under exactly that symbol, and it is not a root because a program that never
     /// allocates should not carry one.
-    pub fn fixed(name: String) -> Linkage {
-        Linkage {
-            fixed_name: Some(name),
-            root: false,
-            exported: false,
-            chunk: None,
+    pub fn fixed(name: JsName) -> Linkage {
+        Linkage::Fixed { name }
+    }
+
+    /// Attaches an attribute-declared code-split chunk target to an exported linkage.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a non-[`Linkage::Exported`] linkage.
+    pub fn with_chunk(self, chunk_name: String, role: crate::artifact::EntryRole) -> Self {
+        match self {
+            Linkage::Exported { name, .. } => Linkage::Exported {
+                name,
+                chunk: Some(ChunkTarget {
+                    name: chunk_name,
+                    role,
+                }),
+            },
+            other => panic!("cannot attach a chunk target to non-exported linkage {other:?}"),
         }
     }
 
-    /// Attaches an attribute-declared code-split chunk target to this linkage.
-    pub fn with_chunk(mut self, name: String, role: crate::artifact::EntryRole) -> Self {
-        self.chunk = Some(ChunkTarget { name, role });
-        self
+    /// Whether this item has internal linkage (not fixed, not rooted, not exported).
+    pub const fn is_internal(&self) -> bool {
+        matches!(self, Linkage::Internal)
+    }
+
+    /// Whether this item is a dead-code-elimination root.
+    pub const fn is_root(&self) -> bool {
+        matches!(self, Linkage::Rooted { .. } | Linkage::Exported { .. })
+    }
+
+    /// Whether the module's export clause names this item.
+    pub const fn is_exported(&self) -> bool {
+        matches!(self, Linkage::Exported { .. })
+    }
+
+    /// The exact name the item must be emitted under, if pinned. Minification never renames it.
+    pub const fn fixed_name(&self) -> Option<&JsName> {
+        match self {
+            Linkage::Internal => None,
+            Linkage::Fixed { name } | Linkage::Rooted { name } | Linkage::Exported { name, .. } => {
+                Some(name)
+            }
+        }
+    }
+
+    /// The exact name as `&str`, if pinned.
+    pub fn fixed_name_str(&self) -> Option<&str> {
+        self.fixed_name().map(JsName::as_str)
+    }
+
+    /// The attribute-declared code-split chunk target, if exported into a chunk.
+    pub const fn chunk(&self) -> Option<&ChunkTarget> {
+        match self {
+            Linkage::Exported { chunk, .. } => chunk.as_ref(),
+            Linkage::Internal | Linkage::Fixed { .. } | Linkage::Rooted { .. } => None,
+        }
+    }
+
+    /// Clears any chunk target while preserving exported linkage.
+    pub fn clear_chunk(&mut self) {
+        if let Linkage::Exported { chunk, .. } = self {
+            *chunk = None;
+        }
+    }
+
+    /// Ensures this item has a fixed name, upgrading [`Linkage::Internal`] to [`Linkage::Fixed`].
+    pub fn ensure_fixed_name(&mut self, fallback: JsName) {
+        if matches!(self, Linkage::Internal) {
+            *self = Linkage::Fixed { name: fallback };
+        }
+    }
+
+    /// Ensures this item is [`Linkage::Exported`], preserving any existing fixed name or chunk.
+    pub fn promote_to_exported(&mut self, fallback: JsName) {
+        match self {
+            Linkage::Exported { .. } => {}
+            Linkage::Internal => {
+                *self = Linkage::Exported {
+                    name: fallback,
+                    chunk: None,
+                };
+            }
+            Linkage::Fixed { name } | Linkage::Rooted { name } => {
+                let name = std::mem::replace(name, fallback);
+                *self = Linkage::Exported { name, chunk: None };
+            }
+        }
     }
 
     /// Turns this into the linkage of the same item seen from a dependency.
@@ -196,9 +276,12 @@ impl Linkage {
     /// from renaming a dependency's `#[no_mangle]` item that external JavaScript calls; dropping
     /// the rest is what keeps `compiler_builtins`' few hundred exports from rooting all of `core`.
     pub fn demote(&mut self) {
-        self.root = false;
-        self.exported = false;
-        self.chunk = None;
+        *self = match std::mem::take(self) {
+            Linkage::Internal => Linkage::Internal,
+            Linkage::Fixed { name } | Linkage::Rooted { name } | Linkage::Exported { name, .. } => {
+                Linkage::Fixed { name }
+            }
+        };
     }
 }
 
@@ -348,7 +431,7 @@ pub enum ObjectError {
     /// range, bytes that do not decode.
     Corrupt(String),
     /// A per-item decode failure (a body or origin blob).
-    Item { name: String, message: String },
+    Item { name: JsName, message: String },
 }
 
 impl fmt::Display for ObjectError {
@@ -388,18 +471,27 @@ impl From<CodecError> for ObjectError {
 // Writing
 // -------------------------------------------------------------------------------------------
 
+/// The JIR body input handed to [`Writer::push_item`].
+pub enum ItemInputBody<'a> {
+    /// An encoded JIR-S body and its origin table.
+    Available {
+        body: &'a Body,
+        origins: &'a OriginTable,
+    },
+    /// No JIR body; `0` records why the item is unavailable.
+    Unavailable(Decline),
+}
+
 /// What the producer knows about one item, before the writer places it.
 pub struct ItemInput<'a> {
     pub key: SemanticKey,
-    pub availability: Availability,
+    pub body: ItemInputBody<'a>,
     /// The item's `refs`, sorted, its own name excluded.
-    pub deps: Vec<String>,
+    pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
     pub order: Option<SourceOrder>,
     pub dts: bool,
-    /// The JIR body and its origins, when the item has them.
-    pub body: Option<(&'a Body, &'a OriginTable)>,
 }
 
 /// Builds one object: text section first, then the member, then the trailer.
@@ -451,70 +543,64 @@ impl Writer {
             ulen: js.len() as u64,
         };
 
-        let mut body_hash = None;
-        let mut semantic_hash = None;
-        let mut body_ref = None;
-        let mut origin_ref = None;
-        let mut abi = None;
-        let mut physical = None;
-        let mut class = ItemClass::empty();
-        if let Some((body, origins)) = item.body {
-            let bytes = codec::encode_body(body);
-            let hash = Hash128::of(&bytes);
-            let index = match self.blob_index.get(&hash) {
-                Some(index) => *index,
-                None => {
-                    let packed = self.header.codec.compress(&bytes);
-                    let entry = BlobEntry {
-                        hash,
-                        offset: self.body_bytes.len() as u64,
-                        clen: packed.len() as u64,
-                        ulen: bytes.len() as u64,
-                    };
-                    self.body_bytes.extend_from_slice(&packed);
-                    self.blobs.push(entry);
-                    self.blob_index.insert(hash, self.blobs.len() - 1);
-                    self.blobs.len() - 1
+        let payload = match item.body {
+            ItemInputBody::Available { body, origins } => {
+                let bytes = codec::encode_body(body);
+                let hash = Hash128::of(&bytes);
+                let index = match self.blob_index.get(&hash) {
+                    Some(index) => *index,
+                    None => {
+                        let packed = self.header.codec.compress(&bytes);
+                        let entry = BlobEntry {
+                            hash,
+                            offset: self.body_bytes.len() as u64,
+                            clen: packed.len() as u64,
+                            ulen: bytes.len() as u64,
+                        };
+                        self.body_bytes.extend_from_slice(&packed);
+                        self.blobs.push(entry);
+                        self.blob_index.insert(hash, self.blobs.len() - 1);
+                        self.blobs.len() - 1
+                    }
+                };
+                let normalized = summary::semantic_hash(body, &self.interns);
+                let physical = summary::PhysicalSummary::of(body, &self.interns.types, normalized);
+                let body_ref = self.blobs[index].blob_ref();
+
+                let origin_plain = codec::encode_origins(origins);
+                let origin_packed = self.header.codec.compress(&origin_plain);
+                let origin_ref = BlobRef {
+                    offset: self.origin_bytes.len() as u64,
+                    clen: origin_packed.len() as u64,
+                    ulen: origin_plain.len() as u64,
+                };
+                self.origin_bytes.extend_from_slice(&origin_packed);
+
+                let abi = body.as_fn().map(|func| func.signature.abi);
+                let class = ItemClass::of(body, &self.interns.types);
+                SummaryPayload::Available {
+                    body_hash: hash,
+                    semantic_hash: normalized,
+                    abi,
+                    physical,
+                    body: body_ref,
+                    origin: origin_ref,
+                    class,
                 }
-            };
-            body_hash = Some(hash);
-            let normalized = summary::semantic_hash(body, &self.interns);
-            semantic_hash = Some(normalized);
-            physical = summary::PhysicalSummary::of(body, &self.interns.types, normalized);
-            body_ref = Some(self.blobs[index].blob_ref());
-
-            let origin_plain = codec::encode_origins(origins);
-            let origin_packed = self.header.codec.compress(&origin_plain);
-            origin_ref = Some(BlobRef {
-                offset: self.origin_bytes.len() as u64,
-                clen: origin_packed.len() as u64,
-                ulen: origin_plain.len() as u64,
-            });
-            self.origin_bytes.extend_from_slice(&origin_packed);
-
-            if body.kind.is_function() {
-                abi = Some(body.signature.abi);
             }
-            class = ItemClass::of(body, &self.interns.types);
-        }
+            ItemInputBody::Unavailable(decline) => SummaryPayload::Unavailable { decline },
+        };
 
         self.summaries.push(ItemSummary {
             key: item.key,
-            body_hash,
-            semantic_hash,
-            availability: item.availability,
+            payload,
             deps: item.deps,
-            abi,
-            physical,
             kind: item.kind,
             linkage: item.linkage,
             order: item.order,
             dts: item.dts,
             fallback,
-            body: body_ref,
-            origin: origin_ref,
             estimated_bytes: js.len().min(u32::MAX as usize) as u32,
-            class,
         });
         self.summaries.len() - 1
     }
@@ -544,7 +630,7 @@ impl Writer {
         s3.extend_from_slice(&self.body_bytes);
         let mut summaries = self.summaries;
         for summary in &mut summaries {
-            if let Some(body) = &mut summary.body {
+            if let Some(body) = summary.body_blob_mut() {
                 body.offset += table_span;
             }
         }
@@ -616,24 +702,91 @@ impl Writer {
 // Reading
 // -------------------------------------------------------------------------------------------
 
-/// A read object: the header, the eagerly decoded tables, and the compressed blob sections kept
-/// for lazy decoding.
+/// The shared, immutable object backing retained inside `Arc<Object>` for lazy body, origin, and
+/// source decoding.
+///
+/// Unlike [`RawObject`], `Object` never holds the one-shot `text`, `baseline`, or `summaries`
+/// buffers, so sharing an `Arc<Object>` across items can never retain hollowed buffers.
 #[derive(Clone, Debug)]
 pub struct Object {
     pub header: Header,
     pub interns: Interns,
-    pub summaries: Vec<ItemSummary>,
     /// The S3 blob table.
     pub blobs: Vec<BlobEntry>,
-    /// The text section. Empty once the reader has [`Object::take_text`]n it.
-    pub text: String,
-    /// The producer's S4 payload.
-    pub baseline: Vec<u8>,
     /// The section table, for size reports.
     pub sections: Vec<SectionEntry>,
     bodies: Vec<u8>,
     origins: Vec<u8>,
     sources: Vec<u8>,
+}
+
+/// The one-shot eagerly read tables and text section separated from [`RawObject`] by
+/// [`RawObject::into_parts`].
+#[derive(Clone, Debug)]
+pub struct ObjectTables {
+    pub summaries: Vec<ItemSummary>,
+    pub text: String,
+    /// The producer's S4 payload.
+    pub baseline: Vec<u8>,
+}
+
+impl ObjectTables {
+    /// Slices `item`'s baseline JavaScript out of the text section.
+    pub fn text_of(&self, item: &ItemSummary) -> Result<&str, ObjectError> {
+        slice_fallback_text(&self.text, item)
+    }
+}
+
+/// A freshly read object file: the immutable [`Object`] backing paired with its one-shot
+/// `summaries`, `text`, and `baseline` buffers.
+///
+/// Call [`RawObject::into_parts`] to move the one-shot buffers out by value before wrapping the
+/// [`Object`] in `Arc<Object>`.
+#[derive(Clone, Debug)]
+pub struct RawObject {
+    pub object: Object,
+    pub summaries: Vec<ItemSummary>,
+    pub text: String,
+    /// The producer's S4 payload.
+    pub baseline: Vec<u8>,
+}
+
+impl RawObject {
+    /// Splits this raw object into its shared [`Object`] backing and one-shot [`ObjectTables`],
+    /// moving out `summaries`, `text`, and `baseline` without hollowing the `Object`.
+    pub fn into_parts(self) -> (Object, ObjectTables) {
+        (
+            self.object,
+            ObjectTables {
+                summaries: self.summaries,
+                text: self.text,
+                baseline: self.baseline,
+            },
+        )
+    }
+
+    /// Slices `item`'s baseline JavaScript out of the text section.
+    pub fn text_of(&self, item: &ItemSummary) -> Result<&str, ObjectError> {
+        slice_fallback_text(&self.text, item)
+    }
+}
+
+impl Deref for RawObject {
+    type Target = Object;
+
+    fn deref(&self) -> &Self::Target {
+        &self.object
+    }
+}
+
+fn slice_fallback_text<'a>(text: &'a str, item: &ItemSummary) -> Result<&'a str, ObjectError> {
+    let start = item.fallback.offset as usize;
+    let end = start.checked_add(item.fallback.clen as usize);
+    end.and_then(|end| text.get(start..end))
+        .ok_or_else(|| ObjectError::Item {
+            name: item.key.link_name.clone(),
+            message: "points outside the object body".to_owned(),
+        })
 }
 
 /// Whether `bytes` end in an object trailer (`MAGIC`). Cheap; does not validate anything else.
@@ -643,7 +796,7 @@ pub fn is_object(bytes: &[u8]) -> bool {
 
 /// Reads an object. `Ok(None)` for bytes with no trailer: something another producer wrote, or a
 /// finished program. A trailer in another format is an error.
-pub fn read(bytes: &[u8]) -> Result<Option<Object>, ObjectError> {
+pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
     if !is_object(bytes) {
         return Ok(None);
     }
@@ -730,17 +883,19 @@ pub fn read(bytes: &[u8]) -> Result<Option<Object>, ObjectError> {
     let blob_table_len = s3_cursor.u32()? as usize;
     let blobs: Vec<BlobEntry> = codec::decode(s3_cursor.take(blob_table_len)?, "blob table")?;
 
-    Ok(Some(Object {
-        header,
-        interns,
+    Ok(Some(RawObject {
+        object: Object {
+            header,
+            interns,
+            blobs,
+            sections,
+            bodies: s3.to_vec(),
+            origins: section(SectionId::Origins)?.to_vec(),
+            sources: section(SectionId::Sources)?.to_vec(),
+        },
         summaries,
-        blobs,
         text,
         baseline: section(SectionId::Baseline)?.to_vec(),
-        sections,
-        bodies: s3.to_vec(),
-        origins: section(SectionId::Origins)?.to_vec(),
-        sources: section(SectionId::Sources)?.to_vec(),
     }))
 }
 
@@ -755,27 +910,15 @@ impl Object {
         Ok(codec::decode(&bytes, "source texts")?)
     }
 
-    /// The item's baseline JavaScript.
-    pub fn text_of(&self, item: &ItemSummary) -> Result<&str, ObjectError> {
-        let start = item.fallback.offset as usize;
-        let end = start.checked_add(item.fallback.clen as usize);
-        end.and_then(|end| self.text.get(start..end))
-            .ok_or_else(|| ObjectError::Item {
-                name: item.key.link_name.clone(),
-                message: "points outside the object body".to_owned(),
-            })
-    }
-
-    /// Takes the text section out, for a reader that has sliced every item's JavaScript and does
-    /// not want to keep a second copy alive beside them.
-    pub fn take_text(&mut self) -> String {
-        std::mem::take(&mut self.text)
-    }
-
     /// Inflates and decodes the item's body. Verified against the interns by the caller (or use
     /// [`Object::decode_verified`]).
     pub fn body(&self, item: &ItemSummary) -> Result<Option<Body>, ObjectError> {
-        let Some(blob) = &item.body else {
+        let SummaryPayload::Available {
+            body: blob,
+            body_hash: expected,
+            ..
+        } = &item.payload
+        else {
             return Ok(None);
         };
         let bytes = self
@@ -784,14 +927,12 @@ impl Object {
                 name: item.key.link_name.clone(),
                 message: format!("body blob: {err}"),
             })?;
-        if let Some(expected) = item.body_hash {
-            let actual = Hash128::of(&bytes);
-            if actual != expected {
-                return Err(ObjectError::Item {
-                    name: item.key.link_name.clone(),
-                    message: format!("body blob hashes to {actual}, summary says {expected}"),
-                });
-            }
+        let actual = Hash128::of(&bytes);
+        if actual != *expected {
+            return Err(ObjectError::Item {
+                name: item.key.link_name.clone(),
+                message: format!("body blob hashes to {actual}, summary says {expected}"),
+            });
         }
         codec::decode_body(&bytes)
             .map(Some)
@@ -803,11 +944,11 @@ impl Object {
 
     /// Inflates and decodes the item's origin table.
     pub fn origins(&self, item: &ItemSummary) -> Result<Option<OriginTable>, ObjectError> {
-        let Some(blob) = &item.origin else {
+        let Some(blob) = item.origin_blob() else {
             return Ok(None);
         };
         let bytes = self
-            .inflate(&self.origins, blob)
+            .inflate(&self.origins, &blob)
             .map_err(|err| ObjectError::Item {
                 name: item.key.link_name.clone(),
                 message: format!("origin blob: {err}"),
@@ -920,28 +1061,17 @@ mod tests {
 
     fn scalar(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: IntRepr::Number,
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         TypeDescriptor {
             id: TypeId(id),
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(
+                size,
+                std::num::NonZeroU64::new(size.max(1)).expect("non-zero align"),
+            ),
             js: JsFacts {
                 int,
                 is_indirect: size == 0,
@@ -951,7 +1081,6 @@ mod tests {
                 peeled: TypeId(id),
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -966,7 +1095,7 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
             4,
         ));
@@ -1001,12 +1130,10 @@ mod tests {
     fn scalar_body(n: u64, take_ref: bool) -> Body {
         let mut locals = vec![
             Local {
-                id: LocalId(0),
                 role: LocalRole::Return,
                 ty: I32,
             },
             Local {
-                id: LocalId(1),
                 role: LocalRole::Argument,
                 ty: I32,
             },
@@ -1029,7 +1156,6 @@ mod tests {
         }];
         if take_ref {
             locals.push(Local {
-                id: LocalId(2),
                 role: LocalRole::Temporary,
                 ty: REF_I32,
             });
@@ -1043,17 +1169,8 @@ mod tests {
                 },
             });
         }
-        Body {
+        Body::Function(FnBody {
             item: item(n),
-            kind: BodyKind::Function {
-                locals: crate::index_vec::IndexVec::from(locals),
-                blocks: crate::index_vec::IndexVec::from(vec![BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements,
-                    terminator: Terminator::Return,
-                }]),
-            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![I32],
@@ -1065,10 +1182,17 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-        }
+            locals: crate::index_vec::IndexVec::from(locals),
+            blocks: crate::index_vec::IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements,
+                terminator: Terminator::Return,
+            }]),
+        })
     }
 
     fn origins_for(body: &Body, interns: &mut Interns) -> OriginTable {
+        use crate::index_vec::IndexVec;
         let path = interns.intern_str("crate::f");
         let origin = Origin {
             kind: OriginKind::Statement,
@@ -1077,10 +1201,10 @@ mod tests {
             inline_stack: Vec::new(),
         };
         OriginTable {
-            origins: vec![origin],
+            origins: IndexVec::from(vec![origin]),
             statements: vec![OriginId(0); body.statement_count()],
-            terminators: vec![OriginId(0); body.function_blocks().len()],
-            locals: vec![OriginId(0); body.function_locals().len()],
+            terminators: IndexVec::from_elem(OriginId(0), body.function_blocks().len()),
+            locals: IndexVec::from_elem(OriginId(0), body.function_locals().len()),
             item_path: path,
             root: None,
         }
@@ -1093,21 +1217,23 @@ mod tests {
     ) -> ItemInput<'a> {
         ItemInput {
             key: SemanticKey {
-                link_name: name.to_owned(),
-                item: body.map(|(body, _)| body.item),
+                link_name: JsName::new(name.to_owned()),
+                item: body.map(|(body, _)| body.item()),
             },
-            availability: match body {
-                Some(_) => Availability::Available,
-                None => Availability::Unavailable(crate::jir::Decline::Encode(
+            body: match body {
+                Some((body, origins)) => ItemInputBody::Available { body, origins },
+                None => ItemInputBody::Unavailable(crate::jir::Decline::Encode(
                     crate::jir::decline::EncodeDecline::Synthesized,
                 )),
             },
-            deps: deps.iter().map(|dep| (*dep).to_owned()).collect(),
+            deps: deps
+                .iter()
+                .map(|dep| JsName::new((*dep).to_owned()))
+                .collect(),
             kind: ItemKind::Fn,
             linkage: Linkage::internal(),
             order: None,
             dts: false,
-            body,
         }
     }
 
@@ -1186,15 +1312,21 @@ mod tests {
         );
         assert_eq!(object.summaries[1].deps, ["a", "x"]);
         assert_eq!(object.summaries[1].estimated_bytes, 34);
-        assert_eq!(object.summaries[0].body_hash, object.summaries[2].body_hash);
-        assert_ne!(object.summaries[0].body_hash, object.summaries[1].body_hash);
-        assert!(object.summaries[3].body.is_none());
-        assert!(object.summaries[3].physical.is_none());
-        assert!(!object.summaries[3].availability.is_available());
-        assert_eq!(object.summaries[0].class, ItemClass::SCALAR_LEAF);
-        assert_eq!(object.summaries[1].class, ItemClass::REFS);
         assert_eq!(
-            object.summaries[0].abi,
+            object.summaries[0].body_hash(),
+            object.summaries[2].body_hash()
+        );
+        assert_ne!(
+            object.summaries[0].body_hash(),
+            object.summaries[1].body_hash()
+        );
+        assert!(object.summaries[3].body_blob().is_none());
+        assert!(object.summaries[3].physical().is_none());
+        assert!(!object.summaries[3].is_available());
+        assert_eq!(object.summaries[0].class(), ItemClass::SCALAR_LEAF);
+        assert_eq!(object.summaries[1].class(), ItemClass::REFS);
+        assert_eq!(
+            object.summaries[0].abi(),
             Some(AbiSignature {
                 parameters: 1,
                 spread: None,
@@ -1203,22 +1335,24 @@ mod tests {
             })
         );
 
-        for (summary, expected) in object.summaries.iter().zip(&bodies) {
-            let (body, origins) = object.decode_verified(summary).unwrap().unwrap();
+        let (shared_object, tables) = object.into_parts();
+        assert_eq!(tables.baseline, b"S4");
+        for (summary, expected) in tables.summaries.iter().zip(&bodies) {
+            let (body, origins) = shared_object.decode_verified(summary).unwrap().unwrap();
             assert_eq!(&body, expected);
             assert_eq!(origins.locals.len(), body.function_locals().len());
-            let physical = summary.physical.as_ref().expect("a function summary");
-            assert_eq!(
-                physical.validate(
+            let physical = summary.physical().expect("a function summary");
+            let validated = physical
+                .validate(
                     &body,
-                    &object.interns.types,
-                    summary::semantic_hash(&body, &object.interns)
-                ),
-                Ok(())
-            );
+                    &shared_object.interns.types,
+                    summary::semantic_hash(&body, &shared_object.interns),
+                )
+                .expect("physical summary validates");
+            assert_eq!(validated.summary(), physical);
         }
-        assert!(object
-            .decode_verified(&object.summaries[3])
+        assert!(shared_object
+            .decode_verified(&tables.summaries[3])
             .unwrap()
             .is_none());
     }
@@ -1252,7 +1386,9 @@ mod tests {
     fn a_body_whose_hash_disagrees_with_its_summary_is_rejected() {
         let (bytes, _) = sample();
         let mut object = read(&bytes).unwrap().unwrap();
-        object.summaries[0].body_hash = Some(Hash128::of(b"nope"));
+        if let SummaryPayload::Available { body_hash, .. } = &mut object.summaries[0].payload {
+            *body_hash = Hash128::of(b"nope");
+        }
         let err = object.decode_verified(&object.summaries[0]).unwrap_err();
         assert!(
             matches!(&err, ObjectError::Item { name, message } if name == "a" && message.contains("hashes to")),
@@ -1319,10 +1455,6 @@ mod tests {
 
         let mut with_call = plain.clone();
         with_call.function_blocks_mut().unwrap()[BlockId(0)].terminator = Terminator::Call(Call {
-            function: Operand {
-                ty: UNIT,
-                kind: OperandKind::Constant(Constant::ZeroSized),
-            },
             callee: Callee::Runtime {
                 member: crate::jir::StrId(0),
                 sysroot: true,
@@ -1333,18 +1465,18 @@ mod tests {
             target: None,
             unwind: Unwind::Cleanup(BlockId(0)),
             track_caller: crate::jir::CallerLocation::None,
-            host: None,
         });
         assert_eq!(
             ItemClass::of(&with_call, &interns.types),
             ItemClass::HOST.union(ItemClass::UNWIND)
         );
 
-        let mut static_body = plain;
-        static_body.kind = BodyKind::Static {
+        let static_body = Body::Static(StaticBody {
+            item: plain.item(),
+            ty: UNIT,
             init: ConstTree::Unit,
             mutable: false,
-        };
+        });
         assert_eq!(
             ItemClass::of(&static_body, &interns.types),
             ItemClass::STATIC
@@ -1353,11 +1485,11 @@ mod tests {
 
     #[test]
     fn chunk_target_round_trips_and_clears_on_demote() {
-        let mut linkage = Linkage::exported("mount_counter".to_owned())
+        let mut linkage = Linkage::exported(JsName::new("mount_counter".to_owned()))
             .with_chunk("counter".to_owned(), crate::artifact::EntryRole::Island);
         assert_eq!(
-            linkage.chunk,
-            Some(ChunkTarget {
+            linkage.chunk(),
+            Some(&ChunkTarget {
                 name: "counter".to_owned(),
                 role: crate::artifact::EntryRole::Island,
             })
@@ -1372,9 +1504,15 @@ mod tests {
         assert_eq!(object.summaries[0].linkage, linkage);
 
         linkage.demote();
-        assert_eq!(linkage.fixed_name.as_deref(), Some("mount_counter"));
-        assert!(!linkage.root);
-        assert!(!linkage.exported);
-        assert_eq!(linkage.chunk, None);
+        assert_eq!(linkage.fixed_name_str(), Some("mount_counter"));
+        assert!(!linkage.is_root());
+        assert!(!linkage.is_exported());
+        assert_eq!(linkage.chunk(), None);
+        assert_eq!(
+            linkage,
+            Linkage::Fixed {
+                name: JsName::new("mount_counter".to_owned())
+            }
+        );
     }
 }

@@ -62,7 +62,7 @@ impl CopyElideCache {
         func: &Func,
         table: &TypeTable,
         cfg: &Cfg,
-        reach: &mut CfgReach,
+        reach: &mut CfgReach<'_>,
         ref_cache: &mut RefTypeCache,
     ) -> (&DefUse, &[Vec<UseLoc>], &[bool]) {
         let du = self.du.get_or_insert_with(|| DefUse::of(func));
@@ -267,7 +267,6 @@ fn root_has_disjoint_fields(
         }
         Some(OpKind::Call {
             semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-            host: None,
             ..
         }) => !is_ptr_or_ref(table, func.values[root].ty),
         Some(OpKind::Aggregate { fields, .. }) => {
@@ -300,8 +299,7 @@ fn is_non_escaping_other_arg(
 }
 
 fn loc_strictly_before_consume(
-    cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     loc: UseLoc,
     consume_loc: UseLoc,
     extra_after_bb: Option<RBlockId>,
@@ -313,20 +311,20 @@ fn loc_strictly_before_consume(
             let ok_before = match consume_loc {
                 UseLoc::Op(_, c_oi) if u_bb == consume_bb => u_oi < c_oi,
                 UseLoc::Term(_) if u_bb == consume_bb => true,
-                _ => !reach.can_reach_without(cfg, consume_bb, u_bb, root_bb),
+                _ => !reach.can_reach_without(consume_bb, u_bb, root_bb),
             };
             let ok_after = extra_after_bb.is_none_or(|after_bb| {
                 after_bb == root_bb
-                    || (after_bb != u_bb && !reach.can_reach_without(cfg, after_bb, u_bb, root_bb))
+                    || (after_bb != u_bb && !reach.can_reach_without(after_bb, u_bb, root_bb))
             });
             ok_before && ok_after
         }
         UseLoc::Term(u_bb) => {
             let ok_before =
-                u_bb != consume_bb && !reach.can_reach_without(cfg, consume_bb, u_bb, root_bb);
+                u_bb != consume_bb && !reach.can_reach_without(consume_bb, u_bb, root_bb);
             let ok_after = extra_after_bb.is_none_or(|after_bb| {
                 after_bb == root_bb
-                    || (after_bb != u_bb && !reach.can_reach_without(cfg, after_bb, u_bb, root_bb))
+                    || (after_bb != u_bb && !reach.can_reach_without(after_bb, u_bb, root_bb))
             });
             ok_before && ok_after
         }
@@ -340,13 +338,12 @@ fn loc_strictly_before_consume(
 /// `consume_loc`) that all execute strictly before `consume_loc`.
 #[allow(
     clippy::too_many_arguments,
-    reason = "CFG/def-use borrow-liveness check needs function, type table, CFG, reachability, ref cache, sites, and target"
+    reason = "CFG/def-use borrow-liveness check needs function, type table, reachability, ref cache, sites, and target"
 )]
 fn is_dead_readonly_borrow_before(
     func: &Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     ref_cache: &mut RefTypeCache,
     sites: &[Vec<UseLoc>],
     borrow_res: ValueId,
@@ -361,7 +358,7 @@ fn is_dead_readonly_borrow_before(
 
     while let Some(v) = stack.pop() {
         for &loc in &sites[v.0 as usize] {
-            if !loc_strictly_before_consume(cfg, reach, loc, consume_loc, extra_after_bb, root_bb) {
+            if !loc_strictly_before_consume(reach, loc, consume_loc, extra_after_bb, root_bb) {
                 return false;
             }
             let UseLoc::Op(u_bb, u_oi) = loc else {
@@ -445,10 +442,9 @@ fn is_dead_readonly_borrow_before(
                     }
                 }
                 OpKind::Call {
-                    callee: crate::jir::semantic::Callee::Direct { .. },
+                    callee: crate::jir::repr::RCallee::Direct { .. },
                     args,
                     semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-                    host: None,
                     ..
                 } => {
                     if let Some(res) = u_op.result {
@@ -471,7 +467,6 @@ fn is_dead_readonly_borrow_before(
                                         });
                                         if is_tag_or_nop {
                                             loc_strictly_before_consume(
-                                                cfg,
                                                 reach,
                                                 rloc,
                                                 consume_loc,
@@ -480,17 +475,15 @@ fn is_dead_readonly_borrow_before(
                                             )
                                         } else {
                                             r_bb != consume_bb
-                                                && !reach.can_reach_without(
-                                                    cfg, consume_bb, r_bb, root_bb,
-                                                )
-                                                && !reach.can_reach_without(
-                                                    cfg, r_bb, consume_bb, root_bb,
-                                                )
+                                                && !reach
+                                                    .can_reach_without(consume_bb, r_bb, root_bb)
+                                                && !reach
+                                                    .can_reach_without(r_bb, consume_bb, root_bb)
                                                 && extra_after_bb.is_none_or(|after_bb| {
                                                     after_bb == root_bb
                                                         || (after_bb != r_bb
                                                             && !reach.can_reach_without(
-                                                                cfg, after_bb, r_bb, root_bb,
+                                                                after_bb, r_bb, root_bb,
                                                             ))
                                                 })
                                         }
@@ -503,22 +496,19 @@ fn is_dead_readonly_borrow_before(
                                         );
                                         if is_switch_only {
                                             r_bb != consume_bb
-                                                && !reach.can_reach_without(
-                                                    cfg, consume_bb, r_bb, root_bb,
-                                                )
+                                                && !reach
+                                                    .can_reach_without(consume_bb, r_bb, root_bb)
                                         } else {
                                             r_bb != consume_bb
-                                                && !reach.can_reach_without(
-                                                    cfg, consume_bb, r_bb, root_bb,
-                                                )
-                                                && !reach.can_reach_without(
-                                                    cfg, r_bb, consume_bb, root_bb,
-                                                )
+                                                && !reach
+                                                    .can_reach_without(consume_bb, r_bb, root_bb)
+                                                && !reach
+                                                    .can_reach_without(r_bb, consume_bb, root_bb)
                                                 && extra_after_bb.is_none_or(|after_bb| {
                                                     after_bb == root_bb
                                                         || (after_bb != r_bb
                                                             && !reach.can_reach_without(
-                                                                cfg, after_bb, r_bb, root_bb,
+                                                                after_bb, r_bb, root_bb,
                                                             ))
                                                 })
                                         }
@@ -557,7 +547,7 @@ fn is_exclusively_consumed_at(
     func: &Func,
     table: &TypeTable,
     cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     ref_cache: &mut RefTypeCache,
     du: &DefUse,
     incoming: &[Vec<(RBlockId, &[ValueId])>],
@@ -575,11 +565,11 @@ fn is_exclusively_consumed_at(
     let consume_bb = consume_loc.block();
 
     // At most one execution of `consume_bb` per dynamic definition of `root`.
-    if reach.can_reach_without(cfg, consume_bb, consume_bb, root_bb) {
+    if reach.can_reach_without(consume_bb, consume_bb, root_bb) {
         return None;
     }
     if let Some(after_bb) = extra_after_bb {
-        if after_bb != root_bb && reach.can_reach_without(cfg, after_bb, consume_bb, root_bb) {
+        if after_bb != root_bb && reach.can_reach_without(after_bb, consume_bb, root_bb) {
             return None;
         }
     }
@@ -668,12 +658,12 @@ fn is_exclusively_consumed_at(
                         let reachable_after = match consume_loc {
                             UseLoc::Op(_, c_oi) if u_bb == consume_bb => u_oi >= c_oi,
                             UseLoc::Term(_) if u_bb == consume_bb => false,
-                            _ => reach.can_reach_without(cfg, consume_bb, u_bb, root_bb),
+                            _ => reach.can_reach_without(consume_bb, u_bb, root_bb),
                         };
                         let after_edge_reaches = extra_after_bb.is_some_and(|after_bb| {
                             after_bb != root_bb
                                 && (after_bb == u_bb
-                                    || reach.can_reach_without(cfg, after_bb, u_bb, root_bb))
+                                    || reach.can_reach_without(after_bb, u_bb, root_bb))
                         });
                         if reachable_after || after_edge_reaches {
                             return None;
@@ -684,7 +674,7 @@ fn is_exclusively_consumed_at(
                             let moves_before = match consume_loc {
                                 UseLoc::Op(_, c_oi) if u_bb == consume_bb => u_oi < c_oi,
                                 UseLoc::Term(_) if u_bb == consume_bb => true,
-                                _ => reach.can_reach_without(cfg, u_bb, consume_bb, root_bb),
+                                _ => reach.can_reach_without(u_bb, consume_bb, root_bb),
                             };
                             if moves_before {
                                 return None;
@@ -720,7 +710,6 @@ fn is_exclusively_consumed_at(
                             is_dead_readonly_borrow_before(
                                 func,
                                 table,
-                                cfg,
                                 reach,
                                 ref_cache,
                                 sites,
@@ -734,7 +723,6 @@ fn is_exclusively_consumed_at(
                     };
                     if is_readonly {
                         if !loc_strictly_before_consume(
-                            cfg,
                             reach,
                             loc,
                             consume_loc,
@@ -745,12 +733,12 @@ fn is_exclusively_consumed_at(
                         }
                     } else {
                         let ok_excl = u_bb != consume_bb
-                            && !reach.can_reach_without(cfg, consume_bb, u_bb, root_bb)
-                            && !reach.can_reach_without(cfg, u_bb, consume_bb, root_bb);
+                            && !reach.can_reach_without(consume_bb, u_bb, root_bb)
+                            && !reach.can_reach_without(u_bb, consume_bb, root_bb);
                         let ok_after = extra_after_bb.is_none_or(|after_bb| {
                             after_bb == root_bb
                                 || (after_bb != u_bb
-                                    && !reach.can_reach_without(cfg, after_bb, u_bb, root_bb))
+                                    && !reach.can_reach_without(after_bb, u_bb, root_bb))
                         });
                         if !ok_excl || !ok_after {
                             return None;
@@ -759,12 +747,12 @@ fn is_exclusively_consumed_at(
                 }
                 UseLoc::Term(u_bb) => {
                     let ok_excl = u_bb != consume_bb
-                        && !reach.can_reach_without(cfg, consume_bb, u_bb, root_bb)
-                        && !reach.can_reach_without(cfg, u_bb, consume_bb, root_bb);
+                        && !reach.can_reach_without(consume_bb, u_bb, root_bb)
+                        && !reach.can_reach_without(u_bb, consume_bb, root_bb);
                     let ok_after = extra_after_bb.is_none_or(|after_bb| {
                         after_bb == root_bb
                             || (after_bb != u_bb
-                                && !reach.can_reach_without(cfg, after_bb, u_bb, root_bb))
+                                && !reach.can_reach_without(after_bb, u_bb, root_bb))
                     });
                     if !ok_excl || !ok_after {
                         return None;
@@ -788,7 +776,7 @@ fn compute_fresh_owned(
     func: &Func,
     table: &TypeTable,
     cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     ref_cache: &mut RefTypeCache,
     du: &DefUse,
     incoming: &[Vec<(RBlockId, &[ValueId])>],
@@ -878,7 +866,6 @@ fn compute_fresh_owned(
                     | OpKind::RawView { .. } => true,
                     OpKind::Call {
                         semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-                        host: None,
                         ..
                     } => !is_ptr_or_ref(table, def.ty),
                     OpKind::Move(src) => {
@@ -942,10 +929,8 @@ fn has_candidate_clone_copy(
                 continue;
             }
             if only_non_scalarizable {
-                let pea_copy_safe =
-                    super::super::candidates::shape(table, copy_ty, 0).is_some_and(|fields| {
-                        super::super::candidates::shape_survives_copy(table, &fields)
-                    });
+                let pea_copy_safe = super::super::candidates::scalar_shape(table, copy_ty)
+                    .is_some_and(|shape| shape.survives_copy);
                 if pea_copy_safe {
                     continue;
                 }
@@ -962,7 +947,7 @@ fn elide_readonly_copies(
     func: &mut Func,
     table: &TypeTable,
     cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
 ) -> bool {
@@ -1092,7 +1077,7 @@ fn elide_readonly_copies(
                                                         matches!(l, UseLoc::Op(_, l_oi) if l_oi < u_oi)
                                                     } else {
                                                         !reach.can_reach_without(
-                                                            cfg, u_bb, l_bb, root_bb,
+                                                            u_bb, l_bb, root_bb,
                                                         )
                                                     }
                                                 }),
@@ -1106,7 +1091,7 @@ fn elide_readonly_copies(
                                         if u_bb == l_bb {
                                             true
                                         } else {
-                                            !reach.can_reach_without(cfg, u_bb, l_bb, root_bb)
+                                            !reach.can_reach_without(u_bb, l_bb, root_bb)
                                         }
                                     }),
                                 };
@@ -1155,7 +1140,7 @@ fn elide_dead_copies_filtered(
     func: &mut Func,
     table: &TypeTable,
     cfg: &Cfg,
-    reach: &mut CfgReach,
+    reach: &mut CfgReach<'_>,
     ref_cache: &mut RefTypeCache,
     cache: &mut CopyElideCache,
     only_non_scalarizable: bool,
@@ -1185,10 +1170,8 @@ fn elide_dead_copies_filtered(
                     continue;
                 }
                 if only_non_scalarizable {
-                    let pea_copy_safe = super::super::candidates::shape(table, copy_ty, 0)
-                        .is_some_and(|fields| {
-                            super::super::candidates::shape_survives_copy(table, &fields)
-                        });
+                    let pea_copy_safe = super::super::candidates::scalar_shape(table, copy_ty)
+                        .is_some_and(|shape| shape.survives_copy);
                     if pea_copy_safe {
                         continue;
                     }
@@ -1678,11 +1661,11 @@ fn elide_replace_take_copies(
     true
 }
 
-fn run_copy_elide_fixpoint(
+fn run_copy_elide_fixpoint<'cfg>(
     func: &mut Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach_cache: &mut Option<CfgReach>,
+    cfg: &'cfg Cfg,
+    reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
     max_iters: usize,
     only_non_scalarizable: bool,
@@ -1725,11 +1708,11 @@ fn run_copy_elide_fixpoint(
 /// Pre-PEA pass: promotes `Copy(src)` -> `Move(src)` ONLY for types whose `Copy` PEA cannot
 /// scalarize (types containing `needs_clone` fields such as `(&[u8], &[u8])` or `Option<Token>`),
 /// so `Analysis::of` sees `Move` instead of escaping both `src` and `copy_res`.
-pub(super) fn elide_non_scalarizable_copies(
+pub(super) fn elide_non_scalarizable_copies<'cfg>(
     func: &mut Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach_cache: &mut Option<CfgReach>,
+    cfg: &'cfg Cfg,
+    reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
 ) -> bool {
     run_copy_elide_fixpoint(func, table, cfg, reach_cache, ref_cache, 3, true)
@@ -1737,11 +1720,11 @@ pub(super) fn elide_non_scalarizable_copies(
 
 /// Runs duplicate-parameter elimination, read-only `Copy` forwarding, `Option::take` /
 /// `mem::replace` clone elision, and cross-block dead `Copy` -> `Move` elision to a short fixpoint.
-pub(super) fn elide_cross_block_copies(
+pub(super) fn elide_cross_block_copies<'cfg>(
     func: &mut Func,
     table: &TypeTable,
-    cfg: &Cfg,
-    reach_cache: &mut Option<CfgReach>,
+    cfg: &'cfg Cfg,
+    reach_cache: &mut Option<CfgReach<'cfg>>,
     ref_cache: &mut RefTypeCache,
 ) -> bool {
     run_copy_elide_fixpoint(func, table, cfg, reach_cache, ref_cache, 5, false)

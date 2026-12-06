@@ -322,28 +322,60 @@ fn nested_ternaries() {
 
 #[test]
 fn assignments_are_right_associative_and_nest_under_conditionals() {
-    assert_eq!(p(assign(id("a"), id("b"))), "a = b");
-    assert_eq!(p(assign(id("a"), assign(id("b"), num(1)))), "a = b = 1");
-    assert_eq!(p(assign(member(id("a"), "b"), num(1))), "a.b = 1");
-    assert_eq!(p(assign(index(id("a"), num(0)), num(1))), "a[0] = 1");
+    assert_eq!(p(assign(AssignTarget::ident("a"), id("b"))), "a = b");
     assert_eq!(
-        p(binary(BinOp::Add, assign(id("a"), num(1)), num(2))),
+        p(assign(
+            AssignTarget::ident("a"),
+            assign(AssignTarget::ident("b"), num(1))
+        )),
+        "a = b = 1"
+    );
+    assert_eq!(
+        p(assign(AssignTarget::member(id("a"), "b"), num(1))),
+        "a.b = 1"
+    );
+    assert_eq!(
+        p(assign(AssignTarget::index(id("a"), num(0)), num(1))),
+        "a[0] = 1"
+    );
+    assert_eq!(
+        p(binary(
+            BinOp::Add,
+            assign(AssignTarget::ident("a"), num(1)),
+            num(2)
+        )),
         "(a = 1) + 2"
     );
     assert_eq!(
-        p(cond(id("c"), assign(id("a"), num(1)), num(2))),
+        p(cond(
+            id("c"),
+            assign(AssignTarget::ident("a"), num(1)),
+            num(2)
+        )),
         "c ? a = 1 : 2"
     );
     assert_eq!(
-        p(compound_assign(CompoundOp::Add, id("a"), num(1))),
+        p(compound_assign(
+            CompoundOp::Add,
+            AssignTarget::ident("a"),
+            num(1)
+        )),
         "a += 1"
     );
     assert_eq!(
-        p(compound_assign(CompoundOp::UShr, id("a"), num(0))),
+        p(compound_assign(
+            CompoundOp::UShr,
+            AssignTarget::ident("a"),
+            num(0)
+        )),
         "a >>>= 0"
     );
     assert_eq!(
-        p(compound_assign(CompoundOp::Sub, id("a"), num(-1))),
+        p(compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::ident("a"),
+            num(-1)
+        )),
         "a -= -1"
     );
 }
@@ -355,7 +387,7 @@ fn es2018_logical_assignment_snapshots_member_references() {
     assert_eq!(
         render(compound_assign(
             CompoundOp::Or,
-            id("value"),
+            AssignTarget::ident("value"),
             call(id("make"), vec![]),
         )),
         "value || (value = make())"
@@ -363,7 +395,7 @@ fn es2018_logical_assignment_snapshots_member_references() {
     assert_eq!(
         render(compound_assign(
             CompoundOp::Or,
-            member(call(id("object"), vec![]), "value"),
+            AssignTarget::member(call(id("object"), vec![]), "value"),
             call(id("make"), vec![]),
         )),
         "((__rcgjs_es2018_object_0) => __rcgjs_es2018_object_0.value || \
@@ -372,7 +404,7 @@ fn es2018_logical_assignment_snapshots_member_references() {
     assert_eq!(
         render(compound_assign(
             CompoundOp::And,
-            index(call(id("object"), vec![]), call(id("key"), vec![])),
+            AssignTarget::index(call(id("object"), vec![]), call(id("key"), vec![])),
             call(id("make"), vec![]),
         )),
         "((__rcgjs_es2018_object_0, __rcgjs_es2018_key_0) => \
@@ -384,7 +416,7 @@ fn es2018_logical_assignment_snapshots_member_references() {
 #[test]
 fn nullish_assignment_is_es2018_and_not_falsy_assignment() {
     let rendered = p(nullish_assign(
-        member(call(id("object"), vec![]), "value"),
+        AssignTarget::member(call(id("object"), vec![]), "value"),
         call(id("make"), vec![]),
     ));
     assert!(!rendered.contains("??="), "{rendered}");
@@ -430,7 +462,10 @@ fn arrays_and_cells() {
     );
     assert_eq!(p(object_of(vec![("v", num(0))])), "{ v: 0 }");
     assert_eq!(p(member(id("c"), "v")), "c.v");
-    assert_eq!(p(assign(member(id("c"), "v"), num(1))), "c.v = 1");
+    assert_eq!(
+        p(assign(AssignTarget::member(id("c"), "v"), num(1))),
+        "c.v = 1"
+    );
 }
 
 #[test]
@@ -456,7 +491,7 @@ fn arrows_and_accessors() {
                 "set",
                 arrow(
                     vec!["v".to_owned()],
-                    assign(member(id("s"), "field"), id("v"))
+                    assign(AssignTarget::member(id("s"), "field"), id("v"))
                 )
             ),
         ])),
@@ -469,7 +504,7 @@ fn arrows_and_accessors() {
                 "set",
                 arrow(
                     vec!["v".to_owned()],
-                    assign(index(id("t"), num(0)), id("v"))
+                    assign(AssignTarget::index(id("t"), num(0)), id("v"))
                 )
             ),
         ])),
@@ -568,7 +603,7 @@ fn declarations_and_simple_statements() {
         "throw new Error(\"unreachable\");\n"
     );
     assert_eq!(
-        stmt_to_string(&assign_stmt(member(id("a"), "b"), num(1))),
+        stmt_to_string(&assign_stmt(AssignTarget::member(id("a"), "b"), num(1))),
         "a.b = 1;\n"
     );
 }
@@ -623,7 +658,11 @@ fn while_loops_nest_and_indent() {
     let stmt = while_(
         binary(BinOp::Lt, id("i"), num(10)),
         vec![
-            expr_stmt(compound_assign(CompoundOp::Add, id("i"), num(1))),
+            expr_stmt(compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("i"),
+                num(1),
+            )),
             if_(binary(BinOp::Eq, id("i"), num(5)), vec![Stmt::Break(None)]),
         ],
     );
@@ -645,10 +684,14 @@ fn switch_cases_are_flat_and_support_fallthrough_labels() {
     let stmt = switch(
         id("bb"),
         vec![
-            case(vec![num(0)], vec![assign_stmt(id("x"), num(1))]),
-            case(
-                vec![num(1), num(2)],
-                vec![assign_stmt(id("x"), num(2)), continue_("L")],
+            case(num(0), vec![assign_stmt(AssignTarget::ident("x"), num(1))]),
+            cases(
+                num(1),
+                vec![num(2)],
+                vec![
+                    assign_stmt(AssignTarget::ident("x"), num(2)),
+                    continue_("L"),
+                ],
             ),
             default_case(vec![throw_error("unreachable")]),
         ],
@@ -684,7 +727,7 @@ fn labeled_statements_share_the_line() {
         "L: for (;;) {\n  break;\n}\n"
     );
     assert_eq!(
-        stmt_to_string(&Stmt::LoopForever(None, vec![Stmt::Break(None)])),
+        stmt_to_string(&Stmt::LoopForever(vec![Stmt::Break(None)])),
         "for (;;) {\n  break;\n}\n"
     );
 }
@@ -788,7 +831,7 @@ fn sample_program() -> Vec<Stmt> {
                     "set",
                     arrow(
                         vec!["v".to_owned()],
-                        assign(member(id("self"), "count"), id("v")),
+                        assign(AssignTarget::member(id("self"), "count"), id("v")),
                     ),
                 ),
             ]),
@@ -799,44 +842,47 @@ fn sample_program() -> Vec<Stmt> {
                 bb(),
                 vec![
                     case(
-                        vec![num(0)],
+                        num(0),
                         vec![
                             comment("bb0: entry"),
-                            assign_stmt(sum(), num(0)),
-                            assign_stmt(i(), num(0)),
-                            assign_stmt(bb(), num(1)),
+                            assign_stmt(AssignTarget::ident("sum"), num(0)),
+                            assign_stmt(AssignTarget::ident("i"), num(0)),
+                            assign_stmt(AssignTarget::ident("bb"), num(1)),
                             continue_("L"),
                         ],
                     ),
                     case(
-                        vec![num(1)],
+                        num(1),
                         vec![
                             assign_stmt(
-                                bb(),
+                                AssignTarget::ident("bb"),
                                 cond(binary(BinOp::Lt, i(), id("n")), num(2), num(3)),
                             ),
                             continue_("L"),
                         ],
                     ),
                     case(
-                        vec![num(2)],
+                        num(2),
                         vec![
                             assign_stmt(
-                                sum(),
+                                AssignTarget::ident("sum"),
                                 i32_wrap(binary(BinOp::Add, sum(), imul(i(), num(2)))),
                             ),
-                            assign_stmt(i(), i32_wrap(binary(BinOp::Add, i(), num(1)))),
-                            assign_stmt(bb(), num(1)),
+                            assign_stmt(
+                                AssignTarget::ident("i"),
+                                i32_wrap(binary(BinOp::Add, i(), num(1))),
+                            ),
+                            assign_stmt(AssignTarget::ident("bb"), num(1)),
                             continue_("L"),
                         ],
                     ),
                     case(
-                        vec![num(3)],
+                        num(3),
                         vec![
                             expr_stmt(rt_call("js_log_i32", vec![sum()])),
                             expr_stmt(rt_call("js_log_str", vec![string("done \"ok\"\n")])),
                             expr_stmt(method_call(id("acc"), "set", vec![sum()])),
-                            assign_stmt(member(id("cell"), "v"), neg(num(-1))),
+                            assign_stmt(AssignTarget::member(id("cell"), "v"), neg(num(-1))),
                             ret(sum()),
                         ],
                     ),
@@ -914,7 +960,7 @@ fn tricky_expressions_pass_node_check() {
                 "set",
                 arrow(
                     vec!["v".to_owned()],
-                    assign(member(id("s"), "field"), id("v")),
+                    assign(AssignTarget::member(id("s"), "field"), id("v")),
                 ),
             ),
         ]),
@@ -922,7 +968,7 @@ fn tricky_expressions_pass_node_check() {
         seq(vec![num(1), num(2)]),
         string("quotes \" backslash \\ newline \n tab \t nul \u{0} unicode \u{2028}"),
         call(arrow(vec![], num(1)), vec![]),
-        binary(BinOp::Add, assign(id("a"), num(1)), num(2)),
+        binary(BinOp::Add, assign(AssignTarget::ident("a"), num(1)), num(2)),
         i32_wrap(binary(BinOp::Add, id("a"), id("b"))),
         sign_extend(8, binary(BinOp::Add, id("a"), id("b"))),
     ];
@@ -1163,9 +1209,9 @@ fn visit_idents_sees_references_but_not_names() {
         vec!["_1".to_string()],
         vec![
             let_("_0", call(id("callee"), vec![id("_1")])),
-            expr_stmt(assign(member(id("_0"), "callee"), num(1))),
+            expr_stmt(assign(AssignTarget::member(id("_0"), "callee"), num(1))),
             expr_stmt(assign(
-                id("_0"),
+                AssignTarget::ident("_0"),
                 object(vec![("callee".to_string(), id("other"))]),
             )),
             ret(id("_0")),
@@ -1202,8 +1248,8 @@ fn free_identifiers_respect_lexical_scopes_and_closure_captures() {
             switch(
                 id("shared"),
                 vec![
-                    case(vec![id("shared")], vec![expr_stmt(id("shared"))]),
-                    case(vec![num(2)], vec![const_("shared", num(3))]),
+                    case(id("shared"), vec![expr_stmt(id("shared"))]),
+                    case(num(2), vec![const_("shared", num(3))]),
                 ],
             ),
             expr_stmt(id("shared")),
@@ -1310,7 +1356,7 @@ fn visit_idents_reaches_into_every_nested_position() {
                 id("a"),
                 vec![switch(
                     id("b"),
-                    vec![case(vec![id("c")], vec![expr_stmt(id("d"))])],
+                    vec![case(id("c"), vec![expr_stmt(id("d"))])],
                 )],
                 vec![while_(id("e"), vec![throw(id("g"))])],
             ),
@@ -1448,7 +1494,7 @@ fn compact_output_drops_the_whitespace_that_only_separates_tokens() {
         params(&["a", "b"]),
         vec![
             let_("c", binary(BinOp::Add, id("a"), id("b"))),
-            assign_stmt(id("c"), cond(id("a"), num(1), num(2))),
+            assign_stmt(AssignTarget::ident("c"), cond(id("a"), num(1), num(2))),
             ret(id("c")),
         ],
     );
@@ -1479,14 +1525,21 @@ fn compact_output_puts_a_space_back_where_tokens_would_fuse() {
 
 #[test]
 fn compact_output_elides_the_semicolon_before_a_brace() {
-    let decl = function("f", vec![], vec![assign_stmt(id("a"), num(1))]);
+    let decl = function(
+        "f",
+        vec![],
+        vec![assign_stmt(AssignTarget::ident("a"), num(1))],
+    );
     assert_eq!(compact(&decl), "function f(){a=1}");
 }
 
 #[test]
 fn compact_output_drops_braces_only_around_a_statement_that_cannot_hold_an_if() {
     assert_eq!(
-        compact(&if_(id("a"), vec![assign_stmt(id("b"), num(1))])),
+        compact(&if_(
+            id("a"),
+            vec![assign_stmt(AssignTarget::ident("b"), num(1))]
+        )),
         "if(a)b=1;"
     );
     assert_eq!(
@@ -1501,8 +1554,11 @@ fn compact_output_drops_braces_only_around_a_statement_that_cannot_hold_an_if() 
     assert_eq!(
         compact(&if_else(
             id("a"),
-            vec![if_(id("b"), vec![assign_stmt(id("c"), num(1))])],
-            vec![assign_stmt(id("d"), num(2))],
+            vec![if_(
+                id("b"),
+                vec![assign_stmt(AssignTarget::ident("c"), num(1))]
+            )],
+            vec![assign_stmt(AssignTarget::ident("d"), num(2))],
         )),
         "if(a){if(b)c=1}else d=2;"
     );
@@ -1540,7 +1596,10 @@ fn compact_output_unwraps_a_single_arrow_parameter() {
             ("get", arrow(vec![], member(id("s"), "f"))),
             (
                 "set",
-                arrow(vec!["v".to_owned()], assign(member(id("s"), "f"), id("v")))
+                arrow(
+                    vec!["v".to_owned()],
+                    assign(AssignTarget::member(id("s"), "f"), id("v"))
+                )
             ),
         ]))),
         "({get:()=>s.f,set:v=>s.f=v});"
@@ -1586,8 +1645,12 @@ fn compact_and_readable_programs_evaluate_the_same() {
                 let_("c", binary(BinOp::Sub, id("a"), num(-1))),
                 Stmt::If(
                     binary(BinOp::Gt, id("c"), num(0)),
-                    vec![Stmt::If(id("b"), vec![assign_stmt(id("c"), num(10))], None)],
-                    Some(vec![assign_stmt(id("c"), num(20))]),
+                    vec![Stmt::If(
+                        id("b"),
+                        vec![assign_stmt(AssignTarget::ident("c"), num(10))],
+                        None,
+                    )],
+                    Some(vec![assign_stmt(AssignTarget::ident("c"), num(20))]),
                 ),
                 labeled(
                     "outer",
@@ -1599,15 +1662,22 @@ fn compact_and_readable_programs_evaluate_the_same() {
                                 vec![Stmt::Break(Some("outer".to_string()))],
                                 None,
                             ),
-                            expr_stmt(compound_assign(CompoundOp::Add, id("c"), num(1))),
+                            expr_stmt(compound_assign(
+                                CompoundOp::Add,
+                                AssignTarget::ident("c"),
+                                num(1),
+                            )),
                         ],
                     ),
                 ),
                 switch(
                     id("c"),
                     vec![
-                        case(vec![num(25)], vec![assign_stmt(id("c"), num(100))]),
-                        default_case(vec![assign_stmt(id("c"), num(200))]),
+                        case(
+                            num(25),
+                            vec![assign_stmt(AssignTarget::ident("c"), num(100))],
+                        ),
+                        default_case(vec![assign_stmt(AssignTarget::ident("c"), num(200))]),
                     ],
                 ),
                 ret(id("c")),
@@ -1690,8 +1760,9 @@ fn loop_views_unify_loop_forever_while_and_labeled_loops() {
         .push(Stmt::Break(None));
     assert_eq!(labeled_wh.as_loop().unwrap().body.len(), 1);
 
-    let labeled_forever = labeled("L3", Stmt::LoopForever(None, vec![]));
+    let labeled_forever = labeled("L3", Stmt::LoopForever(vec![]));
     assert_eq!(labeled_forever.as_loop().unwrap().label, Some("L3"));
+    assert_eq!(labeled_forever, loop_forever("L3", vec![]));
     assert!(if_(id("x"), vec![]).as_loop().is_none());
 }
 
@@ -1817,4 +1888,126 @@ fn print_options_from_opts_matches_profile_defaults() {
             str_repr: rcgjs_object::opts::StrRepr::Bytes,
         }
     );
+}
+
+#[test]
+fn assign_target_round_trips_and_rejects_non_lvalues() {
+    let ident = AssignTarget::ident("x");
+    assert_eq!(ident.as_ident(), Some("x"));
+    assert_eq!(
+        AssignTarget::try_from_expr(ident.to_expr()),
+        Ok(ident.clone())
+    );
+    assert_eq!(Expr::from(ident), id("x"));
+
+    let prop = AssignTarget::member(id("obj"), "field");
+    assert_eq!(prop.as_ident(), None);
+    assert_eq!(AssignTarget::try_from_expr(prop.to_expr()), Ok(prop));
+
+    // Plain-identifier string index canonicalizes to Member, matching `jsast::index`.
+    let canonical = AssignTarget::index(id("obj"), string("prop"));
+    assert_eq!(canonical, AssignTarget::member(id("obj"), "prop"));
+    assert_eq!(p(assign(canonical, num(7))), "obj.prop = 7");
+
+    // Non-plain-identifier string index stays Index.
+    let non_ident = AssignTarget::index(id("obj"), string("a-b"));
+    assert!(matches!(non_ident, AssignTarget::Index(..)));
+    assert_eq!(p(assign(non_ident, num(7))), "obj[\"a-b\"] = 7");
+
+    // Non-lvalue expressions cannot be converted into AssignTarget.
+    let sum = binary(BinOp::Add, id("a"), id("b"));
+    assert_eq!(AssignTarget::try_from_expr(sum.clone()), Err(sum));
+    assert!(AssignTarget::try_from_expr(call(id("f"), vec![])).is_err());
+    assert!(AssignTarget::try_from_expr(num(1)).is_err());
+
+    // `visit_idents` and `visit_free_idents` still see AssignTarget::Ident.
+    let stmt = assign_stmt(AssignTarget::ident("free_lhs"), id("free_rhs"));
+    let mut idents = Vec::new();
+    visit_idents(&stmt, &mut |n| idents.push(n.to_owned()));
+    assert_eq!(idents, ["free_lhs", "free_rhs"]);
+    let mut free = Vec::new();
+    visit_free_idents(&stmt, &mut |n| free.push(n.to_owned()));
+    assert_eq!(free, ["free_lhs", "free_rhs"]);
+}
+
+#[test]
+fn arg_or_elem_prints_spreads_in_calls_new_and_arrays_only() {
+    let call_expr = call_with_args(id("f"), vec![ArgOrElem::Value(num(1)), spread(id("rest"))]);
+    assert_eq!(p(call_expr.clone()), "f(1, ...rest)");
+    assert_eq!(
+        expr_to_string_styled(&call_expr, Style::Compact),
+        "f(1,...rest)"
+    );
+
+    let new_expr = new_with_args(id("C"), vec![spread(id("args")), ArgOrElem::from(num(2))]);
+    assert_eq!(p(new_expr), "new C(...args, 2)");
+
+    let arr_expr = array_with_elems(vec![
+        ArgOrElem::Value(num(0)),
+        spread(id("xs")),
+        ArgOrElem::Value(num(3)),
+    ]);
+    assert_eq!(p(arr_expr.clone()), "[0, ...xs, 3]");
+    // Spreading invokes the iterator protocol and is therefore not droppable.
+    assert!(!is_droppable(&arr_expr));
+    assert!(is_droppable(&array(vec![num(0), num(3)])));
+
+    let mut idents = Vec::new();
+    visit_idents(&expr_stmt(arr_expr), &mut |n| idents.push(n.to_owned()));
+    assert_eq!(idents, ["xs"]);
+}
+
+#[test]
+fn switch_case_enum_distinguishes_non_empty_cases_from_default() {
+    let single = case(num(1), vec![ret(num(10))]);
+    assert!(!single.is_default());
+    assert_eq!(single.test_count(), 1);
+    assert_eq!(single.tests().count(), 1);
+    assert_eq!(single.body().len(), 1);
+
+    let multi = cases(num(2), vec![num(3), num(4)], vec![ret(num(20))]);
+    assert!(!multi.is_default());
+    assert_eq!(multi.test_count(), 3);
+    assert_eq!(
+        multi.tests().cloned().collect::<Vec<_>>(),
+        vec![num(2), num(3), num(4)]
+    );
+
+    let def = default_case(vec![ret(num(0))]);
+    assert!(def.is_default());
+    assert_eq!(def.test_count(), 0);
+    assert_eq!(def.tests().count(), 0);
+
+    let sw = switch(id("x"), vec![single, multi, def]);
+    assert_eq!(
+        stmt_to_string(&sw),
+        "switch (x) {\n  case 1:\n    return 10;\n  case 2:\n  case 3:\n  case 4:\n    return 20;\n  default:\n    return 0;\n}\n"
+    );
+    assert_eq!(
+        stmt_to_string_styled(&sw, Style::Compact),
+        "switch(x){case 1:return 10;case 2:case 3:case 4:return 20;default:return 0}"
+    );
+}
+
+#[test]
+fn labeled_loop_forever_uses_single_stmt_labeled_home() {
+    let labeled_loop = loop_forever("L", vec![Stmt::Break(Some("L".into()))]);
+    assert!(matches!(
+        &labeled_loop,
+        Stmt::Labeled(lbl, inner) if lbl == "L" && matches!(inner.as_ref(), Stmt::LoopForever(_))
+    ));
+    assert_eq!(
+        stmt_to_string(&labeled_loop),
+        "L: for (;;) {\n  break L;\n}\n"
+    );
+    assert_eq!(
+        stmt_to_string_styled(&labeled_loop, Style::Compact),
+        "L:for(;;)break L;"
+    );
+
+    // `wrap_panic_impl_body` recognizes both unlabeled and labeled empty `for (;;) {}`.
+    let bare_spin = vec![Stmt::LoopForever(vec![])];
+    assert_eq!(wrap_panic_impl_body(bare_spin.clone()), bare_spin);
+    let labeled_spin = vec![loop_forever("spin", vec![])];
+    assert_eq!(wrap_panic_impl_body(labeled_spin.clone()), labeled_spin);
 }

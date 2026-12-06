@@ -27,9 +27,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use mires_jsast::jsast::{ArrowBody, BinOp, Expr, Stmt, SwitchCase};
+use jsc_runtime::rt_helper::{RtSymbol, ShimHelper, SysrootOp};
+use mires_jsast::jsast::{ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase};
 use rcgjs_object::item::JsName;
 
+use super::ast_util::TypedArrayKind;
 use super::i64_pair::{
     HELPER_BITS_TO_F64, HELPER_DIV, HELPER_DIVREM, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI,
     HELPER_I64_F32, HELPER_MUL, HELPER_MUL_OVF, HELPER_OVF, HELPER_RH, HELPER_RL, HELPER_SDIV,
@@ -98,7 +100,7 @@ pub struct VerifyConfig<'a> {
 /// Verifies a lowered top-level declaration (`Stmt::FunctionDecl`, `Stmt::Const`, etc.).
 pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVerifyError>> {
     let mut verifier = AstVerifier::new(cfg);
-    let mut state = ScratchState::default();
+    let mut state = FlowScratch::default();
     verifier.check_stmt(decl, &mut state);
     if verifier.errors.is_empty() {
         Ok(())
@@ -126,34 +128,185 @@ enum BindingKind {
     Func,
 }
 
+/// Algebraic control-flow construct on the verifier stack.
+///
+/// Makes impossible combinations (`is_loop && is_switch`, unlabeled non-loop/non-switch,
+/// `continue_states` on switches or blocks) unrepresentable.
 #[derive(Clone, Debug)]
-struct ControlFrame {
-    label: Option<String>,
-    is_loop: bool,
-    is_switch: bool,
-    break_states: Vec<ScratchState>,
-    continue_states: Vec<ScratchState>,
+enum ControlKind {
+    /// A `while` / `for (;;)` loop (optionally labeled); accepts unlabeled/labeled `break` and
+    /// `continue`.
+    Loop {
+        label: Option<String>,
+        continue_states: Vec<FlowScratch>,
+    },
+    /// An unlabeled `switch`; accepts unlabeled `break` only.
+    Switch,
+    /// A labeled non-loop statement; accepts labeled `break` only.
+    LabeledBlock { label: String },
 }
 
-const I64_HI_IDX: usize = 0;
-const I64_OVF_IDX: usize = 1;
-const I64_RL_IDX: usize = 2;
-const I64_RH_IDX: usize = 3;
+#[derive(Clone, Debug)]
+struct ControlFrame {
+    kind: ControlKind,
+    break_states: Vec<FlowScratch>,
+}
 
-const I64_SCRATCH_NAMES: [&str; 4] = [HELPER_HI, HELPER_OVF, HELPER_RL, HELPER_RH];
+impl ControlFrame {
+    fn loop_(label: Option<String>) -> Self {
+        Self {
+            kind: ControlKind::Loop {
+                label,
+                continue_states: Vec::new(),
+            },
+            break_states: Vec::new(),
+        }
+    }
 
-fn i64_scratch_index(name: &str) -> Option<usize> {
-    match name {
-        HELPER_HI => Some(I64_HI_IDX),
-        HELPER_OVF => Some(I64_OVF_IDX),
-        HELPER_RL => Some(I64_RL_IDX),
-        HELPER_RH => Some(I64_RH_IDX),
-        _ => None,
+    fn switch() -> Self {
+        Self {
+            kind: ControlKind::Switch,
+            break_states: Vec::new(),
+        }
+    }
+
+    fn labeled_block(label: String) -> Self {
+        Self {
+            kind: ControlKind::LabeledBlock { label },
+            break_states: Vec::new(),
+        }
+    }
+
+    fn label(&self) -> Option<&str> {
+        match &self.kind {
+            ControlKind::Loop { label, .. } => label.as_deref(),
+            ControlKind::Switch => None,
+            ControlKind::LabeledBlock { label } => Some(label.as_str()),
+        }
+    }
+
+    fn accepts_unlabeled_break(&self) -> bool {
+        matches!(self.kind, ControlKind::Loop { .. } | ControlKind::Switch)
+    }
+
+    fn continue_states_mut(&mut self) -> Option<&mut Vec<FlowScratch>> {
+        match &mut self.kind {
+            ControlKind::Loop {
+                continue_states, ..
+            } => Some(continue_states),
+            ControlKind::Switch | ControlKind::LabeledBlock { .. } => None,
+        }
     }
 }
 
+/// Canonical mutable scratch globals written by `i64_pair` helpers.
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum I64Scratch {
+    Hi = 0,
+    Ovf = 1,
+    RemLo = 2,
+    RemHi = 3,
+}
+
+impl I64Scratch {
+    const COUNT: usize = 4;
+    #[cfg(test)]
+    const ALL: [Self; Self::COUNT] = [Self::Hi, Self::Ovf, Self::RemLo, Self::RemHi];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Hi => HELPER_HI,
+            Self::Ovf => HELPER_OVF,
+            Self::RemLo => HELPER_RL,
+            Self::RemHi => HELPER_RH,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            HELPER_HI => Self::Hi,
+            HELPER_OVF => Self::Ovf,
+            HELPER_RL => Self::RemLo,
+            HELPER_RH => Self::RemHi,
+            _ => return None,
+        })
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Single-source registry of `$__mires_i64_*` / `$__mires_u64_*` helper functions and their
+/// scratch-global effects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum I64Helper {
+    BitsToF64,
+    U64ToF32,
+    I64ToF32,
+    Mul,
+    Div,
+    SDiv,
+    UDiv,
+    SRem,
+    URem,
+    F2i,
+    F64ToBits,
+    MulOvf,
+    DivRem,
+    SDivRem,
+    UDivRem,
+}
+
+impl I64Helper {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            HELPER_BITS_TO_F64 => Self::BitsToF64,
+            HELPER_U64_F32 => Self::U64ToF32,
+            HELPER_I64_F32 => Self::I64ToF32,
+            HELPER_MUL => Self::Mul,
+            HELPER_DIV => Self::Div,
+            HELPER_SDIV => Self::SDiv,
+            HELPER_UDIV => Self::UDiv,
+            HELPER_SREM => Self::SRem,
+            HELPER_UREM => Self::URem,
+            HELPER_F2I => Self::F2i,
+            HELPER_F64_TO_BITS => Self::F64ToBits,
+            HELPER_MUL_OVF => Self::MulOvf,
+            HELPER_DIVREM => Self::DivRem,
+            HELPER_SDIVREM => Self::SDivRem,
+            HELPER_UDIVREM => Self::UDivRem,
+            _ => return None,
+        })
+    }
+
+    const fn is_pure(self) -> bool {
+        matches!(self, Self::BitsToF64 | Self::U64ToF32 | Self::I64ToF32)
+    }
+
+    const fn produced_scratch(self) -> &'static [I64Scratch] {
+        match self {
+            Self::BitsToF64 | Self::U64ToF32 | Self::I64ToF32 => &[],
+            Self::Mul
+            | Self::Div
+            | Self::SDiv
+            | Self::UDiv
+            | Self::SRem
+            | Self::URem
+            | Self::F2i
+            | Self::F64ToBits => &[I64Scratch::Hi],
+            Self::MulOvf => &[I64Scratch::Hi, I64Scratch::Ovf],
+            Self::DivRem | Self::SDivRem | Self::UDivRem => {
+                &[I64Scratch::Hi, I64Scratch::RemLo, I64Scratch::RemHi]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum I64State {
+    #[default]
     Unavailable,
     Valid,
     Clobbered,
@@ -194,68 +347,48 @@ impl SpillState {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ScratchState {
-    terminated: bool,
-    i64: [I64State; 4],
+/// Live scratch-global dataflow state along a reachable control-flow path.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct LiveScratch {
+    i64: [I64State; I64Scratch::COUNT],
     spills: BTreeMap<String, SpillState>,
 }
 
-impl Default for ScratchState {
-    fn default() -> Self {
-        Self {
-            terminated: false,
-            i64: [I64State::Unavailable; 4],
-            spills: BTreeMap::new(),
-        }
+impl LiveScratch {
+    fn i64_state(&self, scratch: I64Scratch) -> I64State {
+        self.i64[scratch.index()]
     }
-}
 
-impl ScratchState {
-    fn unreachable() -> Self {
-        Self {
-            terminated: true,
-            ..Self::default()
-        }
+    fn set_i64_valid(&mut self, scratch: I64Scratch) {
+        self.i64[scratch.index()] = I64State::Valid;
     }
 
     fn join(&self, other: &Self) -> Self {
-        match (self.terminated, other.terminated) {
-            (true, true) => Self::unreachable(),
-            (true, false) => other.clone(),
-            (false, true) => self.clone(),
-            (false, false) => {
-                let mut i64 = [I64State::Unavailable; 4];
-                for (idx, slot) in i64.iter_mut().enumerate() {
-                    *slot = self.i64[idx].join(other.i64[idx]);
-                }
-                let mut spills = BTreeMap::new();
-                for name in self.spills.keys().chain(other.spills.keys()) {
-                    if spills.contains_key(name) {
-                        continue;
-                    }
-                    let a = self
-                        .spills
-                        .get(name)
-                        .copied()
-                        .unwrap_or(SpillState::Unavailable);
-                    let b = other
-                        .spills
-                        .get(name)
-                        .copied()
-                        .unwrap_or(SpillState::Unavailable);
-                    let joined = a.join(b);
-                    if joined != SpillState::Unavailable {
-                        spills.insert(name.clone(), joined);
-                    }
-                }
-                Self {
-                    terminated: false,
-                    i64,
-                    spills,
-                }
+        let mut i64 = [I64State::Unavailable; I64Scratch::COUNT];
+        for (idx, slot) in i64.iter_mut().enumerate() {
+            *slot = self.i64[idx].join(other.i64[idx]);
+        }
+        let mut spills = BTreeMap::new();
+        for name in self.spills.keys().chain(other.spills.keys()) {
+            if spills.contains_key(name) {
+                continue;
+            }
+            let a = self
+                .spills
+                .get(name)
+                .copied()
+                .unwrap_or(SpillState::Unavailable);
+            let b = other
+                .spills
+                .get(name)
+                .copied()
+                .unwrap_or(SpillState::Unavailable);
+            let joined = a.join(b);
+            if joined != SpillState::Unavailable {
+                spills.insert(name.clone(), joined);
             }
         }
+        Self { i64, spills }
     }
 
     fn clobber_for_catch(&self) -> Self {
@@ -290,9 +423,10 @@ impl ScratchState {
         }
     }
 
-    fn apply_i64_helper(&mut self, produced: &[usize]) {
+    fn apply_i64_helper(&mut self, helper: I64Helper) {
+        let produced = helper.produced_scratch();
         for (idx, slot) in self.i64.iter_mut().enumerate() {
-            if produced.contains(&idx) {
+            if produced.iter().any(|s| s.index() == idx) {
                 *slot = I64State::Valid;
             } else if *slot == I64State::Valid {
                 *slot = I64State::Clobbered;
@@ -337,6 +471,41 @@ impl ScratchState {
             } else {
                 self.spills.insert(name, next);
             }
+        }
+    }
+}
+
+/// Forward dataflow state for compiler scratch globals across control flow.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FlowScratch {
+    /// Control flow has unconditionally terminated (`return`, `throw`, `break`, `continue`, or
+    /// diverging call); no live scratch state exists.
+    Unreachable,
+    /// Control flow is reachable with tracked live scratch state.
+    Reachable(LiveScratch),
+}
+
+impl Default for FlowScratch {
+    fn default() -> Self {
+        Self::Reachable(LiveScratch::default())
+    }
+}
+
+impl FlowScratch {
+    fn join(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Unreachable, Self::Unreachable) => Self::Unreachable,
+            (Self::Unreachable, Self::Reachable(r)) | (Self::Reachable(r), Self::Unreachable) => {
+                Self::Reachable(r.clone())
+            }
+            (Self::Reachable(a), Self::Reachable(b)) => Self::Reachable(a.join(b)),
+        }
+    }
+
+    fn clobber_for_catch(&self) -> Self {
+        match self {
+            Self::Unreachable => Self::Unreachable,
+            Self::Reachable(live) => Self::Reachable(live.clobber_for_catch()),
         }
     }
 }
@@ -416,11 +585,11 @@ impl<'a> AstVerifier<'a> {
         self.spill_names.contains(name) || (!self.spills_exact && is_default_spill_name(name))
     }
 
-    fn is_i64_scratch(&self, name: &str) -> Option<usize> {
+    fn is_i64_scratch(&self, name: &str) -> Option<I64Scratch> {
         if self.is_lexically_bound(name) {
             return None;
         }
-        i64_scratch_index(name)
+        I64Scratch::from_name(name)
     }
 
     fn predeclare_block_functions(&mut self, stmts: &[Stmt]) {
@@ -431,14 +600,14 @@ impl<'a> AstVerifier<'a> {
         }
     }
 
-    fn check_block_stmts(&mut self, stmts: &[Stmt], state: &mut ScratchState) {
+    fn check_block_stmts(&mut self, stmts: &[Stmt], state: &mut FlowScratch) {
         self.predeclare_block_functions(stmts);
         for stmt in stmts {
             self.check_stmt(stmt, state);
         }
     }
 
-    fn check_scoped_block(&mut self, stmts: &[Stmt], state: &mut ScratchState) {
+    fn check_scoped_block(&mut self, stmts: &[Stmt], state: &mut FlowScratch) {
         self.push_scope();
         self.check_block_stmts(stmts, state);
         self.pop_scope();
@@ -457,7 +626,7 @@ impl<'a> AstVerifier<'a> {
         for param in params {
             self.declare(param, BindingKind::Param, "parameter list");
         }
-        let mut fn_state = ScratchState::default();
+        let mut fn_state = FlowScratch::default();
         self.check_block_stmts(body, &mut fn_state);
         self.pop_scope();
         if fn_name.is_some() {
@@ -466,7 +635,7 @@ impl<'a> AstVerifier<'a> {
         self.controls = saved_controls;
     }
 
-    fn check_stmt(&mut self, stmt: &Stmt, state: &mut ScratchState) {
+    fn check_stmt(&mut self, stmt: &Stmt, state: &mut FlowScratch) {
         match stmt {
             Stmt::ExprStmt(expr) => {
                 self.check_expr(expr, state);
@@ -493,8 +662,8 @@ impl<'a> AstVerifier<'a> {
                 if let Some(expr) = expr {
                     self.check_expr(expr, state);
                 }
-                if !state.terminated {
-                    for (name, st) in &state.spills {
+                if let FlowScratch::Reachable(live) = state {
+                    for (name, st) in &live.spills {
                         if *st == SpillState::ClobberedAfterSelfWrite {
                             self.record_error(AstVerifyError::CrossCallScratchGlobal {
                                 name: name.clone(),
@@ -503,11 +672,11 @@ impl<'a> AstVerifier<'a> {
                         }
                     }
                 }
-                *state = ScratchState::unreachable();
+                *state = FlowScratch::Unreachable;
             }
             Stmt::Throw(expr) => {
                 self.check_expr(expr, state);
-                *state = ScratchState::unreachable();
+                *state = FlowScratch::Unreachable;
             }
             Stmt::If(test, then_body, else_body) => {
                 self.check_expr(test, state);
@@ -525,19 +694,19 @@ impl<'a> AstVerifier<'a> {
             Stmt::Labeled(label, inner) => {
                 self.check_labeled(label, inner, state);
             }
-            Stmt::LoopForever(label, body) => {
-                self.check_loop(label.as_deref(), None, body, state);
+            Stmt::LoopForever(body) => {
+                self.check_loop(None, None, body, state);
             }
             Stmt::While(cond, body) => {
                 self.check_loop(None, Some(cond), body, state);
             }
             Stmt::Break(label) => {
                 self.check_break(label.as_deref(), state);
-                *state = ScratchState::unreachable();
+                *state = FlowScratch::Unreachable;
             }
             Stmt::Continue(label) => {
                 self.check_continue(label.as_deref(), state);
-                *state = ScratchState::unreachable();
+                *state = FlowScratch::Unreachable;
             }
             Stmt::TryCatch {
                 body,
@@ -566,33 +735,27 @@ impl<'a> AstVerifier<'a> {
         }
     }
 
-    fn check_switch(&mut self, disc: &Expr, cases: &[SwitchCase], state: &mut ScratchState) {
+    fn check_switch(&mut self, disc: &Expr, cases: &[SwitchCase], state: &mut FlowScratch) {
         self.check_expr(disc, state);
         let entry = state.clone();
-        self.controls.push(ControlFrame {
-            label: None,
-            is_loop: false,
-            is_switch: true,
-            break_states: Vec::new(),
-            continue_states: Vec::new(),
-        });
+        self.controls.push(ControlFrame::switch());
         // All `case` clauses of a `switch` share one lexical scope in JS.
         self.push_scope();
         for case in cases {
-            self.predeclare_block_functions(&case.body);
+            self.predeclare_block_functions(case.body());
         }
         let mut has_default = false;
-        let mut fallthrough = ScratchState::unreachable();
+        let mut fallthrough = FlowScratch::Unreachable;
         for case in cases {
-            if case.tests.is_empty() {
+            if case.is_default() {
                 has_default = true;
             }
             let mut case_entry = entry.clone();
-            for test in &case.tests {
+            for test in case.tests() {
                 self.check_expr(test, &mut case_entry);
             }
             let mut cur = case_entry.join(&fallthrough);
-            for stmt in &case.body {
+            for stmt in case.body() {
                 self.check_stmt(stmt, &mut cur);
             }
             fallthrough = cur;
@@ -609,38 +772,21 @@ impl<'a> AstVerifier<'a> {
         *state = out;
     }
 
-    fn check_labeled(&mut self, label: &str, inner: &Stmt, state: &mut ScratchState) {
+    fn check_labeled(&mut self, label: &str, inner: &Stmt, state: &mut FlowScratch) {
         match inner {
-            Stmt::LoopForever(inner_label, body) => {
-                if let Some(il) = inner_label {
-                    self.controls.push(ControlFrame {
-                        label: Some(label.to_owned()),
-                        is_loop: true,
-                        is_switch: false,
-                        break_states: Vec::new(),
-                        continue_states: Vec::new(),
-                    });
-                    self.check_loop(Some(il.as_str()), None, body, state);
-                    let outer = self.controls.pop().expect("balanced control stack");
-                    for bs in &outer.break_states {
-                        *state = state.join(bs);
-                    }
-                } else {
-                    self.check_loop(Some(label), None, body, state);
-                }
+            Stmt::LoopForever(body) => {
+                self.check_loop(Some(label), None, body, state);
             }
             Stmt::While(cond, body) => {
                 self.check_loop(Some(label), Some(cond), body, state);
             }
             _ => {
-                let wraps_loop = is_labeled_loop(inner);
-                self.controls.push(ControlFrame {
-                    label: Some(label.to_owned()),
-                    is_loop: wraps_loop,
-                    is_switch: false,
-                    break_states: Vec::new(),
-                    continue_states: Vec::new(),
-                });
+                let frame = if is_labeled_loop(inner) {
+                    ControlFrame::loop_(Some(label.to_owned()))
+                } else {
+                    ControlFrame::labeled_block(label.to_owned())
+                };
+                self.controls.push(frame);
                 self.check_stmt(inner, state);
                 let frame = self.controls.pop().expect("balanced control stack");
                 for bs in &frame.break_states {
@@ -655,7 +801,7 @@ impl<'a> AstVerifier<'a> {
         label: Option<&str>,
         cond: Option<&Expr>,
         body: &[Stmt],
-        state: &mut ScratchState,
+        state: &mut FlowScratch,
     ) {
         let pre_loop = state.clone();
         let saved_emit = self.emit_errors;
@@ -671,18 +817,18 @@ impl<'a> AstVerifier<'a> {
             if let Some(cond_expr) = cond {
                 self.check_expr(cond_expr, &mut iter_state);
             }
-            self.controls.push(ControlFrame {
-                label: label.map(ToOwned::to_owned),
-                is_loop: true,
-                is_switch: false,
-                break_states: Vec::new(),
-                continue_states: Vec::new(),
-            });
+            self.controls
+                .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
             self.check_scoped_block(body, &mut iter_state);
             let frame = self.controls.pop().expect("balanced control stack");
             let mut next_header = pre_loop.join(&iter_state);
-            for cs in &frame.continue_states {
-                next_header = next_header.join(cs);
+            if let ControlKind::Loop {
+                continue_states, ..
+            } = &frame.kind
+            {
+                for cs in continue_states {
+                    next_header = next_header.join(cs);
+                }
             }
             if next_header == header_state {
                 break;
@@ -700,31 +846,26 @@ impl<'a> AstVerifier<'a> {
         } else {
             None
         };
-        self.controls.push(ControlFrame {
-            label: label.map(ToOwned::to_owned),
-            is_loop: true,
-            is_switch: false,
-            break_states: Vec::new(),
-            continue_states: Vec::new(),
-        });
+        self.controls
+            .push(ControlFrame::loop_(label.map(ToOwned::to_owned)));
         self.check_scoped_block(body, &mut body_state);
         let frame = self.controls.pop().expect("balanced control stack");
 
-        let mut exit_state = cond_exit.unwrap_or_else(ScratchState::unreachable);
+        let mut exit_state = cond_exit.unwrap_or(FlowScratch::Unreachable);
         for bs in &frame.break_states {
             exit_state = exit_state.join(bs);
         }
         *state = exit_state;
     }
 
-    fn check_break(&mut self, label: Option<&str>, state: &ScratchState) {
+    fn check_break(&mut self, label: Option<&str>, state: &FlowScratch) {
         match label {
             None => {
                 if let Some(frame) = self
                     .controls
                     .iter_mut()
                     .rev()
-                    .find(|f| f.is_loop || f.is_switch)
+                    .find(|f| f.accepts_unlabeled_break())
                 {
                     frame.break_states.push(state.clone());
                 } else {
@@ -736,7 +877,7 @@ impl<'a> AstVerifier<'a> {
                     .controls
                     .iter_mut()
                     .rev()
-                    .find(|f| f.label.as_deref() == Some(target))
+                    .find(|f| f.label() == Some(target))
                 {
                     frame.break_states.push(state.clone());
                 } else {
@@ -749,11 +890,16 @@ impl<'a> AstVerifier<'a> {
         }
     }
 
-    fn check_continue(&mut self, label: Option<&str>, state: &ScratchState) {
+    fn check_continue(&mut self, label: Option<&str>, state: &FlowScratch) {
         match label {
             None => {
-                if let Some(frame) = self.controls.iter_mut().rev().find(|f| f.is_loop) {
-                    frame.continue_states.push(state.clone());
+                if let Some(continue_states) = self
+                    .controls
+                    .iter_mut()
+                    .rev()
+                    .find_map(ControlFrame::continue_states_mut)
+                {
+                    continue_states.push(state.clone());
                 } else {
                     self.record_error(AstVerifyError::InvalidContinue { label: None });
                 }
@@ -763,10 +909,10 @@ impl<'a> AstVerifier<'a> {
                     .controls
                     .iter_mut()
                     .rev()
-                    .find(|f| f.label.as_deref() == Some(target))
+                    .find(|f| f.label() == Some(target))
                 {
-                    if frame.is_loop {
-                        frame.continue_states.push(state.clone());
+                    if let Some(continue_states) = frame.continue_states_mut() {
+                        continue_states.push(state.clone());
                     } else {
                         self.record_error(AstVerifyError::InvalidContinue {
                             label: Some(target.to_owned()),
@@ -782,7 +928,7 @@ impl<'a> AstVerifier<'a> {
         }
     }
 
-    fn check_ident_read(&mut self, name: &str, state: &ScratchState) {
+    fn check_ident_read(&mut self, name: &str, state: &FlowScratch) {
         if !self.is_lexically_bound(name)
             && !self.known_globals.contains(name)
             && is_compiler_local_temp(name)
@@ -792,28 +938,28 @@ impl<'a> AstVerifier<'a> {
             });
             return;
         }
-        if state.terminated {
+        let FlowScratch::Reachable(live) = state else {
             return;
-        }
-        if let Some(idx) = self.is_i64_scratch(name) {
-            match state.i64[idx] {
+        };
+        if let Some(scratch) = self.is_i64_scratch(name) {
+            match live.i64_state(scratch) {
                 I64State::Valid => {}
                 I64State::Clobbered => {
                     self.record_error(AstVerifyError::CrossCallScratchGlobal {
-                        name: I64_SCRATCH_NAMES[idx].to_owned(),
+                        name: scratch.name().to_owned(),
                         detail: "read after an intervening call clobbered it".to_owned(),
                     });
                 }
                 I64State::Unavailable => {
                     self.record_error(AstVerifyError::CrossCallScratchGlobal {
-                        name: I64_SCRATCH_NAMES[idx].to_owned(),
+                        name: scratch.name().to_owned(),
                         detail: "read without a preceding producer on all reaching paths"
                             .to_owned(),
                     });
                 }
             }
         } else if self.is_spill_register(name) {
-            let st = state
+            let st = live
                 .spills
                 .get(name)
                 .copied()
@@ -839,7 +985,7 @@ impl<'a> AstVerifier<'a> {
         }
     }
 
-    fn check_ident_write(&mut self, name: &str, rhs_is_undefined: bool, state: &mut ScratchState) {
+    fn check_ident_write(&mut self, name: &str, rhs_is_undefined: bool, state: &mut FlowScratch) {
         if let Some(kind) = self.lookup_binding(name) {
             if kind == BindingKind::Const {
                 self.record_error(AstVerifyError::ConstReassignment {
@@ -854,36 +1000,34 @@ impl<'a> AstVerifier<'a> {
             });
             return;
         }
-        if state.terminated {
+        let FlowScratch::Reachable(live) = state else {
             return;
-        }
-        if let Some(idx) = self.is_i64_scratch(name) {
-            state.i64[idx] = I64State::Valid;
+        };
+        if let Some(scratch) = self.is_i64_scratch(name) {
+            live.set_i64_valid(scratch);
         } else if self.is_spill_register(name) {
             self.spill_names.insert(name.to_owned());
             if rhs_is_undefined {
-                state.spills.remove(name);
+                live.spills.remove(name);
             } else {
-                state
-                    .spills
+                live.spills
                     .insert(name.to_owned(), SpillState::WrittenBySelf);
             }
         }
     }
 
-    fn check_assign_target_subexprs(&mut self, target: &Expr, state: &mut ScratchState) {
+    fn check_assign_target_subexprs(&mut self, target: &AssignTarget, state: &mut FlowScratch) {
         match target {
-            Expr::Ident(_) => {}
-            Expr::Member(obj, _) => self.check_expr(obj, state),
-            Expr::Index(obj, idx) => {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => self.check_expr(obj, state),
+            AssignTarget::Index(obj, idx) => {
                 self.check_expr(obj, state);
                 self.check_expr(idx, state);
             }
-            other => self.check_expr(other, state),
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, state: &mut ScratchState) {
+    fn check_expr(&mut self, expr: &Expr, state: &mut FlowScratch) {
         match expr {
             Expr::Num(_)
             | Expr::RawNum(_)
@@ -903,7 +1047,7 @@ impl<'a> AstVerifier<'a> {
                 self.check_expr(obj, state);
                 self.check_expr(idx, state);
             }
-            Expr::Unary(_, inner) | Expr::Spread(inner) => {
+            Expr::Unary(_, inner) => {
                 self.check_expr(inner, state);
             }
             Expr::Binary(op, lhs, rhs) => {
@@ -925,7 +1069,7 @@ impl<'a> AstVerifier<'a> {
                 *state = cons_state.join(&alt_state);
             }
             Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(name) = lhs.as_ref() {
+                if let AssignTarget::Ident(name) = lhs {
                     self.check_expr(rhs, state);
                     self.check_ident_write(name, matches!(rhs.as_ref(), Expr::Undefined), state);
                 } else {
@@ -934,7 +1078,7 @@ impl<'a> AstVerifier<'a> {
                 }
             }
             Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(name) = lhs.as_ref() {
+                if let AssignTarget::Ident(name) = lhs {
                     self.check_ident_read(name, state);
                     self.check_expr(rhs, state);
                     self.check_ident_write(name, false, state);
@@ -948,7 +1092,12 @@ impl<'a> AstVerifier<'a> {
                     self.check_expr(val, state);
                 }
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                for item in items {
+                    self.check_expr(item.expr(), state);
+                }
+            }
+            Expr::Seq(items) => {
                 for item in items {
                     self.check_expr(item, state);
                 }
@@ -965,42 +1114,47 @@ impl<'a> AstVerifier<'a> {
             Expr::Call(callee, args) => {
                 self.check_expr(callee, state);
                 for arg in args {
-                    self.check_expr(arg, state);
+                    self.check_expr(arg.expr(), state);
                 }
                 self.apply_call_effect(callee, false, state);
             }
             Expr::New(callee, args) => {
                 self.check_expr(callee, state);
                 for arg in args {
-                    self.check_expr(arg, state);
+                    self.check_expr(arg.expr(), state);
                 }
                 self.apply_call_effect(callee, true, state);
             }
         }
     }
 
-    fn apply_call_effect(&mut self, callee: &Expr, is_new: bool, state: &mut ScratchState) {
-        if state.terminated {
+    fn apply_call_effect(&mut self, callee: &Expr, is_new: bool, state: &mut FlowScratch) {
+        if matches!(state, FlowScratch::Unreachable) {
             return;
         }
         if is_diverging_call(callee, is_new, &self.scopes) {
-            *state = ScratchState::unreachable();
+            *state = FlowScratch::Unreachable;
             return;
         }
         if is_pure_non_clobbering_call(callee, is_new, &self.scopes) {
             return;
         }
+        let FlowScratch::Reachable(live) = state else {
+            return;
+        };
         if !is_new {
             if let Expr::Ident(name) = callee {
-                if let Some(produced) = i64_helper_produced_scratch(name) {
-                    state.apply_i64_helper(produced);
-                    return;
+                if let Some(helper) = I64Helper::from_name(name) {
+                    if !helper.is_pure() {
+                        live.apply_i64_helper(helper);
+                        return;
+                    }
                 }
             }
         }
         // Any other call may invoke compiled Rust code or helpers, clobbering all `i64_pair`
         // scratch globals and any self-written spill registers.
-        state.clobber_i64_all();
+        live.clobber_i64_all();
         let spill_producer = if is_new || is_known_non_abi_call(callee) {
             None
         } else {
@@ -1008,7 +1162,7 @@ impl<'a> AstVerifier<'a> {
             self.next_call_id = self.next_call_id.wrapping_add(1).max(1);
             Some(id)
         };
-        state.clobber_spills_for_call(&self.spill_names, spill_producer);
+        live.clobber_spills_for_call(&self.spill_names, spill_producer);
     }
 }
 
@@ -1088,16 +1242,6 @@ fn is_compiler_local_temp(name: &str) -> bool {
     false
 }
 
-fn i64_helper_produced_scratch(name: &str) -> Option<&'static [usize]> {
-    Some(match name {
-        HELPER_MUL | HELPER_DIV | HELPER_SDIV | HELPER_UDIV | HELPER_SREM | HELPER_UREM
-        | HELPER_F2I | HELPER_F64_TO_BITS => &[I64_HI_IDX],
-        HELPER_MUL_OVF => &[I64_HI_IDX, I64_OVF_IDX],
-        HELPER_DIVREM | HELPER_SDIVREM | HELPER_UDIVREM => &[I64_HI_IDX, I64_RL_IDX, I64_RH_IDX],
-        _ => return None,
-    })
-}
-
 /// Matches the ES2018 hoisted-BigInt guard throw helper (`$BI_no` or `$BI$<k>_no`),
 /// synthesized by `lower::bigint::BigIntNames::support` as `function <no>() { throw BigInt(); }`.
 fn is_bigint_no_helper(name: &str) -> bool {
@@ -1131,17 +1275,14 @@ fn is_diverging_call(
             root == "__rt"
                 && !shadowed(root)
                 && matches!(
-                    member.as_str(),
-                    "js_abort"
-                        | "abort"
-                        | "panic"
-                        | "throw_panic"
-                        | "panic_bounds"
-                        | "panic_overflow"
-                        | "panic_div_zero"
-                        | "panic_rem_zero"
-                        | "panic_const"
-                        | "unreachable"
+                    RtSymbol::from_name(member),
+                    Some(
+                        RtSymbol::Shim(
+                            ShimHelper::JsAbort | ShimHelper::AllocError | ShimHelper::JsThrowError
+                        ) | RtSymbol::Sysroot(
+                            SysrootOp::Abort | SysrootOp::Panic | SysrootOp::Unreachable
+                        )
+                    )
                 )
         }
         _ => false,
@@ -1170,43 +1311,34 @@ fn is_pure_non_clobbering_call(
                 return false;
             }
             if is_new {
-                matches!(
-                    name.as_str(),
-                    "Array"
-                        | "ArrayBuffer"
-                        | "DataView"
-                        | "Int8Array"
-                        | "Uint8Array"
-                        | "Uint8ClampedArray"
-                        | "Int16Array"
-                        | "Uint16Array"
-                        | "Int32Array"
-                        | "Uint32Array"
-                        | "Float32Array"
-                        | "Float64Array"
-                        | "BigInt64Array"
-                        | "BigUint64Array"
-                        | "Map"
-                        | "Set"
-                        | "Error"
-                        | "TypeError"
-                        | "RangeError"
-                )
+                TypedArrayKind::from_ctor_name(name).is_some()
+                    || matches!(
+                        name.as_str(),
+                        "Array"
+                            | "ArrayBuffer"
+                            | "DataView"
+                            | "Uint8ClampedArray"
+                            | "BigInt64Array"
+                            | "BigUint64Array"
+                            | "Map"
+                            | "Set"
+                            | "Error"
+                            | "TypeError"
+                            | "RangeError"
+                    )
             } else {
-                matches!(
-                    name.as_str(),
-                    "BigInt"
-                        | "Number"
-                        | "String"
-                        | "Boolean"
-                        | "Array"
-                        | "Object"
-                        | "isNaN"
-                        | "isFinite"
-                        | HELPER_BITS_TO_F64
-                        | HELPER_U64_F32
-                        | HELPER_I64_F32
-                )
+                I64Helper::from_name(name).is_some_and(I64Helper::is_pure)
+                    || matches!(
+                        name.as_str(),
+                        "BigInt"
+                            | "Number"
+                            | "String"
+                            | "Boolean"
+                            | "Array"
+                            | "Object"
+                            | "isNaN"
+                            | "isFinite"
+                    )
             }
         }
         Expr::Member(obj, member) if !is_new => {
@@ -1310,7 +1442,7 @@ fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKi
         | Expr::Undefined
         | Expr::Null
         | Expr::Ident(_) => true,
-        Expr::Unary(_, inner) | Expr::Spread(inner) | Expr::Member(inner, _) => {
+        Expr::Unary(_, inner) | Expr::Member(inner, _) => {
             expr_is_pure_non_clobbering(inner, scopes)
         }
         Expr::Binary(_, a, b) | Expr::Index(a, b) => {
@@ -1321,20 +1453,28 @@ fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKi
                 && expr_is_pure_non_clobbering(t, scopes)
                 && expr_is_pure_non_clobbering(f, scopes)
         }
-        Expr::Array(items) | Expr::Seq(items) => {
-            items.iter().all(|e| expr_is_pure_non_clobbering(e, scopes))
-        }
+        Expr::Array(items) => items.iter().all(|e| {
+            e.as_value()
+                .is_some_and(|v| expr_is_pure_non_clobbering(v, scopes))
+        }),
+        Expr::Seq(items) => items.iter().all(|e| expr_is_pure_non_clobbering(e, scopes)),
         Expr::Object(fields) => fields
             .iter()
             .all(|(_, v)| expr_is_pure_non_clobbering(v, scopes)),
         Expr::Call(callee, args) => {
             (is_diverging_call(callee, false, scopes)
                 || is_pure_non_clobbering_call(callee, false, scopes))
-                && args.iter().all(|a| expr_is_pure_non_clobbering(a, scopes))
+                && args.iter().all(|a| {
+                    a.as_value()
+                        .is_some_and(|v| expr_is_pure_non_clobbering(v, scopes))
+                })
         }
         Expr::New(callee, args) => {
             is_pure_non_clobbering_call(callee, true, scopes)
-                && args.iter().all(|a| expr_is_pure_non_clobbering(a, scopes))
+                && args.iter().all(|a| {
+                    a.as_value()
+                        .is_some_and(|v| expr_is_pure_non_clobbering(v, scopes))
+                })
         }
         Expr::Arrow(_, _) => true,
         Expr::Assign(_, _) | Expr::CompoundAssign(_, _, _) | Expr::Raw(_) => false,
@@ -1344,53 +1484,49 @@ fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKi
 /// Leaf `__rt.*` runtime helpers guaranteed never to invoke user Rust/JS callbacks or mutate
 /// `$__mires_i64_*` / `$r1..$rN` scratch registers.
 fn is_pure_leaf_rt_helper(member: &str) -> bool {
+    let Some(helper) = ShimHelper::from_name(member) else {
+        return false;
+    };
     matches!(
-        member,
-        "box"
-            | "deref"
-            | "write"
-            | "addr"
-            | "addr_diff"
-            | "ptr_align_mask"
-            | "ptr_is_null"
-            | "tail_ref"
-            | "sfp"
-            | "slice_from_parts"
-            | "str_bytes"
-            | "str_bytes_mut"
-            | "bstr_bytes"
-            | "bstr_bytes_mut"
-            | "bytes_str"
-            | "bstr_of"
-            | "bstr_in"
-            | "bstr_out"
-            | "fstr_out"
-            | "str_len"
-            | "bstr_boundary"
-            | "bstr_index"
-            | "native_str_wf"
-            | "f2i"
-            | "f32_to_bits"
-            | "bits_to_f32"
-            | "f64_to_bits"
-            | "bits_to_f64"
-            | "ctlz"
-            | "cttz"
-            | "ctpop"
-            | "bswap"
-            | "bitreverse"
-            | "alloc"
-            | "alloc_zeroed"
-            | "realloc"
-            | "dealloc"
-            | "copy"
-            | "copy_nonoverlapping"
-            | "write_bytes"
-            | "compare_bytes"
-            | "memcmp"
-            | "slice_copy"
-            | "clone"
-            | "deep_clone"
+        helper,
+        ShimHelper::Box
+            | ShimHelper::Addr
+            | ShimHelper::AddrDiff
+            | ShimHelper::PtrAlignMask
+            | ShimHelper::PtrIsNull
+            | ShimHelper::TailRef
+            | ShimHelper::Sfp
+            | ShimHelper::SliceFromParts
+            | ShimHelper::StrBytes
+            | ShimHelper::StrBytesMut
+            | ShimHelper::BstrBytes
+            | ShimHelper::BstrBytesConst
+            | ShimHelper::BstrBytesMut
+            | ShimHelper::BytesStr
+            | ShimHelper::BstrOf
+            | ShimHelper::BstrIn
+            | ShimHelper::BstrOut
+            | ShimHelper::FstrOut
+            | ShimHelper::StrLen
+            | ShimHelper::BstrBoundary
+            | ShimHelper::F2i
+            | ShimHelper::F2iBig
+            | ShimHelper::I2f32Big
+            | ShimHelper::Fmaf32
+            | ShimHelper::Fmaf64
+            | ShimHelper::Alloc
+            | ShimHelper::AllocZeroed
+            | ShimHelper::Realloc
+            | ShimHelper::Dealloc
+            | ShimHelper::Copy
+            | ShimHelper::CopyNonoverlapping
+            | ShimHelper::WriteBytes
+            | ShimHelper::CompareBytes
+            | ShimHelper::Unwindow
+            | ShimHelper::ReadArray
+            | ShimHelper::ArrayRef
+            | ShimHelper::ByteSliceRef
+            | ShimHelper::Register
     )
 }
 
@@ -1415,10 +1551,10 @@ mod tests {
                 Stmt::Block(vec![
                     // Shadowing outer `const k` with an inner `let k` is legal JS.
                     jsast::let_("k", jsast::num(2.0)),
-                    jsast::assign_stmt(jsast::id("k"), jsast::num(3.0)),
+                    jsast::assign_stmt(jsast::AssignTarget::ident("k"), jsast::num(3.0)),
                 ]),
                 jsast::assign_stmt(
-                    jsast::id("$t0"),
+                    jsast::AssignTarget::ident("$t0"),
                     jsast::call(
                         jsast::id(HELPER_UDIV),
                         vec![
@@ -1429,7 +1565,7 @@ mod tests {
                         ],
                     ),
                 ),
-                jsast::assign_stmt(jsast::id("$t1"), jsast::id(HELPER_HI)),
+                jsast::assign_stmt(jsast::AssignTarget::ident("$t1"), jsast::id(HELPER_HI)),
                 jsast::loop_forever(
                     "L0",
                     vec![
@@ -1438,14 +1574,14 @@ mod tests {
                             vec![jsast::break_("L0")],
                         ),
                         jsast::assign_stmt(
-                            jsast::id("$t0"),
+                            jsast::AssignTarget::ident("$t0"),
                             jsast::binary(BinOp::Sub, jsast::id("$t0"), jsast::num(1.0)),
                         ),
                         jsast::continue_("L0"),
                     ],
                 ),
                 jsast::ret(jsast::seq(vec![
-                    jsast::assign(jsast::id("$r1"), jsast::id("$t1")),
+                    jsast::assign(jsast::AssignTarget::ident("$r1"), jsast::id("$t1")),
                     jsast::id("$t0"),
                 ])),
             ],
@@ -1480,7 +1616,7 @@ mod tests {
             vec![],
             vec![
                 jsast::const_("c", jsast::num(1.0)),
-                jsast::assign_stmt(jsast::id("c"), jsast::num(2.0)),
+                jsast::assign_stmt(jsast::AssignTarget::ident("c"), jsast::num(2.0)),
             ],
         );
         let errs = verify(&decl).expect_err("const reassignment must fail");
@@ -1583,9 +1719,12 @@ mod tests {
                 jsast::let_uninit("lo"),
                 jsast::if_else(
                     jsast::binary(BinOp::StrictEq, jsast::id("b"), jsast::num(1.0)),
-                    vec![jsast::assign_stmt(jsast::id("lo"), jsast::id("a"))],
                     vec![jsast::assign_stmt(
-                        jsast::id("lo"),
+                        jsast::AssignTarget::ident("lo"),
+                        jsast::id("a"),
+                    )],
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident("lo"),
                         jsast::call(
                             jsast::id(HELPER_UDIV),
                             vec![
@@ -1614,7 +1753,7 @@ mod tests {
             "callee_bad",
             vec!["a".to_owned(), "b".to_owned()],
             vec![
-                jsast::assign_stmt(jsast::id("$r1"), jsast::id("a")),
+                jsast::assign_stmt(jsast::AssignTarget::ident("$r1"), jsast::id("a")),
                 jsast::expr_stmt(jsast::call(jsast::id("arbitrary_fn"), vec![])),
                 jsast::ret(jsast::id("b")),
             ],
@@ -1636,7 +1775,7 @@ mod tests {
                     vec![
                         jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("$r1")])),
                         jsast::assign_stmt(
-                            jsast::id("n"),
+                            jsast::AssignTarget::ident("n"),
                             jsast::binary(BinOp::Sub, jsast::id("n"), jsast::num(1.0)),
                         ),
                     ],
@@ -1693,8 +1832,14 @@ mod tests {
                         ),
                         jsast::num(0.0),
                     )),
-                    jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
-                    jsast::assign_stmt(jsast::member(jsast::id("h"), "len"), jsast::id("$r6")),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(jsast::id("h"), "v1"),
+                        jsast::id("$r1"),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::member(jsast::id("h"), "len"),
+                        jsast::id("$r6"),
+                    ),
                 ],
             );
             verify_decl(&decl, &cfg).unwrap_or_else(|e| {
@@ -1719,7 +1864,10 @@ mod tests {
                         jsast::call(jsast::id("arbitrary_user_fn"), Vec::new()),
                     ),
                 ),
-                jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::id("h"), "v1"),
+                    jsast::id("$r1"),
+                ),
                 jsast::ret(jsast::id("x")),
             ],
         );
@@ -1747,7 +1895,10 @@ mod tests {
                         jsast::call(jsast::id("$BI_no"), Vec::new()),
                     ),
                 ),
-                jsast::assign_stmt(jsast::member(jsast::id("h"), "v1"), jsast::id("$r1")),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::id("h"), "v1"),
+                    jsast::id("$r1"),
+                ),
                 jsast::ret(jsast::id("x")),
             ],
         );
@@ -1761,17 +1912,23 @@ mod tests {
 
     #[test]
     fn parse_disabled_passes_accepts_all_ten_groups_and_normalizes_separators() {
-        let joined = super::super::DISABLEABLE_PASSES.join(", ");
-        let parsed = super::super::parse_disabled_passes(&joined);
+        use super::super::PassGroup;
+
+        let joined = PassGroup::ALL
+            .iter()
+            .map(|group| group.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let parsed = PassGroup::parse_disabled_set(&joined);
         assert_eq!(parsed.len(), 10);
-        for &pass in super::super::DISABLEABLE_PASSES {
-            assert!(parsed.contains(pass), "missing pass {pass}");
+        for &group in PassGroup::ALL {
+            assert!(parsed.contains(&group), "missing pass {group:?}");
         }
-        let mixed = super::super::parse_disabled_passes("LOOP-OPT, post_opt  I64-PAIR");
-        assert!(mixed.contains("loop_opt"));
-        assert!(mixed.contains("post_opt"));
-        assert!(mixed.contains("i64_pair"));
-        assert!(!mixed.contains("sroa"));
+        let mixed = PassGroup::parse_disabled_set("LOOP-OPT, post_opt  I64-PAIR");
+        assert!(mixed.contains(&PassGroup::LoopOpt));
+        assert!(mixed.contains(&PassGroup::PostOpt));
+        assert!(mixed.contains(&PassGroup::I64Pair));
+        assert!(!mixed.contains(&PassGroup::Sroa));
     }
 
     #[test]
@@ -1808,5 +1965,52 @@ mod tests {
             e,
             AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1_1"
         )));
+    }
+
+    #[test]
+    fn i64_scratch_helper_tables_and_flow_scratch_invariants() {
+        for (idx, scratch) in I64Scratch::ALL.into_iter().enumerate() {
+            assert_eq!(scratch.index(), idx);
+            assert_eq!(I64Scratch::from_name(scratch.name()), Some(scratch));
+        }
+        assert_eq!(I64Scratch::from_name("not_a_scratch"), None);
+
+        assert_eq!(
+            I64Helper::from_name(HELPER_BITS_TO_F64),
+            Some(I64Helper::BitsToF64)
+        );
+        assert!(I64Helper::BitsToF64.is_pure());
+        assert!(I64Helper::BitsToF64.produced_scratch().is_empty());
+        assert_eq!(
+            I64Helper::MulOvf.produced_scratch(),
+            &[I64Scratch::Hi, I64Scratch::Ovf]
+        );
+        assert_eq!(
+            I64Helper::UDivRem.produced_scratch(),
+            &[I64Scratch::Hi, I64Scratch::RemLo, I64Scratch::RemHi]
+        );
+
+        let reachable = FlowScratch::default();
+        assert_eq!(FlowScratch::Unreachable.join(&reachable), reachable);
+        assert_eq!(reachable.join(&FlowScratch::Unreachable), reachable);
+        assert_eq!(
+            FlowScratch::Unreachable.join(&FlowScratch::Unreachable),
+            FlowScratch::Unreachable
+        );
+
+        let mut sw = ControlFrame::switch();
+        assert!(sw.accepts_unlabeled_break());
+        assert!(sw.label().is_none());
+        assert!(sw.continue_states_mut().is_none());
+
+        let mut blk = ControlFrame::labeled_block("L".to_owned());
+        assert!(!blk.accepts_unlabeled_break());
+        assert_eq!(blk.label(), Some("L"));
+        assert!(blk.continue_states_mut().is_none());
+
+        let mut lp = ControlFrame::loop_(Some("LP".to_owned()));
+        assert!(lp.accepts_unlabeled_break());
+        assert_eq!(lp.label(), Some("LP"));
+        assert!(lp.continue_states_mut().is_some());
     }
 }

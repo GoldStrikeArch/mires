@@ -9,13 +9,14 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::effects::{self, Summaries};
 use crate::analysis::heap::{HeapIncrementalSets, HeapPlan};
+use crate::analysis::type_escape::InternsKey;
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
 use crate::jir::repr::{
-    Func, OpKind, PassResult, PreAbi, Proj, RAssertMessage, RTerm, VerifiedFunc,
+    Func, OpKind, PassResult, PreAbi, Proj, RAssertMessage, RCallee, RTerm, VerifiedFunc,
 };
-use crate::jir::semantic::{Callee, DefinitionId, TypeId};
+use crate::jir::semantic::{DefinitionId, TypeId};
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{TypeDescriptor, TypeKind, TypeTable};
 use crate::jir::Interns;
@@ -55,9 +56,7 @@ pub(super) struct OGroupCache {
 
 impl OGroupCache {
     pub(super) fn mark_dirty(&mut self, names: impl IntoIterator<Item = JsName>) {
-        if let Some(dirty) = self.round_state.dirty_items.as_mut() {
-            dirty.extend(names);
-        }
+        self.round_state.dirty_items.extend(names);
     }
 
     pub(super) fn into_effects_and_range(self) -> (Summaries, u64, u64) {
@@ -76,16 +75,16 @@ impl OGroupCache {
         }
         let (old_globals, old_sets) = self.heap.split_cache_key();
         let (new_globals, new_sets) = heap.split_cache_key();
-        if self.round_state.dirty_items.is_none()
+        if self.round_state.dirty_items.is_all()
             || self.byte_views != byte_views
             || old_globals != new_globals
         {
             self.byte_views = byte_views;
             self.heap = heap.clone();
-            self.round_state.dirty_items = None;
+            self.round_state.dirty_items.mark_all();
             return;
         }
-        if let Some(dirty) = self.round_state.dirty_items.as_mut() {
+        if let Some(dirty) = self.round_state.dirty_items.as_items_mut() {
             let HeapIncrementalSets {
                 boxed_defs: old_boxed_defs,
                 raw_field_projected_defs: old_raw_defs,
@@ -129,7 +128,7 @@ impl OGroupCache {
                 || !changed_tys.is_empty()
                 || !changed_id_free_fns.is_empty()
             {
-                let mut affected_by_universe: HashMap<usize, HashSet<TypeId>> = HashMap::new();
+                let mut affected_by_universe: HashMap<InternsKey, HashSet<TypeId>> = HashMap::new();
                 for (name, res) in funcs {
                     if dirty.contains(name) {
                         continue;
@@ -145,7 +144,7 @@ impl OGroupCache {
                         dirty.insert(name.clone());
                         continue;
                     };
-                    let uk = std::ptr::from_ref(interns) as usize;
+                    let uk = InternsKey::of(interns);
                     let affected_tys = affected_by_universe.entry(uk).or_insert_with(|| {
                         if changed_defs.is_empty() && changed_tys.is_empty() {
                             HashSet::new()
@@ -182,14 +181,25 @@ fn for_each_child_type(desc: &TypeDescriptor, mut f: impl FnMut(TypeId)) {
             f(*element)
         }
         TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => f(*pointee),
-        TypeKind::Adt { args, variants, .. } => {
+        TypeKind::Adt { args, kind, .. } => {
             for &arg in args {
                 f(arg);
             }
-            for variant in variants {
-                for field in &variant.fields {
-                    f(field.ty);
+            match kind {
+                crate::jir::types::AdtKind::Struct { fields, .. }
+                | crate::jir::types::AdtKind::Union { fields, .. } => {
+                    for field in fields {
+                        f(field.ty);
+                    }
                 }
+                crate::jir::types::AdtKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            f(field.ty);
+                        }
+                    }
+                }
+                crate::jir::types::AdtKind::Opaque => {}
             }
         }
         TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
@@ -197,28 +207,18 @@ fn for_each_child_type(desc: &TypeDescriptor, mut f: impl FnMut(TypeId)) {
                 f(upvar);
             }
         }
-        TypeKind::Coroutine {
-            upvars,
-            saved_locals,
-            variants,
-            ..
-        } => {
-            for &upvar in upvars {
+        TypeKind::Coroutine(coro) => {
+            for &upvar in &coro.upvars {
                 f(upvar);
             }
-            for &(_, saved) in saved_locals {
-                f(saved);
-            }
-            for variant in variants {
-                for field in &variant.fields {
-                    f(field.ty);
-                }
+            for saved in coro.saved_locals.iter() {
+                f(saved.ty);
             }
         }
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
-        | TypeKind::Float { .. }
+        | TypeKind::Float(_)
         | TypeKind::Str
         | TypeKind::Never
         | TypeKind::Opaque
@@ -322,7 +322,7 @@ fn func_affected_by_heap_diff(
                     }
                 }
                 OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
+                    callee: RCallee::Direct { link_name, .. },
                     ..
                 } if !changed_id_free_fns.is_empty()
                     && interns
@@ -367,10 +367,34 @@ struct OGroupCx<'a> {
     run_dce: bool,
 }
 
+/// Cardinality of distinct live non-self referrers to one target item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ReferrerCount {
+    /// Exactly one distinct live caller/item references the target.
+    Single(JsName),
+    /// Two or more distinct live items reference the target.
+    Multiple,
+}
+
+impl ReferrerCount {
+    fn record(map: &mut BTreeMap<JsName, Self>, target: JsName, referrer: &JsName) {
+        map.entry(target)
+            .and_modify(|entry| *entry = Self::Multiple)
+            .or_insert_with(|| Self::Single(referrer.clone()));
+    }
+
+    fn sole_caller(&self) -> Option<&JsName> {
+        match self {
+            Self::Single(caller) => Some(caller),
+            Self::Multiple => None,
+        }
+    }
+}
+
 /// Snapshot of round-0 inlining inputs used to restrict round-1 evaluation strictly to callers
 /// whose body, callees, recursion status, or sole-referrer status changed.
 struct InlineRoundSnapshot {
-    referrers: BTreeMap<JsName, (u32, Option<JsName>)>,
+    referrers: BTreeMap<JsName, ReferrerCount>,
     recursive: BTreeSet<JsName>,
     recheck_callers: BTreeSet<JsName>,
     post_dirty: BTreeSet<JsName>,
@@ -394,7 +418,7 @@ fn recursive_nodes(graph: &Callgraph) -> BTreeSet<JsName> {
 
 fn compute_round_eligible(
     prev: &InlineRoundSnapshot,
-    referrers: &BTreeMap<JsName, (u32, Option<JsName>)>,
+    referrers: &BTreeMap<JsName, ReferrerCount>,
     cur_recursive: &BTreeSet<JsName>,
     graph: &Callgraph,
 ) -> BTreeSet<JsName> {
@@ -418,16 +442,16 @@ fn compute_round_eligible(
             eligible.insert(caller.clone());
         }
     }
-    for (callee, &(count, ref who)) in referrers {
-        if count == 1 && prev.referrers.get(callee) != Some(&(1, who.clone())) {
-            if let Some(caller) = who {
+    for (callee, cur) in referrers {
+        if let Some(caller) = cur.sole_caller() {
+            if prev.referrers.get(callee) != Some(cur) {
                 eligible.insert(caller.clone());
             }
         }
     }
-    for (callee, &(count, ref who)) in &prev.referrers {
-        if count == 1 && referrers.get(callee) != Some(&(1, who.clone())) {
-            if let Some(caller) = who {
+    for (callee, old) in &prev.referrers {
+        if let Some(caller) = old.sole_caller() {
+            if referrers.get(callee) != Some(old) {
                 eligible.insert(caller.clone());
             }
         }
@@ -435,11 +459,62 @@ fn compute_round_eligible(
     eligible
 }
 
-/// Owned cross-object origin/summary metadata edits produced by one inlining round.
+/// Owned cross-object origin/summary payload edits produced for one caller by an inlining round.
+enum MetadataPayload {
+    Origins(OriginTable),
+    Summary(ItemSummary),
+    Both {
+        origins: OriginTable,
+        summary: ItemSummary,
+    },
+}
+
+/// Owned cross-object origin/summary metadata edit for one caller item.
 struct MetadataUpdate {
     name: JsName,
-    origins: Option<Option<OriginTable>>,
-    summary: Option<Option<ItemSummary>>,
+    payload: MetadataPayload,
+}
+
+/// Which items require re-measurement before the next inlining round.
+enum DirtySet {
+    /// Every item must be measured (initial state or after a global analysis change).
+    All,
+    /// Only the listed items have stale measurements.
+    Items(BTreeSet<JsName>),
+}
+
+impl DirtySet {
+    fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    fn mark_all(&mut self) {
+        *self = Self::All;
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Items(BTreeSet::new());
+    }
+
+    fn contains(&self, name: &JsName) -> bool {
+        match self {
+            Self::All => true,
+            Self::Items(items) => items.contains(name),
+        }
+    }
+
+    fn extend(&mut self, names: impl IntoIterator<Item = JsName>) {
+        if let Self::Items(items) = self {
+            items.extend(names);
+        }
+    }
+
+    fn as_items_mut(&mut self) -> Option<&mut BTreeSet<JsName>> {
+        match self {
+            Self::All => None,
+            Self::Items(items) => Some(items),
+        }
+    }
 }
 
 /// Cached per-item measurements and rename map carried across O-group inlining rounds.
@@ -447,7 +522,7 @@ struct InlineRoundState {
     inline_renames: BTreeMap<String, String>,
     cached_sizes: BTreeMap<JsName, u64>,
     cached_refs: BTreeMap<JsName, BTreeSet<JsName>>,
-    dirty_items: Option<BTreeSet<JsName>>,
+    dirty_items: DirtySet,
 }
 
 impl InlineRoundState {
@@ -461,14 +536,12 @@ impl InlineRoundState {
             inline_renames,
             cached_sizes: BTreeMap::new(),
             cached_refs: BTreeMap::new(),
-            dirty_items: None,
+            dirty_items: DirtySet::All,
         }
     }
 
     fn mark_dirty(&mut self, names: impl IntoIterator<Item = JsName>) {
-        if let Some(dirty) = self.dirty_items.as_mut() {
-            dirty.extend(names);
-        }
+        self.dirty_items.extend(names);
     }
 
     /// Re-measures dirty (or all initial) functions, updating `cached_sizes`/`cached_refs`, and
@@ -481,11 +554,7 @@ impl InlineRoundState {
     ) -> u64 {
         let mut work: Vec<(&JsName, &VerifiedFunc<PreAbi>)> = Vec::new();
         for (name, func) in funcs {
-            let needs_measure = self
-                .dirty_items
-                .as_ref()
-                .is_none_or(|dirty| dirty.contains(name));
-            if !needs_measure {
+            if !self.dirty_items.contains(name) {
                 continue;
             }
             match func {
@@ -502,7 +571,12 @@ impl InlineRoundState {
         let inline_renames = &self.inline_renames;
         let measured_items = crate::par::map(&work, |&(name, func)| {
             let measured = table.get(name).and_then(|item| {
-                let input = lower_input(name, item, ctx, &[])?;
+                let input = lower_input(
+                    name,
+                    item,
+                    ctx,
+                    crate::lower::LoweringPhase::InlineSizingProbe,
+                )?;
                 crate::plan::cost::measure_inline_item(&input, func, inline_renames)
             });
             (name, measured)
@@ -527,7 +601,7 @@ impl InlineRoundState {
                 program += table.get(name).map_or(0, |item| item.js.len() as u64);
             }
         }
-        self.dirty_items = Some(BTreeSet::new());
+        self.dirty_items.clear();
         program
     }
 
@@ -538,13 +612,13 @@ impl InlineRoundState {
         table: &BTreeMap<JsName, LinkItem>,
         live: &BTreeSet<JsName>,
         roots: &[String],
-    ) -> BTreeMap<JsName, (u32, Option<JsName>)> {
+    ) -> BTreeMap<JsName, ReferrerCount> {
         let mut effective_live = BTreeSet::new();
         let mut work: Vec<JsName> = table
             .iter()
             .filter(|(name, item)| {
                 live.contains(*name)
-                    && (item.linkage.root || roots.iter().any(|r| r == name.as_str()))
+                    && (item.linkage.is_root() || roots.iter().any(|r| r == name.as_str()))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -558,7 +632,7 @@ impl InlineRoundState {
                 work.extend(item.refs.iter().cloned());
             }
         }
-        let mut referrers: BTreeMap<JsName, (u32, Option<JsName>)> = BTreeMap::new();
+        let mut referrers: BTreeMap<JsName, ReferrerCount> = BTreeMap::new();
         for (name, item) in table {
             if !effective_live.contains(name) {
                 continue;
@@ -568,9 +642,7 @@ impl InlineRoundState {
                 if target == name {
                     continue;
                 }
-                let entry = referrers.entry(target.clone()).or_insert((0, None));
-                entry.0 += 1;
-                entry.1 = Some(name.clone());
+                ReferrerCount::record(&mut referrers, target.clone(), name);
             }
         }
         referrers
@@ -586,14 +658,10 @@ impl InlineRoundState {
     ) {
         if !shared_interns.is_empty() {
             for item in table.values_mut() {
-                let Some(uk) = item
-                    .jir
-                    .interns()
-                    .map(|interns| std::ptr::from_ref(interns) as usize)
-                else {
+                let Some(uk) = item.jir.interns().map(InternsKey::of) else {
                     continue;
                 };
-                if let Some(shared) = shared_interns.get(&uk) {
+                if let Some(shared) = shared_interns.get(&uk.as_usize()) {
                     item.jir.use_shared_interns(Arc::clone(shared));
                 }
             }
@@ -602,16 +670,23 @@ impl InlineRoundState {
             let item = table
                 .get_mut(&update.name)
                 .expect("inlined caller remains in the item table");
-            if let Some(origins) = update.origins {
-                let prev = std::mem::replace(&mut item.jir.origins, origins);
-                if let Some(log) = undo.as_deref_mut() {
-                    log.record_origins(&update.name, prev);
+            let (origins, summary) = match update.payload {
+                MetadataPayload::Origins(origins) => (Some(origins), None),
+                MetadataPayload::Summary(summary) => (None, Some(summary)),
+                MetadataPayload::Both { origins, summary } => (Some(origins), Some(summary)),
+            };
+            if let Some(origins) = origins {
+                if let Some(prev) = item.jir.replace_origins(origins) {
+                    if let Some(log) = undo.as_deref_mut() {
+                        log.record_origins(&update.name, prev);
+                    }
                 }
             }
-            if let Some(Some(summary)) = update.summary {
-                let prev = item.jir.summary.replace(summary);
-                if let Some(log) = undo.as_deref_mut() {
-                    log.record_summary(&update.name, prev);
+            if let Some(summary) = summary {
+                if let Some(prev) = item.jir.replace_summary(summary) {
+                    if let Some(log) = undo.as_deref_mut() {
+                        log.record_summary(&update.name, prev);
+                    }
                 }
             }
         }
@@ -637,7 +712,7 @@ impl InlineRoundState {
             self.measure_dirty(table, funcs, ocx.ctx)
         });
         let referrers = crate::profile::time("o.inline_sole_referrers", || {
-            self.compute_sole_referrers(table, ocx.live, &ocx.ctx.opts.roots)
+            self.compute_sole_referrers(table, ocx.live, &ocx.ctx.opts.link.roots)
         });
         let cur_recursive = recursive_nodes(graph);
         let eligible_callers = prev_round
@@ -653,16 +728,17 @@ impl InlineRoundState {
             updates,
         ) = {
             let sole = |callee: &JsName, caller: &JsName| -> bool {
-                table.get(callee).is_some_and(|item| !item.linkage.root)
+                table
+                    .get(callee)
+                    .is_some_and(|item| !item.linkage.is_root())
                     && !ocx
                         .ctx
                         .opts
+                        .link
                         .roots
                         .iter()
                         .any(|root| root == callee.as_str())
-                    && referrers
-                        .get(callee)
-                        .is_some_and(|(count, who)| *count == 1 && who.as_ref() == Some(caller))
+                    && referrers.get(callee).and_then(ReferrerCount::sole_caller) == Some(caller)
             };
             let zombie_free =
                 |name: &JsName| table.get(name).is_some_and(|item| item.zombies.is_empty());
@@ -675,9 +751,9 @@ impl InlineRoundState {
                         Metadata {
                             universe: interns,
                             interns: Cow::Borrowed(interns),
-                            origins: item.jir.origins.as_ref().map(Cow::Borrowed),
+                            origins: item.jir.origins().map(Cow::Borrowed),
                             header: item.jir.header(),
-                            summary: item.jir.summary.as_ref().map(Cow::Borrowed),
+                            summary: item.jir.summary().map(Cow::Borrowed),
                         },
                     ))
                 })
@@ -685,7 +761,12 @@ impl InlineRoundState {
             let measure_imported =
                 |name: &JsName, func: &VerifiedFunc<PreAbi>, metadata: &Metadata<'_>| {
                     let item = table.get(name)?;
-                    let mut input = lower_input(name, item, ocx.ctx, &[])?;
+                    let mut input = lower_input(
+                        name,
+                        item,
+                        ocx.ctx,
+                        crate::lower::LoweringPhase::InlineSizingProbe,
+                    )?;
                     input.interns = &metadata.interns;
                     input.table = &metadata.interns.types;
                     input.origins = metadata.origins.as_deref();
@@ -707,8 +788,8 @@ impl InlineRoundState {
                         program_bytes: program,
                         sizes: &self.cached_sizes,
                         allow_std_post_repr: ocx.allow_std_post_repr,
-                        profile: ocx.ctx.opts.profile,
-                        str_repr: ocx.ctx.opts.str_repr,
+                        profile: ocx.ctx.opts.link.profile,
+                        str_repr: ocx.ctx.opts.link.str_repr,
                         call_retargets: None,
                         fat_str: ocx.ctx.fat_str,
                     },
@@ -777,16 +858,21 @@ fn extract_metadata_updates(metadata: BTreeMap<JsName, Metadata<'_>>) -> Vec<Met
     metadata
         .into_iter()
         .filter_map(|(name, metadata)| {
-            let origins_owned = matches!(metadata.origins, Some(Cow::Owned(_)));
-            let summary_owned = matches!(metadata.summary, Some(Cow::Owned(_)));
-            if !origins_owned && !summary_owned {
-                return None;
-            }
-            Some(MetadataUpdate {
-                name,
-                origins: origins_owned.then(|| metadata.origins.map(Cow::into_owned)),
-                summary: summary_owned.then(|| metadata.summary.map(Cow::into_owned)),
-            })
+            let origins = match metadata.origins {
+                Some(Cow::Owned(origins)) => Some(origins),
+                _ => None,
+            };
+            let summary = match metadata.summary {
+                Some(Cow::Owned(summary)) => Some(summary),
+                _ => None,
+            };
+            let payload = match (origins, summary) {
+                (Some(origins), Some(summary)) => MetadataPayload::Both { origins, summary },
+                (Some(origins), None) => MetadataPayload::Origins(origins),
+                (None, Some(summary)) => MetadataPayload::Summary(summary),
+                (None, None) => return None,
+            };
+            Some(MetadataUpdate { name, payload })
         })
         .collect()
 }
@@ -844,13 +930,27 @@ fn func_has_bounds_check(func: &Func) -> bool {
     })
 }
 
-/// Per-function result of parallel pre-`prune_invoke` bounds-check elision and DCE cleanup.
-struct PrePruneRangeOutcome {
-    rewritten: Option<(JsName, VerifiedFunc<PreAbi>)>,
+/// Counters recorded on an accepted pre-`prune_invoke` range elision rewrite.
+struct RangeElisionStats {
     asserts_removed: u32,
     comparisons_folded: u32,
-    witnesses_recorded: u32,
-    witnesses_failed: u32,
+}
+
+/// Per-function outcome of a verified, witness-checked parallel JIR pass.
+enum PassOutcome<Extra = ()> {
+    /// Pass made no IR changes.
+    Unchanged,
+    /// Pass modified IR, but post-pass verification failed and the rewrite was rolled back.
+    VerifyFailed { witnesses_recorded: u32 },
+    /// Pass modified IR, but witness checking failed and the rewrite was rolled back.
+    WitnessFailed { witnesses_recorded: u32 },
+    /// Pass succeeded, verified, and passed witness checks.
+    Rewritten {
+        name: JsName,
+        func: Box<VerifiedFunc<PreAbi>>,
+        witnesses_recorded: u32,
+        extra: Extra,
+    },
 }
 
 /// Runs `opt/range` (with optional interprocedural `effects`), transactional witness verification,
@@ -896,25 +996,13 @@ fn run_pre_prune_range(
                 &mut range_witnesses,
             );
             if !range_stats.changed() {
-                return PrePruneRangeOutcome {
-                    rewritten: None,
-                    asserts_removed: 0,
-                    comparisons_folded: 0,
-                    witnesses_recorded: 0,
-                    witnesses_failed: 0,
-                };
+                return PassOutcome::Unchanged;
             }
             let mut witnesses_recorded = range_witnesses.len() as u32;
             let carriers = crate::opt::observed_carriers(&rewritten);
             let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
             else {
-                return PrePruneRangeOutcome {
-                    rewritten: None,
-                    asserts_removed: 0,
-                    comparisons_folded: 0,
-                    witnesses_recorded,
-                    witnesses_failed: 0,
-                };
+                return PassOutcome::VerifyFailed { witnesses_recorded };
             };
             // Check `BoundsRemoved` witnesses before cleanup DCE renumbers blocks or values.
             if check_witnesses && !range_witnesses.is_empty() {
@@ -932,13 +1020,7 @@ fn run_pre_prune_range(
                     if crate::opt::witness::strict_zero_failures() {
                         eprintln!("[witness] failure ({}): {err:?}", name.as_str());
                     }
-                    return PrePruneRangeOutcome {
-                        rewritten: None,
-                        asserts_removed: 0,
-                        comparisons_folded: 0,
-                        witnesses_recorded,
-                        witnesses_failed: 1,
-                    };
+                    return PassOutcome::WitnessFailed { witnesses_recorded };
                 }
             }
             let dce_options = crate::opt::dce::Options {
@@ -982,13 +1064,7 @@ fn run_pre_prune_range(
                                 if crate::opt::witness::strict_zero_failures() {
                                     eprintln!("[witness] failure ({}): {err:?}", name.as_str());
                                 }
-                                return PrePruneRangeOutcome {
-                                    rewritten: None,
-                                    asserts_removed: 0,
-                                    comparisons_folded: 0,
-                                    witnesses_recorded,
-                                    witnesses_failed: 1,
-                                };
+                                return PassOutcome::WitnessFailed { witnesses_recorded };
                             }
                         }
                     }
@@ -996,34 +1072,44 @@ fn run_pre_prune_range(
                 }
                 Err(()) => {
                     witnesses_recorded += cleanup_witnesses.len() as u32;
-                    return PrePruneRangeOutcome {
-                        rewritten: None,
-                        asserts_removed: 0,
-                        comparisons_folded: 0,
-                        witnesses_recorded,
-                        witnesses_failed: 0,
-                    };
+                    return PassOutcome::VerifyFailed { witnesses_recorded };
                 }
             };
-            PrePruneRangeOutcome {
-                rewritten: Some((name.clone(), verified)),
-                asserts_removed: range_stats.asserts_removed,
-                comparisons_folded: range_stats.comparisons_folded,
+            PassOutcome::Rewritten {
+                name: name.clone(),
+                func: Box::new(verified),
                 witnesses_recorded,
-                witnesses_failed: 0,
+                extra: RangeElisionStats {
+                    asserts_removed: range_stats.asserts_removed,
+                    comparisons_folded: range_stats.comparisons_folded,
+                },
             }
         })
     };
     let mut modified = BTreeSet::new();
     for outcome in outcomes {
-        group.witnesses_recorded += outcome.witnesses_recorded;
-        group.witnesses_failed += outcome.witnesses_failed;
-        if let Some((name, rewritten)) = outcome.rewritten {
-            cache.range_asserts += u64::from(outcome.asserts_removed);
-            cache.range_comparisons += u64::from(outcome.comparisons_folded);
-            modified.insert(name.clone());
-            group.dce_items.insert(name.clone());
-            funcs.insert(name, Ok(rewritten));
+        match outcome {
+            PassOutcome::Unchanged => {}
+            PassOutcome::VerifyFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+            }
+            PassOutcome::WitnessFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+                group.witnesses_failed += 1;
+            }
+            PassOutcome::Rewritten {
+                name,
+                func,
+                witnesses_recorded,
+                extra,
+            } => {
+                group.witnesses_recorded += witnesses_recorded;
+                cache.range_asserts += u64::from(extra.asserts_removed);
+                cache.range_comparisons += u64::from(extra.comparisons_folded);
+                modified.insert(name.clone());
+                group.dce_items.insert(name.clone());
+                funcs.insert(name, Ok(*func));
+            }
         }
     }
     modified
@@ -1070,7 +1156,7 @@ fn run_post_inline_passes(
     };
     let pruned_post_inline = if ocx.run_dce && has_inlined {
         let pruned = crate::profile::time("o.post_prune_invoke", || {
-            crate::opt::prune_invoke::run_checked(table, funcs, ocx.live, &ocx.ctx.opts.roots)
+            crate::opt::prune_invoke::run_checked(table, funcs, ocx.live, &ocx.ctx.opts.link.roots)
         });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;
@@ -1116,13 +1202,6 @@ fn run_post_inline_passes(
     (pruned_post_inline, round_devirt_applied, dirty)
 }
 
-/// Per-function result of parallel summary-driven pure-call DCE.
-struct SummaryDceOutcome {
-    rewritten: Option<(JsName, VerifiedFunc<PreAbi>)>,
-    witnesses_recorded: u32,
-    witnesses_failed: u32,
-}
-
 /// D7(c): runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
 /// non-unwinding, zombie-free callees with unused results are deletable).
 fn run_summary_pure_call_dce(
@@ -1134,7 +1213,7 @@ fn run_summary_pure_call_dce(
 ) -> BTreeSet<JsName> {
     let no_constant_params = !OPass::Constprop.enabled();
     let check_witnesses = crate::opt::witness::enabled();
-    let outcomes = {
+    let outcomes: Vec<PassOutcome> = {
         let work: Vec<(&JsName, &Func, &Interns)> = funcs
             .iter()
             .filter_map(|(name, res)| {
@@ -1144,8 +1223,8 @@ fn run_summary_pure_call_dce(
             })
             .collect();
         crate::par::map(&work, |&(name, func, interns)| {
-            let oracle = |callee: &crate::jir::semantic::Callee| match callee {
-                crate::jir::semantic::Callee::Direct { link_name, .. } => {
+            let oracle = |callee: &crate::jir::repr::RCallee| match callee {
+                crate::jir::repr::RCallee::Direct { link_name, .. } => {
                     // An item with recorded zombies owes its compile-time diagnostics: deleting
                     // the call would drop the item and silence them, purity notwithstanding.
                     let diagnosed = interns
@@ -1168,21 +1247,13 @@ fn run_summary_pure_call_dce(
             let mut witnesses = Vec::new();
             if !crate::opt::dce::run_with(&mut rewritten, &interns.types, &options, &mut witnesses)
             {
-                return SummaryDceOutcome {
-                    rewritten: None,
-                    witnesses_recorded: 0,
-                    witnesses_failed: 0,
-                };
+                return PassOutcome::Unchanged;
             }
             let witnesses_recorded = witnesses.len() as u32;
             let carriers = crate::opt::observed_carriers(&rewritten);
             let Ok(verified) = rewritten.into_verified_carriers::<PreAbi>(&interns.types, carriers)
             else {
-                return SummaryDceOutcome {
-                    rewritten: None,
-                    witnesses_recorded,
-                    witnesses_failed: 0,
-                };
+                return PassOutcome::VerifyFailed { witnesses_recorded };
             };
             let checked = if !check_witnesses {
                 true
@@ -1198,27 +1269,38 @@ fn run_summary_pure_call_dce(
                 }
             };
             if !checked {
-                return SummaryDceOutcome {
-                    rewritten: None,
-                    witnesses_recorded,
-                    witnesses_failed: 1,
-                };
+                return PassOutcome::WitnessFailed { witnesses_recorded };
             }
-            SummaryDceOutcome {
-                rewritten: Some((name.clone(), verified)),
+            PassOutcome::Rewritten {
+                name: name.clone(),
+                func: Box::new(verified),
                 witnesses_recorded,
-                witnesses_failed: 0,
+                extra: (),
             }
         })
     };
     let mut modified = BTreeSet::new();
     for outcome in outcomes {
-        group.witnesses_recorded += outcome.witnesses_recorded;
-        group.witnesses_failed += outcome.witnesses_failed;
-        if let Some((name, rewritten)) = outcome.rewritten {
-            modified.insert(name.clone());
-            group.dce_items.insert(name.clone());
-            funcs.insert(name, Ok(rewritten));
+        match outcome {
+            PassOutcome::Unchanged => {}
+            PassOutcome::VerifyFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+            }
+            PassOutcome::WitnessFailed { witnesses_recorded } => {
+                group.witnesses_recorded += witnesses_recorded;
+                group.witnesses_failed += 1;
+            }
+            PassOutcome::Rewritten {
+                name,
+                func,
+                witnesses_recorded,
+                extra: (),
+            } => {
+                group.witnesses_recorded += witnesses_recorded;
+                modified.insert(name.clone());
+                group.dce_items.insert(name.clone());
+                funcs.insert(name, Ok(*func));
+            }
         }
     }
     modified
@@ -1281,7 +1363,7 @@ pub(super) fn o_group_with_cache(
             BTreeMap::new()
         };
         let pruned = crate::profile::time("o.prune_invoke_pre", || {
-            crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.roots)
+            crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.link.roots)
         });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;
@@ -1412,7 +1494,7 @@ pub(super) fn o_group_with_cache(
         {
             let invokes_before = invoke_counts(funcs);
             let pruned = crate::profile::time("o.prune_invoke_post", || {
-                crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.roots)
+                crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.link.roots)
             });
             group.witnesses_recorded += pruned.witnesses_recorded;
             group.witnesses_failed += pruned.witnesses_failed;

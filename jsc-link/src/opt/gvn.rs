@@ -29,18 +29,19 @@ use std::hash::Hash;
 use crate::analysis::effects::{Purity as EffectsPurity, Summaries as EffectsSummaries};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueDef, ValueId,
+    BlockTarget, Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueDef,
+    ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, TypeId,
-    UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::lower::semantic_ops;
+use rcgjs_object::index_vec::IndexVec;
 
 use super::cfg::{mask, mask_bits, Cfg, DefUse};
-use super::witness::Witness;
+use super::witness::{IntBytes, Witness};
 
 /// Runs GVN, pure-load CSE, and dominated-guard propagation without interned names or witness
 /// output. Production callers use [`run_with_interns_and_effects`].
@@ -70,10 +71,11 @@ pub fn run_with_interns_and_effects(
     let def_use = DefUse::of(func);
     let (excluded, mutated) = scan_excluded_values(func);
 
-    let mut dom_children: Vec<Vec<RBlockId>> = vec![Vec::new(); func.blocks.len()];
+    let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
     for &bb in &cfg.doms.rpo {
         if let Some(idom) = cfg.doms.idom[bb] {
-            dom_children[idom.0 as usize].push(bb);
+            dom_children[idom].push(bb);
         }
     }
 
@@ -81,7 +83,7 @@ pub fn run_with_interns_and_effects(
         table,
         interns,
         effects,
-        def_op: def_use.def_op,
+        def_use,
         excluded,
         mutated,
         exprs: ScopedMap::new(),
@@ -94,15 +96,10 @@ pub fn run_with_interns_and_effects(
     enum Frame {
         Enter {
             bb: RBlockId,
-            edge_fact: Option<(ValueId, u128, u8)>,
+            edge_fact: Option<(ValueId, u128, IntBytes)>,
             clear_loads: bool,
         },
-        Exit {
-            expr_mark: usize,
-            load_mark: usize,
-            known_mark: usize,
-            subst_mark: usize,
-        },
+        Exit(GvnScopeMark),
     }
 
     let mut stack = Vec::with_capacity(cfg.doms.rpo.len().min(64) * 2);
@@ -114,28 +111,13 @@ pub fn run_with_interns_and_effects(
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Exit {
-                expr_mark,
-                load_mark,
-                known_mark,
-                subst_mark,
-            } => {
-                state.exprs.rollback(expr_mark);
-                state.loads.rollback(load_mark);
-                state.known_val.rollback(known_mark);
-                state.subst.rollback(subst_mark);
-            }
+            Frame::Exit(mark) => state.rollback(mark),
             Frame::Enter {
                 bb,
                 edge_fact,
                 clear_loads,
             } => {
-                stack.push(Frame::Exit {
-                    expr_mark: state.exprs.mark(),
-                    load_mark: state.loads.mark(),
-                    known_mark: state.known_val.mark(),
-                    subst_mark: state.subst.mark(),
-                });
+                stack.push(Frame::Exit(state.mark()));
 
                 if clear_loads {
                     state.loads.clear();
@@ -146,7 +128,7 @@ pub fn run_with_interns_and_effects(
 
                 state.process_block(func, bb, witnesses);
 
-                for &child in dom_children[bb.0 as usize].iter().rev() {
+                for &child in dom_children[bb].iter().rev() {
                     let is_single_pred = {
                         let mut preds = cfg.reachable_preds(child);
                         matches!(
@@ -156,7 +138,7 @@ pub fn run_with_interns_and_effects(
                     };
                     let is_invoke_unwind = matches!(
                         &func.blocks[bb].term,
-                        RTerm::Invoke { normal, .. } if normal.0 != child
+                        RTerm::Invoke { normal, .. } if normal.block != child
                     );
                     let child_edge_fact = if is_single_pred {
                         state.switch_edge_fact(func, bb, child)
@@ -489,24 +471,49 @@ enum LoadKey {
     },
 }
 
+/// Atomic rollback checkpoint bundling all four scoped tables in [`GvnState`] so individual
+/// undo marks cannot be transposed or partially rolled back.
+#[must_use]
+struct GvnScopeMark {
+    exprs: usize,
+    loads: usize,
+    known_val: usize,
+    subst: usize,
+}
+
 struct GvnState<'a> {
     table: &'a TypeTable,
     interns: Option<&'a Interns>,
     effects: Option<&'a EffectsSummaries>,
-    def_op: Vec<Option<(RBlockId, usize)>>,
-    excluded: Vec<bool>,
-    mutated: Vec<bool>,
+    def_use: DefUse,
+    excluded: IndexVec<ValueId, bool>,
+    mutated: IndexVec<ValueId, bool>,
     exprs: ScopedMap<ExprKey, ValueId>,
     loads: ScopedMap<LoadKey, ValueId>,
-    known_val: ScopedMap<ValueId, (u128, u8)>,
+    known_val: ScopedMap<ValueId, (u128, IntBytes)>,
     subst: ScopedMap<ValueId, ValueId>,
     changed: bool,
 }
 
 impl GvnState<'_> {
+    fn mark(&self) -> GvnScopeMark {
+        GvnScopeMark {
+            exprs: self.exprs.mark(),
+            loads: self.loads.mark(),
+            known_val: self.known_val.mark(),
+            subst: self.subst.mark(),
+        }
+    }
+
+    fn rollback(&mut self, mark: GvnScopeMark) {
+        self.exprs.rollback(mark.exprs);
+        self.loads.rollback(mark.loads);
+        self.known_val.rollback(mark.known_val);
+        self.subst.rollback(mark.subst);
+    }
+
     fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
-        let (bb, idx) = self.def_op.get(v.0 as usize).copied().flatten()?;
-        func.blocks.get(bb)?.op(idx).map(|op| &op.kind)
+        self.def_use.def_kind(func, v)
     }
 
     fn resolve_subst(&self, mut v: ValueId) -> ValueId {
@@ -536,8 +543,8 @@ impl GvnState<'_> {
                 || src_def.carrier != Carrier::Baseline
                 || cur_def.ty != src_def.ty
                 || !is_cse_result_ty(self.table, cur_def)
-                || self.mutated[cur.0 as usize]
-                || self.mutated[src.0 as usize]
+                || self.mutated[cur]
+                || self.mutated[*src]
             {
                 break;
             }
@@ -647,9 +654,9 @@ impl GvnState<'_> {
         }
     }
 
-    fn record_known_value(&mut self, func: &Func, key: ValueId, bits: u128, bytes: u8) {
+    fn record_known_value(&mut self, func: &Func, key: ValueId, bits: u128, bytes: IntBytes) {
         self.known_val.insert(key, (bits, bytes));
-        if bytes == 1 {
+        if bytes == IntBytes::B1 {
             if let Some(OpKind::Unary {
                 op: UnaryOp::Not,
                 v,
@@ -658,7 +665,8 @@ impl GvnState<'_> {
             {
                 if is_bool_ty(self.table, *ty) {
                     let inner = self.key_val(func, *v);
-                    self.known_val.insert(inner, (u128::from(bits == 0), 1));
+                    self.known_val
+                        .insert(inner, (u128::from(bits == 0), IntBytes::B1));
                 }
             }
         }
@@ -699,7 +707,7 @@ impl GvnState<'_> {
 
         if let Some(invoke_op) = func.blocks[bb].invoke_op_mut() {
             let mut op_changed = false;
-            invoke_op.kind.visit_values_mut(|v| {
+            invoke_op.visit_values_mut(|v| {
                 let r = self.resolve_subst(*v);
                 if r != *v {
                     *v = r;
@@ -726,7 +734,7 @@ impl GvnState<'_> {
 
         if let Some((target, args, witness)) = self.try_fold_switch(func, bb) {
             witnesses.push(witness);
-            func.blocks[bb].term = RTerm::Goto(target, args);
+            func.blocks[bb].term = RTerm::Goto(BlockTarget::new(target, args));
             self.changed = true;
         }
     }
@@ -739,7 +747,7 @@ impl GvnState<'_> {
         if let OpKind::Assert { cond, expected, .. } = &op.kind {
             if is_bool_ty(self.table, func.values[*cond].ty) {
                 let k = self.key_val(func, *cond);
-                self.record_known_value(func, k, u128::from(*expected), 1);
+                self.record_known_value(func, k, u128::from(*expected), IntBytes::B1);
             }
             return;
         }
@@ -752,7 +760,7 @@ impl GvnState<'_> {
         let Some(res) = op.result else {
             return;
         };
-        if self.excluded[res.0 as usize] {
+        if self.excluded[res] {
             return;
         }
         let res_def = func.values[res];
@@ -766,8 +774,8 @@ impl GvnState<'_> {
             // `fuse.rs`/`emit.rs` from treating mutated unboxed parameter cells as read-only
             // `param_cells` (`key_val` still peels them for GVN/CSE matching).
             OpKind::Copy(src) => {
-                if !self.excluded[src.0 as usize]
-                    && !func.params.contains(src)
+                if !self.excluded[*src]
+                    && !func.params().contains(src)
                     && func.values[*src].ty == res_def.ty
                 {
                     let target = self.resolve_subst(*src);
@@ -823,7 +831,6 @@ impl GvnState<'_> {
             OpKind::Call {
                 semantic: CallSemantic::Standard(std_op),
                 args,
-                host: None,
                 ..
             } if args.len() == 1 => {
                 if let Some(read_op) = StdReadOp::from_standard(*std_op) {
@@ -890,8 +897,9 @@ impl GvnState<'_> {
                 };
                 if let Some(&other) = self.exprs.get(&neg_key) {
                     let other_k = self.key_val(func, other);
-                    if let Some(&(bits, 1)) = self.known_val.get(&other_k) {
-                        self.known_val.insert(res, (u128::from(bits == 0), 1));
+                    if let Some(&(bits, IntBytes::B1)) = self.known_val.get(&other_k) {
+                        self.known_val
+                            .insert(res, (u128::from(bits == 0), IntBytes::B1));
                     }
                 }
             }
@@ -911,7 +919,7 @@ impl GvnState<'_> {
             let vk = self.key_val(func, v);
             if let Some(OpKind::SliceView { len, .. }) = self.def_kind(func, vk) {
                 let len_def = func.values[*len];
-                if !self.excluded[len.0 as usize]
+                if !self.excluded[*len]
                     && len_def.ty == res_def.ty
                     && len_def.carrier == res_def.carrier
                 {
@@ -934,8 +942,9 @@ impl GvnState<'_> {
         }
         if un == UnaryOp::Not && is_bool_ty(self.table, op_ty) {
             let vk = self.key_val(func, v);
-            if let Some(&(bits, 1)) = self.known_val.get(&vk) {
-                self.known_val.insert(res, (u128::from(bits == 0), 1));
+            if let Some(&(bits, IntBytes::B1)) = self.known_val.get(&vk) {
+                self.known_val
+                    .insert(res, (u128::from(bits == 0), IntBytes::B1));
             }
         }
     }
@@ -949,7 +958,7 @@ impl GvnState<'_> {
         };
         if matches!(pure_kind, PureCastKind::IntToInt | PureCastKind::Subtype)
             && from == to
-            && !self.excluded[v.0 as usize]
+            && !self.excluded[v]
             && func.values[v].ty == res_def.ty
             && func.values[v].carrier == res_def.carrier
         {
@@ -988,20 +997,20 @@ impl GvnState<'_> {
         if bytes != expected_bytes {
             return None;
         }
-        let value = mask(bits, bytes);
+        let value = mask(bits, bytes.as_u8());
         let (target, args) = cases
             .iter()
-            .find(|(case, _, _)| mask(*case, bytes) == value)
-            .map(|(_, target, args)| (*target, args.clone()))
-            .unwrap_or_else(|| (default.0, default.1.clone()));
+            .find(|case| mask(case.value, bytes.as_u8()) == value)
+            .map(|case| (case.target.block, case.target.args.clone()))
+            .unwrap_or_else(|| (default.block, default.args.clone()));
         let witness = Witness::BranchFold {
             scrut: bits,
             bytes,
             cases: cases
                 .iter()
-                .map(|(case, target, _)| (*case, *target))
+                .map(|case| (case.value, case.target.block))
                 .collect(),
-            default: default.0,
+            default: default.block,
             taken: target,
         };
         Some((target, args, witness))
@@ -1012,7 +1021,7 @@ impl GvnState<'_> {
         func: &Func,
         bb: RBlockId,
         child: RBlockId,
-    ) -> Option<(ValueId, u128, u8)> {
+    ) -> Option<(ValueId, u128, IntBytes)> {
         let RTerm::Switch {
             scrut,
             scrut_ty,
@@ -1024,15 +1033,15 @@ impl GvnState<'_> {
         };
         let bytes = scrut_byte_width(self.table, *scrut_ty)?;
         let scrut_key = self.key_val(func, *scrut);
-        let default_matches = default.0 == child;
+        let default_matches = default.block == child;
 
         let mut matched_case: Option<u128> = None;
         let mut multiple_cases = false;
-        for &(val, target, _) in cases {
-            if target != child {
+        for case in cases {
+            if case.target.block != child {
                 continue;
             }
-            let masked = mask(val, bytes);
+            let masked = mask(case.value, bytes.as_u8());
             match matched_case {
                 None => matched_case = Some(masked),
                 Some(prev) if prev == masked => {}
@@ -1055,13 +1064,13 @@ impl GvnState<'_> {
         // Unique `default` entry for a `bool` switch determines the exact opposite truth value
         // when the explicit cases cover exactly one of `{0, 1}`.
         if is_bool_ty(self.table, *scrut_ty) {
-            let handles_false = cases.iter().any(|(v, _, _)| mask(*v, 1) == 0);
-            let handles_true = cases.iter().any(|(v, _, _)| mask(*v, 1) == 1);
+            let handles_false = cases.iter().any(|case| mask(case.value, 1) == 0);
+            let handles_true = cases.iter().any(|case| mask(case.value, 1) == 1);
             if handles_false && !handles_true {
-                return Some((scrut_key, 1, 1));
+                return Some((scrut_key, 1, IntBytes::B1));
             }
             if handles_true && !handles_false {
-                return Some((scrut_key, 0, 1));
+                return Some((scrut_key, 0, IntBytes::B1));
             }
         }
         None
@@ -1070,18 +1079,18 @@ impl GvnState<'_> {
 
 /// Pre-scans `func` for values that are moved or mutated in place (disqualified from GVN
 /// substitution so `UseAfterMove` and aliasing of mutated locals remain impossible).
-fn scan_excluded_values(func: &Func) -> (Vec<bool>, Vec<bool>) {
+fn scan_excluded_values(func: &Func) -> (IndexVec<ValueId, bool>, IndexVec<ValueId, bool>) {
     let n = func.values.len();
-    let mut moved = vec![false; n];
-    let mut mutated = vec![false; n];
+    let mut moved: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
+    let mut mutated: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
     for block in &func.blocks {
         for op in block.all_ops() {
             if let Some(m) = op.kind.moved() {
-                moved[m.0 as usize] = true;
+                moved[m] = true;
             }
             match &op.kind {
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                    mutated[base.0 as usize] = true;
+                    mutated[*base] = true;
                 }
                 OpKind::BorrowView {
                     root: Root::Value(v),
@@ -1093,14 +1102,14 @@ fn scan_excluded_values(func: &Func) -> (Vec<bool>, Vec<bool>) {
                     path,
                     ..
                 } if !matches!(path.first(), Some(Proj::Deref)) => {
-                    mutated[v.0 as usize] = true;
+                    mutated[*v] = true;
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     glue,
                     ..
                 } if !matches!(glue, DropGlue::None) => {
-                    mutated[v.0 as usize] = true;
+                    mutated[*v] = true;
                 }
                 _ => {}
             }
@@ -1108,7 +1117,7 @@ fn scan_excluded_values(func: &Func) -> (Vec<bool>, Vec<bool>) {
     }
     let excluded = moved
         .iter()
-        .zip(&mutated)
+        .zip(mutated.iter())
         .map(|(&mv, &mt)| mv || mt)
         .collect();
     (excluded, mutated)
@@ -1130,13 +1139,11 @@ fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<u8> {
+fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
     match table.get(table.peeled(ty)).map(|d| &d.kind)? {
-        TypeKind::Bool => Some(1),
-        TypeKind::Char => Some(4),
-        TypeKind::Integer { bits, .. } if matches!(bits, 8 | 16 | 32 | 64 | 128) => {
-            Some((*bits / 8) as u8)
-        }
+        TypeKind::Bool => Some(IntBytes::B1),
+        TypeKind::Char => Some(IntBytes::B4),
+        TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
         _ => None,
     }
 }
@@ -1198,7 +1205,7 @@ fn may_mutate_memory(
 
         OpKind::Drop { glue, .. } => match glue {
             DropGlue::None => false,
-            DropGlue::Direct { link_name, .. } => !is_read_only_callee(*link_name),
+            DropGlue::Direct(target) => !is_read_only_callee(target.link_name),
             DropGlue::Dynamic => true,
         },
 
@@ -1209,35 +1216,26 @@ fn may_mutate_memory(
         OpKind::Call {
             callee,
             semantic,
-            host,
             args,
             ..
-        } => {
-            if host.is_some() {
-                return true;
-            }
-            match semantic {
-                CallSemantic::Host
-                | CallSemantic::RawJavaScript
-                | CallSemantic::GlobalAllocator => true,
-                CallSemantic::Standard(std_op) => {
-                    if matches!(std_op, StandardOperation::StrLen) {
-                        return false;
-                    }
-                    !semantic_ops::call_effects_entry(*std_op, Some(table), func, op.result, args)
-                        .is_some_and(|eff| !eff.mutates)
+        } => match semantic {
+            CallSemantic::Host(_) | CallSemantic::GlobalAllocator => true,
+            CallSemantic::Standard(std_op) => {
+                if matches!(std_op, StandardOperation::StrLen) || std_op.is_type_id_cmp() {
+                    return false;
                 }
-                CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
-                    Callee::Nop => false,
-                    Callee::Direct { link_name, .. } => !is_read_only_callee(*link_name),
-                    Callee::Indirect { .. }
-                    | Callee::Virtual { .. }
-                    | Callee::Intrinsic { .. }
-                    | Callee::Foreign { .. }
-                    | Callee::Runtime { .. } => true,
-                },
+                !semantic_ops::call_effect_mask(*std_op, Some(table), func, op.result, args)
+                    .is_some_and(|mask| !mask.writes_heap())
             }
-        }
+            CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
+                RCallee::Nop => false,
+                RCallee::Direct { link_name, .. } => !is_read_only_callee(*link_name),
+                RCallee::Indirect { .. }
+                | RCallee::Virtual { .. }
+                | RCallee::Foreign { .. }
+                | RCallee::Runtime { .. } => true,
+            },
+        },
     }
 }
 
@@ -1321,11 +1319,10 @@ mod tests {
     use crate::item::JsName;
     use crate::jir::interns::StrId;
     use crate::jir::origin::{CallerLocation, OriginId};
-    use crate::jir::repr::{FuncBuilder, RAssertMessage};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, RAssertMessage, SwitchCase};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
     };
     use crate::opt::{dce, range, witness};
 
@@ -1350,7 +1347,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1362,36 +1358,23 @@ mod tests {
         let mut u32_js = base_js(U32);
         u32_js.int = Some(IntFacts {
             signed: false,
-            bits: 32,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         });
         table.insert(TypeDescriptor {
             id: U32,
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: u32_js,
         });
         table.insert(TypeDescriptor {
             id: BOOL,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                align: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: base_js(BOOL),
         });
         table.insert(TypeDescriptor {
@@ -1399,7 +1382,6 @@ mod tests {
             name: None,
             kind: TypeKind::Slice(U32),
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: base_js(SLICE_U32),
         });
         for (id, pointee, form, mutable) in [
@@ -1415,13 +1397,10 @@ mod tests {
                 id,
                 name: None,
                 kind: TypeKind::Reference { pointee, mutable },
-                layout: LayoutFacts {
-                    size: Some(if form == PointerForm::FatSlice { 8 } else { 4 }),
-                    align: Some(4),
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(
+                    if form == PointerForm::FatSlice { 8 } else { 4 },
+                    std::num::NonZeroU64::new(4).unwrap(),
+                ),
                 js,
             });
         }
@@ -1443,24 +1422,13 @@ mod tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(1),
                     fields: holder_fields,
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: holder_js,
         });
         table
@@ -1557,8 +1525,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(0, else_bb, Vec::new())],
-                default: (then_bb, Vec::new()),
+                cases: vec![SwitchCase::bare(0, else_bb)],
+                default: BlockTarget::bare(then_bb),
             },
         );
 
@@ -1614,8 +1582,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(0, else_bb, Vec::new())],
-                default: (then_bb, Vec::new()),
+                cases: vec![SwitchCase::bare(0, else_bb)],
+                default: BlockTarget::bare(then_bb),
             },
         );
 
@@ -1710,10 +1678,10 @@ mod tests {
         }
         let table = &interns.types;
         let mut func = build_reloaded_slice_bounds_func();
-        let opts = crate::opts::Opts {
-            optimizer: crate::opts::OptimizerMode::On,
-            ..crate::opts::Opts::default()
-        };
+        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
         let mut stats = crate::opt::OptStats::default();
         crate::opt::optimize(&mut func, table, &interns, &opts, &mut stats)
             .expect("full pipeline with witness check succeeds");
@@ -1761,7 +1729,7 @@ mod tests {
             b.effect(
                 e,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 2,
@@ -1771,11 +1739,9 @@ mod tests {
                         },
                         link_name: StrId(10),
                     },
-                    function: None,
                     args: vec![p],
                     track_caller: CallerLocation::NotTracked,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 O,
             );
@@ -1808,7 +1774,7 @@ mod tests {
             let cond = b.param(BOOL, O);
 
             let pre_load = b.op(e, OpKind::Deref(p), U32, O);
-            b.terminate(e, RTerm::Goto(header, Vec::new()));
+            b.terminate(e, RTerm::Goto(BlockTarget::bare(header)));
 
             let hdr_load = b.op(header, OpKind::Deref(p), U32, O);
             b.terminate(
@@ -1816,8 +1782,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: cond,
                     scrut_ty: BOOL,
-                    cases: vec![(0, exit, Vec::new())],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
                 },
             );
 
@@ -1839,7 +1805,7 @@ mod tests {
                 O,
             );
             b.effect(body, OpKind::StoreThrough { ptr: p, v: next }, O);
-            b.terminate(body, RTerm::Goto(header, Vec::new()));
+            b.terminate(body, RTerm::Goto(BlockTarget::bare(header)));
 
             let out = b.op(
                 exit,
@@ -1873,8 +1839,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: cond,
                     scrut_ty: BOOL,
-                    cases: vec![(0, right, Vec::new())],
-                    default: (left, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, right)],
+                    default: BlockTarget::bare(left),
                 },
             );
             let l_val = b.op(left, OpKind::Deref(p), U32, O);
@@ -1924,8 +1890,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: gt1,
                     scrut_ty: BOOL,
-                    cases: vec![(0, outer_else, Vec::new())],
-                    default: (outer_then, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, outer_else)],
+                    default: BlockTarget::bare(outer_then),
                 },
             );
 
@@ -1951,8 +1917,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: inner_cmp,
                     scrut_ty: BOOL,
-                    cases: vec![(0, inner_else, Vec::new())],
-                    default: (inner_then, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, inner_else)],
+                    default: BlockTarget::bare(inner_then),
                 },
             );
 
@@ -1985,7 +1951,7 @@ mod tests {
             };
             assert_eq!(
                 func.blocks[outer_then].term,
-                RTerm::Goto(expected_target, vec![])
+                RTerm::Goto(BlockTarget::bare(expected_target))
             );
             assert_eq!(witnesses.len(), 1);
             func.verify(&table).expect("folded func verifies");
@@ -2115,15 +2081,13 @@ mod tests {
             let _call_res = b.op(
                 e,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: callee_item,
                         link_name,
                     },
-                    function: None,
                     args: vec![p],
                     track_caller: CallerLocation::NotTracked,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 U32,
                 O,
@@ -2197,14 +2161,8 @@ mod tests {
         table.insert(TypeDescriptor {
             id: F64,
             name: None,
-            kind: TypeKind::Float { bits: 64 },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            kind: TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
             js: base_js(F64),
         });
 
@@ -2279,8 +2237,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: lt,
                     scrut_ty: BOOL,
-                    cases: vec![(0, not_lt_bb, Vec::new())],
-                    default: (lt_bb, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, not_lt_bb)],
+                    default: BlockTarget::bare(lt_bb),
                 },
             );
             let ge = b.op(
@@ -2299,8 +2257,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: ge,
                     scrut_ty: BOOL,
-                    cases: vec![(0, nan_bb, Vec::new())],
-                    default: (ge_bb, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, nan_bb)],
+                    default: BlockTarget::bare(ge_bb),
                 },
             );
             for (blk, val) in [(lt_bb, 1), (ge_bb, 2), (nan_bb, 3)] {

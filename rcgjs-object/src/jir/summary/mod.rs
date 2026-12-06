@@ -23,17 +23,19 @@ mod tests;
 pub use merge::{merge_aliases, merge_duplicates, merge_headers, MergeDecision, MergeError, Side};
 pub use normalize::{reverse_postorder, semantic_hash, successors, NormalizedBody};
 pub use physical::{
-    PhysicalArgumentFacts, PhysicalBoundaryFacts, PhysicalCallFacts, PhysicalSummary,
-    PhysicalSummaryValidation, PhysicalValueFacts, PHYSICAL_SUMMARY_FORMAT,
+    ArgOrigin, MutabilityFacts, PhysicalArgumentFacts, PhysicalBoundaryFacts, PhysicalCallFacts,
+    PhysicalSummary, PhysicalSummaryValidation, PhysicalValueFacts, SequenceShape,
+    ValidatedPhysicalSummary, PHYSICAL_SUMMARY_FORMAT,
 };
 
 use serde::{Deserialize, Serialize};
 
+use crate::ident::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::{
-    AbiSignature, AggregateKind, AssertMessage, Body, BodyKind, CallSemantic, Callee, CastKind,
-    ItemId, Operand, OperandKind, Rvalue, StatementKind, Terminator, Unwind,
+    AbiSignature, AggregateKind, AssertMessage, Body, Callee, CastKind, ItemId, Operand,
+    OperandKind, Rvalue, StatementKind, Terminator, Unwind,
 };
 use crate::jir::types::{TypeKind, TypeTable};
 use crate::object::{BlobRef, ItemKind, Linkage, SourceOrder};
@@ -45,21 +47,55 @@ use crate::object::{BlobRef, ItemKind, Linkage, SourceOrder};
 /// import) that has no mono item.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SemanticKey {
-    pub link_name: String,
+    pub link_name: JsName,
     pub item: Option<ItemId>,
 }
 
-/// Whether the item carries a JIR body the JIR lane could lower.
+/// The JIR body payload metadata carried inside an [`ItemSummary`].
+///
+/// Grouping all body-dependent facts (`body_hash`, `semantic_hash`, `abi`, `physical`, `body`,
+/// `origin`, `class`) inside [`SummaryPayload::Available`] makes half-populated summaries
+/// unrepresentable at compile time.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Availability {
-    /// Append-only: postcard serializes this enum by index.
-    Available,
-    Unavailable(Decline),
+pub enum SummaryPayload {
+    /// The item carries a JIR-S body in S3 and an origin table in S5.
+    Available {
+        /// The content hash of the body's postcard bytes: the **address of its blob** in S3, and
+        /// the check the reader makes after inflating it.
+        ///
+        /// This is a hash of bytes, not of meaning: two codegen units that ran one item through
+        /// different MIR pipelines produce bodies that do the same thing and hash differently here.
+        /// It is deliberately *not* what the linker deduplicates on — see `semantic_hash`.
+        body_hash: Hash128,
+        /// The hash of the body's normal form ([`NormalizedBody`]): the identity the link step's
+        /// duplicate rule compares.
+        semantic_hash: Hash128,
+        /// The JavaScript parameter shape, when the item is a function.
+        abi: Option<AbiSignature>,
+        /// Representation-neutral physical-call facts produced beside the body and validated by the
+        /// final linker before an ABI decision may use them.
+        physical: Option<PhysicalSummary>,
+        /// The deflated body blob in S3.
+        body: BlobRef,
+        /// The deflated origin table blob in S5.
+        origin: BlobRef,
+        /// Coarse classification of the body.
+        class: ItemClass,
+    },
+    /// The item carries no JIR body; `decline` records why (synthesized item, declined MIR, etc.).
+    Unavailable { decline: Decline },
 }
 
-impl Availability {
-    pub fn is_available(&self) -> bool {
-        matches!(self, Availability::Available)
+impl SummaryPayload {
+    pub const fn is_available(&self) -> bool {
+        matches!(self, Self::Available { .. })
+    }
+
+    pub const fn decline(&self) -> Option<&Decline> {
+        match self {
+            Self::Available { .. } => None,
+            Self::Unavailable { decline } => Some(decline),
+        }
     }
 }
 
@@ -67,26 +103,11 @@ impl Availability {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub key: SemanticKey,
-    /// The content hash of the body's postcard bytes: the **address of its blob** in S3, and the
-    /// check the reader makes after inflating it. `None` when the item has no body.
-    ///
-    /// This is a hash of bytes, not of meaning: two codegen units that ran one item through
-    /// different MIR pipelines produce bodies that do the same thing and hash differently here. It
-    /// is deliberately *not* what the linker deduplicates on — see [`ItemSummary::semantic_hash`].
-    pub body_hash: Option<Hash128>,
-    /// The hash of the body's normal form ([`NormalizedBody`]): the identity the link step's
-    /// duplicate rule compares. `None` when the item has no body.
-    pub semantic_hash: Option<Hash128>,
-    pub availability: Availability,
+    pub payload: SummaryPayload,
     /// Every identifier the item's printed JavaScript mentions, sorted, the item's own name
     /// excluded: v1's `JsItem.refs`, exactly. Over-approximate by design; the reachability walk
     /// intersects it with the item table.
-    pub deps: Vec<String>,
-    /// The JavaScript parameter shape, when the item is a function with a body.
-    pub abi: Option<AbiSignature>,
-    /// Representation-neutral physical-call facts produced beside the body and validated by the
-    /// final linker before an ABI decision may use them.
-    pub physical: Option<PhysicalSummary>,
+    pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,
     pub order: Option<SourceOrder>,
@@ -95,14 +116,197 @@ pub struct ItemSummary {
     /// The item's baseline JavaScript in the text section (`offset` from the start of the object,
     /// `len` bytes; `ulen == len`).
     pub fallback: BlobRef,
-    /// The deflated body blob in S3.
-    pub body: Option<BlobRef>,
-    /// The deflated origin table blob in S5.
-    pub origin: Option<BlobRef>,
     /// The size of the printed baseline text, which is what a size report attributes to the item
     /// until a lane replaces it.
     pub estimated_bytes: u32,
-    pub class: ItemClass,
+}
+
+impl ItemSummary {
+    /// Builds a minimal synthetic [`SummaryPayload::Available`] summary (for synthetic linker items
+    /// and unit tests).
+    pub fn synthetic_available(name: JsName, item: Option<ItemId>) -> Self {
+        Self {
+            key: SemanticKey {
+                link_name: name,
+                item,
+            },
+            payload: SummaryPayload::Available {
+                body_hash: Hash128::default(),
+                semantic_hash: Hash128::default(),
+                abi: None,
+                physical: None,
+                body: BlobRef::default(),
+                origin: BlobRef::default(),
+                class: ItemClass::empty(),
+            },
+            deps: Vec::new(),
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef::default(),
+            estimated_bytes: 0,
+        }
+    }
+
+    /// Builds a minimal synthetic [`SummaryPayload::Unavailable`] summary.
+    pub fn synthetic_unavailable(name: JsName, item: Option<ItemId>, decline: Decline) -> Self {
+        Self {
+            key: SemanticKey {
+                link_name: name,
+                item,
+            },
+            payload: SummaryPayload::Unavailable { decline },
+            deps: Vec::new(),
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef::default(),
+            estimated_bytes: 0,
+        }
+    }
+
+    /// Whether the summary carries a JIR-S body.
+    pub const fn is_available(&self) -> bool {
+        self.payload.is_available()
+    }
+
+    /// Whether the object holds a JIR body blob for this item.
+    pub const fn has_body(&self) -> bool {
+        self.payload.is_available()
+    }
+
+    /// The decline reason when this item has no JIR body.
+    pub const fn decline(&self) -> Option<&Decline> {
+        self.payload.decline()
+    }
+
+    /// The S3 content hash of the body's postcard bytes, if available.
+    pub const fn body_hash(&self) -> Option<Hash128> {
+        match &self.payload {
+            SummaryPayload::Available { body_hash, .. } => Some(*body_hash),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// The normalized body hash used for deduplication, if available.
+    pub const fn semantic_hash(&self) -> Option<Hash128> {
+        match &self.payload {
+            SummaryPayload::Available { semantic_hash, .. } => Some(*semantic_hash),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// The JavaScript parameter shape, when the item is a function with a body.
+    pub const fn abi(&self) -> Option<AbiSignature> {
+        match &self.payload {
+            SummaryPayload::Available { abi, .. } => *abi,
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// The eager physical summary, when available.
+    pub const fn physical(&self) -> Option<&PhysicalSummary> {
+        match &self.payload {
+            SummaryPayload::Available { physical, .. } => physical.as_ref(),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Mutably borrows the eager physical summary, when available.
+    pub fn physical_mut(&mut self) -> Option<&mut PhysicalSummary> {
+        match &mut self.payload {
+            SummaryPayload::Available { physical, .. } => physical.as_mut(),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Replaces the eager physical summary when this item has a body.
+    pub fn set_physical(&mut self, value: Option<PhysicalSummary>) {
+        if let SummaryPayload::Available { physical, .. } = &mut self.payload {
+            *physical = value;
+        }
+    }
+
+    /// The deflated body blob location in S3, if available.
+    pub const fn body_blob(&self) -> Option<BlobRef> {
+        match &self.payload {
+            SummaryPayload::Available { body, .. } => Some(*body),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Mutably borrows the deflated body blob location in S3, if available.
+    pub fn body_blob_mut(&mut self) -> Option<&mut BlobRef> {
+        match &mut self.payload {
+            SummaryPayload::Available { body, .. } => Some(body),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// The deflated origin table blob location in S5, if available.
+    pub const fn origin_blob(&self) -> Option<BlobRef> {
+        match &self.payload {
+            SummaryPayload::Available { origin, .. } => Some(*origin),
+            SummaryPayload::Unavailable { .. } => None,
+        }
+    }
+
+    /// Coarse classification of the item's body (`ItemClass::empty()` when unavailable).
+    pub const fn class(&self) -> ItemClass {
+        match &self.payload {
+            SummaryPayload::Available { class, .. } => *class,
+            SummaryPayload::Unavailable { .. } => ItemClass::empty(),
+        }
+    }
+
+    pub fn with_deps(mut self, deps: Vec<JsName>) -> Self {
+        self.deps = deps;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: ItemKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_linkage(mut self, linkage: Linkage) -> Self {
+        self.linkage = linkage;
+        self
+    }
+
+    pub fn with_abi(mut self, abi: Option<AbiSignature>) -> Self {
+        if let SummaryPayload::Available { abi: slot, .. } = &mut self.payload {
+            *slot = abi;
+        }
+        self
+    }
+
+    pub fn with_physical(mut self, physical: Option<PhysicalSummary>) -> Self {
+        self.set_physical(physical);
+        self
+    }
+
+    pub fn with_class(mut self, class: ItemClass) -> Self {
+        if let SummaryPayload::Available { class: slot, .. } = &mut self.payload {
+            *slot = class;
+        }
+        self
+    }
+
+    pub fn with_hashes(mut self, body_hash: Hash128, semantic_hash: Hash128) -> Self {
+        if let SummaryPayload::Available {
+            body_hash: bh,
+            semantic_hash: sh,
+            ..
+        } = &mut self.payload
+        {
+            *bh = body_hash;
+            *sh = semantic_hash;
+        }
+        self
+    }
 }
 
 /// A coarse classification of an item's body, as a bitset. See the associated constants.
@@ -202,13 +406,13 @@ impl ItemClass {
     /// describe is treated as non-scalar.
     pub fn of(body: &Body, types: &TypeTable) -> ItemClass {
         let mut class = ItemClass::empty();
-        let (locals, blocks) = match &body.kind {
-            BodyKind::Function { locals, blocks } => (locals.as_slice(), blocks.as_slice()),
-            BodyKind::Static { .. } => {
+        let (locals, blocks) = match body {
+            Body::Function(func) => (func.locals.as_slice(), func.blocks.as_slice()),
+            Body::Static(_) => {
                 class.insert(Self::STATIC);
                 return class;
             }
-            BodyKind::Vtable { .. } => {
+            Body::Vtable(_) => {
                 class.insert(Self::VTABLE);
                 return class;
             }
@@ -222,7 +426,7 @@ impl ItemClass {
                     TypeKind::Bool
                     | TypeKind::Char
                     | TypeKind::Integer { .. }
-                    | TypeKind::Float { .. }
+                    | TypeKind::Float(_)
                     | TypeKind::Never,
                 ) => {}
                 Some(TypeKind::Tuple(fields)) if fields.is_empty() => {}
@@ -234,7 +438,7 @@ impl ItemClass {
                     all_scalar = false;
                     class.insert(Self::POINTERS);
                 }
-                Some(TypeKind::Coroutine { .. }) => {
+                Some(TypeKind::Coroutine(_)) => {
                     all_scalar = false;
                     class.insert(Self::COROUTINE);
                 }
@@ -260,11 +464,7 @@ impl ItemClass {
             match &block.terminator {
                 Terminator::Call(call) => {
                     calls = true;
-                    let host = call.host.is_some()
-                        || matches!(
-                            call.semantic,
-                            CallSemantic::Host | CallSemantic::RawJavaScript
-                        )
+                    let host = call.semantic.is_host()
                         || matches!(call.callee, Callee::Foreign { .. } | Callee::Runtime { .. });
                     if host {
                         class.insert(Self::HOST);

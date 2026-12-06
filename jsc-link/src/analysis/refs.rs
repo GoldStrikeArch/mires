@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{Func, Op, OpKind};
-use crate::jir::semantic::{Callee, ConstTree, DropGlue, GlobalReference, ItemId, TypeId};
+use crate::jir::repr::{Func, Op, OpKind, RCallee};
+use crate::jir::semantic::{ConstTree, DropGlue, GlobalReference, ItemId, TypeId};
 use crate::jir::types::{TypeKind, TypeTable};
 
 /// What one pass over the program's ops mentioned, by how it was mentioned.
@@ -93,10 +93,10 @@ pub fn scan_op(func: &Func, op: &Op, table: Option<&TypeTable>, scan: &mut RefSc
         OpKind::Call {
             callee,
             args,
-            host: Some(payload),
+            semantic: rcgjs_object::jir::semantic::CallSemantic::Host(payload),
             ..
         } => {
-            if let Callee::Direct { item, .. } = callee {
+            if let RCallee::Direct { item, .. } = callee {
                 scan.named.insert(*item);
             }
             for (_, helper) in payload.helpers() {
@@ -107,10 +107,10 @@ pub fn scan_op(func: &Func, op: &Op, table: Option<&TypeTable>, scan: &mut RefSc
             }
         }
         OpKind::Drop {
-            glue: DropGlue::Direct { item, .. },
+            glue: DropGlue::Direct(target),
             ..
         } => {
-            scan.dropped.insert(*item);
+            scan.dropped.insert(target.item);
         }
         _ => {}
     }
@@ -120,14 +120,17 @@ pub fn scan_op(func: &Func, op: &Op, table: Option<&TypeTable>, scan: &mut RefSc
 pub fn scan_tree(tree: &ConstTree, named: &mut BTreeSet<ItemId>) {
     match tree {
         ConstTree::Global {
-            target: GlobalReference::Function { item, .. },
+            target: GlobalReference::Function(target),
             ..
         } => {
-            named.insert(*item);
+            named.insert(target.item);
         }
         ConstTree::Aggregate(fields)
         | ConstTree::Slice(fields)
-        | ConstTree::Variant { fields, .. } => {
+        | ConstTree::Variant { fields, .. }
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => {
             for field in fields {
                 scan_tree(field, named);
             }

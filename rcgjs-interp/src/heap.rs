@@ -2,18 +2,86 @@
 
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::semantic::TypeId;
-use rcgjs_object::jir::types::{TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, TypeKind, TypeTable};
 
-use super::value::{HeapId, Location, Step, Value};
+use super::value::{HeapId, Location, Step, StorageCell, Value};
 use super::Trap;
 
 /// The `(type, optional downcast variant)` recorded for one path step when creating aggregate
 /// storage on write.
 pub type CreatedStep = (TypeId, Option<u32>);
 
+/// Whether place navigation is for a read (requiring active enum variants on downcast) or a
+/// write/borrow (allowing intermediate aggregate storage to be created on demand).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NavMode {
+    Read,
+    WriteOrBorrow,
+}
+
+/// One step along a [`WritePath`]: either an existing prefix step (whose aggregate storage must
+/// already exist) or a newly navigated step zipped with its `(type, optional downcast variant)`
+/// for on-demand storage materialization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteStep {
+    pub step: Step,
+    pub create: Option<CreatedStep>,
+}
+
+/// A heap root paired with zipped `(Step, Option<CreatedStep>)` entries so step-to-type length
+/// mismatch is impossible by construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WritePath {
+    pub heap: HeapId,
+    pub steps: Vec<WriteStep>,
+}
+
+impl WritePath {
+    pub fn root(heap: HeapId) -> Self {
+        Self {
+            heap,
+            steps: Vec::new(),
+        }
+    }
+
+    /// Converts an existing [`Location`] into a [`WritePath`] whose steps require existing
+    /// storage (no on-demand materialization).
+    pub fn from_location(location: &Location) -> Self {
+        Self {
+            heap: location.heap,
+            steps: location
+                .path
+                .iter()
+                .copied()
+                .map(|step| WriteStep { step, create: None })
+                .collect(),
+        }
+    }
+
+    pub fn child(&self, step: Step, create: Option<CreatedStep>) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(WriteStep { step, create });
+        Self {
+            heap: self.heap,
+            steps,
+        }
+    }
+
+    pub fn has_creatable_steps(&self) -> bool {
+        self.steps.iter().any(|entry| entry.create.is_some())
+    }
+
+    pub fn to_location(&self) -> Location {
+        Location {
+            heap: self.heap,
+            path: self.steps.iter().map(|entry| entry.step).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct HeapEntry {
-    value: Value,
+    cell: StorageCell,
     written: bool,
 }
 
@@ -30,9 +98,28 @@ impl Heap {
 
     pub fn alloc(&mut self, value: Value) -> HeapId {
         self.objects.push(HeapEntry {
-            value,
+            cell: StorageCell::from_value(value),
             written: false,
         })
+    }
+
+    /// Allocates a fresh uninitialized heap slot ([`StorageCell::Uninit`]).
+    pub fn alloc_uninit(&mut self) -> HeapId {
+        self.objects.push(HeapEntry {
+            cell: StorageCell::Uninit,
+            written: false,
+        })
+    }
+
+    /// Resets a root heap object back to [`StorageCell::Uninit`] (used by `StorageLive`).
+    pub fn clear_root(&mut self, object: HeapId) -> Result<(), Trap> {
+        let entry = self
+            .objects
+            .get_mut(object)
+            .ok_or(Trap::Ub("dangling pointer"))?;
+        entry.cell = StorageCell::Uninit;
+        entry.written = true;
+        Ok(())
     }
 
     /// Whether mutable access or storage reconstruction has occurred since allocation.
@@ -42,11 +129,13 @@ impl Heap {
     }
 
     pub fn get(&self, location: &Location) -> Result<&Value, Trap> {
-        let mut current = &self
+        let mut current = self
             .objects
             .get(location.heap)
             .ok_or(Trap::Ub("dangling pointer"))?
-            .value;
+            .cell
+            .as_init()
+            .ok_or(Trap::Ub("read of uninitialized storage"))?;
         for step in &location.path {
             current = match (current, step) {
                 (Value::Aggregate { fields, .. }, Step::Field(index)) => fields
@@ -67,31 +156,63 @@ impl Heap {
         self.get(location).cloned()
     }
 
-    /// The mutable slot at `location`. Storage that is `Undef` or holds the wrong variant on the
-    /// way is created as an aggregate of the type the caller tracked (`types` per step); a caller
-    /// that wants no creation passes `None`.
-    pub fn slot(
+    /// The mutable slot at `location`, requiring all intermediate aggregate storage to exist.
+    pub fn slot(&mut self, location: &Location) -> Result<HeapSlot<'_>, Trap> {
+        let path = WritePath::from_location(location);
+        self.slot_inner(&path, None)
+    }
+
+    /// The mutable slot at `path`, materializing uninitialized or wrong-variant aggregates for
+    /// steps carrying creation metadata (`WriteStep::create == Some(..)`).
+    pub fn slot_for_write(
         &mut self,
-        location: &Location,
-        created: Option<(&[CreatedStep], &TypeTable)>,
+        path: &WritePath,
+        table: &TypeTable,
+    ) -> Result<HeapSlot<'_>, Trap> {
+        self.slot_inner(path, Some(table))
+    }
+
+    fn slot_inner(
+        &mut self,
+        path: &WritePath,
+        table: Option<&TypeTable>,
     ) -> Result<HeapSlot<'_>, Trap> {
         let entry = self
             .objects
-            .get_mut(location.heap)
+            .get_mut(path.heap)
             .ok_or(Trap::Ub("dangling pointer"))?;
-        let mut current = &mut entry.value;
         let written = &mut entry.written;
-        for (position, step) in location.path.iter().enumerate() {
-            if let Some((created, table)) = created {
-                let (ty, variant) = created
-                    .get(position)
-                    .copied()
-                    .ok_or(Trap::Unsupported("place creation without a type"))?;
+        let Some((first, rest)) = path.steps.split_first() else {
+            return Ok(HeapSlot {
+                target: SlotTarget::Root(&mut entry.cell),
+                written,
+            });
+        };
+        if let (Some((ty, variant)), Some(table)) = (first.create, table) {
+            let variant = variant.unwrap_or(0);
+            let rebuild = match &entry.cell {
+                StorageCell::Init(Value::Aggregate {
+                    variant: active, ..
+                }) => *active != variant && matches!(first.step, Step::Field(_)),
+                _ => true,
+            };
+            if rebuild {
+                entry.cell = StorageCell::Init(fresh_aggregate(ty, variant, table)?);
+                *written = true;
+            }
+        }
+        let first_val = entry
+            .cell
+            .as_init_mut()
+            .ok_or(Trap::Ub("write into uninitialized storage"))?;
+        let mut current = step_mut(first_val, first.step)?;
+        for ws in rest {
+            if let (Some((ty, variant)), Some(table)) = (ws.create, table) {
                 let variant = variant.unwrap_or(0);
                 let rebuild = match current {
                     Value::Aggregate {
                         variant: active, ..
-                    } => *active != variant && matches!(step, Step::Field(_)),
+                    } => *active != variant && matches!(ws.step, Step::Field(_)),
                     _ => true,
                 };
                 if rebuild {
@@ -99,49 +220,113 @@ impl Heap {
                     *written = true;
                 }
             }
-            let index = match step {
-                Step::Field(index) => *index as usize,
-                Step::Index(index) => *index as usize,
-            };
-            current = match current {
-                Value::Aggregate { fields, .. } => fields
-                    .get_mut(index)
-                    .ok_or(Trap::Ub("projection out of range"))?,
-                Value::Undef => return Err(Trap::Ub("write into uninitialized storage")),
-                _ => return Err(Trap::Ub("projection of a non-aggregate")),
-            };
+            current = step_mut(current, ws.step)?;
         }
         Ok(HeapSlot {
-            value: current,
+            target: SlotTarget::Nested(current),
             written,
         })
     }
 
     pub fn write(&mut self, location: &Location, value: Value) -> Result<(), Trap> {
-        *self.slot(location, None)? = value;
+        self.slot(location)?.set(value);
         Ok(())
     }
+}
+
+fn step_mut(current: &mut Value, step: Step) -> Result<&mut Value, Trap> {
+    let index = match step {
+        Step::Field(index) => index as usize,
+        Step::Index(index) => index as usize,
+    };
+    match current {
+        Value::Aggregate { fields, .. } => fields
+            .get_mut(index)
+            .ok_or(Trap::Ub("projection out of range")),
+        Value::Undef => Err(Trap::Ub("write into uninitialized storage")),
+        _ => Err(Trap::Ub("projection of a non-aggregate")),
+    }
+}
+
+#[derive(Debug)]
+enum SlotTarget<'a> {
+    Root(&'a mut StorageCell),
+    Nested(&'a mut Value),
 }
 
 /// A heap slot that records mutable access while allowing unmodified storage to be borrowed.
 #[derive(Debug)]
 pub struct HeapSlot<'a> {
-    value: &'a mut Value,
+    target: SlotTarget<'a>,
     written: &'a mut bool,
 }
 
-impl std::ops::Deref for HeapSlot<'_> {
-    type Target = Value;
-
-    fn deref(&self) -> &Value {
-        self.value
+impl HeapSlot<'_> {
+    /// Reads the currently stored value if initialized, without marking the heap object written.
+    pub fn as_value(&self) -> Option<&Value> {
+        match &self.target {
+            SlotTarget::Root(cell) => cell.as_init(),
+            SlotTarget::Nested(Value::Undef) => None,
+            SlotTarget::Nested(value) => Some(value),
+        }
     }
-}
 
-impl std::ops::DerefMut for HeapSlot<'_> {
-    fn deref_mut(&mut self) -> &mut Value {
+    /// Writes `value` into this slot, marking the owning heap object as written.
+    pub fn set(&mut self, value: Value) {
         *self.written = true;
-        self.value
+        match &mut self.target {
+            SlotTarget::Root(cell) => **cell = StorageCell::from_value(value),
+            SlotTarget::Nested(slot) => **slot = value,
+        }
+    }
+
+    /// Sets the active variant of an aggregate in place, keeping fields already written and
+    /// resizing to the variant's field count.
+    pub fn set_discriminant(
+        &mut self,
+        variant: u32,
+        ty: TypeId,
+        table: &TypeTable,
+    ) -> Result<(), Trap> {
+        *self.written = true;
+        let count = field_count(ty, variant, table).unwrap_or(0);
+        match &mut self.target {
+            SlotTarget::Root(cell) => match cell {
+                StorageCell::Init(Value::Aggregate {
+                    variant: active,
+                    fields,
+                    ..
+                }) => {
+                    *active = variant;
+                    fields.resize(count, Value::Undef);
+                }
+                _ => {
+                    **cell = StorageCell::Init(Value::Aggregate {
+                        ty,
+                        variant,
+                        fields: vec![Value::Undef; count],
+                    });
+                }
+            },
+            SlotTarget::Nested(slot) => match slot {
+                Value::Aggregate {
+                    variant: active,
+                    fields,
+                    ..
+                } => {
+                    *active = variant;
+                    fields.resize(count, Value::Undef);
+                }
+                _ => {
+                    **slot = Value::Aggregate {
+                        ty,
+                        variant,
+                        fields: vec![Value::Undef; count],
+                    };
+                }
+            },
+        }
+        Ok(())
     }
 }
 
@@ -161,7 +346,13 @@ pub fn fresh_aggregate(ty: TypeId, variant: u32, table: &TypeTable) -> Result<Va
 pub fn field_count(ty: TypeId, variant: u32, table: &TypeTable) -> Option<usize> {
     let descriptor = table.get(ty)?;
     match &descriptor.kind {
-        TypeKind::Adt { variants, .. } => Some(variants.get(variant as usize)?.fields.len()),
+        TypeKind::Adt { kind, .. } => match kind {
+            AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } if variant == 0 => {
+                Some(fields.len())
+            }
+            AdtKind::Enum { variants, .. } => Some(variants.get(variant as usize)?.fields.len()),
+            _ => None,
+        },
         TypeKind::Array { length, .. } => Some(*length as usize),
         TypeKind::Tuple(elements) => Some(elements.len()),
         TypeKind::Closure { upvars, .. } => Some(upvars.len()),
@@ -180,13 +371,19 @@ pub fn field_type(
     match &descriptor.kind {
         TypeKind::Array { element, .. } => Some(*element),
         TypeKind::Slice(element) => Some(*element),
-        TypeKind::Adt { variants, .. } => Some(
-            variants
-                .get(variant.unwrap_or(0) as usize)?
-                .fields
-                .get(field as usize)?
-                .ty,
-        ),
+        TypeKind::Adt { kind, .. } => match kind {
+            AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                Some(fields.get(field as usize)?.ty)
+            }
+            AdtKind::Enum { variants, .. } => Some(
+                variants
+                    .get(variant.unwrap_or(0) as usize)?
+                    .fields
+                    .get(field as usize)?
+                    .ty,
+            ),
+            AdtKind::Opaque => None,
+        },
         TypeKind::Tuple(elements) => elements.get(field as usize).copied(),
         TypeKind::Closure { upvars, .. } => upvars.get(field as usize).copied(),
         _ => None,
@@ -243,22 +440,54 @@ pub enum PathStep {
     },
 }
 
-/// The result of navigating a path: the place, its type, and the `(type, variant)` of the
-/// storage each `Location` path step passed through (for creation on write).
+/// A navigated place ready for reading, borrowing, or writing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavigatedPlace {
+    Loc(WritePath),
+    Slice { buf: Location, off: u64, len: u64 },
+    Str(String),
+}
+
+impl NavigatedPlace {
+    pub fn to_place_ref(&self) -> PlaceRef {
+        match self {
+            Self::Loc(path) => PlaceRef::Loc(path.to_location()),
+            Self::Slice { buf, off, len } => PlaceRef::Slice {
+                buf: buf.clone(),
+                off: *off,
+                len: *len,
+            },
+            Self::Str(s) => PlaceRef::Str(s.clone()),
+        }
+    }
+
+    pub fn address_of(&self) -> Value {
+        match self {
+            Self::Loc(path) => Value::Ptr(path.to_location()),
+            Self::Slice { buf, off, len } => Value::Slice {
+                buf: buf.clone(),
+                off: *off,
+                len: *len,
+            },
+            Self::Str(s) => Value::Str(s.clone()),
+        }
+    }
+}
+
+/// The result of navigating a path: the place (with zipped write-creation metadata) and its type.
 #[derive(Clone, Debug)]
 pub struct Navigated {
-    pub place: PlaceRef,
+    pub place: NavigatedPlace,
     pub ty: TypeId,
-    pub created: Vec<CreatedStep>,
 }
 
 impl Heap {
     /// The length of the array or slice at `place`.
-    fn len_of(&self, place: &PlaceRef) -> Result<u64, Trap> {
+    fn len_of(&self, place: &NavigatedPlace) -> Result<u64, Trap> {
         match place {
-            PlaceRef::Slice { len, .. } => Ok(*len),
-            PlaceRef::Str(s) => Ok(s.len() as u64),
-            PlaceRef::Loc(location) => match self.get(location)? {
+            NavigatedPlace::Slice { len, .. } => Ok(*len),
+            NavigatedPlace::Str(s) => Ok(s.len() as u64),
+            NavigatedPlace::Loc(path) => match self.get(&path.to_location())? {
                 Value::Aggregate { fields, .. } => Ok(fields.len() as u64),
                 _ => Err(Trap::Ub("length of a non-array place")),
             },
@@ -266,11 +495,11 @@ impl Heap {
     }
 
     /// Follows the pointer stored at `place`.
-    fn deref(&self, place: &PlaceRef) -> Result<PlaceRef, Trap> {
-        let PlaceRef::Loc(location) = place else {
+    fn deref(&self, place: &NavigatedPlace) -> Result<NavigatedPlace, Trap> {
+        let NavigatedPlace::Loc(path) = place else {
             return Err(Trap::Ub("deref of a slice or str place"));
         };
-        let mut value = self.get(location)?;
+        let mut value = self.get(&path.to_location())?;
         // A `Box` or other transparent wrapper: peel single-field aggregates down to the pointer.
         loop {
             match value {
@@ -279,33 +508,36 @@ impl Heap {
             }
         }
         match value {
-            Value::Ptr(target) => Ok(PlaceRef::Loc(target.clone())),
-            Value::Slice { buf, off, len } => Ok(PlaceRef::Slice {
+            Value::Ptr(target) => Ok(NavigatedPlace::Loc(WritePath::from_location(target))),
+            Value::Slice { buf, off, len } => Ok(NavigatedPlace::Slice {
                 buf: buf.clone(),
                 off: *off,
                 len: *len,
             }),
-            Value::Str(s) => Ok(PlaceRef::Str(s.clone())),
+            Value::Str(s) => Ok(NavigatedPlace::Str(s.clone())),
             Value::Undef => Err(Trap::Ub("deref of uninitialized pointer")),
             _ => Err(Trap::Unsupported("deref of a non-pointer value")),
         }
     }
 
-    /// Navigates `steps` from `start` (of type `ty`). A `strict` navigation (a read) requires every
-    /// downcast to name the active variant; a lenient one (a write or borrow) lets the caller
-    /// create the storage.
+    /// Navigates `steps` from `start` (of type `ty`). [`NavMode::Read`] requires every downcast to
+    /// name the active variant; [`NavMode::WriteOrBorrow`] lets the caller materialize storage on
+    /// demand through the zipped [`WritePath`].
     pub fn navigate(
         &self,
         start: PlaceRef,
         ty: TypeId,
         steps: impl IntoIterator<Item = PathStep>,
         table: &TypeTable,
-        strict: bool,
+        mode: NavMode,
     ) -> Result<Navigated, Trap> {
-        let mut place = start;
+        let mut place = match start {
+            PlaceRef::Loc(loc) => NavigatedPlace::Loc(WritePath::from_location(&loc)),
+            PlaceRef::Slice { buf, off, len } => NavigatedPlace::Slice { buf, off, len },
+            PlaceRef::Str(s) => NavigatedPlace::Str(s),
+        };
         let mut ty = ty;
         let mut variant: Option<u32> = None;
-        let mut created = Vec::new();
         for step in steps {
             match step {
                 PathStep::Deref => {
@@ -314,30 +546,29 @@ impl Heap {
                     place = self.deref(&place)?;
                     ty = pointee;
                     variant = None;
-                    created.clear();
                 }
                 PathStep::Field { field } => {
                     let field_ty = field_type(ty, variant, field, table)
                         .ok_or(Trap::Unsupported("field of a type without fields"))?;
-                    let PlaceRef::Loc(location) = &place else {
+                    let NavigatedPlace::Loc(path) = &place else {
                         return Err(Trap::Ub("field of a slice place"));
                     };
-                    created.push((ty, variant));
-                    place = PlaceRef::Loc(location.child(Step::Field(field)));
+                    place =
+                        NavigatedPlace::Loc(path.child(Step::Field(field), Some((ty, variant))));
                     ty = field_ty;
                     variant = None;
                 }
                 PathStep::Downcast { variant: v } => {
-                    if strict {
-                        let PlaceRef::Loc(location) = &place else {
+                    if mode == NavMode::Read {
+                        let NavigatedPlace::Loc(path) = &place else {
                             return Err(Trap::Ub("downcast of a slice place"));
                         };
-                        match self.get(location)? {
+                        match self.get(&path.to_location())? {
                             Value::Aggregate {
                                 variant: active, ..
                             } if *active == v => {}
                             Value::Aggregate { .. } => {
-                                return Err(Trap::Ub("downcast to an inactive variant"))
+                                return Err(Trap::Ub("downcast to an inactive variant"));
                             }
                             _ => return Err(Trap::Ub("downcast of a non-aggregate")),
                         }
@@ -351,8 +582,7 @@ impl Heap {
                     if index >= len {
                         return Err(Trap::Ub("index out of bounds"));
                     }
-                    place = self.element(&place, index)?;
-                    created.push((ty, None));
+                    place = self.element(&place, index, (ty, None))?;
                     ty = element;
                     variant = None;
                 }
@@ -368,8 +598,7 @@ impl Heap {
                         return Err(Trap::Ub("constant index below the minimum length"));
                     }
                     let index = if from_end { len - offset } else { offset };
-                    place = self.element(&place, index)?;
-                    created.push((ty, None));
+                    place = self.element(&place, index, (ty, None))?;
                     ty = element;
                     variant = None;
                 }
@@ -380,18 +609,18 @@ impl Heap {
                         return Err(Trap::Ub("subslice out of bounds"));
                     }
                     place = match place {
-                        PlaceRef::Loc(buf) => PlaceRef::Slice {
-                            buf,
+                        NavigatedPlace::Loc(path) => NavigatedPlace::Slice {
+                            buf: path.to_location(),
                             off: from,
                             len: end - from,
                         },
-                        PlaceRef::Slice { buf, off, .. } => PlaceRef::Slice {
+                        NavigatedPlace::Slice { buf, off, .. } => NavigatedPlace::Slice {
                             buf,
                             off: off + from,
                             len: end - from,
                         },
-                        PlaceRef::Str(s) => {
-                            PlaceRef::Str(s[from as usize..end as usize].to_owned())
+                        NavigatedPlace::Str(s) => {
+                            NavigatedPlace::Str(s[from as usize..end as usize].to_owned())
                         }
                     };
                     // The type of a subslice of an array is the slice type, which the projection
@@ -400,20 +629,26 @@ impl Heap {
                         .ok_or(Trap::Unsupported("subslice of a non-array type"))?;
                     ty = slice_type_of(element, ty, table);
                     variant = None;
-                    created.clear();
                 }
             }
         }
-        Ok(Navigated { place, ty, created })
+        Ok(Navigated { place, ty })
     }
 
-    fn element(&self, place: &PlaceRef, index: u64) -> Result<PlaceRef, Trap> {
+    fn element(
+        &self,
+        place: &NavigatedPlace,
+        index: u64,
+        created: CreatedStep,
+    ) -> Result<NavigatedPlace, Trap> {
         match place {
-            PlaceRef::Loc(location) => Ok(PlaceRef::Loc(location.child(Step::Index(index)))),
-            PlaceRef::Slice { buf, off, .. } => {
-                Ok(PlaceRef::Loc(buf.child(Step::Index(off + index))))
-            }
-            PlaceRef::Str(_) => Err(Trap::Unsupported("byte index into str data")),
+            NavigatedPlace::Loc(path) => Ok(NavigatedPlace::Loc(
+                path.child(Step::Index(index), Some(created)),
+            )),
+            NavigatedPlace::Slice { buf, off, .. } => Ok(NavigatedPlace::Loc(
+                WritePath::from_location(buf).child(Step::Index(off + index), Some(created)),
+            )),
+            NavigatedPlace::Str(_) => Err(Trap::Unsupported("byte index into str data")),
         }
     }
 

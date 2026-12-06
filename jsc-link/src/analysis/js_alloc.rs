@@ -14,7 +14,7 @@ use crate::jir::repr::{Func, OpKind, RTerm, ValueId};
 use crate::jir::semantic::CastKind;
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::Interns;
-use crate::jsast::{ArrowBody, Expr, Stmt};
+use crate::jsast::{self, ArrowBody, Expr, Stmt};
 use crate::lane_report::push_string;
 use crate::lower::plan::Plan;
 
@@ -291,6 +291,26 @@ fn expr_fingerprint(expr: &Expr) -> u64 {
     hasher.finish()
 }
 
+fn hash_assign_target(target: &jsast::AssignTarget, state: &mut impl Hasher) {
+    std::mem::discriminant(target).hash(state);
+    match target {
+        jsast::AssignTarget::Ident(s) => s.hash(state),
+        jsast::AssignTarget::Member(obj, prop) => {
+            hash_expr(obj, state);
+            prop.hash(state);
+        }
+        jsast::AssignTarget::Index(obj, idx) => {
+            hash_expr(obj, state);
+            hash_expr(idx, state);
+        }
+    }
+}
+
+fn hash_arg_or_elem(item: &jsast::ArgOrElem, state: &mut impl Hasher) {
+    std::mem::discriminant(item).hash(state);
+    hash_expr(item.expr(), state);
+}
+
 fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
     std::mem::discriminant(expr).hash(state);
     match expr {
@@ -312,22 +332,25 @@ fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
             hash_expr(obj, state);
             prop.hash(state);
         }
-        Expr::Index(obj, idx) | Expr::Assign(obj, idx) => {
+        Expr::Index(obj, idx) => {
             hash_expr(obj, state);
             hash_expr(idx, state);
+        }
+        Expr::Assign(target, rhs) => {
+            hash_assign_target(target, state);
+            hash_expr(rhs, state);
         }
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             hash_expr(callee, state);
             args.len().hash(state);
             for arg in args {
-                hash_expr(arg, state);
+                hash_arg_or_elem(arg, state);
             }
         }
         Expr::Unary(op, operand) => {
             std::mem::discriminant(op).hash(state);
             hash_expr(operand, state);
         }
-        Expr::Spread(operand) => hash_expr(operand, state),
         Expr::Binary(op, left, right) => {
             std::mem::discriminant(op).hash(state);
             hash_expr(left, state);
@@ -335,7 +358,7 @@ fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
         }
         Expr::CompoundAssign(op, left, right) => {
             std::mem::discriminant(op).hash(state);
-            hash_expr(left, state);
+            hash_assign_target(left, state);
             hash_expr(right, state);
         }
         Expr::Cond(test, consequent, alternate) => {
@@ -350,7 +373,13 @@ fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
                 hash_expr(value, state);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            items.len().hash(state);
+            for item in items {
+                hash_arg_or_elem(item, state);
+            }
+        }
+        Expr::Seq(items) => {
             items.len().hash(state);
             for item in items {
                 hash_expr(item, state);
@@ -420,14 +449,14 @@ impl Walker<'_> {
             Stmt::Switch(discriminant, cases) => {
                 self.expr(discriminant);
                 for case in cases {
-                    for test in &case.tests {
+                    for test in case.tests() {
                         self.expr(test);
                     }
-                    self.stmts(&case.body);
+                    self.stmts(case.body());
                 }
             }
             Stmt::Labeled(_, inner) => self.stmt(inner),
-            Stmt::LoopForever(_, body) => self.in_loop(None, body),
+            Stmt::LoopForever(body) => self.in_loop(None, body),
             Stmt::While(test, body) => self.in_loop(Some(test), body),
             Stmt::FunctionDecl { body, .. } => {
                 let depth = self.depth;
@@ -458,6 +487,17 @@ impl Walker<'_> {
         self.depth -= 1;
     }
 
+    fn assign_target(&mut self, target: &jsast::AssignTarget) {
+        match target {
+            jsast::AssignTarget::Ident(_) => {}
+            jsast::AssignTarget::Member(object, _) => self.expr(object),
+            jsast::AssignTarget::Index(object, index) => {
+                self.expr(object);
+                self.expr(index);
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Member(object, _) => self.expr(object),
@@ -474,21 +514,23 @@ impl Walker<'_> {
                 }
                 self.expr(callee);
                 for argument in arguments {
-                    self.expr(argument);
+                    self.expr(argument.expr());
                 }
             }
             Expr::New(callee, arguments) => {
                 self.record(Kind::New, expr);
                 self.expr(callee);
                 for argument in arguments {
-                    self.expr(argument);
+                    self.expr(argument.expr());
                 }
             }
-            Expr::Unary(_, operand) | Expr::Spread(operand) => self.expr(operand),
-            Expr::Binary(_, left, right)
-            | Expr::Assign(left, right)
-            | Expr::CompoundAssign(_, left, right) => {
+            Expr::Unary(_, operand) => self.expr(operand),
+            Expr::Binary(_, left, right) => {
                 self.expr(left);
+                self.expr(right);
+            }
+            Expr::Assign(target, right) | Expr::CompoundAssign(_, target, right) => {
+                self.assign_target(target);
                 self.expr(right);
             }
             Expr::Cond(test, consequent, alternate) => {
@@ -505,7 +547,7 @@ impl Walker<'_> {
             Expr::Array(items) => {
                 self.record(Kind::Array, expr);
                 for item in items {
-                    self.expr(item);
+                    self.expr(item.expr());
                 }
             }
             Expr::Arrow(_, body) => {
@@ -560,8 +602,8 @@ impl FuncOriginIndex {
                 list.push(entry);
             }
         };
-        for block in &func.blocks {
-            let bid = block.id.0;
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            let bid = block_id.0;
             for (position, param) in block.params.iter().enumerate() {
                 if let Some(slot) = def_sites.get_mut(param.0 as usize) {
                     if slot.is_none() {
@@ -603,8 +645,8 @@ impl FuncOriginIndex {
                             MatUse::Reason("stored-through-addressable-field"),
                         );
                     }
-                    OpKind::Call { args, host, .. } => {
-                        let reason = if host.is_some() {
+                    OpKind::Call { args, semantic, .. } => {
+                        let reason = if semantic.is_host() {
                             "host-boundary"
                         } else {
                             "direct-call-boundary"
@@ -633,26 +675,26 @@ impl FuncOriginIndex {
                 RTerm::Throw(Some(thrown)) => {
                     push_use(&mut uses, *thrown, MatUse::Reason("throw-boundary"));
                 }
-                RTerm::Goto(_, args) => {
-                    for &arg in args {
+                RTerm::Goto(target) => {
+                    for &arg in &target.args {
                         push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
                     }
                 }
                 RTerm::Switch { cases, default, .. } => {
-                    for (_, _, args) in cases {
-                        for &arg in args {
+                    for case in cases {
+                        for &arg in &case.target.args {
                             push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
                         }
                     }
-                    for &arg in &default.1 {
+                    for &arg in &default.args {
                         push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
                     }
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
-                    for &arg in &normal.1 {
+                    for &arg in &normal.args {
                         push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
                     }
-                    for &arg in &unwind.1 {
+                    for &arg in &unwind.args {
                         push_use(&mut uses, arg, MatUse::Reason("block-argument-boundary"));
                     }
                 }
@@ -713,7 +755,15 @@ fn physical_shape(func: &Func, interns: &Interns, plan: &Plan, value: ValueId) -
             .map(|descriptor| &descriptor.kind)
         {
             Some(TypeKind::Tuple(_) | TypeKind::Array { .. }) => "array-product".to_owned(),
-            Some(TypeKind::Adt { form, .. }) => format!("{form:?}-object").to_lowercase(),
+            Some(TypeKind::Adt { kind, .. }) => {
+                let label = match kind {
+                    rcgjs_object::jir::types::AdtKind::Struct { .. } => "struct",
+                    rcgjs_object::jir::types::AdtKind::Union { .. } => "union",
+                    rcgjs_object::jir::types::AdtKind::Enum { .. } => "enum",
+                    rcgjs_object::jir::types::AdtKind::Opaque => "opaque",
+                };
+                format!("{label}-object")
+            }
             Some(TypeKind::Closure { .. }) => "closure-environment".to_owned(),
             _ => "scalar-or-opaque".to_owned(),
         },

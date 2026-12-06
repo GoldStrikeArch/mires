@@ -5,11 +5,11 @@
 //!
 //! * `i8..=i32`, `u8..=u32`, `isize`/`usize`, `char`, `f32`/`f64` are JS numbers, `bool` is a JS
 //!   boolean, `&str` is a JS string.
-//! * `i64`/`u64`/`i128`/`u128` are JS **BigInt**s — see [`IntRepr`].
+//! * `i64`/`u64`/`i128`/`u128` are JS **BigInt**s — see [`rcgjs_object::jir::types::IntRepr`].
 //! * A struct is an object keyed by field name; a field whose name is a number (a tuple struct) is
 //!   keyed `_0`, `_1`, ... so the key stays a plain identifier.
 //! * Tuples, arrays and closure environments are JS arrays.
-//! * An enum is one of three things, and which one follows from its declaration: see [`EnumRepr`].
+//! * An enum is one of three things, and which one follows from its declaration: see [`WireEnumRepr`].
 //! * `()` and zero sized values are `undefined`.
 //!
 //! # References
@@ -31,8 +31,7 @@
 //! contract's cells.
 
 use rcgjs_object::jir::interns::Interns;
-pub(crate) use rcgjs_object::jir::types::IntRepr;
-use rcgjs_object::jir::types::{EnumRepr, FieldKey};
+use rcgjs_object::jir::types::{FieldKey, IntWidth, WireEnumRepr};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants, FIRST_VARIANT};
 use rustc_middle::ty::{self, AdtDef, Ty, TyCtxt};
 
@@ -224,7 +223,7 @@ pub(crate) fn unsized_tail<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'
 /// called `TAG`, so a struct variant can never collide with it.
 pub(crate) const TAG: &str = "TAG";
 
-/// The width in bits and the signedness of an [`EnumRepr::Number`] enum's discriminant.
+/// The width and the signedness of a [`WireEnumRepr::Number`] enum's discriminant.
 ///
 /// `None` unless `ty` is a fieldless enum with an integer `repr` whose layout stores the
 /// discriminant as itself.
@@ -235,7 +234,7 @@ pub(crate) const TAG: &str = "TAG";
 ///
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around such an
 /// enum answers the way the enum does. `core::mem::Alignment` is exactly that wrapper.
-pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, bool)> {
+pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(IntWidth, bool)> {
     let ty = peel_transparent(tcx, ty);
     let ty::Adt(def, _) = ty.kind() else {
         return None;
@@ -261,7 +260,8 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, 
             let rustc_abi::Primitive::Int(integer, signed) = tag.primitive() else {
                 return None;
             };
-            Some((integer.size().bits(), signed))
+            let width = IntWidth::from_bits(integer.size().bits() as u32)?;
+            Some((width, signed))
         }
         _ => None,
     }
@@ -271,11 +271,11 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, 
 ///
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around an enum
 /// answers the way the enum does.
-pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRepr> {
+pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<WireEnumRepr> {
     let peeled = peel_transparent(tcx, ty);
-    // A coroutine is an enum over its states; see [`EnumRepr::State`].
+    // A coroutine is an enum over its states; see [`WireEnumRepr::State`].
     if let ty::Coroutine(..) = peeled.kind() {
-        return Some(EnumRepr::State);
+        return Some(WireEnumRepr::State);
     }
     let ty::Adt(def, _) = peeled.kind() else {
         return None;
@@ -283,17 +283,14 @@ pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Enu
     if !def.is_enum() {
         return None;
     }
-    if let Some((bits, signed)) = direct_tag(tcx, peeled) {
-        return Some(EnumRepr::Number {
-            bits: bits as u32,
-            signed,
-        });
+    if let Some((width, signed)) = direct_tag(tcx, peeled) {
+        return Some(WireEnumRepr::Number { width, signed });
     }
     let fieldless = def
         .variants()
         .iter()
         .all(|variant| variant.fields.is_empty());
-    Some(EnumRepr::Tag { fieldless })
+    Some(WireEnumRepr::Tag { fieldless })
 }
 
 /// Whether values of `ty` are an enum whose JavaScript value is a **primitive**: a number or a
@@ -302,10 +299,7 @@ pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Enu
 /// Zero sized enums are excluded: their value is `undefined`, which every part of this model
 /// already treats as an aggregate with nothing in it.
 pub(crate) fn is_primitive_enum<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    matches!(
-        jir_enum_repr(tcx, ty),
-        Some(EnumRepr::Number { .. } | EnumRepr::Tag { fieldless: true })
-    ) && !is_zst(tcx, ty)
+    jir_enum_repr(tcx, ty).is_some_and(WireEnumRepr::is_primitive) && !is_zst(tcx, ty)
 }
 
 /// Maximum transparent-wrapper nesting depth peeled by [`peel_transparent`] and its relatives.
@@ -320,29 +314,19 @@ enum PeelUnions {
     StopAtUnion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OffsetTracking {
-    Ignore,
-    Accumulate,
-}
-
+/// Outcome of offset-free transparent-wrapper peeling.
 struct PeelOutcome<'tcx> {
     ty: Ty<'tcx>,
-    offset: Size,
     hit_union: bool,
-    layout_failed: bool,
 }
 
-fn peel_transparent_core<'tcx>(
+fn peel_transparent_no_offset<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     unions: PeelUnions,
-    offsets: OffsetTracking,
 ) -> PeelOutcome<'tcx> {
     let mut ty = peel_pattern(ty);
-    let mut offset = Size::ZERO;
     let mut hit_union = false;
-    let mut layout_failed = false;
     for _ in 0..MAX_TRANSPARENT_DEPTH {
         if matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
             hit_union = true;
@@ -350,33 +334,70 @@ fn peel_transparent_core<'tcx>(
                 break;
             }
         }
+        let Some((_, field_ty)) = transparent_field_indexed(tcx, ty) else {
+            break;
+        };
+        ty = peel_pattern(field_ty);
+    }
+    PeelOutcome { ty, hit_union }
+}
+
+/// Result of peeling transparent wrappers while accumulating each wrapper's field byte offset.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeeledOffset<'tcx> {
+    pub(crate) ty: Ty<'tcx>,
+    pub(crate) offset: Size,
+}
+
+/// Why offset-tracking transparent-wrapper peeling stopped before finishing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PeelStop<'tcx> {
+    /// Encountered a `union` wrapper while union-crossing was disallowed.
+    Union(Ty<'tcx>),
+    /// Computing the wrapper's layout failed, so its field offset is unknown.
+    LayoutFailed(Ty<'tcx>),
+    /// Accumulating the wrapper's field byte offset overflowed `u64`.
+    OffsetOverflow(Ty<'tcx>),
+}
+
+impl<'tcx> PeelStop<'tcx> {
+    /// The type at which peeling stopped.
+    pub(crate) fn ty(self) -> Ty<'tcx> {
+        match self {
+            Self::Union(ty) | Self::LayoutFailed(ty) | Self::OffsetOverflow(ty) => ty,
+        }
+    }
+}
+
+fn peel_transparent_with_offset_core<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    unions: PeelUnions,
+) -> Result<PeeledOffset<'tcx>, PeelStop<'tcx>> {
+    let mut ty = peel_pattern(ty);
+    let mut offset = Size::ZERO;
+    for _ in 0..MAX_TRANSPARENT_DEPTH {
+        if matches!(ty.kind(), ty::Adt(def, _) if def.is_union())
+            && unions == PeelUnions::StopAtUnion
+        {
+            return Err(PeelStop::Union(ty));
+        }
         let Some((index, field_ty)) = transparent_field_indexed(tcx, ty) else {
             break;
         };
-        if offsets == OffsetTracking::Accumulate {
-            let Ok(layout) = tcx.layout_of(typing_env().as_query_input(ty)) else {
-                layout_failed = true;
-                break;
-            };
-            match offset
-                .bytes()
-                .checked_add(layout.fields.offset(index.as_usize()).bytes())
-            {
-                Some(sum) => offset = Size::from_bytes(sum),
-                None => {
-                    layout_failed = true;
-                    break;
-                }
-            }
-        }
+        let Ok(layout) = tcx.layout_of(typing_env().as_query_input(ty)) else {
+            return Err(PeelStop::LayoutFailed(ty));
+        };
+        let Some(sum) = offset
+            .bytes()
+            .checked_add(layout.fields.offset(index.as_usize()).bytes())
+        else {
+            return Err(PeelStop::OffsetOverflow(ty));
+        };
+        offset = Size::from_bytes(sum);
         ty = peel_pattern(field_ty);
     }
-    PeelOutcome {
-        ty,
-        offset,
-        hit_union,
-        layout_failed,
-    }
+    Ok(PeeledOffset { ty, offset })
 }
 
 /// Whether a **union** is among the transparent wrappers `ty` peels down through.
@@ -386,20 +407,25 @@ fn peel_transparent_core<'tcx>(
 /// has to cope with an uninitialized value — the directness rule below, and the clone — asks this
 /// rather than whether a wrapper was peeled.
 pub(crate) fn crosses_transparent_union<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-    peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Ignore).hit_union
+    peel_transparent_no_offset(tcx, ty, PeelUnions::StopAtUnion).hit_union
 }
 
 /// `ty` with every [transparent wrapper](transparent_field_indexed) and outer `ty::Pat` peeled off:
 /// the type whose JavaScript representation a value of `ty` actually has.
 pub(crate) fn peel_transparent<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-    peel_transparent_core(tcx, ty, PeelUnions::Allow, OffsetTracking::Ignore).ty
+    peel_transparent_no_offset(tcx, ty, PeelUnions::Allow).ty
 }
 
 /// `ty` with every transparent wrapper (and outer `ty::Pat`) peeled off, together with the byte
 /// offset of the remaining value inside a value of `ty`.
-pub(crate) fn peel_transparent_at<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (Ty<'tcx>, Size) {
-    let peeled = peel_transparent_core(tcx, ty, PeelUnions::Allow, OffsetTracking::Accumulate);
-    (peeled.ty, peeled.offset)
+///
+/// Returns `Err(PeelStop)` if computing any wrapper's layout or field offset fails, so layout
+/// failures can never be silently dropped.
+pub(crate) fn peel_transparent_with_offset<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+) -> Result<PeeledOffset<'tcx>, PeelStop<'tcx>> {
+    peel_transparent_with_offset_core(tcx, ty, PeelUnions::Allow)
 }
 
 /// Peels patterns and ONLY non-union transparent wrappers (`#[repr(transparent)]` structs,
@@ -407,7 +433,7 @@ pub(crate) fn peel_transparent_at<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (Ty<
 /// at any `union` (`MaybeUninit<T>`, user 1-live-field unions) so callers never silently cross a
 /// union boundary.
 pub(crate) fn peel_non_union_transparent<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
-    peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Ignore).ty
+    peel_transparent_no_offset(tcx, ty, PeelUnions::StopAtUnion).ty
 }
 
 /// Peels patterns and non-union transparent wrappers while subtracting each peeled wrapper's
@@ -417,14 +443,13 @@ pub(crate) fn peel_non_union_transparent_at<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     rem_offset: Size,
-) -> Option<(Ty<'tcx>, Size)> {
-    let peeled =
-        peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Accumulate);
-    if peeled.hit_union || peeled.layout_failed {
-        return None;
-    }
+) -> Option<PeeledOffset<'tcx>> {
+    let peeled = peel_transparent_with_offset_core(tcx, ty, PeelUnions::StopAtUnion).ok()?;
     let rem = rem_offset.bytes().checked_sub(peeled.offset.bytes())?;
-    Some((peeled.ty, Size::from_bytes(rem)))
+    Some(PeeledOffset {
+        ty: peeled.ty,
+        offset: Size::from_bytes(rem),
+    })
 }
 
 /// Whether a reference to a place of this type is the place's own JS value (and `Deref` a no-op).
@@ -451,7 +476,7 @@ pub(crate) fn peel_non_union_transparent_at<'tcx>(
 /// field is: `NonNull<T>` is a pointer, `NonZero<u32>` is a number, and `ManuallyDrop<Point>` is
 /// the object a `Point` is.
 ///
-/// An enum whose every variant is fieldless is a number or a string ([`EnumRepr`]) and so is
+/// An enum whose every variant is fieldless is a number or a string ([`WireEnumRepr`]) and so is
 /// **direct** for the same reason a `bool` is. A reference to a local of one therefore needs the
 /// local boxed during link-time lowering. An enum with a payload keeps an object, and with it the
 /// identity a write through a reference to it depends on.
@@ -581,27 +606,17 @@ fn coroutine_field_key<'tcx>(
     ))
 }
 
-/// How values of `ty` are represented, for any integer type. Non-integers report
-/// [`IntRepr::Number`], which is what `bool`, `char` and the floats all are.
-pub(crate) fn int_repr<'tcx>(ty: Ty<'tcx>) -> IntRepr {
-    match ty.kind() {
-        ty::Int(ty::IntTy::I64 | ty::IntTy::I128)
-        | ty::Uint(ty::UintTy::U64 | ty::UintTy::U128) => IntRepr::BigInt,
-        _ => IntRepr::Number,
-    }
-}
-
 /// The signedness and width of an integer type, or `None` if `ty` is not an integer.
 ///
 /// `isize`/`usize` report the target's pointer width, read off `tcx.data_layout` rather than
 /// assumed: on `wasm32-unknown-unknown` that is 32, and everything downstream — masking, casts,
 /// switch case values — follows from it.
-pub(crate) fn int_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(bool, u32)> {
+pub(crate) fn int_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(bool, IntWidth)> {
     let pointer_bits = tcx.data_layout.pointer_size().bits() as u32;
-    let bits = |width: Option<u64>| width.map_or(pointer_bits, |w| w as u32);
+    let width = |bits: Option<u64>| IntWidth::from_bits(bits.map_or(pointer_bits, |w| w as u32));
     match ty.kind() {
-        ty::Int(int_ty) => Some((true, bits(int_ty.bit_width()))),
-        ty::Uint(uint_ty) => Some((false, bits(uint_ty.bit_width()))),
+        ty::Int(int_ty) => Some((true, width(int_ty.bit_width())?)),
+        ty::Uint(uint_ty) => Some((false, width(uint_ty.bit_width())?)),
         _ => None,
     }
 }
@@ -611,7 +626,8 @@ pub(crate) fn int_info<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(bool, u
 /// MIR stores every integer scalar — a constant, a `SwitchInt` case value — as an unsigned bit
 /// pattern, so `-1i64` arrives as `18446744073709551615`. This is the one place that puts the sign
 /// back.
-pub(crate) fn resign(signed: bool, bits: u32, raw: u128) -> i128 {
+pub(crate) fn resign(signed: bool, width: IntWidth, raw: u128) -> i128 {
+    let bits = width.bits();
     if signed && bits < 128 && (raw >> (bits - 1)) & 1 == 1 {
         (raw as i128).wrapping_sub(1i128 << bits)
     } else {
@@ -628,7 +644,7 @@ pub(crate) fn is_byte_element<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     ) {
         return true;
     }
-    matches!(direct_tag(tcx, ty), Some((8, _)))
+    matches!(direct_tag(tcx, ty), Some((IntWidth::W8, _)))
 }
 
 /// Whether a raw pointer to `pointee` is a `{ buf, off }` slot record.

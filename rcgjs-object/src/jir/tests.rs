@@ -1,6 +1,10 @@
 //! Schema tests: a hand-built body round-trips through postcard, verifies, and the type-table
 //! helpers answer the way v1's `value.rs` did.
 
+use std::num::NonZeroU64;
+
+use crate::index_vec::IndexVec;
+
 use super::interns::Interns;
 use super::origin::{
     CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
@@ -11,32 +15,14 @@ use super::types::*;
 
 fn scalar(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
     let int = match kind {
-        TypeKind::Integer { signed, bits } => Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        }),
+        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
         _ => None,
     };
     TypeDescriptor {
         id: TypeId(id),
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            unsized_prefix: None,
-            align: Some(size.max(1)),
-            sized: true,
-            zst: size == 0,
-            one_zst: size == 0,
-            needs_drop: false,
-            has_own_drop: false,
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(size, NonZeroU64::new(size.max(1)).expect("non-zero align")),
         js: JsFacts {
             int,
             is_indirect: size == 0,
@@ -46,7 +32,6 @@ fn scalar(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
             peeled: TypeId(id),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: matches!(kind_bits(id), 8),
             fields: Vec::new(),
@@ -89,7 +74,7 @@ fn build_interns() -> Interns {
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: IntWidth::W8,
         },
         1,
     ));
@@ -97,7 +82,7 @@ fn build_interns() -> Interns {
         3,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
     ));
@@ -106,34 +91,32 @@ fn build_interns() -> Interns {
     option.kind = TypeKind::Adt {
         def: def(10),
         args: vec![I32],
-        form: NominalForm::Enum,
-        variants: vec![
-            VariantDescriptor {
-                name: none,
-                fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 4 }),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            },
-            VariantDescriptor {
-                name: some,
-                fields: vec![FieldDescriptor {
-                    key: FieldKey::Name(interns.intern_str("_0")),
-                    ty: I32,
-                    offset: 4,
-                }],
-                logical_discr: 1,
-                physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 4 }),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            },
-        ],
-        niche: None,
+        kind: AdtKind::Enum {
+            variants: vec![
+                VariantDescriptor {
+                    name: none,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: some,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(interns.intern_str("_0")),
+                        ty: I32,
+                        offset: 4,
+                    }],
+                    logical_discr: 1,
+                },
+            ],
+            tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+            result_ok_variant: None,
+            tag_key: None,
+        },
+        meta: AdtMeta::default(),
     };
     option.js.is_indirect = true;
     option.js.needs_clone = true;
-    option.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+    option.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
     interns.intern_type(option);
 
     let mut dynamic = scalar(5, TypeKind::Opaque, 0);
@@ -141,8 +124,7 @@ fn build_interns() -> Interns {
         principal: Some(def(20)),
         auto: Vec::new(),
     };
-    dynamic.layout.sized = false;
-    dynamic.layout.size = None;
+    dynamic.layout = LayoutFacts::unsized_layout(0, NonZeroU64::MIN);
     dynamic.js.is_indirect = true;
     interns.intern_type(dynamic);
 
@@ -158,28 +140,24 @@ fn build_interns() -> Interns {
     nonzero.kind = TypeKind::Adt {
         def: def(30),
         args: vec![I32],
-        form: NominalForm::Struct,
-        variants: vec![VariantDescriptor {
+        kind: AdtKind::Struct {
             name: empty,
             fields: vec![FieldDescriptor {
                 key: FieldKey::Transparent,
                 ty: I32,
                 offset: 0,
             }],
-            logical_discr: 0,
-            physical_tag: None,
-            result_ok: false,
-            saved_local_keys: Vec::new(),
-        }],
-        niche: None,
+        },
+        meta: AdtMeta {
+            abi: NominalAbi::Transparent,
+            ..AdtMeta::default()
+        },
     };
-    nonzero.meta.abi = NominalAbi::Transparent;
     nonzero.js.transparent = Some(TransparentField { field: 0, ty: I32 });
     nonzero.js.peeled = I32;
     nonzero.js.int = Some(IntFacts {
         signed: true,
-        bits: 32,
-        repr: IntRepr::Number,
+        width: IntWidth::W32,
     });
     nonzero.js.fields = vec![FieldDescriptor {
         key: FieldKey::Transparent,
@@ -189,44 +167,18 @@ fn build_interns() -> Interns {
     interns.intern_type(nonzero);
 
     let mut coroutine = scalar(8, TypeKind::Opaque, 16);
-    coroutine.kind = TypeKind::Coroutine {
+    coroutine.kind = TypeKind::Coroutine(CoroutineDesc {
         def: def(40),
         upvars: vec![I32],
-        saved_locals: vec![(0, I32), (1, U8)],
-        states: vec![vec![], vec![0, 1]],
-        variants: vec![
-            VariantDescriptor {
-                name: empty,
-                fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            },
-            VariantDescriptor {
-                name: empty,
-                fields: vec![
-                    FieldDescriptor {
-                        key: FieldKey::Name(s0),
-                        ty: I32,
-                        offset: 4,
-                    },
-                    FieldDescriptor {
-                        key: FieldKey::Name(s1),
-                        ty: U8,
-                        offset: 8,
-                    },
-                ],
-                logical_discr: 1,
-                physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
-                result_ok: false,
-                saved_local_keys: vec![s0, s1],
-            },
-        ],
-    };
+        saved_locals: IndexVec::from(vec![
+            SavedLocal { key: s0, ty: I32 },
+            SavedLocal { key: s1, ty: U8 },
+        ]),
+        states: vec![vec![], vec![SavedLocalId(0), SavedLocalId(1)]],
+    });
     coroutine.js.is_indirect = true;
     coroutine.js.needs_clone = true;
-    coroutine.js.enum_repr = Some(EnumRepr::State);
+    coroutine.js.enum_repr = Some(WireEnumRepr::State);
     coroutine.js.fields = vec![FieldDescriptor {
         key: FieldKey::Index(0),
         ty: I32,
@@ -272,154 +224,8 @@ fn build_body(interns: &mut Interns) -> Body {
         },
         instantiation: n as u128,
     };
-    Body {
+    Body::Function(FnBody {
         item: item(100),
-        kind: BodyKind::Function {
-            locals: crate::index_vec::IndexVec::from(vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: OPTION_I32,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: I32,
-                },
-                Local {
-                    id: LocalId(2),
-                    role: LocalRole::Temporary,
-                    ty: I32,
-                },
-                Local {
-                    id: LocalId(3),
-                    role: LocalRole::Temporary,
-                    ty: DYN,
-                },
-                Local {
-                    id: LocalId(4),
-                    role: LocalRole::Temporary,
-                    ty: UNIT,
-                },
-            ]),
-            blocks: crate::index_vec::IndexVec::from(vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: vec![
-                        Statement {
-                            kind: StatementKind::StorageLive(LocalId(2)),
-                        },
-                        Statement {
-                            kind: StatementKind::Assign {
-                                destination: place(2, I32),
-                                value: Rvalue::Binary {
-                                    op: BinaryOp::Add,
-                                    left: Operand {
-                                        ty: I32,
-                                        kind: OperandKind::Copy(place(1, I32)),
-                                    },
-                                    right: constant_i32(1),
-                                },
-                            },
-                        },
-                    ],
-                    terminator: Terminator::Switch {
-                        discriminant: Operand {
-                            ty: I32,
-                            kind: OperandKind::Copy(place(2, I32)),
-                        },
-                        targets: vec![(0, BlockId(1))],
-                        otherwise: BlockId(2),
-                    },
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: vec![Statement {
-                        kind: StatementKind::Assign {
-                            destination: place(0, OPTION_I32),
-                            value: Rvalue::Aggregate {
-                                kind: AggregateKind::Adt {
-                                    definition: DefinitionId {
-                                        crate_id: 1,
-                                        local_hash: 10,
-                                    },
-                                    variant: 0,
-                                    active_field: None,
-                                },
-                                result: OPTION_I32,
-                                operands: Vec::new(),
-                            },
-                        },
-                    }],
-                    terminator: Terminator::Return,
-                },
-                BasicBlock {
-                    id: BlockId(2),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: UNIT,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Direct {
-                            item: item(200),
-                            link_name: link,
-                        },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: vec![Operand {
-                            ty: I32,
-                            kind: OperandKind::Move(place(2, I32)),
-                        }],
-                        destination: place(0, OPTION_I32),
-                        target: Some(BlockId(3)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::Site(location),
-                        host: None,
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(3),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: UNIT,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Virtual {
-                            slot: 3,
-                            receiver: DYN,
-                        },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: vec![Operand {
-                            ty: DYN,
-                            kind: OperandKind::Move(place(3, DYN)),
-                        }],
-                        destination: place(4, UNIT),
-                        target: Some(BlockId(4)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::None,
-                        host: Some(HostPayload::Map { marker: member }),
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(4),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Drop {
-                        place: place(0, OPTION_I32),
-                        target: BlockId(1),
-                        unwind: Unwind::Continue,
-                        replace: false,
-                        async_drop: None,
-                        glue: DropGlue::None,
-                    },
-                },
-            ]),
-        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![I32],
@@ -431,7 +237,131 @@ fn build_body(interns: &mut Interns) -> Body {
                 ..AbiSignature::default()
             },
         },
-    }
+        locals: crate::index_vec::IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: OPTION_I32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: I32,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: I32,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: DYN,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: UNIT,
+            },
+        ]),
+        blocks: crate::index_vec::IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::StorageLive(LocalId(2)),
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(2, I32),
+                            value: Rvalue::Binary {
+                                op: BinaryOp::Add,
+                                left: Operand {
+                                    ty: I32,
+                                    kind: OperandKind::Copy(place(1, I32)),
+                                },
+                                right: constant_i32(1),
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Switch {
+                    discriminant: Operand {
+                        ty: I32,
+                        kind: OperandKind::Copy(place(2, I32)),
+                    },
+                    targets: vec![(0, BlockId(1))],
+                    otherwise: BlockId(2),
+                },
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(0, OPTION_I32),
+                        value: Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 10,
+                                },
+                                variant: 0,
+                                active_field: None,
+                            },
+                            result: OPTION_I32,
+                            operands: Vec::new(),
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: item(200),
+                        link_name: link,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![Operand {
+                        ty: I32,
+                        kind: OperandKind::Move(place(2, I32)),
+                    }],
+                    destination: place(0, OPTION_I32),
+                    target: Some(BlockId(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Site(location),
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Virtual {
+                        slot: 3,
+                        receiver: DYN,
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Map { marker: member }),
+                    arguments: vec![Operand {
+                        ty: DYN,
+                        kind: OperandKind::Move(place(3, DYN)),
+                    }],
+                    destination: place(4, UNIT),
+                    target: Some(BlockId(4)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Drop {
+                    place: place(0, OPTION_I32),
+                    target: BlockId(1),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::None,
+                },
+            },
+        ]),
+    })
 }
 
 fn build_origins(interns: &mut Interns, body: &Body) -> OriginTable {
@@ -457,11 +387,12 @@ fn build_origins(interns: &mut Interns, body: &Body) -> OriginTable {
             inline_stack: vec![OriginId(0)],
         },
     ];
+    use crate::index_vec::IndexVec;
     OriginTable {
-        origins,
+        origins: IndexVec::from(origins),
         statements: vec![OriginId(0); body.statement_count()],
-        terminators: vec![OriginId(0); body.function_blocks().len()],
-        locals: vec![OriginId(1); body.function_locals().len()],
+        terminators: IndexVec::from_elem(OriginId(0), body.function_blocks().len()),
+        locals: IndexVec::from_elem(OriginId(1), body.function_locals().len()),
         item_path: path,
         root: Some(fact),
     }
@@ -525,15 +456,15 @@ fn verify_rejects_broken_bodies() {
 
     let mut swapped = body.clone();
     swapped
-        .as_function_mut()
+        .as_fn_mut()
         .unwrap()
-        .0
+        .locals
         .as_mut_slice()
         .swap(0, 1);
     assert!(swapped.verify(&interns.types, &interns).is_err());
 
     let mut missing_type = body.clone();
-    missing_type.as_function_mut().unwrap().0[LocalId(2)].ty = TypeId(999);
+    missing_type.as_fn_mut().unwrap().locals[LocalId(2)].ty = TypeId(999);
     let error = missing_type
         .verify(&interns.types, &interns)
         .expect_err("missing type");
@@ -593,46 +524,34 @@ fn static_and_vtable_bodies_verify() {
         },
         instantiation: 7,
     };
-    let signature = Signature {
-        arguments: Vec::new(),
-        result: I32,
-        abi: AbiSignature::default(),
-    };
-    let static_body = Body {
+    let static_body = Body::Static(StaticBody {
         item,
-        kind: BodyKind::Static {
-            init: ConstTree::Scalar { bits: 5, bytes: 4 },
-            mutable: true,
-        },
-        semantic: BodySemantic::Ordinary,
-        signature: signature.clone(),
-    };
+        ty: I32,
+        init: ConstTree::Scalar { bits: 5, bytes: 4 },
+        mutable: true,
+    });
     static_body
         .verify(&interns.types, &interns)
         .expect("static verifies");
 
-    let vtable = Body {
+    let vtable = Body::Vtable(VtableBody {
         item,
-        kind: BodyKind::Vtable {
-            concrete: I32,
-            trait_ref: None,
-            entries: vec![
-                VtableEntry::Drop(Some(DirectItemRef {
-                    item,
-                    link_name: drop,
-                })),
-                VtableEntry::Size(4),
-                VtableEntry::Align(4),
-                VtableEntry::Method(DirectItemRef {
-                    item,
-                    link_name: method,
-                }),
-                VtableEntry::Vacant,
-            ],
-        },
-        semantic: BodySemantic::Ordinary,
-        signature,
-    };
+        concrete: I32,
+        trait_ref: None,
+        drop_in_place: Some(DirectItemRef {
+            item,
+            link_name: drop,
+        }),
+        size: 4,
+        align: NonZeroU64::new(4).unwrap(),
+        methods: vec![
+            VtableMethod::Method(DirectItemRef {
+                item,
+                link_name: method,
+            }),
+            VtableMethod::Vacant,
+        ],
+    });
     vtable
         .verify(&interns.types, &interns)
         .expect("vtable verifies");
@@ -740,7 +659,6 @@ fn interns_dedup_and_keep_ids_stable() {
         inputs: vec![TypeId(1)],
         output: TypeId(2),
         abi: SigAbi::Rust,
-        spread_arity: None,
         track_caller: false,
         unwind: true,
     };
@@ -771,94 +689,10 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
         crate_id: 1,
         local_hash,
     };
-    let body = Body {
+    let body = Body::Function(FnBody {
         item: ItemId {
             definition: def_id(90),
             instantiation: 0,
-        },
-        kind: BodyKind::Function {
-            locals: crate::index_vec::IndexVec::from(vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: I32,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: I32,
-                },
-            ]),
-            blocks: crate::index_vec::IndexVec::from(vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: vec![Statement {
-                        kind: StatementKind::Assign {
-                            destination: place(0, I32),
-                            value: Rvalue::Cast {
-                                kind: CastKind::DynUpcast { slot: Some(4) },
-                                value: Operand {
-                                    ty: I32,
-                                    kind: OperandKind::Copy(place(1, I32)),
-                                },
-                                result: I32,
-                            },
-                        },
-                    }],
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: UNIT,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Direct {
-                            item: ItemId {
-                                definition: def_id(91),
-                                instantiation: 0,
-                            },
-                            link_name: callee_name,
-                        },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: vec![constant_i32(1)],
-                        destination: place(0, I32),
-                        target: Some(BlockId(1)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::NotTracked,
-                        host: None,
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: UNIT,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Direct {
-                            item: ItemId {
-                                definition: def_id(92),
-                                instantiation: 0,
-                            },
-                            link_name: callee_name,
-                        },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: vec![constant_i32(2)],
-                        destination: place(0, I32),
-                        target: Some(BlockId(2)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::Forward,
-                        host: None,
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(2),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                },
-            ]),
         },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
@@ -871,7 +705,74 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
                 ..AbiSignature::default()
             },
         },
-    };
+        locals: crate::index_vec::IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: I32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: I32,
+            },
+        ]),
+        blocks: crate::index_vec::IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(0, I32),
+                        value: Rvalue::Cast {
+                            kind: CastKind::DynUpcast { slot: Some(4) },
+                            value: Operand {
+                                ty: I32,
+                                kind: OperandKind::Copy(place(1, I32)),
+                            },
+                            result: I32,
+                        },
+                    },
+                }],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: def_id(91),
+                            instantiation: 0,
+                        },
+                        link_name: callee_name,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![constant_i32(1)],
+                    destination: place(0, I32),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::NotTracked,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: def_id(92),
+                            instantiation: 0,
+                        },
+                        link_name: callee_name,
+                    }),
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![constant_i32(2)],
+                    destination: place(0, I32),
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::Forward,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
+    });
 
     body.verify(&interns.types, &interns)
         .expect("CallerLocation and DynUpcast verify");
@@ -894,14 +795,14 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 30);
+    assert_eq!(super::JIR_SCHEMA, 31);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
         1,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
     );
@@ -916,29 +817,18 @@ fn schema_v26_boundary_kind_verifies_and_roundtrips() {
                 local_hash: 1,
             },
             args: vec![TypeId(1)],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: AdtKind::Struct {
                 name: super::interns::StrId(0),
                 fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::Box,
+                allocator: AllocatorIdentity::Global,
+                boundary_kind: BoundaryKind::Box,
+                ..AdtMeta::default()
+            },
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            candidate: RepresentationCandidate::Box,
-            allocator: AllocatorIdentity::Global,
-            boundary_kind: BoundaryKind::Box,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -948,7 +838,6 @@ fn schema_v26_boundary_kind_verifies_and_roundtrips() {
             peeled: TypeId(2),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -961,23 +850,16 @@ fn schema_v26_boundary_kind_verifies_and_roundtrips() {
     let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode v26 type table");
     assert_eq!(decoded, table);
     assert_eq!(
-        decoded.get(TypeId(2)).map(|d| d.meta.boundary_kind),
+        decoded.get(TypeId(2)).map(TypeDescriptor::boundary_kind),
         Some(BoundaryKind::Box)
     );
 
     // Enum boundary kind on a struct must be rejected by TypeTable::verify.
-    box_desc.meta.boundary_kind = BoundaryKind::Option;
+    box_desc.adt_meta_mut().expect("adt meta").boundary_kind = BoundaryKind::Option;
     let mut bad_enum = TypeTable::new();
-    bad_enum.insert(i32_desc.clone());
+    bad_enum.insert(i32_desc);
     bad_enum.insert(box_desc);
     assert!(bad_enum.verify().is_err());
-
-    // Struct boundary kind on a primitive must be rejected by TypeTable::verify.
-    let mut bad_prim = i32_desc;
-    bad_prim.meta.boundary_kind = BoundaryKind::StdHashSet;
-    let mut bad_prim_table = TypeTable::new();
-    bad_prim_table.insert(bad_prim);
-    assert!(bad_prim_table.verify().is_err());
 }
 
 #[test]
@@ -987,7 +869,7 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
         1,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
     );
@@ -1005,27 +887,16 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
                 local_hash: 2,
             },
             args: vec![TypeId(1)],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: AdtKind::Struct {
                 name: host_box_name,
                 fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: AdtMeta {
+                boundary_kind: BoundaryKind::HostBox,
+                ..AdtMeta::default()
+            },
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            boundary_kind: BoundaryKind::HostBox,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1035,7 +906,6 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
             peeled: TypeId(2),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1044,17 +914,14 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
     interns.intern_type(host_box_desc);
     interns.intern_export_schema(
         TypeId(2),
-        super::ExportSchema {
-            variant_names: vec![(0, variant_js)],
-            fields: vec![(
+        super::ExportSchema::try_new(
+            vec![(0, variant_js)],
+            vec![(
                 0,
                 0,
-                super::ExportFieldSchema {
-                    js_name: Some(field_js),
-                    skip: false,
-                    default: true,
-                    skip_if_none: false,
-                    default_fn: Some(DirectItemRef {
+                super::ExportFieldPolicy::Wire {
+                    rename: Some(field_js),
+                    default: super::ExportFieldDefault::Default(Some(DirectItemRef {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 1,
@@ -1063,10 +930,12 @@ fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
                             instantiation: 1,
                         },
                         link_name: def_link,
-                    }),
+                    })),
+                    skip_if_none: false,
                 },
             )],
-        },
+        )
+        .expect("valid export schema"),
     );
     interns
         .types
@@ -1131,7 +1000,7 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
         1,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
     );
@@ -1146,28 +1015,17 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
                 local_hash: id as u64,
             },
             args: vec![TypeId(1)],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: AdtKind::Struct {
                 name: super::interns::StrId(0),
                 fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: AdtMeta {
+                candidate,
+                allocator: AllocatorIdentity::Global,
+                ..AdtMeta::default()
+            },
         },
-        layout: LayoutFacts {
-            size: Some(8),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            candidate,
-            allocator: AllocatorIdentity::Global,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -1177,7 +1035,6 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
             peeled: TypeId(id),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1202,27 +1059,22 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
                 local_hash: 6,
             },
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![VariantDescriptor {
-                name: super::interns::StrId(0),
-                fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            kind: AdtKind::Enum {
+                variants: vec![VariantDescriptor {
+                    name: super::interns::StrId(0),
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                }],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: AdtMeta {
+                candidate: RepresentationCandidate::StructuralEqEnum,
+                ..AdtMeta::default()
+            },
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            candidate: RepresentationCandidate::StructuralEqEnum,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1231,8 +1083,7 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
             transparent: None,
             peeled: TypeId(6),
             unsized_tail: None,
-            enum_repr: Some(EnumRepr::Tag { fieldless: true }),
-            is_primitive_enum: true,
+            enum_repr: Some(WireEnumRepr::Tag { fieldless: true }),
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1240,6 +1091,7 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
     };
     table.insert(enum_desc);
     table.verify().expect("valid new candidates verify");
+    assert!(table.is_primitive_enum(TypeId(6)));
 
     let encoded = postcard::to_allocvec(&table).expect("encode table");
     let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode table");
@@ -1247,16 +1099,476 @@ fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip
 
     // Negative: StructuralEqEnum on a struct must be rejected.
     let mut bad_enum_cand = TypeTable::new();
-    bad_enum_cand.insert(i32_desc.clone());
+    bad_enum_cand.insert(i32_desc);
     bad_enum_cand.insert(mk_struct(10, RepresentationCandidate::StructuralEqEnum));
     assert!(bad_enum_cand.verify().is_err());
+}
 
-    // Negative: StructuralEqEnum on a primitive must be rejected.
-    let mut bad_prim = i32_desc;
-    bad_prim.meta.candidate = RepresentationCandidate::StructuralEqEnum;
-    let mut bad_prim_table = TypeTable::new();
-    bad_prim_table.insert(bad_prim);
-    assert!(bad_prim_table.verify().is_err());
+#[test]
+fn wave_c2_wire_invariants_and_roundtrips() {
+    use super::interns::StrId;
+
+    // W1: LayoutShape + DropKind helpers and postcard round-trip.
+    let layouts = [
+        LayoutFacts::zst(),
+        LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()).with_drop(DropKind::Structural),
+        LayoutFacts::unsized_layout(4, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Own),
+        LayoutFacts::unknown(false),
+        LayoutFacts::unknown(true),
+    ];
+    for layout in layouts {
+        let bytes = postcard::to_allocvec(&layout).expect("encode LayoutFacts");
+        let decoded: LayoutFacts = postcard::from_bytes(&bytes).expect("decode LayoutFacts");
+        assert_eq!(decoded, layout);
+    }
+    assert!(layouts[0].is_zst() && layouts[0].is_sized() && !layouts[0].needs_drop());
+    assert_eq!(layouts[1].size(), Some(16));
+    assert_eq!(layouts[1].align(), Some(8));
+    assert!(layouts[1].needs_drop() && !layouts[1].has_own_drop());
+    assert!(
+        !layouts[2].is_sized()
+            && matches!(
+                layouts[2].shape,
+                LayoutShape::Unsized { prefix_size: 4, .. }
+            )
+    );
+    assert!(layouts[2].needs_drop() && layouts[2].has_own_drop());
+    assert!(!layouts[3].is_sized() && layouts[3].size().is_none() && layouts[3].align().is_none());
+    assert!(layouts[4].is_sized() && layouts[4].size().is_none() && !layouts[4].is_zst());
+
+    // W2 + W3 + W4: Wire vs link-time EnumRepr split, derived is_primitive_enum,
+    // IntWidth/FloatWidth round-trips, and out-of-range verifier rejections.
+    for width in [
+        IntWidth::W8,
+        IntWidth::W16,
+        IntWidth::W32,
+        IntWidth::W64,
+        IntWidth::W128,
+    ] {
+        assert_eq!(IntWidth::from_bits(width.bits()), Some(width));
+        assert_eq!(IntWidth::from_bytes(width.bytes()), Some(width));
+        let enc = postcard::to_allocvec(&width).expect("encode IntWidth");
+        assert_eq!(
+            postcard::from_bytes::<IntWidth>(&enc).expect("decode IntWidth"),
+            width
+        );
+    }
+    for width in [
+        FloatWidth::F16,
+        FloatWidth::F32,
+        FloatWidth::F64,
+        FloatWidth::F128,
+    ] {
+        assert_eq!(FloatWidth::from_bits(width.bits()), Some(width));
+        let enc = postcard::to_allocvec(&width).expect("encode FloatWidth");
+        assert_eq!(
+            postcard::from_bytes::<FloatWidth>(&enc).expect("decode FloatWidth"),
+            width
+        );
+    }
+
+    // Link-time SpecializedEnumRepr overlay is never serialized on the wire.
+    let mut interns = build_interns();
+    assert_eq!(
+        interns.types.enum_repr(OPTION_I32),
+        Some(EnumRepr::Tag { fieldless: false })
+    );
+    assert!(!interns.types.is_primitive_enum(OPTION_I32));
+    interns.types.set_specialized_enum_repr(
+        OPTION_I32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    interns.types.set_sentinel_none(Some("$sn".to_owned()));
+    assert_eq!(
+        interns.types.enum_repr(OPTION_I32),
+        Some(EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        })
+    );
+    let wire_bytes = postcard::to_allocvec(&interns.types).expect("encode TypeTable");
+    let decoded_types: TypeTable = postcard::from_bytes(&wire_bytes).expect("decode TypeTable");
+    assert_eq!(
+        decoded_types.enum_repr(OPTION_I32),
+        Some(EnumRepr::Tag { fieldless: false }),
+        "postcard round-trip must drop link-time SpecializedEnumRepr overlay"
+    );
+    assert_eq!(decoded_types.sentinel_none(), None);
+
+    // W2: Out-of-range result_ok_variant and Niche::untagged_variant are rejected.
+    let mut bad_result_ok = interns.types.clone();
+    if let TypeKind::Adt {
+        kind: AdtKind::Enum {
+            result_ok_variant, ..
+        },
+        ..
+    } = &mut bad_result_ok.get_mut(OPTION_I32).unwrap().kind
+    {
+        *result_ok_variant = Some(2);
+    }
+    assert!(bad_result_ok.verify().is_err());
+
+    let mut bad_niche = interns.types.clone();
+    if let TypeKind::Adt {
+        kind: AdtKind::Enum { tag_layout, .. },
+        ..
+    } = &mut bad_niche.get_mut(OPTION_I32).unwrap().kind
+    {
+        *tag_layout = EnumTagLayout::Niche(Niche {
+            untagged_variant: 5,
+            niche_field: vec![0],
+            niche_start: 0,
+            valid_range: (1, 1),
+        });
+    }
+    assert!(bad_niche.verify().is_err());
+
+    // W3: CoroutineDesc rejects out-of-range SavedLocalId in states.
+    let mut bad_coro = interns.types.clone();
+    if let TypeKind::Coroutine(coro) = &mut bad_coro.get_mut(CORO).unwrap().kind {
+        coro.states[1].push(SavedLocalId(99));
+    }
+    assert!(bad_coro.verify().is_err());
+
+    // W7: Primitives carry no AdtMeta; ExportSchema rejects duplicate keys & non-ADT targets.
+    assert!(interns.types.get(I32).unwrap().adt_meta().is_none());
+    assert!(interns.types.get(OPTION_I32).unwrap().adt_meta().is_some());
+
+    let k_a = interns.intern_str("a");
+    let k_b = interns.intern_str("b");
+    assert!(super::ExportSchema::try_new(vec![(0, k_a), (0, k_b)], Vec::new()).is_err());
+    assert!(super::ExportSchema::try_new(
+        Vec::new(),
+        vec![
+            (0, 0, super::ExportFieldPolicy::Omit { default_fn: None }),
+            (0, 0, super::ExportFieldPolicy::Omit { default_fn: None }),
+        ],
+    )
+    .is_err());
+    assert!(super::ExportSchema::try_new(
+        Vec::new(),
+        vec![
+            (
+                0,
+                0,
+                super::ExportFieldPolicy::Wire {
+                    rename: Some(k_a),
+                    default: super::ExportFieldDefault::Required,
+                    skip_if_none: false,
+                },
+            ),
+            (
+                0,
+                1,
+                super::ExportFieldPolicy::Wire {
+                    rename: Some(k_a),
+                    default: super::ExportFieldDefault::Required,
+                    skip_if_none: true,
+                },
+            ),
+        ],
+    )
+    .is_err());
+
+    // Attaching an ExportSchema to a primitive (non-ADT) fails verification.
+    let mut bad_export = build_interns();
+    bad_export.intern_export_schema(
+        I32,
+        super::ExportSchema::try_new(vec![(0, StrId(0))], Vec::new()).unwrap(),
+    );
+    assert!(bad_export.verify_export_schemas().is_err());
+
+    // SigAbi::RustCall { spread_arity } round-trip and accessor.
+    let sig_rc = SigDescriptor {
+        inputs: vec![I32, U8],
+        output: UNIT,
+        abi: SigAbi::RustCall {
+            spread_arity: Some(2),
+        },
+        track_caller: false,
+        unwind: true,
+    };
+    assert_eq!(sig_rc.abi.spread_arity(), Some(2));
+    assert_eq!(SigAbi::Rust.spread_arity(), None);
+    let enc_sig = postcard::to_allocvec(&sig_rc).expect("encode SigDescriptor");
+    let dec_sig: SigDescriptor = postcard::from_bytes(&enc_sig).expect("decode SigDescriptor");
+    assert_eq!(dec_sig, sig_rc);
+}
+
+#[test]
+fn wave_c3_wire_invariants_and_schema_v31_roundtrips() {
+    assert_eq!(super::JIR_SCHEMA, 31);
+
+    let mut interns = build_interns();
+    let drop_name = interns.intern_str("drop_glue$h1");
+    let method_name = interns.intern_str("method$h1");
+    let super_vtable_name = interns.intern_str("super_vt$h1");
+    let static_name = interns.intern_str("MY_STATIC$h1");
+    let field_name = interns.intern_str("inner");
+    let marker_section = interns.intern_str("rcgjs.host.test");
+    let helper_key = interns.intern_str("poll");
+    let helper_name = interns.intern_str("poll_helper$h1");
+    let block_bytes = interns.intern_bytes(b"return 1;");
+
+    let mk_item = |n: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: n,
+        },
+        instantiation: u128::from(n),
+    };
+    let drop_ref = DirectItemRef {
+        item: mk_item(1),
+        link_name: drop_name,
+    };
+    let method_ref = DirectItemRef {
+        item: mk_item(2),
+        link_name: method_name,
+    };
+    let helper_ref = DirectItemRef {
+        item: mk_item(3),
+        link_name: helper_name,
+    };
+    let static_ref = StaticRef {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 10,
+        },
+        link_name: static_name,
+    };
+
+    // W5: VtableBody structured header + slot indexing + postcard round-trip.
+    let vtable = Body::Vtable(VtableBody {
+        item: mk_item(20),
+        concrete: I32,
+        trait_ref: Some(DefinitionId {
+            crate_id: 2,
+            local_hash: 21,
+        }),
+        drop_in_place: Some(drop_ref),
+        size: 4,
+        align: NonZeroU64::new(4).unwrap(),
+        methods: vec![
+            VtableMethod::Method(method_ref),
+            VtableMethod::Vacant,
+            VtableMethod::TraitVPtr(super_vtable_name),
+        ],
+    });
+    assert!(vtable.is_vtable());
+    assert_eq!(vtable.kind_str(), "vtable");
+    assert_eq!(vtable.item(), mk_item(20));
+    let vt = vtable.as_vtable().expect("vtable body");
+    assert_eq!(VtableBody::HEADER_SLOTS, 3);
+    assert_eq!(vt.method_at_slot(0), None);
+    assert_eq!(vt.method_at_slot(2), None);
+    assert_eq!(
+        vt.method_at_slot(3),
+        Some(&VtableMethod::Method(method_ref))
+    );
+    assert_eq!(vt.method_at_slot(4), Some(&VtableMethod::Vacant));
+    assert_eq!(
+        vt.method_at_slot(5),
+        Some(&VtableMethod::TraitVPtr(super_vtable_name))
+    );
+    assert_eq!(vt.method_at_slot(6), None);
+    assert_eq!(
+        vt.enumerated_methods()
+            .map(|(slot, _)| slot)
+            .collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+    vtable
+        .verify(&interns.types, &interns)
+        .expect("vtable verifies");
+    let vtable_enc = postcard::to_allocvec(&vtable).expect("encode vtable");
+    assert_eq!(
+        postcard::from_bytes::<Body>(&vtable_enc).expect("decode vtable"),
+        vtable
+    );
+
+    // W6: NonEmpty<StaticStep>, StaticRef, ConstTree::ConstSlot, StaticField, StaticSlice.
+    assert!(NonEmpty::<StaticStep>::from_vec(Vec::new()).is_none());
+    let static_path = NonEmpty::from_vec(vec![StaticStep::Field(field_name), StaticStep::Index(2)])
+        .expect("non-empty path");
+    assert_eq!(static_path.len(), 2);
+    assert!(!static_path.is_empty());
+    let (last, prefix) = static_path.split_last();
+    assert_eq!(last, &StaticStep::Index(2));
+    assert_eq!(
+        prefix.copied().collect::<Vec<_>>(),
+        vec![StaticStep::Field(field_name)]
+    );
+
+    let static_body = Body::Static(StaticBody {
+        item: mk_item(30),
+        ty: OPTION_I32,
+        init: ConstTree::Aggregate(vec![
+            ConstTree::ConstSlot {
+                index: 1,
+                elements: vec![
+                    ConstTree::Scalar { bits: 10, bytes: 4 },
+                    ConstTree::Scalar { bits: 20, bytes: 4 },
+                ],
+            },
+            ConstTree::StaticField {
+                target: static_ref,
+                path: static_path,
+            },
+            ConstTree::StaticSlice {
+                target: static_ref,
+                path: Vec::new(),
+                start: 0,
+                length: 2,
+            },
+        ]),
+        mutable: false,
+    });
+    assert!(static_body.is_static());
+    assert_eq!(static_body.kind_str(), "static");
+    static_body
+        .verify(&interns.types, &interns)
+        .expect("static body verifies");
+    let static_enc = postcard::to_allocvec(&static_body).expect("encode static");
+    assert_eq!(
+        postcard::from_bytes::<Body>(&static_enc).expect("decode static"),
+        static_body
+    );
+
+    // W5 + W6 + O9: Function body with CallSemantic::Host(HostPayload), Callee::Indirect,
+    // BodySemantic::{DropGlue { loop_bound: BoundedStd }, StdContainerDrop}, and
+    // StandardOperation::{TypeIdEq, TypeIdPartialEq, TypeIdPartialNe}.
+    assert!(StandardOperation::TypeIdEq.is_type_id_cmp());
+    assert!(StandardOperation::TypeIdPartialEq.is_type_id_cmp());
+    assert!(StandardOperation::TypeIdPartialNe.is_type_id_cmp());
+    assert!(!StandardOperation::StrLen.is_type_id_cmp());
+    let bounded_drop = BodySemantic::DropGlue {
+        ty: OPTION_I32,
+        loop_bound: DropGlueLoop::BoundedStd,
+    };
+    assert_eq!(bounded_drop.drop_glue_ty(), Some(OPTION_I32));
+    assert!(bounded_drop.is_bounded_drop_glue());
+    assert!(!BodySemantic::drop_glue(OPTION_I32).is_bounded_drop_glue());
+
+    let fn_body = Body::Function(FnBody {
+        item: mk_item(40),
+        semantic: bounded_drop,
+        signature: Signature {
+            arguments: vec![I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: I32,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: I32,
+            },
+        ]),
+        blocks: IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(place(1, I32)),
+                        }),
+                        signature: I32,
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: marker_section,
+                        def: mk_item(41).definition,
+                        helpers: vec![(helper_key, helper_ref)],
+                    }),
+                    arguments: vec![constant_i32(7)],
+                    destination: place(0, I32),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(method_ref),
+                    semantic: CallSemantic::Host(HostPayload::Block(block_bytes)),
+                    arguments: Vec::new(),
+                    destination: place(0, I32),
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(method_ref),
+                    semantic: CallSemantic::Standard(StandardOperation::TypeIdEq),
+                    arguments: Vec::new(),
+                    destination: place(0, I32),
+                    target: Some(BlockId(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
+    });
+    assert!(fn_body.is_function());
+    assert_eq!(fn_body.kind_str(), "function");
+    let fn_ref = fn_body.as_fn().expect("fn body");
+    assert!(matches!(
+        &fn_ref.blocks[BlockId(0)].terminator,
+        Terminator::Call(call) if call.semantic.is_host() && !call.semantic.is_raw_js()
+    ));
+    assert!(matches!(
+        &fn_ref.blocks[BlockId(1)].terminator,
+        Terminator::Call(call) if call.semantic.is_host() && call.semantic.is_raw_js()
+    ));
+    fn_body
+        .verify(&interns.types, &interns)
+        .expect("fn body verifies");
+    let fn_enc = postcard::to_allocvec(&fn_body).expect("encode fn body");
+    assert_eq!(
+        postcard::from_bytes::<Body>(&fn_enc).expect("decode fn body"),
+        fn_body
+    );
+
+    let std_drop_sem = BodySemantic::StdContainerDrop;
+    let std_drop_enc = postcard::to_allocvec(&std_drop_sem).expect("encode StdContainerDrop");
+    assert_eq!(
+        postcard::from_bytes::<BodySemantic>(&std_drop_enc).expect("decode StdContainerDrop"),
+        std_drop_sem
+    );
+}
+
+#[test]
+fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
+    let all_ops: Vec<StandardOperation> = StandardOperation::iter_all().collect();
+    assert!(
+        all_ops.len() > 128,
+        "StandardOperation::iter_all() must decode 2-byte varint tags beyond 127 (got {})",
+        all_ops.len()
+    );
+    assert!(all_ops.contains(&StandardOperation::TypeIdEq));
+    assert!(all_ops.contains(&StandardOperation::TypeIdPartialEq));
+    assert_eq!(all_ops.last(), Some(&StandardOperation::TypeIdPartialNe));
 }
 
 impl Interns {

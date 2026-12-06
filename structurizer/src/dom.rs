@@ -25,7 +25,7 @@ impl Dom {
     pub(crate) fn build(order: &Order) -> Result<Dom, StructureError> {
         let n = order.order.len();
         let mut idom: Vec<Option<BlockId>> = vec![None; n];
-        let entry = *order.rpo.first().ok_or(StructureError::EmptyCfg)?;
+        let entry = order.entry;
         idom[entry.index()] = Some(entry);
 
         let mut passes = 0;

@@ -1,5 +1,5 @@
-//! Cross-export helper hoisting ([`MarshalPool`]), cycle detection, and shared emitter core for
-//! JS↔Rust boundary marshaling.
+//! Cross-export helper hoisting ([`MarshalRecorder`] -> [`FinalizedMarshalPool`]), cycle
+//! detection, and shared emitter core for JS↔Rust boundary marshaling.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,44 +9,35 @@ use rcgjs_object::jir::types::{EnumRepr, FieldKey, TypeId, VariantDescriptor};
 
 use super::classify::{
     classify, classify_return, field_key_str, is_nominal_adt, needs_conversion, option_info,
-    ConvertMode, Dir, InputPolicy, MapEntryOptionIndex, MarshalPlan, OptionInfo, ReturnPlan,
-    WireStyle,
+    ConvertMode, Dir, EmitterStyle, InputPolicy, MapEntryOptionIndex, MarshalPlan, ModeKey,
+    OptionInfo, ReturnPlan,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
 
-type PoolKey = (TypeId, Dir, WireStyle);
+type PoolKey = (TypeId, ModeKey);
 
-/// Cross-export pool of deduplicated, named JS↔Rust boundary marshaling helpers
-/// (`$m_in_N` / `$m_out_N`).
+/// Phase 1 of cross-export boundary marshaling helper hoisting: records exported signatures and
+/// types to detect cyclic ADTs and shared non-trivial types.
 ///
-/// Pass 1 ([`MarshalPool::record_signature`] / [`MarshalPool::record_return`]) scans exported
-/// signatures to find:
-/// - **Cyclic types** (recursive structs/enums through `Box<T>`, `Vec<T>`, `Option<T>`, etc.),
-///   which are always hoisted into a named helper whose name is registered *before* lowering its
-///   body, eliminating any depth ceiling.
-/// - **Shared non-trivial types** reused across multiple fields or exports, which are emitted once
-///   and shared across callers (including across multi-chunk ESM outputs via `link.rs`).
+/// Consumed by value via [`MarshalRecorder::finalize`] to produce a [`FinalizedMarshalPool`], so
+/// emitting before recording completes or recording after emission starts is a compile error.
 #[derive(Default)]
-pub struct MarshalPool {
+pub struct MarshalRecorder {
     uses: BTreeMap<PoolKey, u32>,
     expanded: BTreeSet<PoolKey>,
     cyclic: BTreeSet<PoolKey>,
-    names: BTreeMap<PoolKey, String>,
-    defs: Vec<(String, Stmt)>,
     reserved: BTreeSet<String>,
-    next_in: usize,
-    next_out: usize,
     boundary_checks: bool,
 }
 
-impl MarshalPool {
-    /// Creates an empty pool with no pre-reserved identifiers.
+impl MarshalRecorder {
+    /// Creates an empty recorder with no pre-reserved identifiers.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates an empty pool that avoids colliding with any name in `reserved`.
+    /// Creates an empty recorder that avoids colliding with any name in `reserved`.
     pub fn with_reserved(reserved: impl IntoIterator<Item = String>) -> Self {
         Self {
             reserved: reserved.into_iter().collect(),
@@ -61,23 +52,13 @@ impl MarshalPool {
         self
     }
 
-    /// Whether dev-mode JS→Rust runtime boundary checks are enabled for this pool.
-    #[inline]
-    pub const fn boundary_checks(&self) -> bool {
-        self.boundary_checks
-    }
-
     /// Records every marshaled parameter and return type of `sig` for cycle detection and reuse
     /// counting (Pass 1).
     pub fn record_signature(&mut self, cx: &BoundaryCx<'_>, sig: &Signature) {
         if sig.abi.spread.is_some() {
             return;
         }
-        let in_mode = ConvertMode::export_with_checks(
-            Dir::JsToRust,
-            cx.converts_str_refs(),
-            self.boundary_checks,
-        );
+        let in_mode = ConvertMode::export_in(cx.converts_str_refs(), self.boundary_checks);
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
         }
@@ -86,7 +67,7 @@ impl MarshalPool {
 
     /// Records a return type (unwrapping top-level `Result<T, E>` into `T` and `E`) for Pass 1.
     pub fn record_return(&mut self, cx: &BoundaryCx<'_>, ret_ty: TypeId) {
-        let out_mode = ConvertMode::export(Dir::RustToJs, cx.converts_str_refs());
+        let out_mode = ConvertMode::export_out(cx.converts_str_refs());
         match classify_return(cx, ret_ty) {
             ReturnPlan::Result(res) => {
                 if !cx.table.is_zst(res.ok_ty) {
@@ -117,20 +98,16 @@ impl MarshalPool {
         if plan.is_identity() {
             return;
         }
-        let key = (key_ty, mode.dir, mode.style);
+        let key = (key_ty, mode.key());
         *self.uses.entry(key).or_insert(0) += 1;
         if let Some(pos) = stack.iter().position(|k| *k == key) {
             let mut marked_nominal = false;
-            for &(cyc_ty, cyc_dir, cyc_style) in &stack[pos..] {
+            for &(cyc_ty, cyc_key) in &stack[pos..] {
                 if is_nominal_adt(cx.table, cyc_ty) {
-                    self.cyclic.insert((cyc_ty, cyc_dir, cyc_style));
+                    self.cyclic.insert((cyc_ty, cyc_key));
                     marked_nominal = true;
                 } else {
-                    let cyc_mode = ConvertMode {
-                        dir: cyc_dir,
-                        convert_str_refs: mode.convert_str_refs,
-                        style: cyc_style,
-                    };
+                    let cyc_mode = ConvertMode::from_key(cyc_key, mode.convert_str_refs());
                     let (_, cyc_plan) = classify(cx, cyc_ty, cyc_mode);
                     if matches!(
                         cyc_plan,
@@ -140,7 +117,7 @@ impl MarshalPool {
                             | MarshalPlan::StdHashMap(_)
                             | MarshalPlan::StdHashSet(_)
                     ) {
-                        self.cyclic.insert((cyc_ty, cyc_dir, cyc_style));
+                        self.cyclic.insert((cyc_ty, cyc_key));
                     }
                 }
             }
@@ -159,19 +136,70 @@ impl MarshalPool {
         stack.pop();
     }
 
+    /// Freezes the recorded cycle/reuse graph and transitions into Phase 2
+    /// ([`FinalizedMarshalPool`]) for helper emission.
+    pub fn finalize(self) -> FinalizedMarshalPool {
+        FinalizedMarshalPool {
+            uses: self.uses,
+            cyclic: self.cyclic,
+            names: BTreeMap::new(),
+            defs: Vec::new(),
+            reserved: self.reserved,
+            next_in: 0,
+            next_out: 0,
+            boundary_checks: self.boundary_checks,
+        }
+    }
+}
+
+/// Phase 2 of cross-export boundary marshaling helper hoisting: emits deduplicated named helpers
+/// (`$m_in_N` / `$m_out_N`) against the frozen Pass-1 cycle/reuse table.
+///
+/// Consumed by value via [`FinalizedMarshalPool::finish`] to collect all synthesized helper
+/// declarations in deterministic order.
+pub struct FinalizedMarshalPool {
+    uses: BTreeMap<PoolKey, u32>,
+    cyclic: BTreeSet<PoolKey>,
+    names: BTreeMap<PoolKey, String>,
+    defs: Vec<(String, Stmt)>,
+    reserved: BTreeSet<String>,
+    next_in: usize,
+    next_out: usize,
+    boundary_checks: bool,
+}
+
+impl FinalizedMarshalPool {
+    /// Whether dev-mode JS→Rust runtime boundary checks are enabled for this pool.
+    #[inline]
+    pub const fn boundary_checks(&self) -> bool {
+        self.boundary_checks
+    }
+
+    /// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)`
+    /// emitting any shared/cyclic marshaling helpers into this finalized pool.
+    pub fn build_export_wrapper(
+        &mut self,
+        cx: &BoundaryCx<'_>,
+        export_name: &str,
+        inner_name: &str,
+        sig: &Signature,
+        loc_arg: Option<(String, Expr)>,
+    ) -> Option<Stmt> {
+        super::build_export_wrapper_in_pool(cx, export_name, inner_name, sig, loc_arg, self)
+    }
+
     fn should_hoist(
         &self,
         cx: &BoundaryCx<'_>,
         key_ty: TypeId,
         plan: &MarshalPlan<'_>,
-        dir: Dir,
-        style: WireStyle,
+        mode_key: ModeKey,
     ) -> bool {
-        let key = (key_ty, dir, style);
+        let key = (key_ty, mode_key);
         if self.cyclic.contains(&key) {
             return true;
         }
-        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, dir)
+        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, mode_key.dir())
     }
 
     fn alloc_name(&mut self, dir: Dir) -> String {
@@ -189,9 +217,10 @@ impl MarshalPool {
         }
     }
 
-    /// Drains all synthesized helper declarations `(name, function_stmt)` in deterministic order.
-    pub fn take_helpers(&mut self) -> Vec<(String, Stmt)> {
-        std::mem::take(&mut self.defs)
+    /// Consumes this pool and returns all synthesized helper declarations `(name, function_stmt)`
+    /// in deterministic order.
+    pub fn finish(self) -> Vec<(String, Stmt)> {
+        self.defs
     }
 }
 
@@ -212,7 +241,10 @@ fn unwrap_iife_to_function(helper_name: String, param_name: &str, body_expr: Exp
     match body_expr {
         Expr::Call(callee, mut args)
             if args.len() == 1
-                && matches!(args.first(), Some(Expr::Ident(id)) if id == param_name) =>
+                && matches!(
+                    args.first(),
+                    Some(jsast::ArgOrElem::Value(Expr::Ident(id))) if id == param_name
+                ) =>
         {
             match *callee {
                 Expr::Arrow(params, ArrowBody::Block(stmts)) if params.len() == 1 => {
@@ -226,7 +258,7 @@ fn unwrap_iife_to_function(helper_name: String, param_name: &str, body_expr: Exp
                     jsast::function(
                         helper_name,
                         vec![param_name.to_owned()],
-                        vec![jsast::ret(jsast::call(other, vec![arg]))],
+                        vec![jsast::ret(jsast::call_with_args(other, vec![arg]))],
                     )
                 }
             }
@@ -240,22 +272,22 @@ fn unwrap_iife_to_function(helper_name: String, param_name: &str, body_expr: Exp
 }
 
 /// Stateful AST emitter keeping synthetic boundary variable names collision-free and dispatching
-/// cyclic or shared conversions through [`MarshalPool`] named helper functions.
+/// cyclic or shared conversions through [`FinalizedMarshalPool`] named helper functions.
 pub(super) struct MarshalEmitter<'a, 'p> {
     pub(super) cx: &'a BoundaryCx<'a>,
-    pool: &'p mut MarshalPool,
+    pool: &'p mut FinalizedMarshalPool,
     next_id: usize,
     pub(super) convert_str_refs: bool,
-    pub(super) style: WireStyle,
+    pub(super) style: EmitterStyle,
     map_entry_options: Option<MapEntryOptionIndex>,
 }
 
 impl<'a, 'p> MarshalEmitter<'a, 'p> {
     fn new_with(
         cx: &'a BoundaryCx<'a>,
-        pool: &'p mut MarshalPool,
+        pool: &'p mut FinalizedMarshalPool,
         convert_str_refs: bool,
-        style: WireStyle,
+        style: EmitterStyle,
     ) -> Self {
         Self {
             cx,
@@ -268,37 +300,53 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     #[cfg(test)]
-    pub(super) fn new_in_place(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
-        Self::new_with(cx, pool, false, WireStyle::Export)
+    pub(super) fn new_in_place(cx: &'a BoundaryCx<'a>, pool: &'p mut FinalizedMarshalPool) -> Self {
+        Self::new_with(
+            cx,
+            pool,
+            false,
+            EmitterStyle::Export {
+                boundary_checks: false,
+            },
+        )
     }
 
-    pub(super) fn new_wrapper(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
+    pub(super) fn new_wrapper(cx: &'a BoundaryCx<'a>, pool: &'p mut FinalizedMarshalPool) -> Self {
         Self::new_wrapper_with_checks(cx, pool, false)
     }
 
     pub(super) fn new_wrapper_with_checks(
         cx: &'a BoundaryCx<'a>,
-        pool: &'p mut MarshalPool,
+        pool: &'p mut FinalizedMarshalPool,
         boundary_checks: bool,
     ) -> Self {
         Self::new_with(
             cx,
             pool,
             cx.converts_str_refs(),
-            if boundary_checks {
-                WireStyle::ExportChecked
-            } else {
-                WireStyle::Export
+            EmitterStyle::Export { boundary_checks },
+        )
+    }
+
+    pub(super) fn new_export_out(
+        cx: &'a BoundaryCx<'a>,
+        pool: &'p mut FinalizedMarshalPool,
+    ) -> Self {
+        Self::new_with(
+            cx,
+            pool,
+            cx.converts_str_refs(),
+            EmitterStyle::Export {
+                boundary_checks: false,
             },
         )
     }
 
-    pub(super) fn new_export_out(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
-        Self::new_with(cx, pool, cx.converts_str_refs(), WireStyle::Export)
-    }
-
-    pub(super) fn new_json_codec(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
-        Self::new_with(cx, pool, cx.converts_str_refs(), WireStyle::JsonCodec)
+    pub(super) fn new_json_codec(
+        cx: &'a BoundaryCx<'a>,
+        pool: &'p mut FinalizedMarshalPool,
+    ) -> Self {
+        Self::new_with(cx, pool, cx.converts_str_refs(), EmitterStyle::JsonCodec)
     }
 
     #[inline]
@@ -308,12 +356,12 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
 
     #[inline]
     pub(super) fn is_json_codec(&self) -> bool {
-        self.style == WireStyle::JsonCodec
+        self.style.is_json_codec()
     }
 
     #[inline]
     pub(super) fn is_export_checked(&self) -> bool {
-        self.style == WireStyle::ExportChecked
+        self.style.is_export_checked()
     }
 
     /// Cached lookup of `Option<val_ty>` for `mires_js::collections::map::MapEntry<V>`, indexing
@@ -330,27 +378,15 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         needs_conversion(
             self.cx,
             ty,
-            ConvertMode {
-                dir: Dir::JsToRust,
-                convert_str_refs: self.convert_str_refs,
-                style: self.style,
-            },
+            self.style.mode_for(Dir::JsToRust, self.convert_str_refs),
         )
     }
 
     pub(super) fn needs_rust_to_js_value(&self, ty: TypeId) -> bool {
-        let style = match self.style {
-            WireStyle::ExportChecked => WireStyle::Export,
-            other => other,
-        };
         needs_conversion(
             self.cx,
             ty,
-            ConvertMode {
-                dir: Dir::RustToJs,
-                convert_str_refs: self.convert_str_refs,
-                style,
-            },
+            self.style.mode_for(Dir::RustToJs, self.convert_str_refs),
         )
     }
 
@@ -400,27 +436,14 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn convert(&mut self, expr: Expr, ty: TypeId, dir: Dir) -> Expr {
-        let effective_style = match (self.style, dir) {
-            (WireStyle::ExportChecked, Dir::RustToJs) => WireStyle::Export,
-            (style, _) => style,
-        };
-        let mode = ConvertMode {
-            dir,
-            convert_str_refs: self.convert_str_refs,
-            style: effective_style,
-        };
+        let mode = self.style.mode_for(dir, self.convert_str_refs);
         let (key_ty, plan) = classify(self.cx, ty, mode);
         if plan.is_identity() {
             return expr;
         }
-        let key = (key_ty, dir, effective_style);
-        if !self.pool.expanded.contains(&key) {
-            self.pool.record_type(self.cx, key_ty, mode);
-        }
-        if self
-            .pool
-            .should_hoist(self.cx, key_ty, &plan, dir, effective_style)
-        {
+        let mode_key = mode.key();
+        let key = (key_ty, mode_key);
+        if self.pool.should_hoist(self.cx, key_ty, &plan, mode_key) {
             if let Some(existing) = self.pool.names.get(&key).cloned() {
                 return jsast::call(jsast::id(existing), vec![expr]);
             }
@@ -429,7 +452,13 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             // direct calls `$m_in_N(field)` / `$m_out_N(field)` with zero depth ceiling.
             self.pool.names.insert(key, helper_name.clone());
             let saved_next_id = std::mem::replace(&mut self.next_id, 0);
-            let saved_style = std::mem::replace(&mut self.style, effective_style);
+            let helper_style = match mode_key {
+                ModeKey::RustToJs(_) if self.style.is_export_checked() => EmitterStyle::Export {
+                    boundary_checks: false,
+                },
+                _ => self.style,
+            };
+            let saved_style = std::mem::replace(&mut self.style, helper_style);
             let body_expr = self.convert_plan(jsast::id("v"), &plan, dir);
             self.next_id = saved_next_id;
             self.style = saved_style;
@@ -581,9 +610,9 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     ) {
         let i_name = self.fresh("i");
         let i_id = jsast::id(i_name.clone());
-        stmts.push(jsast::let_(i_name, start));
+        stmts.push(jsast::let_(i_name.clone(), start));
         let mut body = build_body(self, i_id.clone());
-        body.push(inc_stmt(i_id.clone()));
+        body.push(inc_stmt(&i_name));
         stmts.push(jsast::while_(jsast::binary(BinOp::Lt, i_id, end), body));
     }
 
@@ -599,7 +628,10 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let err_id = jsast::id(err_name.clone());
         let prefixed = jsast::binary(BinOp::Add, prefix_expr, err_message_expr(err_id));
         stmts.push(Stmt::TryCatch {
-            body: vec![jsast::assign_stmt(jsast::id(target_name), decode_expr)],
+            body: vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(target_name),
+                decode_expr,
+            )],
             binding: err_name,
             handler: vec![throw_type_error(prefixed)],
         });
@@ -710,7 +742,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                 continue;
             };
             let body = build_variant(self, idx as u32, variant, &v_id);
-            cases.push(jsast::case(vec![rust_tag], wrap_case_body(body)));
+            cases.push(jsast::case(rust_tag, wrap_case_body(body)));
         }
         if default_passthrough {
             if cases.is_empty() {
@@ -759,10 +791,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                 };
                 entries.push((key, val));
             }
-            cases.push(jsast::case(
-                vec![tag],
-                vec![jsast::ret(jsast::object(entries))],
-            ));
+            cases.push(jsast::case(tag, vec![jsast::ret(jsast::object(entries))]));
         }
         if cases.is_empty() {
             return expr;
@@ -940,10 +969,10 @@ pub(super) fn unknown_variant_msg(tag: Expr, stringify: bool) -> Expr {
 }
 
 /// `var += 1;`.
-pub(super) fn inc_stmt(var: Expr) -> Stmt {
+pub(super) fn inc_stmt(var: &str) -> Stmt {
     jsast::expr_stmt(jsast::compound_assign(
         jsast::CompoundOp::Add,
-        var,
+        jsast::AssignTarget::ident(var),
         jsast::num(1),
     ))
 }
@@ -976,7 +1005,7 @@ pub(super) fn assign_obj_prop_stmt(obj: Expr, key: &str, val: Expr) -> Stmt {
     if key == "__proto__" {
         jsast::expr_stmt(value::define_proto_prop(obj, val))
     } else {
-        jsast::assign_stmt(jsast::member(obj, key), val)
+        jsast::assign_stmt(jsast::AssignTarget::member(obj, key), val)
     }
 }
 

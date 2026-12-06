@@ -1,6 +1,8 @@
 //! Lowering for module-level JS constant hoisting (`rcgjs.host.init`, `rcgjs.host.once`)
 //! and typed dynamic chunk loading (`rcgjs.host.importchunk`).
 
+use std::fmt;
+
 use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
 use mires_jsast::host::fnv1a64;
 use mires_jsast::jsast::{self, BinOp, Expr};
@@ -15,6 +17,63 @@ use super::{decline, JsCx, Res};
 /// Maximum `Copy`/`Move` chain depth walked when extracting a static chunk name string.
 const MAX_CONST_STR_HOPS: usize = 8;
 
+/// Initialization mode for module-level zero-capture constant hoisting (`init` vs `once`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum InitMode {
+    /// Eager module-load initialization (`rcgjs.host.init`).
+    Eager,
+    /// Lazy one-shot initialization (`rcgjs.host.once`).
+    LazyOnce,
+}
+
+impl InitMode {
+    const fn intrinsic(self) -> HostIntrinsic {
+        match self {
+            Self::Eager => HostIntrinsic::Init,
+            Self::LazyOnce => HostIntrinsic::Once,
+        }
+    }
+}
+
+impl fmt::Display for InitMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.intrinsic(), f)
+    }
+}
+
+/// Typed subset of [`HostIntrinsic`] handled by `module_ops`.
+///
+/// Parsing at the module boundary via [`TryFrom<HostIntrinsic>`] guarantees that inner lowering
+/// matches exhaustively with no wildcard fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModuleOp {
+    Init(InitMode),
+    ImportChunk,
+}
+
+impl ModuleOp {
+    #[cfg(test)]
+    const fn intrinsic(self) -> HostIntrinsic {
+        match self {
+            Self::Init(mode) => mode.intrinsic(),
+            Self::ImportChunk => HostIntrinsic::ImportChunk,
+        }
+    }
+}
+
+impl TryFrom<HostIntrinsic> for ModuleOp {
+    type Error = HostIntrinsic;
+
+    fn try_from(intrinsic: HostIntrinsic) -> Result<Self, Self::Error> {
+        match intrinsic {
+            HostIntrinsic::Init => Ok(Self::Init(InitMode::Eager)),
+            HostIntrinsic::Once => Ok(Self::Init(InitMode::LazyOnce)),
+            HostIntrinsic::ImportChunk => Ok(Self::ImportChunk),
+            other => Err(other),
+        }
+    }
+}
+
 /// Whether `marker` (stripped of `rcgjs.host.`) is handled by this module.
 #[cfg(test)]
 fn is_marker(marker: &str) -> bool {
@@ -28,14 +87,20 @@ pub(super) fn lower_marker(
     intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    match intrinsic {
-        HostIntrinsic::Init => lower_init(cx, args),
-        HostIntrinsic::Once => lower_once(cx, args),
-        HostIntrinsic::ImportChunk => lower_import_chunk(cx, args),
-        other => Err(decline(
+    let module_op = ModuleOp::try_from(intrinsic).map_err(|other| {
+        decline(
             OpClass::Host,
             format!("`{other}` is not a module_ops marker"),
-        )),
+        )
+    })?;
+    lower_op(cx, module_op, args)
+}
+
+fn lower_op(cx: &mut JsCx<'_>, module_op: ModuleOp, args: &[ValueId]) -> Res<Expr> {
+    match module_op {
+        ModuleOp::Init(InitMode::Eager) => lower_init(cx, args),
+        ModuleOp::Init(InitMode::LazyOnce) => lower_once(cx, args),
+        ModuleOp::ImportChunk => lower_import_chunk(cx, args),
     }
 }
 
@@ -43,20 +108,20 @@ pub(super) fn lower_marker(
 /// returning `(callee_js_name, call_expr)`.
 fn resolve_zero_capture_init(
     cx: &JsCx<'_>,
-    intrinsic: HostIntrinsic,
+    mode: InitMode,
     args: &[ValueId],
 ) -> Res<(String, Expr)> {
     let [init_arg] = args else {
         return Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` takes one zero-capture initializer argument"),
+            format!("`{mode}` takes one zero-capture initializer argument"),
         ));
     };
     let peeled = cx.table.peeled(cx.ty_of(*init_arg)?);
     let Some(desc) = cx.table.get(peeled) else {
         return Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` initializer type is missing from the type table"),
+            format!("`{mode}` initializer type is missing from the type table"),
         ));
     };
     match &desc.kind {
@@ -64,7 +129,7 @@ fn resolve_zero_capture_init(
             if !upvars.iter().all(|&upvar| cx.table.is_zst(upvar)) {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{intrinsic}` initializer must not capture local variables"),
+                    format!("`{mode}` initializer must not capture local variables"),
                 ));
             }
             let item = ItemId {
@@ -74,19 +139,19 @@ fn resolve_zero_capture_init(
             let Some(entry) = cx.items.get(&item) else {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{intrinsic}` initializer closure has no item in this program"),
+                    format!("`{mode}` initializer closure has no item in this program"),
                 ));
             };
             if entry.caller_location {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{intrinsic}` initializer cannot require a caller location"),
+                    format!("`{mode}` initializer cannot require a caller location"),
                 ));
             }
-            if entry.abi_known && entry.params != 1 {
+            if entry.params.is_some_and(|params| params != 1) {
                 return Err(decline(
                     OpClass::Host,
-                    format!("`{intrinsic}` initializer closure must take zero arguments"),
+                    format!("`{mode}` initializer closure must take zero arguments"),
                 ));
             }
             let fn_name = entry.name.clone();
@@ -103,14 +168,14 @@ fn resolve_zero_capture_init(
                 if entry.caller_location {
                     return Err(decline(
                         OpClass::Host,
-                        format!("`{intrinsic}` initializer cannot require a caller location"),
+                        format!("`{mode}` initializer cannot require a caller location"),
                     ));
                 }
                 let expected_params = usize::from(entry.is_zst_closure_receiver);
-                if entry.abi_known && entry.params != expected_params {
+                if entry.params.is_some_and(|params| params != expected_params) {
                     return Err(decline(
                         OpClass::Host,
-                        format!("`{intrinsic}` initializer function item must take zero arguments"),
+                        format!("`{mode}` initializer function item must take zero arguments"),
                     ));
                 }
             }
@@ -121,9 +186,7 @@ fn resolve_zero_capture_init(
                 .ok_or_else(|| {
                     decline(
                         OpClass::Host,
-                        format!(
-                            "`{intrinsic}` initializer function item has no item in this program"
-                        ),
+                        format!("`{mode}` initializer function item has no item in this program"),
                     )
                 })?
                 .to_owned();
@@ -137,7 +200,7 @@ fn resolve_zero_capture_init(
         }
         _ => Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` expects a zero-capture closure or function item initializer"),
+            format!("`{mode}` expects a zero-capture closure or function item initializer"),
         )),
     }
 }
@@ -145,7 +208,7 @@ fn resolve_zero_capture_init(
 /// Lowers `rcgjs.host.init(init)` to a hoisted top-level `const $mires_init_<hash> = init_fn(...);`
 /// and returns `$mires_init_<hash>` at the call site with zero runtime check.
 fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
-    let (fn_name, init_call) = resolve_zero_capture_init(cx, HostIntrinsic::Init, args)?;
+    let (fn_name, init_call) = resolve_zero_capture_init(cx, InitMode::Eager, args)?;
     let const_name = JsName::new(format!("$mires_init_{:016x}", fnv1a64(&fn_name)));
     cx.state
         .hoisted_consts
@@ -157,7 +220,7 @@ fn lower_init(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 /// Lowers `rcgjs.host.once(init)` to a hoisted `{ i: 0, v: undefined }` cell and returns
 /// `cell.i ? cell.v : (cell.v = init_fn(...), cell.i = 1, cell.v)`.
 fn lower_once(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
-    let (fn_name, init_call) = resolve_zero_capture_init(cx, HostIntrinsic::Once, args)?;
+    let (fn_name, init_call) = resolve_zero_capture_init(cx, InitMode::LazyOnce, args)?;
     let cell_name = JsName::new(format!("$mires_once_{:016x}", fnv1a64(&fn_name)));
     let cell_init = jsast::object(vec![
         ("i".to_owned(), jsast::num(0.0)),
@@ -172,8 +235,8 @@ fn lower_once(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
         jsast::member(cell(), "i"),
         jsast::member(cell(), "v"),
         jsast::seq(vec![
-            jsast::assign(jsast::member(cell(), "v"), init_call),
-            jsast::assign(jsast::member(cell(), "i"), jsast::num(1.0)),
+            jsast::assign(jsast::AssignTarget::member(cell(), "v"), init_call),
+            jsast::assign(jsast::AssignTarget::member(cell(), "i"), jsast::num(1.0)),
             jsast::member(cell(), "v"),
         ]),
     ))
@@ -258,7 +321,7 @@ fn lower_import_chunk(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
             "`rcgjs.host.importchunk` takes one chunk name argument",
         ));
     };
-    let ext = cx.opts.chunk_ext.js_ext();
+    let ext = cx.opts.chunk_ext().js_ext();
     if let Some(chunk_name) = const_str_arg(cx, *name_arg) {
         if chunk_name.is_empty() {
             return Err(decline(
@@ -294,13 +357,12 @@ mod tests {
     use rcgjs_object::jir::interns::{Interns, SigId};
     use rcgjs_object::jir::origin::CallerLocation;
     use rcgjs_object::jir::semantic::{
-        AbiSignature, CallSemantic, Callee, ConstTree, DefinitionId, DirectItemRef, HostPayload,
+        AbiSignature, CallSemantic, ConstTree, DefinitionId, DirectItemRef, HostPayload,
         InlineHint, ItemId, Signature, TypeId,
     };
-    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
-    use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta};
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
-    use rcgjs_object::opts::{ChunkExt, Opts, StrRepr};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use rcgjs_object::opts::{ChunkExt, EsmConfig, LinkOpts, ModuleConfig, Opts, StrRepr};
     use test_node::Node;
 
     use super::*;
@@ -339,17 +401,11 @@ mod tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(if zst { 0 } else { 4 }),
-                unsized_prefix: None,
-                align: Some(if zst { 1 } else { 4 }),
-                sized: true,
-                zst,
-                one_zst: zst,
-                needs_drop: false,
-                has_own_drop: false,
+            layout: if zst {
+                LayoutFacts::zst()
+            } else {
+                LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
             },
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect,
@@ -359,7 +415,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -368,38 +423,13 @@ mod tests {
     }
 
     fn empty_summary() -> ItemSummary {
-        ItemSummary {
-            key: SemanticKey {
-                link_name: "caller_fn".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        }
+        ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("caller_fn"), None)
     }
 
     fn item_entry(name: &str, params: usize, caller_location: bool) -> ItemEntry {
         ItemEntry {
             name: name.to_owned(),
-            params,
-            abi_known: true,
+            params: Some(params),
             result: Some(JS_VAL),
             arguments: Vec::new(),
             caller_location,
@@ -421,7 +451,7 @@ mod tests {
             JS_VAL,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             false,
@@ -430,7 +460,7 @@ mod tests {
             I32,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             false,
@@ -549,15 +579,13 @@ mod tests {
         let _ = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: crate::jir::repr::RCallee::Direct {
                     item: item_id(501),
                     link_name: link,
                 },
-                function: None,
                 args: vec![p0],
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
-                host: Some(HostPayload::Marker {
+                semantic: CallSemantic::Host(HostPayload::Marker {
                     section,
                     def: def(501),
                     helpers: Vec::new(),
@@ -581,7 +609,7 @@ mod tests {
             &summary,
             ProgramPlans {
                 items,
-                fat_str,
+                str_repr: crate::lower::StrWireRepr::from_opts_and_fat(opts, fat_str),
                 ..ProgramPlans::default()
             },
         );
@@ -630,15 +658,13 @@ mod tests {
         let _ = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: crate::jir::repr::RCallee::Direct {
                     item: item_id(601),
                     link_name: link,
                 },
-                function: None,
                 args: vec![arg],
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
-                host: Some(HostPayload::Marker {
+                semantic: CallSemantic::Host(HostPayload::Marker {
                     section,
                     def: def(601),
                     helpers: Vec::new(),
@@ -665,7 +691,7 @@ mod tests {
             &summary,
             ProgramPlans {
                 items: &items,
-                ..ProgramPlans::default()
+                ..ProgramPlans::for_opts(opts)
             },
         );
         assert!(intercepts(&cx, op));
@@ -823,16 +849,22 @@ mod tests {
     #[test]
     fn import_chunk_lowers_static_and_dynamic_specifiers_across_chunk_exts_and_str_modes() {
         let (mut interns, items) = build_interns();
-        let opts_mjs = Opts {
-            chunk_ext: ChunkExt::Mjs,
+        let opts_mjs = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig {
+                chunk_ext: ChunkExt::Mjs,
+                ..EsmConfig::default()
+            }),
             str_repr: StrRepr::Utf16,
-            ..Opts::default()
-        };
-        let opts_js = Opts {
-            chunk_ext: ChunkExt::Js,
+            ..LinkOpts::default()
+        });
+        let opts_js = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig {
+                chunk_ext: ChunkExt::Js,
+                ..EsmConfig::default()
+            }),
             str_repr: StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
 
         assert_eq!(
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap(),
@@ -1035,10 +1067,13 @@ console.log("MODULE_OPS_NODE_OK");
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let (mut interns, _) = build_interns();
-        let opts_mjs = Opts {
-            chunk_ext: ChunkExt::Mjs,
-            ..Opts::default()
-        };
+        let opts_mjs = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig {
+                chunk_ext: ChunkExt::Mjs,
+                ..EsmConfig::default()
+            }),
+            ..LinkOpts::default()
+        });
         let import_expr =
             lower_const_import_chunk(&mut interns, "counter", false, false, &opts_mjs).unwrap();
         assert_eq!(import_expr, "import(\"./counter.mjs\")");
@@ -1071,5 +1106,21 @@ console.log("MODULE_OPS_NODE_OK");
             String::from_utf8_lossy(&out.stdout).trim(),
             "IMPORT_CHUNK_NODE_OK"
         );
+    }
+
+    #[test]
+    fn module_op_try_from_matches_is_module_op_and_round_trips() {
+        for &intrinsic in HostIntrinsic::ALL {
+            let parsed = ModuleOp::try_from(intrinsic);
+            assert_eq!(
+                parsed.is_ok(),
+                intrinsic.is_module_op(),
+                "ModuleOp::try_from({intrinsic:?}) diverged from HostIntrinsic::is_module_op"
+            );
+            match parsed {
+                Ok(op) => assert_eq!(op.intrinsic(), intrinsic),
+                Err(other) => assert_eq!(other, intrinsic),
+            }
+        }
     }
 }

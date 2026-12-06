@@ -79,7 +79,7 @@ use rcgjs_object::item::{ItemMap, LinkItem};
 use rcgjs_object::jslex;
 use rcgjs_object::opts::{EcmaTarget, MinifyMode};
 
-use crate::jsast::{self, CompoundOp, Expr, Stmt};
+use crate::jsast::{self, AssignTarget, CompoundOp, Expr, Stmt};
 
 /// Globals the emitted JavaScript reads. A generated name is never one of these.
 ///
@@ -524,10 +524,7 @@ impl<'a> Collect<'a> {
                 self.label_declared(label.as_str());
                 self.visit_stmt(inner);
             }
-            Stmt::LoopForever(label, body) => {
-                if let Some(label) = label {
-                    self.label_declared(label.as_str());
-                }
+            Stmt::LoopForever(body) => {
                 for s in body {
                     self.visit_stmt(s);
                 }
@@ -592,13 +589,24 @@ impl<'a> Collect<'a> {
             Stmt::Switch(disc, cases) => {
                 self.visit_expr(disc);
                 for case in cases {
-                    for test in &case.tests {
+                    for test in case.tests() {
                         self.visit_expr(test);
                     }
-                    for s in &case.body {
+                    for s in case.body() {
                         self.visit_stmt(s);
                     }
                 }
+            }
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &'a AssignTarget) {
+        match target {
+            AssignTarget::Ident(name) => self.used(name.as_str()),
+            AssignTarget::Member(obj, _) => self.visit_expr(obj),
+            AssignTarget::Index(obj, idx) => {
+                self.visit_expr(obj);
+                self.visit_expr(idx);
             }
         }
     }
@@ -624,7 +632,7 @@ impl<'a> Collect<'a> {
                 if matches!(op, CompoundOp::And | CompoundOp::Or) {
                     self.has_es2018_logical_assign = true;
                 }
-                self.visit_expr(target);
+                self.visit_assign_target(target);
                 self.visit_expr(value);
             }
             Expr::Num(_)
@@ -634,11 +642,15 @@ impl<'a> Collect<'a> {
             | Expr::BigInt(_)
             | Expr::Undefined
             | Expr::Null => {}
-            Expr::Unary(_, inner) | Expr::Spread(inner) | Expr::Member(inner, _) => {
+            Expr::Unary(_, inner) | Expr::Member(inner, _) => {
                 self.visit_expr(inner);
             }
-            Expr::Binary(_, l, r) | Expr::Assign(l, r) | Expr::Index(l, r) => {
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
                 self.visit_expr(l);
+                self.visit_expr(r);
+            }
+            Expr::Assign(target, r) => {
+                self.visit_assign_target(target);
                 self.visit_expr(r);
             }
             Expr::Cond(c, t, f) => {
@@ -649,10 +661,15 @@ impl<'a> Collect<'a> {
             Expr::Call(callee, args) | Expr::New(callee, args) => {
                 self.visit_expr(callee);
                 for a in args {
-                    self.visit_expr(a);
+                    self.visit_expr(a.expr());
                 }
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                for item in items {
+                    self.visit_expr(item.expr());
+                }
+            }
+            Expr::Seq(items) => {
                 for item in items {
                     self.visit_expr(item);
                 }
@@ -704,12 +721,6 @@ impl jsast::VisitMut for Apply<'_> {
                 Self::rename(self.labels, label);
                 self.visit_stmt_mut(inner);
             }
-            Stmt::LoopForever(label, body) => {
-                if let Some(label) = label {
-                    Self::rename(self.labels, label);
-                }
-                self.visit_stmts_mut(body);
-            }
             Stmt::Continue(label) | Stmt::Break(label) => {
                 if let Some(label) = label {
                     Self::rename(self.labels, label);
@@ -744,6 +755,13 @@ impl jsast::VisitMut for Apply<'_> {
             _ => jsast::walk_expr_mut(self, expr),
         }
     }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        match target {
+            AssignTarget::Ident(name) => Self::rename(self.vars, name),
+            _ => jsast::walk_assign_target_mut(self, target),
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -765,7 +783,7 @@ pub fn item_renames(corpus: &str, items: &[&LinkItem]) -> BTreeMap<String, Strin
         // A fixed name is one something outside the program spells out: `rust_entry`,
         // `counter_clicked`, an imported binding. It is fixed whichever crate the item came from,
         // because a dependency's `#[no_mangle]` item is called by that name from outside too.
-        if item.linkage.fixed_name.is_some() {
+        if item.linkage.fixed_name().is_some() {
             kept.insert(name);
         } else {
             renamable.insert(name);
@@ -1417,7 +1435,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             jsast::let_("hot", jsast::num(0)),
             jsast::let_("warm", jsast::num(0)),
             jsast::expr_stmt(jsast::assign(
-                jsast::id("hot"),
+                AssignTarget::ident("hot"),
                 jsast::binary(
                     jsast::BinOp::Add,
                     jsast::binary(jsast::BinOp::Add, jsast::id("hot"), jsast::id("hot")),
@@ -1490,8 +1508,8 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                     ("long_counter".into(), Some(jsast::num(0.0))),
                     ("accum_total".into(), Some(jsast::id("alpha_param"))),
                 ]),
-                Stmt::LoopForever(
-                    Some("outer_loop".into()),
+                jsast::loop_forever(
+                    "outer_loop",
                     vec![
                         Stmt::If(
                             jsast::binary(
@@ -1503,7 +1521,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                             None,
                         ),
                         Stmt::ExprStmt(jsast::assign(
-                            jsast::id("accum_total"),
+                            AssignTarget::ident("accum_total"),
                             jsast::binary(
                                 jsast::BinOp::Add,
                                 jsast::id("accum_total"),
@@ -1511,7 +1529,7 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                             ),
                         )),
                         Stmt::ExprStmt(jsast::assign(
-                            jsast::id("long_counter"),
+                            AssignTarget::ident("long_counter"),
                             jsast::binary(
                                 jsast::BinOp::Add,
                                 jsast::id("long_counter"),

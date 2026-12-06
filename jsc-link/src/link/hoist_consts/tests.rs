@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::semantic::{CallSemantic, Callee, HostPayload, Terminator};
-use crate::jir::types::{FieldKey, NominalForm, TypeId, TypeKind};
+use crate::jir::types::{FieldKey, TypeId, TypeKind};
 use crate::jir::{DefinitionId, Interns, ItemId};
-use crate::jsast::{self, ArrowBody, BinOp, Expr, Stmt, SwitchCase, UnOp};
+use crate::jsast::{self, ArrowBody, AssignTarget, BinOp, Expr, Stmt, SwitchCase, UnOp};
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
-use crate::opts::{EcmaTarget, OptimizerMode, Opts};
+use crate::opts::{EcmaTarget, Opts};
 use crate::sourcemap::item_map;
 
 use super::exclusions::{collect_js_text_tokens_and_strings, collect_program_exclusions};
@@ -71,21 +71,18 @@ fn hoists_nested_loop_lookup_table_to_module_const() {
     let fn_stmt = jsast::function(
         "crc",
         vec!["i".to_owned()],
-        vec![Stmt::LoopForever(
-            None,
-            vec![
-                Stmt::Let("t".to_owned(), Some(Expr::Array(table_elems))),
-                Stmt::Return(Some(Expr::Index(
-                    Box::new(Expr::Ident("t".to_owned())),
-                    Box::new(Expr::Ident("i".to_owned())),
-                ))),
-            ],
-        )],
+        vec![Stmt::LoopForever(vec![
+            Stmt::Let("t".to_owned(), Some(jsast::array(table_elems))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Ident("t".to_owned())),
+                Box::new(Expr::Ident("i".to_owned())),
+            ))),
+        ])],
     );
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, defined, live, added) = test_run(opts, vec![("crc", fn_stmt)]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -119,13 +116,10 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
         ("col".to_owned(), Expr::Num(7.0)),
     ]);
     let unreachable_throw = || {
-        Stmt::Throw(Expr::Call(
-            Box::new(Expr::Member(
-                Box::new(Expr::Ident("__rt".to_owned())),
-                "abort_error".to_owned(),
-            )),
-            vec![Expr::New(
-                Box::new(Expr::Ident("Error".to_owned())),
+        Stmt::Throw(jsast::call(
+            jsast::member(jsast::id("__rt"), "abort_error"),
+            vec![jsast::new(
+                jsast::id("Error"),
                 vec![Expr::Str(
                     "rustc_codegen_js: entered unreachable code".to_owned(),
                 )],
@@ -135,26 +129,23 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
     let fn_stmt = jsast::function(
         "demo",
         vec!["c".to_owned()],
-        vec![Stmt::LoopForever(
-            None,
-            vec![
-                Stmt::ExprStmt(Expr::Call(
-                    Box::new(Expr::Ident("use_vals".to_owned())),
-                    vec![loc, Expr::BigInt("12345678901234567890".to_owned())],
-                )),
-                Stmt::If(
-                    Expr::Ident("c".to_owned()),
-                    vec![unreachable_throw()],
-                    Some(vec![unreachable_throw()]),
-                ),
-            ],
-        )],
+        vec![Stmt::LoopForever(vec![
+            Stmt::ExprStmt(jsast::call(
+                jsast::id("use_vals"),
+                vec![loc, Expr::BigInt("12345678901234567890".to_owned())],
+            )),
+            Stmt::If(
+                Expr::Ident("c".to_owned()),
+                vec![unreachable_throw()],
+                Some(vec![unreachable_throw()]),
+            ),
+        ])],
     );
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         ecma_target: EcmaTarget::Es2018,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, _, _, added) = test_run(opts, vec![("demo", fn_stmt.clone())]);
     assert!(added);
     // Expect 1 constant (loc) and 1 unreachable helper function ($ur_0); BigInt constants are
@@ -187,10 +178,10 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
     );
 
     // Optimizer off must NOT hoist anything.
-    let off_opts = Opts {
-        optimizer: OptimizerMode::Off,
-        ..Opts::default()
-    };
+    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::default(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("demo", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -208,18 +199,15 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     let fn_stmt = jsast::function(
         "push",
         vec!["p".to_owned()],
-        vec![Stmt::Return(Some(Expr::Call(
-            Box::new(Expr::Member(
-                Box::new(Expr::Ident("__rt".to_owned())),
-                "unscale".to_owned(),
-            )),
+        vec![Stmt::Return(Some(jsast::call(
+            jsast::member(jsast::id("__rt"), "unscale"),
             vec![Expr::Ident("p".to_owned()), Expr::Num(4.0), zero_factory],
         )))],
     );
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, _, _, added) = test_run(opts, vec![("push", fn_stmt.clone())]);
     assert!(added);
     assert_eq!(table.len(), 1);
@@ -236,10 +224,10 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     assert!(rendered.contains(hc_name.as_str()));
     assert!(!rendered.contains("=>"));
 
-    let off_opts = Opts {
-        optimizer: OptimizerMode::Off,
-        ..Opts::default()
-    };
+    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::default(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("push", fn_stmt)]);
     assert!(!off_added);
     assert!(off_table.is_empty());
@@ -252,8 +240,8 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
             BinOp::BitOr,
             Box::new(Expr::Binary(
                 BinOp::Shl,
-                Box::new(Expr::Call(
-                    Box::new(Expr::Ident("BigInt".to_owned())),
+                Box::new(jsast::call(
+                    jsast::id("BigInt"),
                     vec![Expr::Binary(
                         BinOp::UShr,
                         Box::new(hi),
@@ -262,8 +250,8 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
                 )),
                 Box::new(Expr::BigInt("32".to_owned())),
             )),
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("BigInt".to_owned())),
+            Box::new(jsast::call(
+                jsast::id("BigInt"),
                 vec![Expr::Binary(
                     BinOp::UShr,
                     Box::new(lo),
@@ -275,13 +263,11 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
     let unpack_lo = |src: Expr| {
         Expr::Binary(
             BinOp::BitOr,
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("Number".to_owned())),
-                vec![Expr::Call(
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident("BigInt".to_owned())),
-                        "asIntN".to_owned(),
-                    )),
+            Box::new(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
                     vec![Expr::Num(32.0), src],
                 )],
             )),
@@ -315,7 +301,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         vec![
             Stmt::Lets(vec![("$t0".to_owned(), None)]),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("$t0".to_owned())),
+                AssignTarget::ident("$t0"),
                 Box::new(Expr::Member(
                     Box::new(Expr::Ident("s".to_owned())),
                     "byteset".to_owned(),
@@ -390,11 +376,11 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         },
     );
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         ecma_target: EcmaTarget::Es2018,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let _ = run(
         &mut table,
         &mut lowered,
@@ -431,10 +417,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
                 )])),
             ),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident("v".to_owned())),
-                    "TAG".to_owned(),
-                )),
+                AssignTarget::member(Expr::Ident("v".to_owned()), "TAG"),
                 Box::new(Expr::Str("Beta".to_owned())),
             )),
             Stmt::ExprStmt(Expr::Binary(
@@ -448,18 +431,18 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
             Stmt::Switch(
                 Expr::Member(Box::new(Expr::Ident("s".to_owned())), "TAG".to_owned()),
                 vec![
-                    SwitchCase {
-                        tests: vec![Expr::Str("Alpha".to_owned())],
-                        body: vec![Stmt::Return(Some(Expr::Num(10.0)))],
-                    },
-                    SwitchCase {
-                        tests: vec![Expr::Str("Leaked".to_owned())],
-                        body: vec![Stmt::Return(Some(Expr::Str("Leaked".to_owned())))],
-                    },
-                    SwitchCase {
-                        tests: vec![Expr::Str("FromRaw".to_owned())],
-                        body: vec![Stmt::Return(Some(Expr::Num(30.0)))],
-                    },
+                    SwitchCase::single(
+                        Expr::Str("Alpha".to_owned()),
+                        vec![Stmt::Return(Some(Expr::Num(10.0)))],
+                    ),
+                    SwitchCase::single(
+                        Expr::Str("Leaked".to_owned()),
+                        vec![Stmt::Return(Some(Expr::Str("Leaked".to_owned())))],
+                    ),
+                    SwitchCase::single(
+                        Expr::Str("FromRaw".to_owned()),
+                        vec![Stmt::Return(Some(Expr::Num(30.0)))],
+                    ),
                 ],
             ),
         ],
@@ -511,10 +494,10 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         },
     );
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let _ = run(
         &mut table,
         &mut lowered,
@@ -532,10 +515,10 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     assert!(rendered.contains("case \"Leaked\":"), "{rendered}");
     assert!(rendered.contains("case \"FromRaw\":"), "{rendered}");
 
-    let off_opts = Opts {
-        optimizer: OptimizerMode::Off,
-        ..Opts::default()
-    };
+    let off_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::default(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (_, off_lowered, _, _, _) = test_run(off_opts, vec![("use_internal", fn_a)]);
     let off_js = jsast::stmt_to_string(&off_lowered[0].1.as_ref().unwrap().decl);
     assert!(off_js.contains("\"Alpha\""), "{off_js}");
@@ -551,10 +534,9 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         Operand, OperandKind, Place, Signature, Unwind,
     };
     use crate::jir::types::{
-        EnumRepr, FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
-        TypeDescriptor, TypeMeta, VariantDescriptor,
+        FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, VariantDescriptor,
     };
-    use crate::jir::{Body, BodyKind, BytesId, CallerLocation};
+    use crate::jir::{Body, BytesId, CallerLocation, FnBody};
     use rcgjs_object::index_vec::IndexVec;
 
     let mut interns = Interns::default();
@@ -575,17 +557,7 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            unsized_prefix: None,
-            align: Some(size.clamp(1, 4)),
-            sized: true,
-            zst: size == 0,
-            one_zst: size == 0,
-            needs_drop: false,
-            has_own_drop: false,
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: size == 0,
@@ -595,7 +567,6 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -606,14 +577,13 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         u64_ty,
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         },
         8,
     );
     u64_desc.js.int = Some(IntFacts {
         signed: false,
-        bits: 64,
-        repr: IntRepr::BigInt,
+        width: rcgjs_object::jir::types::IntWidth::W64,
     });
     interns.intern_type(u64_desc);
     interns.intern_type(mk_desc(fn_ty, TypeKind::Opaque, 0));
@@ -631,20 +601,15 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(10),
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: extern_struct_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(ts_key),
                     ty: u64_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
     ));
@@ -653,50 +618,45 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(11),
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: go_key,
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: stop_key,
-                    fields: Vec::new(),
-                    logical_discr: 1,
-                    physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: go_key,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: stop_key,
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         1,
     );
-    enum_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: true });
+    enum_desc.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: true });
     interns.intern_type(enum_desc);
     interns.intern_type(mk_desc(
         cb_struct_ty,
         TypeKind::Adt {
             def: def_of(12),
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: cb_struct_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(cb_ts_key),
                     ty: u64_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
     ));
@@ -705,16 +665,19 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         TypeKind::Adt {
             def: def_of(13),
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![VariantDescriptor {
-                name: cb_done_key,
-                fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![VariantDescriptor {
+                    name: cb_done_key,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                }],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         1,
     ));
@@ -739,100 +702,94 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         instantiation: 1,
     };
     let host_section = interns.intern_str("rcgjs.host.callback0");
-    let caller_body = Body {
+    let caller_body = Body::Function(FnBody {
         item: caller_item_id,
-        kind: BodyKind::Function {
-            locals: IndexVec::from(vec![Local {
-                id: LocalId(0),
-                role: LocalRole::Return,
-                ty: enum_ty,
-            }]),
-            blocks: IndexVec::from(vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
+        locals: IndexVec::from(vec![Local {
+            role: LocalRole::Return,
+            ty: enum_ty,
+        }]),
+        blocks: IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(Operand {
                             ty: fn_ty,
                             kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Indirect { signature: fn_ty },
-                        semantic: CallSemantic::Host,
-                        arguments: vec![Operand {
-                            ty: struct_ty,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        }],
-                        destination: Place {
-                            local: LocalId(0),
-                            projection: Vec::new(),
-                            ty: enum_ty,
-                        },
-                        target: Some(BlockId(1)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::None,
-                        host: Some(HostPayload::Extern(BytesId(0))),
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: fn_ty,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Indirect { signature: fn_ty },
-                        semantic: CallSemantic::Host,
-                        arguments: vec![Operand {
-                            ty: closure_ty,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        }],
-                        destination: Place {
-                            local: LocalId(0),
-                            projection: Vec::new(),
-                            ty: unit_ty,
-                        },
-                        target: Some(BlockId(2)),
-                        unwind: Unwind::Continue,
-                        track_caller: CallerLocation::None,
-                        host: Some(HostPayload::Marker {
-                            section: host_section,
-                            def: def_of(40),
-                            helpers: Vec::new(),
                         }),
+                        signature: fn_ty,
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Extern(BytesId(0))),
+                    arguments: vec![Operand {
+                        ty: struct_ty,
+                        kind: OperandKind::Constant(Constant::ZeroSized),
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: enum_ty,
+                    },
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(Operand {
+                            ty: fn_ty,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        }),
+                        signature: fn_ty,
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: host_section,
+                        def: def_of(40),
+                        helpers: Vec::new(),
                     }),
-                },
-                BasicBlock {
-                    id: BlockId(2),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                },
-            ]),
-        },
+                    arguments: vec![Operand {
+                        ty: closure_ty,
+                        kind: OperandKind::Constant(Constant::ZeroSized),
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: unit_ty,
+                    },
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: Vec::new(),
             result: unit_ty,
             abi: AbiSignature::default(),
         },
-    };
+    });
 
-    let closure_body = Body {
+    let closure_body = Body::Function(FnBody {
         item: closure_item_id,
-        kind: BodyKind::Function {
-            locals: IndexVec::new(),
-            blocks: IndexVec::new(),
-        },
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![cb_struct_ty],
             result: cb_enum_ty,
             abi: AbiSignature::default(),
         },
-    };
+    });
 
     let caller_name = JsName::new("internal_caller".to_owned());
     let closure_name = JsName::new("cb_closure".to_owned());
@@ -841,9 +798,16 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         (caller_name.clone(), caller_body),
         (closure_name.clone(), closure_body),
     ] {
-        let mut jir = LinkJir::default();
-        jir.use_interns(interns.clone());
-        jir.body = Some(body);
+        let jir = LinkJir::from_decoded(
+            rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(body.item()),
+            ),
+            body,
+            rcgjs_object::jir::origin::OriginTable::empty(rcgjs_object::jir::interns::StrId(0)),
+            std::sync::Arc::new(interns.clone()),
+            rcgjs_object::opts::StrRepr::Bytes,
+        );
         table.insert(
             name.clone(),
             LinkItem {
@@ -922,11 +886,11 @@ fn collect_js_text_tokens_and_strings_handles_comments_templates_escapes_and_lo_
         ])))],
     );
     let (_, lowered, _, _, _) = test_run(
-        Opts {
-            optimizer: OptimizerMode::On,
+        Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: EcmaTarget::Es2018,
-            ..Opts::default()
-        },
+            ..crate::opts::LinkOpts::default()
+        }),
         vec![
             ("mk", make_fn),
             (
@@ -955,13 +919,11 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
     let unpack_lo = |src: Expr| {
         Expr::Binary(
             BinOp::BitOr,
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("Number".to_owned())),
-                vec![Expr::Call(
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident("BigInt".to_owned())),
-                        "asIntN".to_owned(),
-                    )),
+            Box::new(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
                     vec![Expr::Num(32.0), src],
                 )],
             )),
@@ -972,29 +934,26 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
         BinOp::BitOr,
         Box::new(Expr::Binary(
             BinOp::Shl,
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("BigInt".to_owned())),
+            Box::new(jsast::call(
+                jsast::id("BigInt"),
                 vec![Expr::Ident("hi".to_owned())],
             )),
             Box::new(Expr::BigInt("32".to_owned())),
         )),
-        Box::new(Expr::Call(
-            Box::new(Expr::Ident("BigInt".to_owned())),
-            vec![Expr::Num(-1.0)],
-        )),
+        Box::new(jsast::call(jsast::id("BigInt"), vec![Expr::Num(-1.0)])),
     );
     let valid_pack = Expr::Binary(
         BinOp::BitOr,
         Box::new(Expr::Binary(
             BinOp::Shl,
-            Box::new(Expr::Call(
-                Box::new(Expr::Ident("BigInt".to_owned())),
+            Box::new(jsast::call(
+                jsast::id("BigInt"),
                 vec![Expr::Ident("hi".to_owned())],
             )),
             Box::new(Expr::BigInt("32".to_owned())),
         )),
-        Box::new(Expr::Call(
-            Box::new(Expr::Ident("BigInt".to_owned())),
+        Box::new(jsast::call(
+            jsast::id("BigInt"),
             vec![Expr::Binary(
                 BinOp::UShr,
                 Box::new(Expr::Ident("lo".to_owned())),
@@ -1018,7 +977,7 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
         vec![
             Stmt::Lets(vec![("$t0".to_owned(), None)]),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("$t0".to_owned())),
+                AssignTarget::ident("$t0"),
                 Box::new(Expr::Member(
                     Box::new(Expr::Ident("obj".to_owned())),
                     "byteset".to_owned(),
@@ -1032,11 +991,11 @@ fn bigint_split_ignores_captured_arrow_locals_and_signed_lo_packs() {
     );
 
     let (_, lowered, _, _, _) = test_run(
-        Opts {
-            optimizer: OptimizerMode::On,
+        Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             ecma_target: EcmaTarget::Es2018,
-            ..Opts::default()
-        },
+            ..crate::opts::LinkOpts::default()
+        }),
         vec![("mk", fn_maker), ("capture_temp", fn_capture)],
     );
     let mk_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1069,9 +1028,11 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
         Expr::Object(vec![
             (
                 "$b".to_owned(),
-                Expr::Array(
+                jsast::array(
                     (0..4)
-                        .map(|i| Expr::Array(vec![Expr::Num(i as f64), Expr::Num((i * 10) as f64)]))
+                        .map(|i| {
+                            jsast::array(vec![Expr::Num(i as f64), Expr::Num((i * 10) as f64)])
+                        })
                         .collect(),
                 ),
             ),
@@ -1087,7 +1048,7 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
         vec![
             Stmt::Lets(vec![("s".to_owned(), None)]),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("s".to_owned())),
+                AssignTarget::ident("s"),
                 Box::new(make_slice()),
             )),
             Stmt::Return(Some(Expr::Index(
@@ -1117,20 +1078,20 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
         vec![
             Stmt::Lets(vec![("s".to_owned(), None)]),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("s".to_owned())),
+                AssignTarget::ident("s"),
                 Box::new(make_slice()),
             )),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Index(
-                    Box::new(Expr::Index(
+                AssignTarget::index(
+                    Expr::Index(
                         Box::new(Expr::Member(
                             Box::new(Expr::Ident("s".to_owned())),
                             "$b".to_owned(),
                         )),
                         Box::new(Expr::Num(0.0)),
-                    )),
-                    Box::new(Expr::Num(0.0)),
-                )),
+                    ),
+                    Expr::Num(0.0),
+                ),
                 Box::new(Expr::Num(99.0)),
             )),
             Stmt::Return(Some(Expr::Member(
@@ -1141,10 +1102,10 @@ fn read_only_nested_const_slice_hoists_and_mutated_slice_does_not() {
     );
 
     let (consts, lowered, _, _, _) = test_run(
-        Opts {
-            optimizer: OptimizerMode::On,
-            ..Opts::default()
-        },
+        Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        }),
         vec![("read_iota", fn_ro), ("write_iota", fn_mut)],
     );
     let ro_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1176,18 +1137,15 @@ fn speed_profile_wraps_readonly_hoisted_and_static_int_tables_in_typed_arrays() 
     .collect();
     let small_vals: Vec<Expr> = (0..8).map(|n| Expr::Num(f64::from(n))).collect();
 
-    let static_ro = Stmt::Let("CRCT".to_owned(), Some(Expr::Array(crc_vals)));
-    let static_mut = Stmt::Let("MUT_T".to_owned(), Some(Expr::Array(small_vals.clone())));
+    let static_ro = Stmt::Let("CRCT".to_owned(), Some(jsast::array(crc_vals)));
+    let static_mut = Stmt::Let("MUT_T".to_owned(), Some(jsast::array(small_vals.clone())));
     let fn_use = jsast::function(
         "use_tables",
         vec!["i".to_owned()],
         vec![
-            Stmt::Let("local_t".to_owned(), Some(Expr::Array(small_vals))),
+            Stmt::Let("local_t".to_owned(), Some(jsast::array(small_vals))),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Index(
-                    Box::new(Expr::Ident("MUT_T".to_owned())),
-                    Box::new(Expr::Ident("i".to_owned())),
-                )),
+                AssignTarget::index(Expr::Ident("MUT_T".to_owned()), Expr::Ident("i".to_owned())),
                 Box::new(Expr::Num(7.0)),
             )),
             Stmt::Return(Some(Expr::Binary(
@@ -1204,11 +1162,11 @@ fn speed_profile_wraps_readonly_hoisted_and_static_int_tables_in_typed_arrays() 
         ],
     );
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, _, _, _) = test_run(
         speed_opts,
         vec![
@@ -1281,34 +1239,31 @@ fn speed_profile_hoists_small_loop_const_arrays_and_skips_mutable_or_escaping() 
                 ),
                 vec![
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("ar".to_owned())),
-                        Box::new(Expr::Array(mask_vals)),
+                        AssignTarget::ident("ar"),
+                        Box::new(jsast::array(mask_vals)),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("fl".to_owned())),
-                        Box::new(Expr::Array(float_vals)),
+                        AssignTarget::ident("fl"),
+                        Box::new(jsast::array(float_vals)),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("mut_a".to_owned())),
-                        Box::new(Expr::Array(zero4)),
+                        AssignTarget::ident("mut_a"),
+                        Box::new(jsast::array(zero4)),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Index(
-                            Box::new(Expr::Ident("mut_a".to_owned())),
-                            Box::new(Expr::Num(0.0)),
-                        )),
+                        AssignTarget::index(Expr::Ident("mut_a".to_owned()), Expr::Num(0.0)),
                         Box::new(Expr::Num(1.0)),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("esc_a".to_owned())),
-                        Box::new(Expr::Array(esc4)),
+                        AssignTarget::ident("esc_a"),
+                        Box::new(jsast::array(esc4)),
                     )),
-                    Stmt::ExprStmt(Expr::Call(
-                        Box::new(Expr::Ident("sink".to_owned())),
+                    Stmt::ExprStmt(jsast::call(
+                        jsast::id("sink"),
                         vec![Expr::Ident("esc_a".to_owned())],
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("acc".to_owned())),
+                        AssignTarget::ident("acc"),
                         Box::new(Expr::Binary(
                             BinOp::Add,
                             Box::new(Expr::Index(
@@ -1329,7 +1284,7 @@ fn speed_profile_hoists_small_loop_const_arrays_and_skips_mutable_or_escaping() 
                         )),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("i".to_owned())),
+                        AssignTarget::ident("i"),
                         Box::new(Expr::Binary(
                             BinOp::Add,
                             Box::new(Expr::Ident("i".to_owned())),
@@ -1342,11 +1297,11 @@ fn speed_profile_hoists_small_loop_const_arrays_and_skips_mutable_or_escaping() 
         ],
     );
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, _, _, added) = test_run(speed_opts, vec![("tokenize", fn_tokenize)]);
     assert!(added, "expected hoisted const items");
     let fn_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
@@ -1385,9 +1340,9 @@ fn hoists_and_deduplicates_inline_u8_luts_to_module_scope() {
         lut_elems[b] = Expr::Num(1.0);
     }
     let mk_lut = || {
-        Expr::New(
-            Box::new(Expr::Ident("Uint8Array".to_owned())),
-            vec![Expr::Array(lut_elems.clone())],
+        jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::array(lut_elems.clone())],
         )
     };
     let fn_a = jsast::function(
@@ -1432,19 +1387,16 @@ fn hoists_and_deduplicates_inline_u8_luts_to_module_scope() {
         "write_lut",
         vec!["c".to_owned()],
         vec![Stmt::ExprStmt(Expr::Assign(
-            Box::new(Expr::Index(
-                Box::new(mk_lut()),
-                Box::new(Expr::Ident("c".to_owned())),
-            )),
+            AssignTarget::index(mk_lut(), Expr::Ident("c".to_owned())),
             Box::new(Expr::Num(1.0)),
         ))],
     );
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let (table, lowered, _, _, added) = test_run(
         speed_opts,
         vec![
@@ -1535,12 +1487,12 @@ fn make_lowered_row(name: &str, decl: Stmt) -> LoweredRow {
 }
 
 fn make_entities_table_expr(buf_names: &[String]) -> Expr {
-    Expr::Array(
+    jsast::array(
         buf_names
             .iter()
             .enumerate()
             .map(|(i, buf)| {
-                Expr::Array(vec![
+                jsast::array(vec![
                     Expr::Object(vec![
                         ("$b".to_owned(), Expr::Ident(buf.clone())),
                         ("$o".to_owned(), Expr::Num(0.0)),
@@ -1567,7 +1519,7 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
         let name = format!("$ms$h{i:016x}");
         let js_name = JsName::new(name.clone());
         let elems: Vec<Expr> = (65..65 + i + 4).map(|b| Expr::Num(b as f64)).collect();
-        let decl = jsast::const_(name.as_str(), Expr::Array(elems));
+        let decl = jsast::const_(name.as_str(), jsast::array(elems));
         let js = jsast::stmt_to_string(&decl);
         defined.insert(js_name.clone());
         live.insert(js_name.clone());
@@ -1595,11 +1547,11 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
                 ("q".to_owned(), None),
             ]),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("t".to_owned())),
+                AssignTarget::ident("t"),
                 Box::new(entities_lit.clone()),
             )),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("m".to_owned())),
+                AssignTarget::ident("m"),
                 Box::new(Expr::Index(
                     Box::new(Expr::Index(
                         Box::new(Expr::Ident("t".to_owned())),
@@ -1609,19 +1561,16 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
                 )),
             )),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("d".to_owned())),
+                AssignTarget::ident("d"),
                 Box::new(Expr::Member(
                     Box::new(Expr::Ident("m".to_owned())),
                     "$l".to_owned(),
                 )),
             )),
             Stmt::ExprStmt(Expr::Assign(
-                Box::new(Expr::Ident("n".to_owned())),
-                Box::new(Expr::Call(
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident("__rt".to_owned())),
-                        "compare_bytes".to_owned(),
-                    )),
+                AssignTarget::ident("n"),
+                Box::new(jsast::call(
+                    jsast::member(jsast::id("__rt"), "compare_bytes"),
                     vec![
                         Expr::Ident("m".to_owned()),
                         Expr::Ident("a".to_owned()),
@@ -1637,11 +1586,11 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
                 ),
                 vec![
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("z".to_owned())),
+                        AssignTarget::ident("z"),
                         Box::new(entities_lit.clone()),
                     )),
                     Stmt::ExprStmt(Expr::Assign(
-                        Box::new(Expr::Ident("q".to_owned())),
+                        AssignTarget::ident("q"),
                         Box::new(Expr::Index(
                             Box::new(Expr::Index(
                                 Box::new(Expr::Ident("z".to_owned())),
@@ -1652,7 +1601,7 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
                     )),
                 ],
                 Some(vec![Stmt::ExprStmt(Expr::Assign(
-                    Box::new(Expr::Ident("q".to_owned())),
+                    AssignTarget::ident("q"),
                     Box::new(Expr::Null),
                 ))]),
             ),
@@ -1694,11 +1643,8 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
                     Box::new(Expr::Num(0.0)),
                 )),
             ),
-            Stmt::Return(Some(Expr::Call(
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident("__rt".to_owned())),
-                    "compare_bytes".to_owned(),
-                )),
+            Stmt::Return(Some(jsast::call(
+                jsast::member(jsast::id("__rt"), "compare_bytes"),
                 vec![
                     Expr::Ident("m".to_owned()),
                     Expr::Ident("a".to_owned()),
@@ -1718,11 +1664,11 @@ fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_t
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let added = run(
         &mut table,
         &mut lowered,
@@ -1879,7 +1825,7 @@ fn nested_const_table_rejects_mutable_static_local_and_shadowed_const_refs() {
         vec![
             Stmt::Let(
                 const_name.to_owned(),
-                Some(Expr::Array(vec![Expr::Num(1.0)])),
+                Some(jsast::array(vec![Expr::Num(1.0)])),
             ),
             Stmt::Let("t".to_owned(), Some(mk_table(const_name))),
             Stmt::Return(Some(Expr::Index(
@@ -1919,10 +1865,10 @@ fn nested_const_table_rejects_mutable_static_local_and_shadowed_const_refs() {
         lowered.push(make_lowered_row(name, decl));
     }
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let added = run(
         &mut table,
         &mut lowered,
@@ -1996,7 +1942,10 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
             vec!["i".to_owned()],
             vec![
                 Stmt::Let("t".to_owned(), Some(mk_table())),
-                Stmt::ExprStmt(Expr::Assign(Box::new(t_i()), Box::new(Expr::Array(vec![])))),
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::index(Expr::Ident("t".to_owned()), Expr::Ident("i".to_owned())),
+                    Box::new(jsast::array(vec![])),
+                )),
                 Stmt::Return(Some(t_i_1())),
             ],
         ),
@@ -2006,7 +1955,10 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
             vec!["i".to_owned()],
             vec![
                 Stmt::Let("t".to_owned(), Some(mk_table())),
-                Stmt::ExprStmt(Expr::Assign(Box::new(t_i_0()), Box::new(Expr::Null))),
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::index(t_i(), Expr::Num(0.0)),
+                    Box::new(Expr::Null),
+                )),
                 Stmt::Return(Some(t_i_1())),
             ],
         ),
@@ -2017,7 +1969,7 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
             vec![
                 Stmt::Let("t".to_owned(), Some(mk_table())),
                 Stmt::ExprStmt(Expr::Assign(
-                    Box::new(Expr::Member(Box::new(t_i_0()), "$o".to_owned())),
+                    AssignTarget::member(t_i_0(), "$o"),
                     Box::new(Expr::Num(99.0)),
                 )),
                 Stmt::Return(Some(t_i_1())),
@@ -2031,10 +1983,7 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
                 Stmt::Let("t".to_owned(), Some(mk_table())),
                 Stmt::Let("m".to_owned(), Some(t_i_0())),
                 Stmt::ExprStmt(Expr::Assign(
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident("m".to_owned())),
-                        "$o".to_owned(),
-                    )),
+                    AssignTarget::member(Expr::Ident("m".to_owned()), "$o"),
                     Box::new(Expr::Num(99.0)),
                 )),
                 Stmt::Return(Some(t_i_1())),
@@ -2049,10 +1998,7 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
                 Stmt::Let("m".to_owned(), Some(t_i_0())),
                 Stmt::ExprStmt(Expr::CompoundAssign(
                     jsast::CompoundOp::Add,
-                    Box::new(Expr::Member(
-                        Box::new(Expr::Ident("m".to_owned())),
-                        "$o".to_owned(),
-                    )),
+                    AssignTarget::member(Expr::Ident("m".to_owned()), "$o"),
                     Box::new(Expr::Num(1.0)),
                 )),
                 Stmt::Return(Some(t_i_1())),
@@ -2064,8 +2010,9 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
             vec!["i".to_owned()],
             vec![
                 Stmt::Let("t".to_owned(), Some(mk_table())),
-                Stmt::ExprStmt(Expr::Call(
-                    Box::new(Expr::Member(Box::new(t_i()), "push".to_owned())),
+                Stmt::ExprStmt(jsast::method_call(
+                    t_i(),
+                    "push",
                     vec![Expr::Str("x".to_owned())],
                 )),
                 Stmt::Return(Some(t_i_1())),
@@ -2087,8 +2034,8 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
             vec![
                 Stmt::Let("t".to_owned(), Some(mk_table())),
                 Stmt::Let("m".to_owned(), Some(t_i_0())),
-                Stmt::Return(Some(Expr::Call(
-                    Box::new(Expr::Ident("sink".to_owned())),
+                Stmt::Return(Some(jsast::call(
+                    jsast::id("sink"),
                     vec![Expr::Ident("m".to_owned())],
                 ))),
             ],
@@ -2114,10 +2061,10 @@ fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
         lowered.push(make_lowered_row(name, jsast::function(name, params, body)));
     }
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let added = run(
         &mut table,
         &mut lowered,
@@ -2160,7 +2107,7 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
         ),
     );
 
-    let tagged_table = Expr::Array(
+    let tagged_table = jsast::array(
         (0..8)
             .map(|i| {
                 Expr::Object(vec![
@@ -2196,10 +2143,10 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
     live.insert(fn_name);
     lowered.push(make_lowered_row("check_tag", fn_tagged));
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let added = run(
         &mut table,
         &mut lowered,
@@ -2227,11 +2174,11 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
 
 #[test]
 fn collect_ascii_const_names_and_location_bstr_bytes_const() {
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         str_repr: rcgjs_object::opts::StrRepr::Bytes,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let mut table = BTreeMap::new();
     let add = |table: &mut BTreeMap<JsName, LinkItem>, name: &str, kind: ItemKind, js: &str| {
         let jname = JsName::new(name.to_owned());
@@ -2363,7 +2310,7 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
 
     let tbl_plain = jsast::const_(
         "$ms$k64",
-        Expr::Array(vec![
+        jsast::array(vec![
             Expr::BigInt(k0_dec.to_owned()),
             Expr::BigInt(k1_dec.to_owned()),
         ]),
@@ -2376,16 +2323,16 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
                 jsast::unary(UnOp::TypeOf, jsast::id("BigInt")),
                 jsast::string("function"),
             ),
-            Expr::Array(vec![
+            jsast::array(vec![
                 jsast::call(jsast::id("BigInt"), vec![jsast::string(k0_dec)]),
                 jsast::call(jsast::id("BigInt"), vec![jsast::string(k1_dec)]),
             ]),
-            Expr::Array(Vec::new()),
+            jsast::array(Vec::new()),
         ),
     );
     let tbl_mut = jsast::const_(
         "$ms$mut_bi",
-        Expr::Array(vec![
+        jsast::array(vec![
             Expr::BigInt(k0_dec.to_owned()),
             Expr::BigInt(k1_dec.to_owned()),
         ]),
@@ -2405,28 +2352,28 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
                 ("c".to_owned(), None),
                 ("d".to_owned(), None),
             ]),
-            jsast::assign_stmt(jsast::id("al"), jsast::id("$ms$k64")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("al"), jsast::id("$ms$k64")),
             jsast::assign_stmt(
-                jsast::id("t0"),
+                jsast::AssignTarget::ident("t0"),
                 jsast::index(jsast::id("al"), jsast::num(0.0)),
             ),
-            jsast::assign_stmt(jsast::id("a"), unpack_lo(jsast::id("t0"))),
-            jsast::assign_stmt(jsast::id("b"), unpack_hi(jsast::id("t0"))),
+            jsast::assign_stmt(jsast::AssignTarget::ident("a"), unpack_lo(jsast::id("t0"))),
+            jsast::assign_stmt(jsast::AssignTarget::ident("b"), unpack_hi(jsast::id("t0"))),
             jsast::assign_stmt(
-                jsast::id("t1"),
+                jsast::AssignTarget::ident("t1"),
                 jsast::index(jsast::id("$ms$k64_es18"), jsast::num(1.0)),
             ),
-            jsast::assign_stmt(jsast::id("c"), unpack_lo(jsast::id("t1"))),
+            jsast::assign_stmt(jsast::AssignTarget::ident("c"), unpack_lo(jsast::id("t1"))),
             // Mutated table must NOT fold:
             jsast::assign_stmt(
-                jsast::index(jsast::id("$ms$mut_bi"), jsast::num(0.0)),
+                jsast::AssignTarget::index(jsast::id("$ms$mut_bi"), jsast::num(0.0)),
                 Expr::BigInt("0".to_owned()),
             ),
             jsast::assign_stmt(
-                jsast::id("t2"),
+                jsast::AssignTarget::ident("t2"),
                 jsast::index(jsast::id("$ms$mut_bi"), jsast::num(1.0)),
             ),
-            jsast::assign_stmt(jsast::id("d"), unpack_lo(jsast::id("t2"))),
+            jsast::assign_stmt(jsast::AssignTarget::ident("d"), unpack_lo(jsast::id("t2"))),
             Stmt::Return(Some(jsast::binary(
                 BinOp::Add,
                 jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b")),
@@ -2435,10 +2382,10 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
         ],
     );
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
-        ..Opts::default()
-    };
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
     let (_, lowered, _, _, _) = test_run(
         opts,
         vec![
@@ -2466,4 +2413,29 @@ fn fold_readonly_bigint_tables_folds_direct_es2018_alias_and_skips_mutated() {
         js.contains("$ms$mut_bi[1]"),
         "mutated BigInt table must NOT fold:\n{js}"
     );
+}
+
+#[test]
+fn local_binding_state_transitions_enforce_single_write_consistent_and_read_order() {
+    use super::LocalBindingState;
+
+    // Loop read-before-write reaches `VerifiedRead`.
+    let mut loop_read_first = LocalBindingState::<&str>::Declared;
+    loop_read_first.record_read();
+    assert_eq!(loop_read_first, LocalBindingState::DeclaredRead);
+    loop_read_first.bind_consistent("prop");
+    assert_eq!(loop_read_first.verified_read(), Some(&"prop"));
+    loop_read_first.bind_consistent("prop");
+    assert_eq!(loop_read_first.verified_read(), Some(&"prop"));
+    loop_read_first.bind_consistent("other");
+    assert!(loop_read_first.is_disqualified());
+
+    // Single-write binding rejects a second write even with the same value.
+    let mut single = LocalBindingState::<i32>::Declared;
+    single.bind_once(42);
+    assert_eq!(single.clone().into_bound(), Some(42));
+    assert_eq!(single.verified_read(), None);
+    single.bind_once(42);
+    assert!(single.is_disqualified());
+    assert_eq!(single.into_bound(), None);
 }

@@ -80,10 +80,68 @@
 //! reached by two chunks, so it is shared.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Index;
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, MapSegment};
 use crate::jslex::{self, TokenKind};
+
+use super::chunks::ChunkOwner;
+
+/// A guaranteed non-empty sequence holding its first element separately from any remaining ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NonEmpty<T> {
+    pub(crate) head: T,
+    pub(crate) tail: Vec<T>,
+}
+
+impl<T> NonEmpty<T> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> + '_ {
+        std::iter::once(&self.head).chain(self.tail.iter())
+    }
+
+    pub(crate) fn last_mut(&mut self) -> &mut T {
+        self.tail.last_mut().unwrap_or(&mut self.head)
+    }
+
+    pub(crate) fn map_ref<U>(&self, mut f: impl FnMut(&T) -> U) -> NonEmpty<U> {
+        NonEmpty {
+            head: f(&self.head),
+            tail: self.tail.iter().map(f).collect(),
+        }
+    }
+
+    pub(crate) fn try_map_ref<U, E>(
+        &self,
+        mut f: impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<NonEmpty<U>, (&T, E)> {
+        let head = f(&self.head).map_err(|err| (&self.head, err))?;
+        let mut tail = Vec::with_capacity(self.tail.len());
+        for item in &self.tail {
+            tail.push(f(item).map_err(|err| (item, err))?);
+        }
+        Ok(NonEmpty { head, tail })
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        let mut out = Vec::with_capacity(1 + self.tail.len());
+        out.push(self.head);
+        out.extend(self.tail);
+        out
+    }
+}
+
+impl<T> Index<usize> for NonEmpty<T> {
+    type Output = T;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        if idx == 0 {
+            &self.head
+        } else {
+            &self.tail[idx - 1]
+        }
+    }
+}
 
 /// One step of the print order: a binding or item on its own, or a cycle of bindings that has to
 /// be initialized as a whole.
@@ -91,7 +149,14 @@ pub(crate) enum Placed<'a> {
     Item(&'a LinkItem),
     /// Two or more bindings that name each other, or one that names itself, in deterministic
     /// `names` order.
-    Cycle(Vec<&'a LinkItem>),
+    Cycle(NonEmpty<&'a LinkItem>),
+}
+
+/// One initialized step in final print order: either a borrowed standalone item or the owned
+/// rewritten items of a static initialization cycle.
+pub(crate) enum InitializedItem<'a> {
+    Single(&'a LinkItem),
+    Cycle(Vec<LinkItem>),
 }
 
 /// The bindings among `names` in initialization order: a depth-first post-order over the
@@ -103,8 +168,8 @@ pub(crate) enum Placed<'a> {
 /// program without a cycle byte-identical.
 pub(crate) fn layout<'a>(
     table: &'a BTreeMap<JsName, LinkItem>,
-    members: &HashSet<&'a JsName>,
-    names: &[&'a JsName],
+    members: &HashSet<&JsName>,
+    names: &[&JsName],
 ) -> Vec<Placed<'a>> {
     let mut items: Vec<&'a LinkItem> = Vec::new();
     let mut index_of: HashMap<&'a JsName, usize> = HashMap::new();
@@ -141,16 +206,14 @@ pub(crate) fn layout<'a>(
             .filter(move |&target| target != idx)
     });
     sccs.into_iter()
-        .map(|scc| {
-            if scc.len() == 1 {
-                let item = items[scc[0]];
-                if item.refs.contains(&item.name) || names_itself(item) {
-                    Placed::Cycle(vec![item])
-                } else {
-                    Placed::Item(item)
-                }
+        .filter_map(|scc| {
+            let mut iter = scc.into_iter().map(|idx| items[idx]);
+            let head = iter.next()?;
+            let tail: Vec<&'a LinkItem> = iter.collect();
+            if tail.is_empty() && !head.refs.contains(&head.name) && !names_itself(head) {
+                Some(Placed::Item(head))
             } else {
-                Placed::Cycle(scc.into_iter().map(|idx| items[idx]).collect())
+                Some(Placed::Cycle(NonEmpty { head, tail }))
             }
         })
         .collect()
@@ -181,35 +244,25 @@ fn names_itself(item: &LinkItem) -> bool {
     mentions > 1
 }
 
-/// The two-step initialization of every cycle in `placed`, one list of items per cycle in the
-/// order the cycles appear. See [`initialize`].
-pub(crate) fn initialize_cycles(dcx: &Sink, placed: &[Placed<'_>]) -> Vec<Vec<LinkItem>> {
+/// Materializes every cycle in `placed` into its two-step initialization form while keeping
+/// standalone items borrowed in place. See [`initialize`].
+pub(crate) fn initialize_all<'a>(dcx: &Sink, placed: Vec<Placed<'a>>) -> Vec<InitializedItem<'a>> {
     placed
-        .iter()
-        .filter_map(|step| match step {
-            Placed::Item(_) => None,
-            Placed::Cycle(members) => Some(initialize(dcx, members)),
+        .into_iter()
+        .map(|step| match step {
+            Placed::Item(item) => InitializedItem::Single(item),
+            Placed::Cycle(members) => InitializedItem::Cycle(initialize(dcx, &members).into_vec()),
         })
         .collect()
 }
 
-/// `placed` as the items to print, each cycle replaced by its two-step form in `cycles` (from
-/// [`initialize_cycles`] over the same `placed`).
-pub(crate) fn print_order<'a>(
-    placed: &[Placed<'a>],
-    cycles: &'a [Vec<LinkItem>],
-) -> Vec<&'a LinkItem> {
-    let mut cycles = cycles.iter();
-    let mut out = Vec::with_capacity(placed.len());
-    for step in placed {
+/// Flattens initialized items into the borrowed slice of items to print.
+pub(crate) fn print_order<'a>(initialized: &'a [InitializedItem<'_>]) -> Vec<&'a LinkItem> {
+    let mut out = Vec::with_capacity(initialized.len());
+    for step in initialized {
         match step {
-            Placed::Item(item) => out.push(*item),
-            Placed::Cycle(_) => out.extend(
-                cycles
-                    .next()
-                    .expect("one initialized cycle per cycle placed")
-                    .iter(),
-            ),
+            InitializedItem::Single(item) => out.push(*item),
+            InitializedItem::Cycle(items) => out.extend(items.iter()),
         }
     }
     out
@@ -227,50 +280,50 @@ pub(crate) fn print_order<'a>(
 ///
 /// A member this module cannot split (see the module docs) is reported, and the cycle is returned
 /// as it was, which the reported error keeps from ever being written.
-fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
+fn initialize(dcx: &Sink, members: &NonEmpty<&LinkItem>) -> NonEmpty<LinkItem> {
     let cycle_names: HashSet<&str> = members.iter().map(|member| member.name.as_str()).collect();
-    let mut split = Vec::with_capacity(members.len());
-    for member in members {
-        match Declaration::of(member) {
-            Ok(declaration) => split.push(declaration),
-            Err(reason) => {
-                let names: Vec<&str> = members
-                    .iter()
-                    .map(|member| member.debug_path.as_str())
-                    .collect();
-                dcx.err(format!(
-                    "rustc_codegen_js: the statics `{}` refer to each other, and `{}` {reason}, so \
-                     the cycle cannot be initialized in two steps; this is a compiler bug, please \
-                     report it",
-                    names.join("`, `"),
-                    member.debug_path,
-                ));
-                return members.iter().map(|member| (*member).clone()).collect();
-            }
+    let split = match members.try_map_ref(|&member| Declaration::of(member)) {
+        Ok(declarations) => declarations,
+        Err((&member, reason)) => {
+            let names: Vec<&str> = members
+                .iter()
+                .map(|member| member.debug_path.as_str())
+                .collect();
+            dcx.err(format!(
+                "rustc_codegen_js: the statics `{}` refer to each other, and `{}` {reason}, so \
+                 the cycle cannot be initialized in two steps; this is a compiler bug, please \
+                 report it",
+                names.join("`, `"),
+                member.debug_path,
+            ));
+            return members.map_ref(|member| (*member).clone());
         }
-    }
+    };
 
-    // Collect every sub-field / element path read off a cycle member across all cycle initializers.
+    // Collect every sub-field / element path read off a cycle member across all cycle initializers,
+    // remembering the first member that projected each path so resolution failures never re-scan.
     let member_index_by_name: HashMap<&str, usize> = members
         .iter()
         .enumerate()
         .map(|(idx, member)| (member.name.as_str(), idx))
         .collect();
-    let mut projected_paths: BTreeMap<usize, BTreeSet<Vec<PathStep>>> = BTreeMap::new();
+    let mut projected_paths: BTreeMap<usize, BTreeMap<Vec<PathStep>, &str>> = BTreeMap::new();
     let mut bad_reader: Option<&str> = None;
-    for (member, declaration) in members.iter().zip(&split) {
+    for (&member, declaration) in members.iter().zip(split.iter()) {
         match collect_cycle_projections(declaration.literal, &cycle_names) {
             Ok(paths) => {
                 for (target_name, target_paths) in paths {
                     if let Some(&target_idx) = member_index_by_name.get(target_name.as_str()) {
-                        projected_paths
-                            .entry(target_idx)
-                            .or_default()
-                            .extend(target_paths);
+                        let target_entry = projected_paths.entry(target_idx).or_default();
+                        for path in target_paths {
+                            target_entry
+                                .entry(path)
+                                .or_insert(member.debug_path.as_str());
+                        }
                     }
                 }
             }
-            Err(()) => {
+            Err(_) => {
                 bad_reader = Some(member.debug_path.as_str());
                 break;
             }
@@ -282,26 +335,13 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
     if bad_reader.is_none() {
         'resolve: for (&target_idx, paths) in &projected_paths {
             let literal = split[target_idx].literal;
-            for path in paths {
+            for (path, &reader) in paths {
                 match resolve_sub_container(literal, path) {
                     Ok(sub) => {
                         resolved.insert((target_idx, path.clone()), sub);
                     }
-                    Err(()) => {
-                        // Report the member that reads this unresolvable projection (or the target).
-                        bad_reader = members
-                            .iter()
-                            .zip(&split)
-                            .find_map(|(m, decl)| {
-                                collect_cycle_projections(decl.literal, &cycle_names)
-                                    .ok()
-                                    .and_then(|map| {
-                                        map.get(members[target_idx].name.as_str())
-                                            .is_some_and(|set| set.contains(path))
-                                            .then_some(m.debug_path.as_str())
-                                    })
-                            })
-                            .or(Some(members[target_idx].debug_path.as_str()));
+                    Err(_) => {
+                        bad_reader = Some(reader);
                         break 'resolve;
                     }
                 }
@@ -321,17 +361,25 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
             names.join("`, `"),
             reader,
         ));
-        return members.iter().map(|member| (*member).clone()).collect();
+        return members.map_ref(|member| (*member).clone());
     }
 
-    let mut out: Vec<LinkItem> = Vec::with_capacity(members.len());
-    for (member, declaration) in members.iter().zip(&split) {
-        let mut item = (*member).clone();
+    let declare_empty_item = |member: &LinkItem, declaration: &Declaration<'_>| {
+        let mut item = member.clone();
         item.js = declaration.declare_empty();
         item.map = declaration.declaration_map(&member.map);
-        out.push(item);
-    }
-    let last = out.last_mut().expect("a cycle has a member");
+        item
+    };
+    let mut out = NonEmpty {
+        head: declare_empty_item(members.head, &split.head),
+        tail: members
+            .tail
+            .iter()
+            .zip(&split.tail)
+            .map(|(&member, declaration)| declare_empty_item(member, declaration))
+            .collect(),
+    };
+    let last = out.last_mut();
     let append_mapped =
         |last: &mut LinkItem, member: &LinkItem, declaration: &Declaration<'_>, stmt: &str| {
             if let Some(origin) = declaration.origin(&member.map) {
@@ -354,7 +402,7 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
         };
 
     if resolved.is_empty() {
-        for (member, declaration) in members.iter().zip(&split) {
+        for (&member, declaration) in members.iter().zip(split.iter()) {
             let fill = declaration.fill();
             append_mapped(last, member, declaration, &fill);
         }
@@ -374,10 +422,7 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
     });
     for &(idx, path, sub) in &prealloc_order {
         let target_expr = format_path_expr(split[idx].name, path);
-        let empty = match sub.kind {
-            ContainerKind::Array => "[]",
-            ContainerKind::Object => "{}",
-        };
+        let empty = sub.kind.empty_literal();
         let stmt = if split[idx].compact {
             format!("{target_expr}={empty};\n")
         } else {
@@ -403,7 +448,7 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
     }
 
     // Step 3b: fill each root cycle member, substituting any pre-allocated top-level children.
-    for (idx, (member, declaration)) in members.iter().zip(&split).enumerate() {
+    for (idx, (&member, declaration)) in members.iter().zip(split.iter()).enumerate() {
         let root_span = Span {
             start: 0,
             end: declaration.literal.len(),
@@ -451,6 +496,7 @@ struct Declaration<'a> {
     head: &'a str,
     name: &'a str,
     literal: &'a str,
+    kind: ContainerKind,
     compact: bool,
 }
 
@@ -482,10 +528,11 @@ impl<'a> Declaration<'a> {
         let Some(literal) = after.strip_suffix(";\n") else {
             return Err("is not printed as one `let` statement");
         };
-        match literal.as_bytes().first() {
-            Some(b'{') | Some(b'[') => {}
+        let kind = match literal.as_bytes().first() {
+            Some(b'{') => ContainerKind::Object,
+            Some(b'[') => ContainerKind::Array,
             _ => return Err("is not initialized with an object or array literal"),
-        }
+        };
         if literal_len(literal) != Some(literal.len()) {
             return Err("is not initialized with exactly one object or array literal");
         }
@@ -500,6 +547,7 @@ impl<'a> Declaration<'a> {
             head,
             name,
             literal,
+            kind,
             compact,
         })
     }
@@ -507,11 +555,7 @@ impl<'a> Declaration<'a> {
     /// The declaration with the literal replaced by an empty one of the same kind, so the
     /// binding exists, with the literal's prototype, before any member's literal is evaluated.
     fn declare_empty(&self) -> String {
-        let empty = match self.literal.as_bytes()[0] {
-            b'[' => "[]",
-            _ => "{}",
-        };
-        format!("{}{}{empty};\n", self.lead, self.head)
+        format!("{}{}{};\n", self.lead, self.head, self.kind.empty_literal())
     }
 
     /// The statement that gives the binding its value, once every member exists.
@@ -650,6 +694,21 @@ enum ContainerKind {
     Array,
 }
 
+impl ContainerKind {
+    const fn empty_literal(self) -> &'static str {
+        match self {
+            Self::Object => "{}",
+            Self::Array => "[]",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectionError {
+    DynamicOrMalformedAccess,
+    UnresolvableSubContainer,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResolvedSub {
     span: Span,
@@ -780,12 +839,13 @@ fn unescape_js_string(token_text: &str) -> Result<String, ()> {
 }
 
 /// Scans `text` for every property/element projection chain read off any identifier in
-/// `cycle_names`, collecting every non-empty prefix per target member. Returns `Err(())` if a
-/// cycle member is indexed dynamically (e.g., `B[i]`) or with malformed projection syntax.
+/// `cycle_names`, collecting every non-empty prefix per target member. Returns
+/// `Err(ProjectionError::DynamicOrMalformedAccess)` if a cycle member is indexed dynamically
+/// (e.g., `B[i]`) or with malformed projection syntax.
 fn collect_cycle_projections(
     text: &str,
     cycle_names: &HashSet<&str>,
-) -> Result<BTreeMap<String, BTreeSet<Vec<PathStep>>>, ()> {
+) -> Result<BTreeMap<String, BTreeSet<Vec<PathStep>>>, ProjectionError> {
     let mut out: BTreeMap<String, BTreeSet<Vec<PathStep>>> = BTreeMap::new();
     let mut tokens = non_trivia_tokens(text).peekable();
     let mut prev: Option<jslex::Token> = None;
@@ -802,7 +862,7 @@ fn collect_cycle_projections(
                 if next_tok
                     .is_some_and(|t| t.kind == TokenKind::Number && t.text(text).starts_with('.'))
                 {
-                    return Err(());
+                    return Err(ProjectionError::DynamicOrMalformedAccess);
                 }
                 if matches!(next_punct, Some("." | "[")) {
                     let mut steps = Vec::new();
@@ -811,32 +871,42 @@ fn collect_cycle_projections(
                         match op {
                             "." => {
                                 tokens.next();
-                                let prop = tokens.next().ok_or(())?;
+                                let prop = tokens
+                                    .next()
+                                    .ok_or(ProjectionError::DynamicOrMalformedAccess)?;
                                 if prop.kind != TokenKind::Ident {
-                                    return Err(());
+                                    return Err(ProjectionError::DynamicOrMalformedAccess);
                                 }
                                 steps.push(PathStep::Prop(prop.text(text).to_owned()));
                                 last_tok = prop;
                             }
                             "[" => {
                                 tokens.next();
-                                let idx_tok = tokens.next().ok_or(())?;
+                                let idx_tok = tokens
+                                    .next()
+                                    .ok_or(ProjectionError::DynamicOrMalformedAccess)?;
                                 let step = match idx_tok.kind {
-                                    TokenKind::String => {
-                                        PathStep::Prop(unescape_js_string(idx_tok.text(text))?)
-                                    }
+                                    TokenKind::String => PathStep::Prop(
+                                        unescape_js_string(idx_tok.text(text)).map_err(|()| {
+                                            ProjectionError::DynamicOrMalformedAccess
+                                        })?,
+                                    ),
                                     TokenKind::Number => {
                                         let num = idx_tok.text(text);
                                         if !num.bytes().all(|b| b.is_ascii_digit()) {
-                                            return Err(());
+                                            return Err(ProjectionError::DynamicOrMalformedAccess);
                                         }
-                                        PathStep::Index(num.parse().map_err(|_| ())?)
+                                        PathStep::Index(num.parse().map_err(|_| {
+                                            ProjectionError::DynamicOrMalformedAccess
+                                        })?)
                                     }
-                                    _ => return Err(()),
+                                    _ => return Err(ProjectionError::DynamicOrMalformedAccess),
                                 };
-                                let close = tokens.next().ok_or(())?;
+                                let close = tokens
+                                    .next()
+                                    .ok_or(ProjectionError::DynamicOrMalformedAccess)?;
                                 if close.kind != TokenKind::Punct || close.text(text) != "]" {
-                                    return Err(());
+                                    return Err(ProjectionError::DynamicOrMalformedAccess);
                                 }
                                 steps.push(step);
                                 last_tok = close;
@@ -849,7 +919,7 @@ fn collect_cycle_projections(
                             t.kind == TokenKind::Number && t.text(text).starts_with('.')
                         })
                     {
-                        return Err(());
+                        return Err(ProjectionError::DynamicOrMalformedAccess);
                     }
                     let entry = out.entry(ident.to_owned()).or_default();
                     for len in 1..=steps.len() {
@@ -1016,7 +1086,7 @@ fn parse_array_elements(text: &str, span: Span) -> Result<Vec<Span>, ()> {
     Ok(elems)
 }
 
-fn resolve_sub_container(literal: &str, path: &[PathStep]) -> Result<ResolvedSub, ()> {
+fn resolve_sub_container(literal: &str, path: &[PathStep]) -> Result<ResolvedSub, ProjectionError> {
     let mut span = Span {
         start: 0,
         end: literal.len(),
@@ -1024,15 +1094,19 @@ fn resolve_sub_container(literal: &str, path: &[PathStep]) -> Result<ResolvedSub
     for step in path {
         match step {
             PathStep::Prop(key) => {
-                let entries = parse_object_entries(literal, span)?;
+                let entries = parse_object_entries(literal, span)
+                    .map_err(|()| ProjectionError::UnresolvableSubContainer)?;
                 let Some((_, next)) = entries.into_iter().find(|(k, _)| k == key) else {
-                    return Err(());
+                    return Err(ProjectionError::UnresolvableSubContainer);
                 };
                 span = next;
             }
             PathStep::Index(index) => {
-                let elems = parse_array_elements(literal, span)?;
-                span = *elems.get(*index).ok_or(())?;
+                let elems = parse_array_elements(literal, span)
+                    .map_err(|()| ProjectionError::UnresolvableSubContainer)?;
+                span = *elems
+                    .get(*index)
+                    .ok_or(ProjectionError::UnresolvableSubContainer)?;
             }
         }
     }
@@ -1040,10 +1114,10 @@ fn resolve_sub_container(literal: &str, path: &[PathStep]) -> Result<ResolvedSub
     let kind = match slice.as_bytes().first() {
         Some(b'{') => ContainerKind::Object,
         Some(b'[') => ContainerKind::Array,
-        _ => return Err(()),
+        _ => return Err(ProjectionError::UnresolvableSubContainer),
     };
     if literal_len(slice) != Some(slice.len()) {
-        return Err(());
+        return Err(ProjectionError::UnresolvableSubContainer);
     }
     Ok(ResolvedSub { span, kind })
 }
@@ -1129,8 +1203,8 @@ fn literal_len(text: &str) -> Option<usize> {
 pub(crate) fn split_cycles(
     dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
-    owner: &BTreeMap<&JsName, usize>,
-    label: impl Fn(usize) -> String,
+    owner: &BTreeMap<&JsName, ChunkOwner>,
+    label: impl Fn(ChunkOwner) -> String,
 ) {
     let members: HashSet<&JsName> = owner.keys().copied().collect();
     let names: Vec<&JsName> = owner.keys().copied().collect();
@@ -1138,7 +1212,7 @@ pub(crate) fn split_cycles(
         let Placed::Cycle(cycle) = step else {
             continue;
         };
-        let owners: BTreeSet<usize> = cycle
+        let owners: BTreeSet<ChunkOwner> = cycle
             .iter()
             .filter_map(|member| owner.get(&member.name).copied())
             .collect();
@@ -1159,48 +1233,64 @@ pub(crate) fn split_cycles(
     }
 }
 
+/// Borrowed view of one chunk unit's held bindings and cross-chunk import graph for
+/// [`evaluation_cycles`].
+pub(crate) struct EvalUnit<'a> {
+    pub(crate) owner: ChunkOwner,
+    pub(crate) held: &'a [JsName],
+    pub(crate) imported: &'a BTreeMap<ChunkOwner, BTreeSet<&'a JsName>>,
+}
+
 /// Reports every module level initializer that reads, around a cycle of chunk imports, a binding
 /// another file declares.
 ///
-/// `holds[at]` is what unit `at` prints (the names it owns and the imports it replicates),
-/// `owner` who owns each name, and `imported[at]` the names unit `at` imports, by the unit that
-/// exports them. The rule: if unit `at` imports a binding from unit `from` and `from` imports
-/// (directly or through other units) from `at`, no binding of `at` may name that binding. When a
-/// host's import path enters that cycle at `from`, `from` first evaluates what it imports, `at`
-/// among them; `at` finds `from` already in progress and evaluates first, so the read finds the
-/// binding in its temporal dead zone. Reads from function bodies do not count: they run after
-/// every file has been evaluated, and an imported function exists before any file evaluates.
+/// Each [`EvalUnit`] holds what its chunk prints (the names it owns and the imports it replicates)
+/// and the names it imports grouped by exporting [`ChunkOwner`]. The rule: if unit `at` imports a
+/// binding from unit `from` and `from` imports (directly or through other units) from `at`, no
+/// binding of `at` may name that binding. When a host's import path enters that cycle at `from`,
+/// `from` first evaluates what it imports, `at` among them; `at` finds `from` already in progress
+/// and evaluates first, so the read finds the binding in its temporal dead zone. Reads from
+/// function bodies do not count: they run after every file has been evaluated, and an imported
+/// function exists before any file evaluates.
 ///
 /// Reported once per cycle of files, naming each read. Runs after [`split_cycles`], which
 /// reports the narrower case of a cycle of statics split by an entry point in its own words.
 pub(crate) fn evaluation_cycles(
     dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
-    holds: &[Vec<JsName>],
-    owner: &BTreeMap<&JsName, usize>,
-    imported: &[BTreeMap<usize, BTreeSet<&str>>],
-    label: impl Fn(usize) -> String,
+    units: &[EvalUnit<'_>],
+    owner: &BTreeMap<&JsName, ChunkOwner>,
+    label: impl Fn(ChunkOwner) -> String,
 ) {
+    let imported_by_owner: BTreeMap<ChunkOwner, &BTreeMap<ChunkOwner, BTreeSet<&JsName>>> = units
+        .iter()
+        .map(|unit| (unit.owner, unit.imported))
+        .collect();
+
     // Which units each unit reaches through its imports (the graph has a handful of nodes).
-    let reaches: Vec<BTreeSet<usize>> = (0..imported.len())
-        .map(|start| {
+    let reaches: BTreeMap<ChunkOwner, BTreeSet<ChunkOwner>> = units
+        .iter()
+        .map(|unit| {
             let mut seen = BTreeSet::new();
-            let mut work = vec![start];
+            let mut work = vec![unit.owner];
             while let Some(at) = work.pop() {
-                for &from in imported[at].keys() {
-                    if seen.insert(from) {
-                        work.push(from);
+                if let Some(deps) = imported_by_owner.get(&at) {
+                    for &from in deps.keys() {
+                        if seen.insert(from) {
+                            work.push(from);
+                        }
                     }
                 }
             }
-            seen
+            (unit.owner, seen)
         })
         .collect();
 
     // The reads, grouped by the cycle of files they run around (its members, sorted).
-    let mut cycles: BTreeMap<BTreeSet<usize>, Vec<String>> = BTreeMap::new();
-    for (at, held) in holds.iter().enumerate() {
-        for name in held {
+    let mut cycles: BTreeMap<BTreeSet<ChunkOwner>, Vec<String>> = BTreeMap::new();
+    for unit in units {
+        let at = unit.owner;
+        for name in unit.held {
             let Some(item) = table.get(name) else {
                 continue;
             };
@@ -1216,7 +1306,11 @@ pub(crate) fn evaluation_cycles(
                 let Some(&from) = owner.get(referenced) else {
                     continue;
                 };
-                if from == at || !reaches[from].contains(&at) {
+                if from == at
+                    || !reaches
+                        .get(&from)
+                        .is_some_and(|targets| targets.contains(&at))
+                {
                     continue;
                 }
                 let Some(target) = table
@@ -1225,9 +1319,13 @@ pub(crate) fn evaluation_cycles(
                 else {
                     continue;
                 };
-                let members: BTreeSet<usize> = (0..imported.len())
-                    .filter(|&unit| {
-                        unit == at || (reaches[at].contains(&unit) && reaches[unit].contains(&at))
+                let members: BTreeSet<ChunkOwner> = units
+                    .iter()
+                    .map(|u| u.owner)
+                    .filter(|&candidate| {
+                        candidate == at
+                            || (reaches[&at].contains(&candidate)
+                                && reaches[&candidate].contains(&at))
                     })
                     .collect();
                 cycles.entry(members).or_default().push(format!(
@@ -1257,8 +1355,11 @@ pub(crate) fn evaluation_cycles(
 
 #[cfg(test)]
 mod tests {
+    use rcgjs_object::index_vec::Idx;
+
     use super::*;
     use crate::item::Linkage;
+    use crate::link::chunks::ChunkId;
 
     fn binding(name: &str, js: &str, refs: &[&str]) -> LinkItem {
         LinkItem {
@@ -1304,8 +1405,8 @@ mod tests {
         let names: Vec<&JsName> = table.keys().collect();
         let steps = layout(table, &members, &names);
         let dcx = Sink::new();
-        let cycles = initialize_cycles(&dcx, &steps);
-        let text = print_order(&steps, &cycles)
+        let initialized = initialize_all(&dcx, steps);
+        let text = print_order(&initialized)
             .iter()
             .map(|item| item.js.as_str())
             .collect();
@@ -1498,12 +1599,15 @@ mod tests {
         let members: HashSet<&JsName> = table.keys().collect();
         let names: Vec<&JsName> = table.keys().collect();
         let steps = layout(&table, &members, &names);
-        let cycles = initialize_cycles(&Sink::new(), &steps);
+        let initialized = initialize_all(&Sink::new(), steps);
+        let InitializedItem::Cycle(cycle) = &initialized[0] else {
+            panic!("expected initialized cycle");
+        };
         assert_eq!(
-            cycles[0][0].map.segments,
+            cycle[0].map.segments,
             [seg(0, 0, 0, 1, 0, None), seg(1, 0, 0, 3, 0, Some(0))]
         );
-        let last = &cycles[0][1];
+        let last = &cycle[1];
         assert_eq!(
             last.js,
             "// b\nlet b = {};\nObject.assign(a, { next: b });\nObject.assign(b, { next: a });\n"
@@ -1592,17 +1696,52 @@ mod tests {
     fn evaluation_errors(
         entry_refs: &[&str],
         shared_refs: &[&str],
-        imported: &[BTreeMap<usize, BTreeSet<&str>>],
+        up: &[&str],
+        down: &[&str],
     ) -> u32 {
+        let entry_owner = ChunkOwner::Entry(ChunkId::new(0));
+        let shared_owner = ChunkOwner::Shared;
         let (table, holds) = two_units(entry_refs, shared_refs);
-        let owner: BTreeMap<&JsName, usize> = holds
+        let owners = [entry_owner, shared_owner];
+        let owner: BTreeMap<&JsName, ChunkOwner> = holds
             .iter()
-            .enumerate()
-            .flat_map(|(at, held)| held.iter().map(move |name| (name, at)))
+            .zip(owners)
+            .flat_map(|(held, at)| held.iter().map(move |name| (name, at)))
             .collect();
+        let mut entry_imports: BTreeMap<ChunkOwner, BTreeSet<&JsName>> = BTreeMap::new();
+        if !up.is_empty() {
+            entry_imports.insert(
+                shared_owner,
+                up.iter()
+                    .map(|name| table.get_key_value(*name).expect("known name").0)
+                    .collect(),
+            );
+        }
+        let mut shared_imports: BTreeMap<ChunkOwner, BTreeSet<&JsName>> = BTreeMap::new();
+        if !down.is_empty() {
+            shared_imports.insert(
+                entry_owner,
+                down.iter()
+                    .map(|name| table.get_key_value(*name).expect("known name").0)
+                    .collect(),
+            );
+        }
+        let eval_units = [
+            EvalUnit {
+                owner: entry_owner,
+                held: &holds[0],
+                imported: &entry_imports,
+            },
+            EvalUnit {
+                owner: shared_owner,
+                held: &holds[1],
+                imported: &shared_imports,
+            },
+        ];
         let dcx = Sink::new();
-        evaluation_cycles(&dcx, &table, &holds, &owner, imported, |at| {
-            format!("unit{at}")
+        evaluation_cycles(&dcx, &table, &eval_units, &owner, |at| match at {
+            ChunkOwner::Entry(id) => format!("unit{}", id.index()),
+            ChunkOwner::Shared => "unit_shared".to_owned(),
         });
         dcx.errors()
     }
@@ -1612,46 +1751,21 @@ mod tests {
     /// one-way import are fine.
     #[test]
     fn a_binding_read_around_a_cycle_of_chunk_imports_is_refused() {
-        let imports = |up: &[&'static str], down: &[&'static str]| {
-            let mut imported = vec![BTreeMap::new(), BTreeMap::new()];
-            if !up.is_empty() {
-                imported[0].insert(1, up.iter().copied().collect());
-            }
-            if !down.is_empty() {
-                imported[1].insert(0, down.iter().copied().collect());
-            }
-            imported
-        };
         // The entry reads the shared `leaf`; the shared `hold` reads the entry.
         assert_eq!(
-            evaluation_errors(&["leaf"], &["entry"], &imports(&["leaf"], &["entry"])),
+            evaluation_errors(&["leaf"], &["entry"], &["leaf"], &["entry"]),
             1
         );
         // The entry reads `leaf`; shared imports the entry back only for the function `g`.
-        assert_eq!(
-            evaluation_errors(&["leaf"], &[], &imports(&["leaf"], &["entry"])),
-            1
-        );
+        assert_eq!(evaluation_errors(&["leaf"], &[], &["leaf"], &["entry"]), 1);
         // The entry imports only the function `f`; the shared `hold` reads the entry.
-        assert_eq!(
-            evaluation_errors(&["f"], &["entry"], &imports(&["f"], &["entry"])),
-            1
-        );
+        assert_eq!(evaluation_errors(&["f"], &["entry"], &["f"], &["entry"]), 1);
         // Around the cycle only a function is read, and the entry is named from a function body.
-        assert_eq!(
-            evaluation_errors(&["f"], &[], &imports(&["f"], &["entry"])),
-            0
-        );
+        assert_eq!(evaluation_errors(&["f"], &[], &["f"], &["entry"]), 0);
         // One way only: the entry reads `leaf`, nothing imports the entry.
-        assert_eq!(
-            evaluation_errors(&["leaf"], &[], &imports(&["leaf"], &[])),
-            0
-        );
+        assert_eq!(evaluation_errors(&["leaf"], &[], &["leaf"], &[]), 0);
         // One way only: the shared `hold` reads the entry, which imports nothing.
-        assert_eq!(
-            evaluation_errors(&[], &["entry"], &imports(&[], &["entry"])),
-            0
-        );
+        assert_eq!(evaluation_errors(&[], &["entry"], &[], &["entry"]), 0);
     }
 
     /// A cycle whose members two chunks would own is refused; one owner is fine.
@@ -1663,12 +1777,21 @@ mod tests {
             binding("c", "let c = [];\n", &[]),
         ]);
         let [a, b, c] = ["a", "b", "c"].map(|name| JsName::new(name.to_owned()));
-        let label = |at: usize| format!("chunk{at}");
-        let together: BTreeMap<&JsName, usize> = [(&a, 2), (&b, 2), (&c, 0)].into_iter().collect();
+        let entry0 = ChunkOwner::Entry(ChunkId::new(0));
+        let shared = ChunkOwner::Shared;
+        let label = |at: ChunkOwner| match at {
+            ChunkOwner::Entry(id) => format!("chunk{}", id.index()),
+            ChunkOwner::Shared => "shared".to_owned(),
+        };
+        let together: BTreeMap<&JsName, ChunkOwner> = [(&a, shared), (&b, shared), (&c, entry0)]
+            .into_iter()
+            .collect();
         let dcx = Sink::new();
         split_cycles(&dcx, &table, &together, label);
         assert_eq!(dcx.errors(), 0);
-        let apart: BTreeMap<&JsName, usize> = [(&a, 0), (&b, 2), (&c, 0)].into_iter().collect();
+        let apart: BTreeMap<&JsName, ChunkOwner> = [(&a, entry0), (&b, shared), (&c, entry0)]
+            .into_iter()
+            .collect();
         let dcx = Sink::new();
         split_cycles(&dcx, &table, &apart, label);
         assert_eq!(dcx.errors(), 1);

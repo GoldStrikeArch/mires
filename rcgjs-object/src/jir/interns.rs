@@ -23,7 +23,7 @@ use crate::index_vec::Idx;
 
 use super::origin::{SourceFact, SourceFactId};
 use super::types::{
-    ExportSchema, SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AdtKind, ExportSchema, SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use super::verify::VerifyError;
 
@@ -499,11 +499,17 @@ impl Interns {
         self.export_schemas.get(&id)
     }
 
-    /// Verifies that every entry in [`Self::export_schemas`] references existing types and valid
-    /// interned strings/item link names.
+    /// Verifies that every entry in [`Self::export_schemas`] references an existing ADT type,
+    /// contains unique variant/field/rename keys, and names valid interned strings/item link names.
     pub fn verify_export_schemas(&self) -> Result<(), VerifyError> {
         for (&ty_id, schema) in &self.export_schemas {
-            self.types.require(ty_id, "export schema")?;
+            let desc = self.types.require(ty_id, "export schema")?;
+            if !matches!(desc.kind, TypeKind::Adt { .. }) {
+                return Err(VerifyError::new(
+                    "late-IR export schema attached to a non-ADT type",
+                ));
+            }
+            schema.verify_keys()?;
             for &(_, name_id) in &schema.variant_names {
                 if self.str(name_id).is_none() {
                     return Err(VerifyError::new(format!(
@@ -512,8 +518,8 @@ impl Interns {
                     )));
                 }
             }
-            for (_, _, field) in &schema.fields {
-                if let Some(name_id) = field.js_name {
+            for &(_, _, policy) in &schema.fields {
+                if let Some(name_id) = policy.rename() {
                     if self.str(name_id).is_none() {
                         return Err(VerifyError::new(format!(
                             "late-IR export schema references missing field name string {}",
@@ -521,7 +527,7 @@ impl Interns {
                         )));
                     }
                 }
-                if let Some(default_fn) = field.default_fn {
+                if let Some(default_fn) = policy.default_fn() {
                     match self.str(default_fn.link_name) {
                         Some(name) if !name.is_empty() => {}
                         Some(_) => {
@@ -559,8 +565,8 @@ impl Interns {
                 continue;
             }
             if let Some(schema) = self.export_schemas.get(&ty_id) {
-                for (_, _, field) in &schema.fields {
-                    if let Some(default_fn) = field.default_fn {
+                for &(_, _, policy) in &schema.fields {
+                    if let Some(default_fn) = policy.default_fn() {
                         out.insert(default_fn.link_name);
                     }
                 }
@@ -583,12 +589,18 @@ impl Interns {
                     pointee: element, ..
                 }
                 | TypeKind::Pattern(element) => work.push(*element),
-                TypeKind::Adt { args, variants, .. } => {
+                TypeKind::Adt { args, kind, .. } => {
                     work.extend(args.iter().copied());
-                    for variant in variants {
-                        for field in &variant.fields {
-                            work.push(field.ty);
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            work.extend(fields.iter().map(|field| field.ty));
                         }
+                        AdtKind::Enum { variants, .. } => {
+                            for variant in variants {
+                                work.extend(variant.fields.iter().map(|field| field.ty));
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
                 }
                 _ => {}
@@ -603,7 +615,7 @@ mod tests {
     use super::{BytesId, InternPool, Interns, SigId, StrId};
     use crate::jir::origin::{SourceFact, SourceFactId};
     use crate::jir::types::{
-        JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind, TypeMeta,
+        JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind,
     };
 
     fn scalar_descriptor(id: u128, kind: TypeKind) -> TypeDescriptor {
@@ -612,7 +624,6 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -622,7 +633,6 @@ mod tests {
                 peeled: TypeId(id),
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -677,7 +687,6 @@ mod tests {
             inputs: vec![TypeId(1)],
             output: TypeId(2),
             abi: SigAbi::Rust,
-            spread_arity: None,
             track_caller: false,
             unwind: true,
         };
@@ -752,7 +761,6 @@ mod tests {
             inputs: vec![TypeId(1)],
             output: TypeId(2),
             abi: SigAbi::Rust,
-            spread_arity: None,
             track_caller: false,
             unwind: true,
         };

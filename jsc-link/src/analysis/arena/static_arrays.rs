@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::semantic::{BodyKind, ConstTree};
+use rcgjs_object::jir::semantic::{Body, ConstTree};
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 
@@ -23,26 +23,27 @@ pub(super) fn collect_static_array_bounds(
         if item.kind != ItemKind::Static {
             continue;
         }
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(static_body), Some(interns)) = (
+            item.jir.body().and_then(Body::as_static),
+            item.jir.interns(),
+        ) else {
             continue;
         };
-        let BodyKind::Static {
-            init,
-            mutable: false,
-        } = &body.kind
-        else {
+        if static_body.mutable {
             continue;
-        };
+        }
         let Some((len, bounds)) =
-            extract_static_array_info(&interns.types, body.signature.result, init)
+            extract_static_array_info(&interns.types, static_body.ty, &static_body.init)
         else {
             continue;
         };
-        facts.static_array_lens.insert(body.item.definition, len);
+        facts
+            .static_array_lens
+            .insert(static_body.item.definition, len);
         if let Some(interval) = bounds {
             facts
                 .static_array_bounds
-                .insert(body.item.definition, interval);
+                .insert(static_body.item.definition, interval);
         }
     }
 }

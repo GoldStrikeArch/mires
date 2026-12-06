@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
+    CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 
@@ -168,9 +168,9 @@ impl<'a> PreconditionChecker<'a> {
 
     fn run(&mut self) {
         self.check_fixed_arrays();
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for op in block.all_ops() {
-                self.check_op(block.id, op);
+                self.check_op(block_id, op);
             }
         }
     }
@@ -380,12 +380,12 @@ impl<'a> PreconditionChecker<'a> {
         }
     }
 
-    fn check_call(&mut self, op: &Op, callee: &Callee, args: &[ValueId], semantic: &CallSemantic) {
+    fn check_call(&mut self, op: &Op, callee: &RCallee, args: &[ValueId], semantic: &CallSemantic) {
         let is_trusted_std = matches!(semantic, CallSemantic::Standard(_));
         let is_known_direct = matches!(
             callee,
-            Callee::Direct { item, .. } if self.by_item_id.contains_key(item)
-        ) || matches!(callee, Callee::Nop);
+            RCallee::Direct { item, .. } if self.by_item_id.contains_key(item)
+        ) || matches!(callee, RCallee::Nop);
         let opaque_call =
             !is_trusted_std && (!is_known_direct || !matches!(semantic, CallSemantic::Ordinary));
 
@@ -418,7 +418,7 @@ impl<'a> PreconditionChecker<'a> {
 
         // If calling a pure constructor helper, verify its return value is ONLY used
         // by `VecPush` / `NativeVecPush` (never stored elsewhere or returned).
-        if let Callee::Direct { item, .. } = callee {
+        if let RCallee::Direct { item, .. } = callee {
             if let Some(ctor) = self.ctor_summaries.get(item) {
                 if self.active.contains(&ctor.elem_def)
                     && !self.disqualified.contains(&ctor.elem_def)

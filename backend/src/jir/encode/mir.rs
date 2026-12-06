@@ -7,7 +7,6 @@ use rustc_hir::def_id::DefId;
 use rustc_hir::LangItem;
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_span::Symbol;
 
@@ -15,11 +14,11 @@ use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::origin::{CallerLocation, OriginKind};
 use rcgjs_object::jir::semantic::{
-    AbiSignature, AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, Body, BodyKind,
-    BodySemantic, BorrowKind, CastKind, CoroutineDesugaring, CoroutineKind, CoroutineSource,
-    InlineHint, Local, LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind,
-    Rvalue, Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator,
-    UnaryOp, Unwind,
+    AbiSignature, AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, Body, BodySemantic,
+    BorrowKind, CastKind, CoroutineDesugaring, CoroutineKind, CoroutineSource, FnBody, InlineHint,
+    Local, LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind, Rvalue,
+    Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator, UnaryOp,
+    Unwind,
 };
 use rcgjs_object::jir::types::BoundaryKind;
 
@@ -29,42 +28,60 @@ use super::{item_id, FnEncoder};
 use crate::jir::types::definition_id;
 use crate::value::typing_env;
 
+/// How a function body's CFG and semantics are produced during MIR -> JIR-S encoding.
+enum FnBodyStrategy<'a, 'tcx> {
+    /// A `#[js_extern]` binding used as a function value, lowered as a synthetic host call block.
+    HostExtern(&'a str),
+    /// An eligible `#[derive(ToJs)]` / `#[derive(FromJs)]` impl stubbed for link-time `MarshalPool`.
+    DerivedCodec(BodySemantic, Ty<'tcx>),
+    /// Ordinary MIR body encoding.
+    Mir,
+}
+
+/// Vtable adjustment required for a `dyn -> dyn` trait-object upcast coercion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DynUpcast {
+    /// Primary supertrait or auto-trait-only upcast: vtable prefix is unchanged.
+    PrimaryOrAuto,
+    /// Non-primary supertrait whose vtable pointer sits at `vtable[slot]`.
+    NonPrimarySlot(u32),
+}
+
+impl DynUpcast {
+    fn slot(self) -> Option<u32> {
+        match self {
+            Self::PrimaryOrAuto => None,
+            Self::NonPrimarySlot(slot) => Some(slot),
+        }
+    }
+}
+
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     pub(super) fn function_body(&mut self) -> Result<Body, EncodeDecline> {
         let tcx = self.tcx();
         let mir = self.mir;
-        let path = self.core.types.str(&with_no_trimmed_paths!(
-            tcx.def_path_str(self.instance.def_id())
-        ));
-        self.core.origins.set_item_path(path);
-        let root = self
-            .source_fact(mir.span)
-            .or_else(|| self.source_fact(tcx.def_span(self.instance.def_id())));
-        self.core.origins.set_root(root);
 
         let link_section = tcx.codegen_fn_attrs(self.instance.def_id()).link_section;
-        let host_body = match MarkerSection::classify(link_section.as_ref().map(Symbol::as_str)) {
-            MarkerSection::Extern(descriptor) => Some(descriptor),
-            _ => None,
+        let strategy = match MarkerSection::classify(link_section.as_ref().map(Symbol::as_str)) {
+            MarkerSection::Extern(descriptor) => FnBodyStrategy::HostExtern(descriptor),
+            _ if mir.arg_count == 1
+                && mir.spread_arg.is_none()
+                && !self.instance.def.requires_caller_location(tcx) =>
+            {
+                match self.detect_derived_codec() {
+                    Some((semantic, self_ty)) => FnBodyStrategy::DerivedCodec(semantic, self_ty),
+                    None => FnBodyStrategy::Mir,
+                }
+            }
+            _ => FnBodyStrategy::Mir,
         };
-        let derived_codec = if host_body.is_none()
-            && mir.arg_count == 1
-            && mir.spread_arg.is_none()
-            && !self.instance.def.requires_caller_location(tcx)
-        {
-            self.detect_derived_codec()
-        } else {
-            None
-        };
-        let local_count = if host_body.is_some() || derived_codec.is_some() {
-            mir.arg_count + 1
-        } else {
-            mir.local_decls.len()
+        let local_count = match strategy {
+            FnBodyStrategy::HostExtern(_) | FnBodyStrategy::DerivedCodec(..) => mir.arg_count + 1,
+            FnBodyStrategy::Mir => mir.local_decls.len(),
         };
         let local_names = local_names(mir);
         let mut locals = Vec::with_capacity(local_count);
         for (local, declaration) in mir.local_decls.iter_enumerated().take(local_count) {
-            let id = LocalId(local.as_usize() as u32);
             let ty = self.type_id(declaration.ty)?;
             let role = if local == mir::RETURN_PLACE {
                 LocalRole::Return
@@ -73,7 +90,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             } else {
                 LocalRole::Temporary
             };
-            locals.push(Local { id, role, ty });
+            locals.push(Local { role, ty });
             let name = local_names[local.as_usize()]
                 .as_deref()
                 .map(|name| self.core.types.str(name));
@@ -97,49 +114,47 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             result: locals[mir::RETURN_PLACE.as_usize()].ty,
             abi: self.abi_signature()?,
         };
-        let semantic = if let Some((codec_semantic, self_ty)) = derived_codec {
-            // Ensure `Self` and its transitive descriptors/export schemas are interned even if the
-            // signature carries `&Self` or `Result<Self, JsDecodeError>`.
-            self.core.types.type_id(self_ty)?;
-            codec_semantic
-        } else {
-            self.body_semantic()?
-        };
-
-        let blocks = if let Some(descriptor) = host_body {
-            self.host_function_body(descriptor)?
-        } else if derived_codec.is_some() {
-            // Minimal valid 1-block stub CFG: link-time `MarshalPool` synthesizes the entire
-            // `ToJs`/`FromJs` body from `Interns::types` and `Interns::export_schemas` without
-            // leaking `JsObject`/`JsArray`/`JsDecodeError` helper references into `.o` dependencies.
-            let origin = self.origin(
-                OriginKind::Terminator,
-                mir.basic_blocks[mir::START_BLOCK].terminator().source_info,
-                None,
-            );
-            self.core.origins.push_terminator(origin);
-            vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Unreachable,
-            }]
-        } else {
-            let mut blocks = Vec::with_capacity(mir.basic_blocks.len());
-            for (block, data) in mir.basic_blocks.iter_enumerated() {
-                blocks.push(self.basic_block(block, data)?);
+        let (semantic, blocks) = match strategy {
+            FnBodyStrategy::HostExtern(descriptor) => {
+                (self.body_semantic()?, self.host_function_body(descriptor)?)
             }
-            blocks
+            FnBodyStrategy::DerivedCodec(codec_semantic, self_ty) => {
+                // Ensure `Self` and its transitive descriptors/export schemas are interned even if
+                // the signature carries `&Self` or `Result<Self, JsDecodeError>`.
+                self.core.types.type_id(self_ty)?;
+                // Minimal valid 1-block stub CFG: link-time `MarshalPool` synthesizes the entire
+                // `ToJs`/`FromJs` body from `Interns::types` and `Interns::export_schemas` without
+                // leaking `JsObject`/`JsArray`/`JsDecodeError` helper references into `.o`
+                // dependencies.
+                let origin = self.origin(
+                    OriginKind::Terminator,
+                    mir.basic_blocks[mir::START_BLOCK].terminator().source_info,
+                    None,
+                );
+                self.core.origins.push_terminator(origin);
+                let blocks = vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Unreachable,
+                }];
+                (codec_semantic, blocks)
+            }
+            FnBodyStrategy::Mir => {
+                let semantic = self.body_semantic()?;
+                let mut blocks = Vec::with_capacity(mir.basic_blocks.len());
+                for (block, data) in mir.basic_blocks.iter_enumerated() {
+                    blocks.push(self.basic_block(block, data)?);
+                }
+                (semantic, blocks)
+            }
         };
-        Ok(Body {
-            item: item_id(self.core.cgu, self.instance),
-            kind: BodyKind::Function {
-                locals: IndexVec::from(locals),
-                blocks: IndexVec::from(blocks),
-            },
+        Ok(Body::Function(FnBody {
+            item: item_id(tcx, self.instance),
             semantic,
             signature,
-        })
+            locals: IndexVec::from(locals),
+            blocks: IndexVec::from(blocks),
+        }))
     }
 
     fn abi_signature(&mut self) -> Result<AbiSignature, EncodeDecline> {
@@ -201,7 +216,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
 
     fn body_semantic(&mut self) -> Result<BodySemantic, EncodeDecline> {
         if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(ty))) = self.instance.def {
-            return Ok(BodySemantic::DropGlue(self.type_id(ty)?));
+            let mono_ty = self.monomorphize(ty);
+            let loop_bound = crate::jir::classify::drop_glue_loop_bound(self.tcx(), mono_ty);
+            return Ok(BodySemantic::DropGlue {
+                ty: self.core.types.type_id(mono_ty)?,
+                loop_bound,
+            });
         }
         if matches!(
             self.instance.def,
@@ -217,8 +237,16 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         ) {
             return Ok(BodySemantic::Standard(op));
         }
+        if crate::jir::classify::is_std_container_drop(self.tcx(), self.instance) {
+            return Ok(BodySemantic::StdContainerDrop);
+        }
         if super::is_js_export_fn(self.tcx(), self.instance)
-            && self.core.cgu.namer.linkage_of(self.instance).exported
+            && self
+                .core
+                .types
+                .namer
+                .linkage_of(self.instance)
+                .is_exported()
         {
             return Ok(BodySemantic::JsExport);
         }
@@ -275,7 +303,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 reason: Box::new(reason),
             })?;
         Ok(BasicBlock {
-            id,
             cleanup: data.is_cleanup,
             statements,
             terminator,
@@ -680,7 +707,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             let panic = Instance::mono(tcx, def_id);
             self.core
                 .extra_refs
-                .insert(self.core.cgu.namer.fn_name(panic));
+                .insert(self.core.types.namer.fn_name(panic));
         }
     }
 
@@ -701,7 +728,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     {
                         self.core
                             .extra_refs
-                            .insert(self.core.cgu.namer.fn_name(inst));
+                            .insert(self.core.types.namer.fn_name(inst));
                     }
                 }
             }
@@ -710,7 +737,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     let shim = Instance::resolve_closure(tcx, def, args, ty::ClosureKind::FnOnce);
                     self.core
                         .extra_refs
-                        .insert(self.core.cgu.namer.fn_name(shim));
+                        .insert(self.core.types.namer.fn_name(shim));
                 }
             }
             _ => {}
@@ -726,23 +753,18 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         to_ty: Ty<'tcx>,
     ) -> CastKind {
         if let mir::CastKind::PointerCoercion(PointerCoercion::Unsize, _) = kind {
-            if let Some(slot) = self.dyn_upcast_slot(from_ty, to_ty, 0) {
-                return CastKind::DynUpcast { slot };
+            if let Some(upcast) = self.dyn_upcast_slot(from_ty, to_ty, 0) {
+                return CastKind::DynUpcast {
+                    slot: upcast.slot(),
+                };
             }
         }
         cast_kind(kind)
     }
 
-    /// Returns `Some(slot)` when an `Unsize` coercion pair performs a `dyn -> dyn` trait-object
+    /// Returns `Some(upcast)` when an `Unsize` coercion pair performs a `dyn -> dyn` trait-object
     /// upcast (directly or through transparent wrappers / matching `CoerceUnsized` structs).
-    /// `slot` is `None` for primary-supertrait or auto-trait-only upcasts (identity vtable prefix)
-    /// and `Some(idx)` for non-primary supertraits whose vtable pointer sits at `vtable[idx]`.
-    fn dyn_upcast_slot(
-        &self,
-        from_ty: Ty<'tcx>,
-        to_ty: Ty<'tcx>,
-        depth: u32,
-    ) -> Option<Option<u32>> {
+    fn dyn_upcast_slot(&self, from_ty: Ty<'tcx>, to_ty: Ty<'tcx>, depth: u32) -> Option<DynUpcast> {
         if depth >= 16 {
             return None;
         }
@@ -760,12 +782,14 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     && matches!(target_tail.kind(), ty::Dynamic(..))
                 {
                     if source_tail == target_tail {
-                        return Some(None);
+                        return Some(DynUpcast::PrimaryOrAuto);
                     }
-                    let slot = tcx
+                    let upcast = tcx
                         .supertrait_vtable_slot((source_tail, target_tail))
-                        .map(|idx| idx as u32);
-                    return Some(slot);
+                        .map_or(DynUpcast::PrimaryOrAuto, |idx| {
+                            DynUpcast::NonPrimarySlot(idx as u32)
+                        });
+                    return Some(upcast);
                 }
                 None
             }
@@ -813,7 +837,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                             .principal()
                             .map(|p| tcx.instantiate_bound_regions_with_erased(p));
                         self.core.pending_vtables.push((source, principal));
-                        let name = self.core.cgu.namer.vtable_name(source, principal);
+                        let name = self.core.types.namer.vtable_name(source, principal);
                         self.core.extra_refs.insert(name);
                     }
                 }
@@ -842,7 +866,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
     /// Detects an eligible `#[derive(ToJs)]` or `#[derive(FromJs)]` trait impl method whose body
     /// can be replaced directly by link-time `MarshalPool` (`BodySemantic::{JsCodecToJs, JsCodecFromJs}`).
-    fn detect_derived_codec(&self) -> Option<(BodySemantic, Ty<'tcx>)> {
+    fn detect_derived_codec(&mut self) -> Option<(BodySemantic, Ty<'tcx>)> {
         let tcx = self.tcx();
         let ty::InstanceKind::Item(def_id) = self.instance.def else {
             return None;
@@ -868,8 +892,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             tcx.type_of(tcx.parent(def_id))
                 .instantiate(tcx, self.instance.args),
         );
-        let mut boundary_cache = self.core.cgu.boundary_kinds_mut();
-        if is_marshal_codec_eligible(tcx, self_ty, dir, &mut boundary_cache) {
+        if is_marshal_codec_eligible(tcx, self_ty, dir, self.core.types.boundary_kinds) {
             Some((semantic, self_ty))
         } else {
             None
@@ -1023,20 +1046,20 @@ fn is_codec_adt_eligible<'tcx>(
             for variant in def.variants() {
                 let variant_opt = is_enum.then(|| variant.name.as_str());
                 for field in &variant.fields {
-                    let flags = schema.as_ref().map_or(ExportFieldFlags::default(), |s| {
+                    let flags = schema.as_ref().map_or(ExportFieldFlags::NONE, |s| {
                         s.field_flags(variant_opt, field.name.as_str())
                     });
                     let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
                     if dir == CodecDir::FromJs
-                        && (flags.skip || flags.default)
+                        && flags.needs_default()
                         && crate::jir::types::resolve_default_instance(tcx, field_ty).is_none()
                     {
                         return false;
                     }
-                    if flags.skip {
+                    if flags.is_skip() {
                         continue;
                     }
-                    if flags.skip_if_none
+                    if flags.skip_if_none()
                         && !matches!(
                             field_ty.kind(),
                             ty::Adt(f_def, _)

@@ -19,9 +19,10 @@ pub(in crate::link) fn is_ascii_const_decl(stmt: &jsast::Stmt) -> Option<&str> {
     };
     let is_ascii = match init {
         jsast::Expr::Str(s) => s.is_ascii(),
-        jsast::Expr::Array(elems) if elems.len() == 1 => {
-            matches!(&elems[0], jsast::Expr::Str(s) if s.is_ascii())
-        }
+        jsast::Expr::Array(elems) => matches!(
+            elems.as_slice(),
+            [jsast::ArgOrElem::Value(jsast::Expr::Str(s))] if s.is_ascii()
+        ),
         _ => false,
     };
     is_ascii.then_some(name.as_str())

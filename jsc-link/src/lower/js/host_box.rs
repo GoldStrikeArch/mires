@@ -1,19 +1,100 @@
 //! Direct GC'd JS object box lowering (`rcgjs.host.box*` markers for `mires::HostBox<T>`).
 
+use std::fmt;
+
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, ValueId};
 use mires_jsast::jsast::{self, Expr};
-use mires_jsast::ptr;
+use mires_jsast::ptr::{self, PtrProp};
 use mires_marker_abi::host::HostIntrinsic;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::{ItemId, TypeId};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, RepresentationCandidate, TypeKind, TypeTable};
 
-use crate::rt_helper::RtHelper;
-
 use super::{decline, value, JsCx, Res};
 
 /// Maximum transparent wrapper depth inspected when checking for custom `Drop` impls.
 const MAX_TRANSPARENT_DEPTH: usize = 16;
+
+/// Mutability of a `HostBox` borrow marker (`rcgjs.host.boxref` vs `rcgjs.host.boxmut`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BoxBorrowKind {
+    Shared,
+    Mutable,
+}
+
+impl BoxBorrowKind {
+    const fn intrinsic(self) -> HostIntrinsic {
+        match self {
+            Self::Shared => HostIntrinsic::BoxRef,
+            Self::Mutable => HostIntrinsic::BoxMut,
+        }
+    }
+
+    const fn shim_helper(self) -> ShimHelper {
+        match self {
+            Self::Shared => ShimHelper::BoxRef,
+            Self::Mutable => ShimHelper::BoxMut,
+        }
+    }
+}
+
+impl fmt::Display for BoxBorrowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.intrinsic(), f)
+    }
+}
+
+/// Typed subset of [`HostIntrinsic`] handled by `host_box`.
+///
+/// Parsing at the module boundary via [`TryFrom<HostIntrinsic>`] guarantees that inner lowering
+/// matches exhaustively with no wildcard fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HostBoxOp {
+    BoxNew,
+    Borrow(BoxBorrowKind),
+    BoxVal,
+    BoxTake,
+    BoxDrop,
+    BoxAlive,
+    RawToJs,
+    RawFromJs,
+}
+
+impl HostBoxOp {
+    #[cfg(test)]
+    const fn intrinsic(self) -> HostIntrinsic {
+        match self {
+            Self::BoxNew => HostIntrinsic::BoxNew,
+            Self::Borrow(kind) => kind.intrinsic(),
+            Self::BoxVal => HostIntrinsic::BoxVal,
+            Self::BoxTake => HostIntrinsic::BoxTake,
+            Self::BoxDrop => HostIntrinsic::BoxDrop,
+            Self::BoxAlive => HostIntrinsic::BoxAlive,
+            Self::RawToJs => HostIntrinsic::RawToJs,
+            Self::RawFromJs => HostIntrinsic::RawFromJs,
+        }
+    }
+}
+
+impl TryFrom<HostIntrinsic> for HostBoxOp {
+    type Error = HostIntrinsic;
+
+    fn try_from(intrinsic: HostIntrinsic) -> Result<Self, Self::Error> {
+        match intrinsic {
+            HostIntrinsic::BoxNew => Ok(Self::BoxNew),
+            HostIntrinsic::BoxRef => Ok(Self::Borrow(BoxBorrowKind::Shared)),
+            HostIntrinsic::BoxMut => Ok(Self::Borrow(BoxBorrowKind::Mutable)),
+            HostIntrinsic::BoxVal => Ok(Self::BoxVal),
+            HostIntrinsic::BoxTake => Ok(Self::BoxTake),
+            HostIntrinsic::BoxDrop => Ok(Self::BoxDrop),
+            HostIntrinsic::BoxAlive => Ok(Self::BoxAlive),
+            HostIntrinsic::RawToJs => Ok(Self::RawToJs),
+            HostIntrinsic::RawFromJs => Ok(Self::RawFromJs),
+            other => Err(other),
+        }
+    }
+}
 
 /// Whether `marker` (stripped of `rcgjs.host.`) is handled by this module.
 #[cfg(test)]
@@ -45,7 +126,7 @@ fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
         return Some(BoxValMode::Zst);
     }
     let desc = cx.table.get(result_ty)?;
-    if cx.heap().native_string_enabled && desc.meta.candidate == RepresentationCandidate::String {
+    if cx.heap().native_string_enabled && desc.candidate() == RepresentationCandidate::String {
         return Some(BoxValMode::NativeString);
     }
     if cx.table.needs_clone(result_ty) {
@@ -76,19 +157,21 @@ pub(super) fn lower_marker(
     intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    match intrinsic {
-        HostIntrinsic::BoxNew => lower_box_new(cx, args),
-        HostIntrinsic::BoxRef | HostIntrinsic::BoxMut => lower_box_borrow(cx, intrinsic, args),
-        HostIntrinsic::BoxVal => lower_box_val(cx, op, args),
-        HostIntrinsic::BoxTake => lower_box_take(cx, op, args),
-        HostIntrinsic::BoxDrop => lower_box_drop(cx, args),
-        HostIntrinsic::BoxAlive => lower_box_alive(cx, args),
-        HostIntrinsic::RawToJs => lower_raw_to_js(cx, args),
-        HostIntrinsic::RawFromJs => lower_raw_from_js(cx, op, args),
-        other => Err(decline(
-            OpClass::Host,
-            format!("`{other}` is not a HostBox marker"),
-        )),
+    let box_op = HostBoxOp::try_from(intrinsic)
+        .map_err(|other| decline(OpClass::Host, format!("`{other}` is not a HostBox marker")))?;
+    lower_op(cx, op, box_op, args)
+}
+
+fn lower_op(cx: &mut JsCx<'_>, op: &Op, box_op: HostBoxOp, args: &[ValueId]) -> Res<Expr> {
+    match box_op {
+        HostBoxOp::BoxNew => lower_box_new(cx, args),
+        HostBoxOp::Borrow(kind) => lower_box_borrow(cx, kind, args),
+        HostBoxOp::BoxVal => lower_box_val(cx, op, args),
+        HostBoxOp::BoxTake => lower_box_take(cx, op, args),
+        HostBoxOp::BoxDrop => lower_box_drop(cx, args),
+        HostBoxOp::BoxAlive => lower_box_alive(cx, args),
+        HostBoxOp::RawToJs => lower_raw_to_js(cx, args),
+        HostBoxOp::RawFromJs => lower_raw_from_js(cx, op, args),
     }
 }
 
@@ -109,12 +192,12 @@ fn lower_box_val(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
     let cell_expr = cx.expr_of(*cell)?;
     match mode {
         BoxValMode::Zst => Ok(jsast::seq(vec![
-            jsast::rt_call(RtHelper::BoxVal.js_name(), vec![cell_expr]),
+            jsast::rt_call(ShimHelper::BoxVal.name(), vec![cell_expr]),
             jsast::undefined(),
         ])),
-        BoxValMode::Direct => Ok(jsast::rt_call(RtHelper::BoxVal.js_name(), vec![cell_expr])),
+        BoxValMode::Direct => Ok(jsast::rt_call(ShimHelper::BoxVal.name(), vec![cell_expr])),
         BoxValMode::NativeString => Ok(jsast::rt_call(
-            RtHelper::BoxValNstr.js_name(),
+            ShimHelper::BoxValNstr.name(),
             vec![cell_expr],
         )),
     }
@@ -134,7 +217,7 @@ fn lower_box_new(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
     if let Some(drop_cb) = box_drop_callback(cx, val_ty)? {
         rt_args.push(drop_cb);
     }
-    Ok(jsast::rt_call(RtHelper::BoxNew.js_name(), rt_args))
+    Ok(jsast::rt_call(ShimHelper::BoxNew.name(), rt_args))
 }
 
 /// Whether any wrapper layer along `ty`'s transparent chain defines its own `Drop` impl.
@@ -144,7 +227,7 @@ fn transparent_chain_has_own_drop(table: &TypeTable, ty: TypeId) -> bool {
         let Some(desc) = table.get(cur) else {
             return true;
         };
-        if desc.layout.has_own_drop {
+        if desc.layout.has_own_drop() {
             return true;
         }
         let Some(next) = desc.js.transparent else {
@@ -165,7 +248,7 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
     if !cx
         .table
         .get(val_ty)
-        .is_some_and(|desc| desc.layout.needs_drop)
+        .is_some_and(|desc| desc.layout.needs_drop())
     {
         return Ok(None);
     }
@@ -174,7 +257,7 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
         && cx
             .table
             .get(peeled)
-            .is_some_and(|desc| desc.layout.needs_drop)
+            .is_some_and(|desc| desc.layout.needs_drop())
     {
         let heap = cx.heap();
         let effectively_needs_drop = crate::analysis::heap::ty_effectively_needs_drop(
@@ -217,14 +300,14 @@ fn box_drop_callback(cx: &JsCx<'_>, val_ty: TypeId) -> Res<Option<Expr>> {
 
 /// Lowers `rcgjs.host.boxref(cell, closure)` and `rcgjs.host.boxmut(cell, closure)` to
 /// `__rt.box_ref(cell, ($c) => body(env, ref_of_c))` / `__rt.box_mut(...)`.
-fn lower_box_borrow(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId]) -> Res<Expr> {
+fn lower_box_borrow(cx: &mut JsCx<'_>, kind: BoxBorrowKind, args: &[ValueId]) -> Res<Expr> {
     let [cell, closure] = args else {
         return Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` takes a box handle and a closure"),
+            format!("`{kind}` takes a box handle and a closure"),
         ));
     };
-    let inner_ty = box_inner_ty(cx, intrinsic, *cell, *closure)?;
+    let inner_ty = box_inner_ty(cx, kind, *cell, *closure)?;
     let cell_expr = cx.expr_of(*cell)?;
     let closure_peeled = cx.table.peeled(cx.ty_of(*closure)?);
     let is_closure = matches!(
@@ -236,18 +319,21 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId
     let Expr::Call(callee, mut call_args) = call else {
         return Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` closure thunk did not produce a direct call"),
+            format!("`{kind}` closure thunk did not produce a direct call"),
         ));
     };
     let expected_args = if is_closure { 2 } else { 1 };
-    let valid_param = matches!(call_args.last(), Some(Expr::Ident(name)) if name == "$a0");
+    let valid_param = matches!(call_args.last(), Some(jsast::ArgOrElem::Value(Expr::Ident(name))) if name == "$a0");
     if call_args.len() != expected_args || !valid_param {
         return Err(decline(
             OpClass::Host,
-            format!("`{intrinsic}` closure must take exactly one reference argument"),
+            format!("`{kind}` closure must take exactly one reference argument"),
         ));
     }
-    let cell_param = if matches!(call_args.first(), Some(Expr::Ident(name)) if name == "$c") {
+    let cell_param = if matches!(
+        call_args.first(),
+        Some(jsast::ArgOrElem::Value(Expr::Ident(name))) if name == "$c"
+    ) {
         "$bc"
     } else {
         "$c"
@@ -255,22 +341,20 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId
     let ref_of_cell = if cx.table.is_zst(inner_ty) {
         jsast::undefined()
     } else if cx.table.is_indirect(inner_ty) {
-        jsast::member(jsast::id(cell_param), "$v")
+        ptr::prop(jsast::id(cell_param), PtrProp::BoxVal)
     } else {
-        ptr::slot(jsast::id(cell_param), jsast::string("$v"))
+        ptr::slot(
+            jsast::id(cell_param),
+            jsast::string(PtrProp::BoxVal.as_str()),
+        )
     };
     if let Some(last) = call_args.last_mut() {
-        *last = ref_of_cell;
+        *last = jsast::ArgOrElem::Value(ref_of_cell);
     }
     let callback = jsast::arrow(vec![cell_param.to_owned()], Expr::Call(callee, call_args));
-    let rt_helper = if intrinsic == HostIntrinsic::BoxRef {
-        RtHelper::BoxRef
-    } else {
-        RtHelper::BoxMut
-    };
     Ok(super::ptr::sequenced(
         setup,
-        jsast::rt_call(rt_helper.js_name(), vec![cell_expr, callback]),
+        jsast::rt_call(kind.shim_helper().name(), vec![cell_expr, callback]),
     ))
 }
 
@@ -279,7 +363,7 @@ fn lower_box_borrow(cx: &mut JsCx<'_>, intrinsic: HostIntrinsic, args: &[ValueId
 /// CGUs), falling back to inspecting the closure's `&T` / `&mut T` parameter type.
 fn box_inner_ty(
     cx: &JsCx<'_>,
-    intrinsic: HostIntrinsic,
+    kind: BoxBorrowKind,
     cell: ValueId,
     closure: ValueId,
 ) -> Res<TypeId> {
@@ -298,7 +382,7 @@ fn box_inner_ty(
     }
     Err(decline(
         OpClass::Host,
-        format!("`{intrinsic}` cannot determine the boxed value type"),
+        format!("`{kind}` cannot determine the boxed value type"),
     ))
 }
 
@@ -360,7 +444,7 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
         ));
     };
     let cell_expr = cx.expr_of(*cell)?;
-    let take_call = jsast::rt_call(RtHelper::BoxTake.js_name(), vec![cell_expr]);
+    let take_call = jsast::rt_call(ShimHelper::BoxTake.name(), vec![cell_expr]);
     let Some(result) = op.result else {
         return Ok(take_call);
     };
@@ -379,7 +463,8 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
         ));
     };
 
-    let tmp = jsast::id(cx.alloc_temp());
+    let tmp_name = cx.alloc_temp();
+    let tmp = jsast::id(tmp_name.clone());
     let is_niche = matches!(
         cx.table.enum_repr(peeled),
         Some(EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })
@@ -414,7 +499,10 @@ fn lower_box_take(cx: &mut JsCx<'_>, op: &Op, args: &[ValueId]) -> Res<Expr> {
                 "`rcgjs.host.boxtake` `Option` result has no enum representation",
             )
         })?;
-    let setup = Some(jsast::assign(tmp.clone(), take_call));
+    let setup = Some(jsast::assign(
+        jsast::AssignTarget::ident(tmp_name),
+        take_call,
+    ));
     let chosen = jsast::cond(jsast::member(tmp, "ok"), some_val, none_val);
     Ok(super::ptr::sequenced(setup, chosen))
 }
@@ -428,7 +516,7 @@ fn lower_box_drop(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
         ));
     };
     Ok(jsast::rt_call(
-        RtHelper::BoxDrop.js_name(),
+        ShimHelper::BoxDrop.name(),
         vec![cx.expr_of(*cell)?],
     ))
 }
@@ -442,7 +530,7 @@ fn lower_box_alive(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
         ));
     };
     Ok(jsast::rt_call(
-        RtHelper::BoxAlive.js_name(),
+        ShimHelper::BoxAlive.name(),
         vec![cx.expr_of(*cell)?],
     ))
 }
@@ -488,15 +576,13 @@ mod tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::CallerLocation;
     use rcgjs_object::jir::semantic::{
-        AbiSignature, CallSemantic, Callee, DefinitionId, HostPayload, InlineHint, ItemId,
-        Signature, TypeId,
+        AbiSignature, CallSemantic, DefinitionId, HostPayload, InlineHint, ItemId, Signature,
+        TypeId,
     };
     use rcgjs_object::jir::types::{
-        AllocatorIdentity, EnumRepr, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm,
-        RepresentationCandidate, TransparentField, TypeDescriptor, TypeKind, TypeMeta,
-        VariantDescriptor,
+        AllocatorIdentity, EnumRepr, FieldDescriptor, FieldKey, JsFacts, LayoutFacts,
+        RepresentationCandidate, TransparentField, TypeDescriptor, TypeKind, VariantDescriptor,
     };
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use rcgjs_object::opts::Opts;
     use test_node::Node;
 
@@ -554,21 +640,19 @@ mod tests {
         needs_drop: bool,
         zst: bool,
     ) -> TypeDescriptor {
+        let mut layout = if zst {
+            LayoutFacts::zst()
+        } else {
+            LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+        };
+        if needs_drop {
+            layout.drop = rcgjs_object::jir::types::DropKind::Structural;
+        }
         TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(if zst { 0 } else { 4 }),
-                unsized_prefix: None,
-                align: Some(if zst { 1 } else { 4 }),
-                sized: true,
-                zst,
-                one_zst: zst,
-                needs_drop,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout,
             js: JsFacts {
                 int: None,
                 is_indirect,
@@ -578,7 +662,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -587,32 +670,10 @@ mod tests {
     }
 
     fn empty_summary() -> rcgjs_object::jir::summary::ItemSummary {
-        use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
-        ItemSummary {
-            key: SemanticKey {
-                link_name: "test_fn".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        }
+        rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+            rcgjs_object::item::JsName::from("test_fn"),
+            None,
+        )
     }
 
     fn register_option(
@@ -629,35 +690,33 @@ mod tests {
             id,
             TypeKind::Adt {
                 def: def(500 + id.0 as u64),
-                form: NominalForm::Enum,
                 args: vec![inner],
-                niche: None,
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_name,
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        fields: Vec::new(),
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_name,
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        fields: vec![FieldDescriptor {
-                            key: if transparent_field {
-                                FieldKey::Transparent
-                            } else {
-                                FieldKey::Name(field_name)
-                            },
-                            ty: inner,
-                            offset: 0,
-                        }],
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: vec![FieldDescriptor {
+                                key: if transparent_field {
+                                    FieldKey::Transparent
+                                } else {
+                                    FieldKey::Name(field_name)
+                                },
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             matches!(
                 repr,
@@ -666,8 +725,50 @@ mod tests {
             false,
             false,
         );
-        desc.js.enum_repr = Some(repr);
+        let (wire_repr, spec_repr) = match repr {
+            EnumRepr::Number { width, signed } => (
+                rcgjs_object::jir::types::WireEnumRepr::Number { width, signed },
+                None,
+            ),
+            EnumRepr::Tag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                None,
+            ),
+            EnumRepr::State => (rcgjs_object::jir::types::WireEnumRepr::State, None),
+            EnumRepr::IntTag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless }),
+            ),
+            EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                }),
+            ),
+            EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(
+                    rcgjs_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+                        none_variant,
+                        some_variant,
+                        some_field,
+                    },
+                ),
+            ),
+        };
+        desc.js.enum_repr = Some(wire_repr);
         interns.intern_type(desc);
+        if let Some(spec) = spec_repr {
+            interns.types.set_specialized_enum_repr(id, spec);
+        }
     }
 
     fn build_interns() -> Interns {
@@ -684,7 +785,7 @@ mod tests {
             I32,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             false,
@@ -694,7 +795,7 @@ mod tests {
             HANDLE,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             false,
             false,
@@ -704,10 +805,12 @@ mod tests {
             INDIRECT_COPY,
             TypeKind::Adt {
                 def: def(101),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             true,
             false,
@@ -717,10 +820,12 @@ mod tests {
             INDIRECT_DROP,
             TypeKind::Adt {
                 def: def(102),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
@@ -730,10 +835,12 @@ mod tests {
             DIRECT_DROP,
             TypeKind::Adt {
                 def: def(103),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             false,
             true,
@@ -743,10 +850,12 @@ mod tests {
             ZST_DROP,
             TypeKind::Adt {
                 def: def(104),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             false,
             true,
@@ -757,16 +866,18 @@ mod tests {
             GUARD_WRAP,
             TypeKind::Adt {
                 def: def(105),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             false,
             true,
             false,
         );
-        guard.layout.has_own_drop = true;
+        guard.layout.drop = rcgjs_object::jir::types::DropKind::Own;
         guard.js.transparent = Some(TransparentField { field: 0, ty: I32 });
         guard.js.peeled = I32;
         interns.intern_type(guard);
@@ -776,17 +887,19 @@ mod tests {
             NATIVE_STRING,
             TypeKind::Adt {
                 def: def(106),
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                niche: None,
-                variants: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             true,
             true,
             false,
         );
-        nstr.meta.candidate = RepresentationCandidate::String;
-        nstr.meta.allocator = AllocatorIdentity::Global;
+        nstr.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        nstr.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.intern_type(nstr);
 
         for (vec_id, elem_id, d) in [
@@ -797,17 +910,19 @@ mod tests {
                 vec_id,
                 TypeKind::Adt {
                     def: def(d),
-                    form: NominalForm::Struct,
                     args: vec![elem_id],
-                    niche: None,
-                    variants: Vec::new(),
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 true,
                 true,
                 false,
             );
-            nvec.meta.candidate = RepresentationCandidate::Vec;
-            nvec.meta.allocator = AllocatorIdentity::Global;
+            nvec.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+            nvec.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
             interns.intern_type(nvec);
         }
 
@@ -825,10 +940,12 @@ mod tests {
                 box_id,
                 TypeKind::Adt {
                     def: def(200),
-                    form: NominalForm::Struct,
                     args: vec![inner],
-                    niche: None,
-                    variants: Vec::new(),
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 false,
                 false,
@@ -874,7 +991,6 @@ mod tests {
             inputs: vec![REF_I32],
             output: I32,
             abi: rcgjs_object::jir::types::SigAbi::Rust,
-            spread_arity: None,
             track_caller: false,
             unwind: false,
         });
@@ -967,15 +1083,13 @@ mod tests {
         let _call = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: crate::jir::repr::RCallee::Direct {
                     item: item(2),
                     link_name,
                 },
-                function: None,
                 args: params,
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
-                host: Some(HostPayload::Marker {
+                semantic: CallSemantic::Host(HostPayload::Marker {
                     section,
                     def: def(2),
                     helpers: Vec::new(),
@@ -1018,8 +1132,7 @@ mod tests {
             },
             ItemEntry {
                 name: "user_cb".to_owned(),
-                params: 1 + arity,
-                abi_known: true,
+                params: Some(1 + arity),
                 result: Some(I32),
                 arguments: if arity == 1 {
                     vec![CLOSURE_TY, TUPLE_REF_I32]
@@ -1325,8 +1438,7 @@ mod tests {
             },
             ItemEntry {
                 name: "clone_i32".to_owned(),
-                params: 1,
-                abi_known: true,
+                params: Some(1),
                 result: Some(I32),
                 arguments: vec![REF_I32],
                 caller_location: false,
@@ -1922,5 +2034,21 @@ console.log("RAW_TO_FROM_JS_OK");
             .is_err(),
             "arbitrary indirect struct must fall back to Clone::clone"
         );
+    }
+
+    #[test]
+    fn host_box_op_try_from_matches_is_host_box_and_round_trips() {
+        for &intrinsic in HostIntrinsic::ALL {
+            let parsed = HostBoxOp::try_from(intrinsic);
+            assert_eq!(
+                parsed.is_ok(),
+                intrinsic.is_host_box(),
+                "HostBoxOp::try_from({intrinsic:?}) diverged from HostIntrinsic::is_host_box"
+            );
+            match parsed {
+                Ok(op) => assert_eq!(op.intrinsic(), intrinsic),
+                Err(other) => assert_eq!(other, intrinsic),
+            }
+        }
     }
 }

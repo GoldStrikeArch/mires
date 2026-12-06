@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use super::ast::{ArrowBody, Expr, ImportSpecifiers, Stmt};
+use super::ast::{ArrowBody, AssignTarget, Expr, ImportSpecifiers, Stmt};
 
 /// Calls `f` with every identifier a statement mentions, in source order.
 ///
@@ -41,24 +41,24 @@ pub fn visit_bindings(stmt: &Stmt, f: &mut impl FnMut(&str)) {
     BindingVisitor { f }.visit_stmt(stmt);
 }
 
-/// Collects every referenced and bound identifier name occurring inside `expressions`.
-pub(super) fn expression_names<'a>(
-    expressions: impl IntoIterator<Item = &'a Expr>,
-) -> BTreeSet<String> {
+/// Collects every referenced and bound identifier name occurring inside `target` and `value`.
+pub(super) fn target_and_expr_names(target: &AssignTarget, value: &Expr) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for expression in expressions {
-        {
-            let mut insert = |name: &str| {
-                names.insert(name.to_owned());
-            };
-            IdentVisitor { f: &mut insert }.visit_expr(expression);
-        }
-        {
-            let mut insert = |name: &str| {
-                names.insert(name.to_owned());
-            };
-            BindingVisitor { f: &mut insert }.visit_expr(expression);
-        }
+    {
+        let mut insert = |name: &str| {
+            names.insert(name.to_owned());
+        };
+        let mut v = IdentVisitor { f: &mut insert };
+        v.visit_assign_target(target);
+        v.visit_expr(value);
+    }
+    {
+        let mut insert = |name: &str| {
+            names.insert(name.to_owned());
+        };
+        let mut v = BindingVisitor { f: &mut insert };
+        v.visit_assign_target(target);
+        v.visit_expr(value);
     }
     names
 }
@@ -73,6 +73,14 @@ impl<F: FnMut(&str)> Visit for IdentVisitor<'_, F> {
             (self.f)(name);
         } else {
             walk_expr(self, expr);
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Ident(name) = target {
+            (self.f)(name);
+        } else {
+            walk_assign_target(self, target);
         }
     }
 }
@@ -221,12 +229,15 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
             }
             Stmt::Switch(disc, cases) => {
                 self.expr(disc);
-                self.enter_scope(cases.iter().flat_map(|case| &case.body), std::iter::empty());
+                self.enter_scope(
+                    cases.iter().flat_map(|case| case.body()),
+                    std::iter::empty(),
+                );
                 for case in cases {
-                    for test in &case.tests {
+                    for test in case.tests() {
                         self.expr(test);
                     }
-                    for stmt in &case.body {
+                    for stmt in case.body() {
                         self.stmt(stmt);
                     }
                 }
@@ -243,7 +254,7 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
                 self.leave_scope();
             }
             Stmt::Labeled(_, inner) => self.stmt(inner),
-            Stmt::LoopForever(_, body) | Stmt::Block(body) => self.stmts(body),
+            Stmt::LoopForever(body) | Stmt::Block(body) => self.stmts(body),
             Stmt::While(test, body) => {
                 self.expr(test);
                 self.stmts(body);
@@ -271,6 +282,26 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
         }
     }
 
+    fn assign_target(&mut self, target: &'ast AssignTarget) {
+        match target {
+            AssignTarget::Ident(name) => {
+                if !self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .any(|scope| scope.contains(name.as_str()))
+                {
+                    (self.f)(name);
+                }
+            }
+            AssignTarget::Member(obj, _) => self.expr(obj),
+            AssignTarget::Index(obj, index) => {
+                self.expr(obj);
+                self.expr(index);
+            }
+        }
+    }
+
     fn expr(&mut self, expr: &'ast Expr) {
         match expr {
             Expr::Ident(name) => {
@@ -291,14 +322,16 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
             Expr::Call(callee, args) | Expr::New(callee, args) => {
                 self.expr(callee);
                 for arg in args {
-                    self.expr(arg);
+                    self.expr(arg.expr());
                 }
             }
-            Expr::Unary(_, operand) | Expr::Spread(operand) => self.expr(operand),
-            Expr::Binary(_, lhs, rhs)
-            | Expr::Assign(lhs, rhs)
-            | Expr::CompoundAssign(_, lhs, rhs) => {
+            Expr::Unary(_, operand) => self.expr(operand),
+            Expr::Binary(_, lhs, rhs) => {
                 self.expr(lhs);
+                self.expr(rhs);
+            }
+            Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+                self.assign_target(target);
                 self.expr(rhs);
             }
             Expr::Cond(test, consequent, alternate) => {
@@ -311,7 +344,12 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
                     self.expr(value);
                 }
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                for item in items {
+                    self.expr(item.expr());
+                }
+            }
+            Expr::Seq(items) => {
                 for item in items {
                     self.expr(item);
                 }
@@ -352,6 +390,22 @@ pub trait Visit: Sized {
     fn visit_expr(&mut self, expr: &Expr) {
         walk_expr(self, expr);
     }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        walk_assign_target(self, target);
+    }
+}
+
+/// Visits every child expression of `target` using `visitor`.
+pub fn walk_assign_target<V: Visit>(visitor: &mut V, target: &AssignTarget) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Index(obj, idx) => {
+            visitor.visit_expr(obj);
+            visitor.visit_expr(idx);
+        }
+    }
 }
 
 /// Visits every child of `stmt` using `visitor`.
@@ -380,14 +434,14 @@ pub fn walk_stmt<V: Visit>(visitor: &mut V, stmt: &Stmt) {
         Stmt::Switch(disc, cases) => {
             visitor.visit_expr(disc);
             for case in cases {
-                for test in &case.tests {
+                for test in case.tests() {
                     visitor.visit_expr(test);
                 }
-                visitor.visit_stmts(&case.body);
+                visitor.visit_stmts(case.body());
             }
         }
         Stmt::Labeled(_, inner) => visitor.visit_stmt(inner),
-        Stmt::LoopForever(_, body) | Stmt::Block(body) => visitor.visit_stmts(body),
+        Stmt::LoopForever(body) | Stmt::Block(body) => visitor.visit_stmts(body),
         Stmt::While(test, body) => {
             visitor.visit_expr(test);
             visitor.visit_stmts(body);
@@ -409,18 +463,19 @@ pub fn walk_stmt<V: Visit>(visitor: &mut V, stmt: &Stmt) {
 /// Visits every child of `expr` using `visitor`.
 pub fn walk_expr<V: Visit>(visitor: &mut V, expr: &Expr) {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => visitor.visit_expr(obj),
-        Expr::Index(a, b)
-        | Expr::Binary(_, a, b)
-        | Expr::Assign(a, b)
-        | Expr::CompoundAssign(_, a, b) => {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr(obj),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
             visitor.visit_expr(a);
             visitor.visit_expr(b);
+        }
+        Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+            visitor.visit_assign_target(target);
+            visitor.visit_expr(rhs);
         }
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             visitor.visit_expr(callee);
             for arg in args {
-                visitor.visit_expr(arg);
+                visitor.visit_expr(arg.expr());
             }
         }
         Expr::Cond(c, t, e) => {
@@ -433,7 +488,12 @@ pub fn walk_expr<V: Visit>(visitor: &mut V, expr: &Expr) {
                 visitor.visit_expr(v);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                visitor.visit_expr(item.expr());
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 visitor.visit_expr(item);
             }
@@ -471,6 +531,25 @@ pub trait TryVisit: Sized {
     fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         try_walk_expr(self, expr)
     }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<Self::Break> {
+        try_walk_assign_target(self, target)
+    }
+}
+
+/// Visits every child expression of `target` using short-circuiting `visitor`.
+pub fn try_walk_assign_target<V: TryVisit>(
+    visitor: &mut V,
+    target: &AssignTarget,
+) -> ControlFlow<V::Break> {
+    match target {
+        AssignTarget::Ident(_) => ControlFlow::Continue(()),
+        AssignTarget::Member(obj, _) => visitor.visit_expr(obj),
+        AssignTarget::Index(obj, idx) => {
+            visitor.visit_expr(obj)?;
+            visitor.visit_expr(idx)
+        }
+    }
 }
 
 /// Visits every child of `stmt` using short-circuiting `visitor`.
@@ -502,15 +581,15 @@ pub fn try_walk_stmt<V: TryVisit>(visitor: &mut V, stmt: &Stmt) -> ControlFlow<V
         Stmt::Switch(disc, cases) => {
             visitor.visit_expr(disc)?;
             for case in cases {
-                for test in &case.tests {
+                for test in case.tests() {
                     visitor.visit_expr(test)?;
                 }
-                visitor.visit_stmts(&case.body)?;
+                visitor.visit_stmts(case.body())?;
             }
             ControlFlow::Continue(())
         }
         Stmt::Labeled(_, inner) => visitor.visit_stmt(inner),
-        Stmt::LoopForever(_, body) | Stmt::Block(body) => visitor.visit_stmts(body),
+        Stmt::LoopForever(body) | Stmt::Block(body) => visitor.visit_stmts(body),
         Stmt::While(test, body) => {
             visitor.visit_expr(test)?;
             visitor.visit_stmts(body)
@@ -532,18 +611,19 @@ pub fn try_walk_stmt<V: TryVisit>(visitor: &mut V, stmt: &Stmt) -> ControlFlow<V
 /// Visits every child of `expr` using short-circuiting `visitor`.
 pub fn try_walk_expr<V: TryVisit>(visitor: &mut V, expr: &Expr) -> ControlFlow<V::Break> {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => visitor.visit_expr(obj),
-        Expr::Index(a, b)
-        | Expr::Binary(_, a, b)
-        | Expr::Assign(a, b)
-        | Expr::CompoundAssign(_, a, b) => {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr(obj),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
             visitor.visit_expr(a)?;
             visitor.visit_expr(b)
+        }
+        Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+            visitor.visit_assign_target(target)?;
+            visitor.visit_expr(rhs)
         }
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             visitor.visit_expr(callee)?;
             for arg in args {
-                visitor.visit_expr(arg)?;
+                visitor.visit_expr(arg.expr())?;
             }
             ControlFlow::Continue(())
         }
@@ -558,7 +638,13 @@ pub fn try_walk_expr<V: TryVisit>(visitor: &mut V, expr: &Expr) -> ControlFlow<V
             }
             ControlFlow::Continue(())
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                visitor.visit_expr(item.expr())?;
+            }
+            ControlFlow::Continue(())
+        }
+        Expr::Seq(items) => {
             for item in items {
                 visitor.visit_expr(item)?;
             }
@@ -685,6 +771,22 @@ pub trait VisitMut: Sized {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         walk_expr_mut(self, expr);
     }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        walk_assign_target_mut(self, target);
+    }
+}
+
+/// Mutably visits every child expression of `target` using `visitor`.
+pub fn walk_assign_target_mut<V: VisitMut>(visitor: &mut V, target: &mut AssignTarget) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member(obj, _) => visitor.visit_expr_mut(obj),
+        AssignTarget::Index(obj, idx) => {
+            visitor.visit_expr_mut(obj);
+            visitor.visit_expr_mut(idx);
+        }
+    }
 }
 
 /// Mutably visits every statement in `stmts` using `visitor`.
@@ -731,14 +833,14 @@ pub fn walk_stmt_mut<V: VisitMut>(visitor: &mut V, stmt: &mut Stmt) {
         Stmt::Switch(disc, cases) => {
             visitor.visit_expr_mut(disc);
             for case in cases {
-                for test in &mut case.tests {
+                for test in case.tests_mut() {
                     visitor.visit_expr_mut(test);
                 }
-                visitor.visit_block_mut(&mut case.body);
+                visitor.visit_block_mut(case.body_mut());
             }
         }
         Stmt::Labeled(_, inner) => visitor.visit_stmt_mut(inner),
-        Stmt::LoopForever(_, body) | Stmt::Block(body) => visitor.visit_block_mut(body),
+        Stmt::LoopForever(body) | Stmt::Block(body) => visitor.visit_block_mut(body),
         Stmt::While(test, body) => {
             visitor.visit_expr_mut(test);
             visitor.visit_block_mut(body);
@@ -760,20 +862,19 @@ pub fn walk_stmt_mut<V: VisitMut>(visitor: &mut V, stmt: &mut Stmt) {
 /// Mutably visits every child of `expr` using `visitor`.
 pub fn walk_expr_mut<V: VisitMut>(visitor: &mut V, expr: &mut Expr) {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => {
-            visitor.visit_expr_mut(obj)
-        }
-        Expr::Index(a, b)
-        | Expr::Binary(_, a, b)
-        | Expr::Assign(a, b)
-        | Expr::CompoundAssign(_, a, b) => {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr_mut(obj),
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
             visitor.visit_expr_mut(a);
             visitor.visit_expr_mut(b);
+        }
+        Expr::Assign(target, rhs) | Expr::CompoundAssign(_, target, rhs) => {
+            visitor.visit_assign_target_mut(target);
+            visitor.visit_expr_mut(rhs);
         }
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             visitor.visit_expr_mut(callee);
             for arg in args {
-                visitor.visit_expr_mut(arg);
+                visitor.visit_expr_mut(arg.expr_mut());
             }
         }
         Expr::Cond(c, t, e) => {
@@ -786,7 +887,12 @@ pub fn walk_expr_mut<V: VisitMut>(visitor: &mut V, expr: &mut Expr) {
                 visitor.visit_expr_mut(v);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                visitor.visit_expr_mut(item.expr_mut());
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 visitor.visit_expr_mut(item);
             }

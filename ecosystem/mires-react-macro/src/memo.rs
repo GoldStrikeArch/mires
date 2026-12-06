@@ -83,16 +83,58 @@ pub(crate) fn apply_auto_memo(item_fn: &mut ItemFn) {
 // Slot allocator, dependency places, and binding environment
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct DepSlotIdx(u32);
+
+impl DepSlotIdx {
+    fn tokens(self) -> TokenStream {
+        let idx = self.0;
+        quote! { ::mires_react::__private::DepSlot::new(#idx) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ValueSlotIdx(u32);
+
+impl ValueSlotIdx {
+    fn tokens(self) -> TokenStream {
+        let idx = self.0;
+        quote! { ::mires_react::__private::ValueSlot::new(#idx) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyedSlotIdx(u32);
+
+impl KeyedSlotIdx {
+    fn tokens(self) -> TokenStream {
+        let idx = self.0;
+        quote! { ::mires_react::__private::KeyedSlot::new(#idx) }
+    }
+}
+
 #[derive(Default)]
 struct SlotAlloc {
     next: u32,
 }
 
 impl SlotAlloc {
-    fn alloc(&mut self) -> u32 {
+    fn alloc_raw(&mut self) -> u32 {
         let slot = self.next;
         self.next += 1;
         slot
+    }
+
+    fn alloc_dep(&mut self) -> DepSlotIdx {
+        DepSlotIdx(self.alloc_raw())
+    }
+
+    fn alloc_value(&mut self) -> ValueSlotIdx {
+        ValueSlotIdx(self.alloc_raw())
+    }
+
+    fn alloc_keyed(&mut self) -> KeyedSlotIdx {
+        KeyedSlotIdx(self.alloc_raw())
     }
 
     fn count(&self) -> u32 {
@@ -125,7 +167,7 @@ impl DepPlace {
                 if let Some(origin) = env
                     .bindings
                     .get(&id.to_string())
-                    .and_then(|b| b.fallback_origin.as_ref())
+                    .and_then(BindingState::fallback_origin)
                 {
                     quote! {
                         ::mires_react::__private::MemoDepProbe(&#id)
@@ -140,7 +182,7 @@ impl DepPlace {
                 if let Some(origin) = env
                     .bindings
                     .get(&base.to_string())
-                    .and_then(|b| b.fallback_origin.as_ref())
+                    .and_then(BindingState::fallback_origin)
                 {
                     quote! {
                         ::mires_react::__private::MemoDepProbe(&#base.#field)
@@ -155,28 +197,46 @@ impl DepPlace {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BindingKind {
-    Reactive,
+#[derive(Clone)]
+enum BindingState {
+    Reactive {
+        known_non_dep: bool,
+        root_sources: BTreeSet<String>,
+        /// Unmoved `MemoDep`-compatible ancestor binding (such as a `State<T>` handle) used via
+        /// `.or_else(...)` when this binding's own concrete type does not implement `MemoDep`.
+        fallback_origin: Option<Ident>,
+        provenance_deps: Option<Vec<DepPlace>>,
+    },
     Stable,
     ImpureRef,
     ImpureDerived,
     Mutable,
 }
 
-#[derive(Clone)]
-struct BindingInfo {
-    kind: BindingKind,
-    known_non_dep: bool,
-    root_sources: BTreeSet<String>,
-    /// Unmoved `MemoDep`-compatible ancestor binding (such as a `State<T>` handle) used via
-    /// `.or_else(...)` when this binding's own concrete type does not implement `MemoDep`.
-    fallback_origin: Option<Ident>,
-    provenance_deps: Option<Vec<DepPlace>>,
+impl BindingState {
+    fn fallback_origin(&self) -> Option<&Ident> {
+        match self {
+            Self::Reactive {
+                fallback_origin, ..
+            } => fallback_origin.as_ref(),
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+        }
+    }
+
+    fn root_sources(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Reactive { root_sources, .. } => Some(root_sources),
+            Self::Stable | Self::ImpureRef | Self::ImpureDerived | Self::Mutable => None,
+        }
+    }
+
+    fn is_impure_or_mut(&self) -> bool {
+        matches!(self, Self::ImpureRef | Self::ImpureDerived | Self::Mutable)
+    }
 }
 
 struct BindingEnv {
-    bindings: HashMap<String, BindingInfo>,
+    bindings: HashMap<String, BindingState>,
     all_root_sources: BTreeSet<String>,
     moved_idents: HashSet<String>,
 }
@@ -194,26 +254,25 @@ impl BindingEnv {
 
         for param in params {
             let name = param.ident.to_string();
-            let kind = if param.is_mut {
-                BindingKind::Mutable
+            let state = if param.is_mut {
+                if !name.starts_with('_') {
+                    all_root_sources.insert(name.clone());
+                }
+                BindingState::Mutable
             } else {
-                BindingKind::Reactive
-            };
-            let mut roots = BTreeSet::new();
-            if !name.starts_with('_') {
-                roots.insert(name.clone());
-                all_root_sources.insert(name.clone());
-            }
-            bindings.insert(
-                name,
-                BindingInfo {
-                    kind,
+                let mut roots = BTreeSet::new();
+                if !name.starts_with('_') {
+                    roots.insert(name.clone());
+                    all_root_sources.insert(name.clone());
+                }
+                BindingState::Reactive {
                     known_non_dep: !is_known_memo_dep_type(param.ty),
                     root_sources: roots,
                     fallback_origin: None,
                     provenance_deps: None,
-                },
-            );
+                }
+            };
+            bindings.insert(name, state);
         }
 
         // Pre-scan unconditional hook bindings so `all_root_sources` reflects the whole
@@ -235,22 +294,23 @@ impl BindingEnv {
         !self.moved_idents.contains(name)
     }
 
-    fn register_root(&mut self, name: String, kind: BindingKind, known_non_dep: bool) {
+    fn register_reactive_root(&mut self, name: String, known_non_dep: bool) {
         let mut root_sources = BTreeSet::new();
-        if kind == BindingKind::Reactive {
-            root_sources.insert(name.clone());
-            self.all_root_sources.insert(name.clone());
-        }
+        root_sources.insert(name.clone());
+        self.all_root_sources.insert(name.clone());
         self.bindings.insert(
             name,
-            BindingInfo {
-                kind,
+            BindingState::Reactive {
                 known_non_dep,
                 root_sources,
                 fallback_origin: None,
                 provenance_deps: None,
             },
         );
+    }
+
+    fn register_state(&mut self, name: String, state: BindingState) {
+        self.bindings.insert(name, state);
     }
 
     /// Resolves raw free places into probeable effective dependencies, rejecting impure or
@@ -261,24 +321,29 @@ impl BindingEnv {
 
         for place in raw {
             let root = place.root_name();
-            let Some(info) = self.bindings.get(&root) else {
+            let Some(state) = self.bindings.get(&root) else {
                 continue;
             };
-            match info.kind {
-                BindingKind::Stable => continue,
-                BindingKind::ImpureRef | BindingKind::ImpureDerived | BindingKind::Mutable => {
-                    return None;
+            let BindingState::Reactive {
+                known_non_dep,
+                root_sources: info_roots,
+                fallback_origin,
+                provenance_deps,
+            } = state
+            else {
+                if matches!(state, BindingState::Stable) {
+                    continue;
                 }
-                BindingKind::Reactive => {}
-            }
-            root_sources.extend(info.root_sources.iter().cloned());
+                return None;
+            };
+            root_sources.extend(info_roots.iter().cloned());
 
             match place {
                 DepPlace::Field(_, _) => push_unique_place(&mut places, place.clone()),
                 DepPlace::Ident(_) => {
-                    if !info.known_non_dep || info.fallback_origin.is_some() {
+                    if !known_non_dep || fallback_origin.is_some() {
                         push_unique_place(&mut places, place.clone());
-                    } else if let Some(prov) = &info.provenance_deps {
+                    } else if let Some(prov) = provenance_deps {
                         if prov.is_empty() || !prov.iter().all(|p| self.is_unmoved(&p.root_name()))
                         {
                             return None;
@@ -306,7 +371,7 @@ impl BindingEnv {
             DepPlace::Ident(id) => self
                 .bindings
                 .get(&id.to_string())
-                .and_then(|b| b.fallback_origin.as_ref())
+                .and_then(BindingState::fallback_origin)
                 .is_none_or(|orig| !direct_idents.contains(&orig.to_string())),
             DepPlace::Field(_, _) => true,
         });
@@ -385,18 +450,19 @@ fn try_whole_component_memo(block_slot: &mut Box<Block>, params: &[FnParam<'_>])
     let body_stmts = &stmts[leading_end..];
 
     let total_slots = (dep_params.len() as u32) + 1;
-    let out_slot = dep_params.len() as u32;
+    let out_slot = ValueSlotIdx(dep_params.len() as u32).tokens();
 
     let gated_expr: TokenStream = if dep_params.is_empty() {
-        quote! {
-            if #cache_ident.is_sentinel(0u32) {
+        quote! {{
+            let __mires_slot = ::mires_react::__private::ValueSlot::<::mires_react::__private::Element>::new(0u32);
+            if #cache_ident.is_sentinel(__mires_slot) {
                 let __mires_el: ::mires_react::__private::Element = { #(#body_stmts)* };
-                #cache_ident.set_element(0u32, __mires_el);
+                #cache_ident.set_element(__mires_slot, __mires_el);
                 __mires_el
             } else {
-                #cache_ident.get_element(0u32)
+                #cache_ident.get_element(__mires_slot)
             }
-        }
+        }}
     } else {
         let dep_vars: Vec<Ident> = (0..dep_params.len())
             .map(|i| format_ident!("__mires_d{i}", span = Span::mixed_site()))
@@ -407,11 +473,11 @@ fn try_whole_component_memo(block_slot: &mut Box<Block>, params: &[FnParam<'_>])
             }
         });
         let dirty_checks = dep_vars.iter().enumerate().map(|(i, dv)| {
-            let slot = i as u32;
+            let slot = DepSlotIdx(i as u32).tokens();
             quote! { #cache_ident.dep_key_changed(#slot, #dv) }
         });
         let store_deps = dep_vars.iter().enumerate().map(|(i, dv)| {
-            let slot = i as u32;
+            let slot = DepSlotIdx(i as u32).tokens();
             quote! { #cache_ident.set_dep_key(#slot, #dv); }
         });
 
@@ -567,7 +633,7 @@ fn transform_local_stmt(
     {
         if let Some(eff) = env.resolve_effective_deps(&raw_places) {
             if eff.root_sources.is_empty() {
-                let slot = alloc.alloc();
+                let slot = alloc.alloc_value().tokens();
                 let orig_expr = &init.expr;
                 let ty_ann = extract_pat_type(&local.pat);
                 let init_binding = if let Some(ty) = ty_ann {
@@ -575,19 +641,20 @@ fn transform_local_stmt(
                 } else {
                     quote! { let __mires_cb = #orig_expr; }
                 };
-                if let Ok(wrapped) = syn::parse2::<Expr>(quote! {
-                    if #cache_ident.is_sentinel(#slot) {
+                if let Ok(wrapped) = syn::parse2::<Expr>(quote! {{
+                    let __mires_slot = #slot;
+                    if #cache_ident.is_sentinel(__mires_slot) {
                         #init_binding
-                        #cache_ident.set_callback(#slot, &__mires_cb);
+                        #cache_ident.set_callback(__mires_slot, &__mires_cb);
                         __mires_cb
                     } else {
-                        #cache_ident.get_callback(#slot)
+                        #cache_ident.get_callback(__mires_slot)
                     }
-                }) {
+                }}) {
                     if let Some(init_mut) = local.init.as_mut() {
                         *init_mut.expr = wrapped;
                     }
-                    env.register_root(pat_idents[0].0.to_string(), BindingKind::Stable, false);
+                    env.register_state(pat_idents[0].0.to_string(), BindingState::Stable);
                     return local;
                 }
             }
@@ -604,7 +671,7 @@ fn transform_local_stmt(
     if let Some(eff) = env.resolve_effective_deps(&raw_places) {
         if eff.root_sources.is_empty() && is_pure_constant_expr(&init.expr) {
             for (id, _) in &pat_idents {
-                env.register_root(id.to_string(), BindingKind::Stable, false);
+                env.register_state(id.to_string(), BindingState::Stable);
             }
             return local;
         }
@@ -793,8 +860,8 @@ fn emit_memo_eval_expr(
     alloc: &mut SlotAlloc,
     cache_ident: &Ident,
 ) -> Option<Expr> {
-    let dep_slots: Vec<u32> = dep_places.iter().map(|_| alloc.alloc()).collect();
-    let out_slot = alloc.alloc();
+    let dep_slots: Vec<DepSlotIdx> = dep_places.iter().map(|_| alloc.alloc_dep()).collect();
+    let out_slot = alloc.alloc_value().tokens();
 
     let dep_vars: Vec<Ident> = (0..dep_places.len())
         .map(|i| format_ident!("__mires_d{i}", span = Span::mixed_site()))
@@ -804,10 +871,12 @@ fn emit_memo_eval_expr(
         quote! { let #dv = #probe; }
     });
     let dirty_checks = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
-        quote! { #cache_ident.dep_key_changed(#slot, #dv) }
+        let slot_tokens = slot.tokens();
+        quote! { #cache_ident.dep_key_changed(#slot_tokens, #dv) }
     });
     let store_deps = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
-        quote! { #cache_ident.set_dep_key(#slot, #dv); }
+        let slot_tokens = slot.tokens();
+        quote! { #cache_ident.set_dep_key(#slot_tokens, #dv); }
     });
 
     let compute_binding = if let Some(ty) = ty_ann {
@@ -935,15 +1004,16 @@ impl NodeExpander for MemoRsxExpander<'_> {
                         ::mires_react::__private::mires::js_once(|| #inner)
                     };
                 }
-                let slot = self.alloc.alloc();
+                let slot = self.alloc.alloc_value().tokens();
                 let cache = self.cache_ident;
                 return quote! {{
-                    if #cache.is_sentinel(#slot) {
+                    let __mires_slot = #slot;
+                    if #cache.is_sentinel(__mires_slot) {
                         let __mires_el = #inner;
-                        #cache.set_element(#slot, __mires_el);
+                        #cache.set_element(__mires_slot, __mires_el);
                         __mires_el
                     } else {
-                        #cache.get_element(#slot)
+                        #cache.get_element(__mires_slot)
                     }
                 }};
             }
@@ -957,8 +1027,9 @@ impl NodeExpander for MemoRsxExpander<'_> {
                 && eff.places.len() <= MAX_RSX_SUBTREE_DEPS
                 && self.env.is_strict_subset(&eff.root_sources)
             {
-                let dep_slots: Vec<u32> = eff.places.iter().map(|_| self.alloc.alloc()).collect();
-                let out_slot = self.alloc.alloc();
+                let dep_slots: Vec<DepSlotIdx> =
+                    eff.places.iter().map(|_| self.alloc.alloc_dep()).collect();
+                let out_slot = self.alloc.alloc_value().tokens();
                 let cache = self.cache_ident;
 
                 let dep_vars: Vec<Ident> = (0..eff.places.len())
@@ -976,12 +1047,18 @@ impl NodeExpander for MemoRsxExpander<'_> {
                 let dirty_checks: Vec<TokenStream> = dep_slots
                     .iter()
                     .zip(&dep_vars)
-                    .map(|(slot, dv)| quote! { #cache.dep_key_changed(#slot, #dv) })
+                    .map(|(slot, dv)| {
+                        let slot_tokens = slot.tokens();
+                        quote! { #cache.dep_key_changed(#slot_tokens, #dv) }
+                    })
                     .collect();
                 let store_deps: Vec<TokenStream> = dep_slots
                     .iter()
                     .zip(&dep_vars)
-                    .map(|(slot, dv)| quote! { #cache.set_dep_key(#slot, #dv); })
+                    .map(|(slot, dv)| {
+                        let slot_tokens = slot.tokens();
+                        quote! { #cache.set_dep_key(#slot_tokens, #dv); }
+                    })
                     .collect();
 
                 let prev = self.inside_dynamic_cache;
@@ -1068,16 +1145,16 @@ fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) {
         match hook_name.as_str() {
             "use_state" => {
                 if let Some((state_id, setter_id)) = extract_tuple2_idents(pat) {
-                    env.register_root(state_id.to_string(), BindingKind::Reactive, false);
-                    env.register_root(setter_id.to_string(), BindingKind::Stable, false);
+                    env.register_reactive_root(state_id.to_string(), false);
+                    env.register_state(setter_id.to_string(), BindingState::Stable);
                     return;
                 }
             }
-            "use_ref" | "use_dom_ref" => {
+            "use_ref" | "use_dom_ref" | "use_typed_dom_ref" => {
                 let mut ids = Vec::new();
                 collect_pat_idents(pat, &mut ids);
                 for (id, _) in ids {
-                    env.register_root(id.to_string(), BindingKind::ImpureRef, true);
+                    env.register_state(id.to_string(), BindingState::ImpureRef);
                 }
                 return;
             }
@@ -1085,7 +1162,7 @@ fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) {
                 let mut ids = Vec::new();
                 collect_pat_idents(pat, &mut ids);
                 for (id, _) in ids {
-                    env.register_root(id.to_string(), BindingKind::Reactive, false);
+                    env.register_reactive_root(id.to_string(), false);
                 }
                 return;
             }
@@ -1107,8 +1184,12 @@ fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) {
     let is_context_get = expr_is_use_context_get(expr);
     if !is_context_get {
         for p in &places {
-            if let Some(info) = env.bindings.get(&p.root_name()) {
-                roots.extend(info.root_sources.iter().cloned());
+            if let Some(info_roots) = env
+                .bindings
+                .get(&p.root_name())
+                .and_then(BindingState::root_sources)
+            {
+                roots.extend(info_roots.iter().cloned());
             }
         }
     }
@@ -1117,24 +1198,22 @@ fn register_hook_local(pat: &Pat, expr: &Expr, env: &mut BindingEnv) {
 
     for (id, is_mut) in ids {
         let name = id.to_string();
+        if is_mut {
+            env.register_state(name, BindingState::Mutable);
+            continue;
+        }
         let mut my_roots = roots.clone();
         if my_roots.is_empty() {
             my_roots.insert(name.clone());
             env.all_root_sources.insert(name.clone());
         }
-        let kind = if is_mut {
-            BindingKind::Mutable
-        } else {
-            BindingKind::Reactive
-        };
         // Merge root sources if the binding already exists (e.g. sibling `#[cfg]` arms).
-        if let Some(existing) = env.bindings.get_mut(&name) {
-            existing.root_sources.extend(my_roots);
+        if let Some(BindingState::Reactive { root_sources, .. }) = env.bindings.get_mut(&name) {
+            root_sources.extend(my_roots);
         } else {
-            env.bindings.insert(
+            env.register_state(
                 name,
-                BindingInfo {
-                    kind,
+                BindingState::Reactive {
                     known_non_dep,
                     root_sources: my_roots,
                     fallback_origin: None,
@@ -1149,12 +1228,12 @@ fn register_pat_as_unknown(pat: &Pat, env: &mut BindingEnv) {
     let mut ids = Vec::new();
     collect_pat_idents(pat, &mut ids);
     for (id, is_mut) in ids {
-        let kind = if is_mut {
-            BindingKind::Mutable
+        let state = if is_mut {
+            BindingState::Mutable
         } else {
-            BindingKind::ImpureDerived
+            BindingState::ImpureDerived
         };
-        env.register_root(id.to_string(), kind, true);
+        env.register_state(id.to_string(), state);
     }
 }
 
@@ -1172,15 +1251,12 @@ fn register_derived_local(
     let refs_impure_ref = raw_places.iter().any(|p| {
         env.bindings
             .get(&p.root_name())
-            .is_some_and(|b| b.kind == BindingKind::ImpureRef)
+            .is_some_and(|b| matches!(b, BindingState::ImpureRef))
     });
     let refs_impure_or_mut = raw_places.iter().any(|p| {
-        env.bindings.get(&p.root_name()).is_some_and(|b| {
-            matches!(
-                b.kind,
-                BindingKind::ImpureRef | BindingKind::ImpureDerived | BindingKind::Mutable
-            )
-        })
+        env.bindings
+            .get(&p.root_name())
+            .is_some_and(BindingState::is_impure_or_mut)
     });
 
     let is_ref_clone = refs_impure_ref && is_clone_call(init_expr);
@@ -1188,8 +1264,12 @@ fn register_derived_local(
 
     let mut roots = BTreeSet::new();
     for p in raw_places {
-        if let Some(info) = env.bindings.get(&p.root_name()) {
-            roots.extend(info.root_sources.iter().cloned());
+        if let Some(info_roots) = env
+            .bindings
+            .get(&p.root_name())
+            .and_then(BindingState::root_sources)
+        {
+            roots.extend(info_roots.iter().cloned());
         }
     }
 
@@ -1209,38 +1289,38 @@ fn register_derived_local(
 
     for (id, is_mut) in ids {
         let name = id.to_string();
-        let kind = if is_mut || has_mut_pat {
-            BindingKind::Mutable
+        let state = if is_mut || has_mut_pat {
+            BindingState::Mutable
         } else if is_ref_clone {
-            BindingKind::ImpureRef
+            BindingState::ImpureRef
         } else if refs_impure_or_mut || expr_impure {
-            BindingKind::ImpureDerived
+            BindingState::ImpureDerived
         } else if roots.is_empty() && is_pure_constant_expr(init_expr) {
-            BindingKind::Stable
+            BindingState::Stable
         } else {
-            BindingKind::Reactive
-        };
-
-        // Preserve union of root sources and fallback origin across sibling `#[cfg]` arms.
-        let mut my_roots = roots.clone();
-        let mut my_fallback = fallback_origin.clone();
-        if let Some(existing) = env.bindings.get(&name) {
-            my_roots.extend(existing.root_sources.iter().cloned());
-            if my_fallback.is_none() {
-                my_fallback.clone_from(&existing.fallback_origin);
+            // Preserve union of root sources and fallback origin across sibling `#[cfg]` arms.
+            let mut my_roots = roots.clone();
+            let mut my_fallback = fallback_origin.clone();
+            if let Some(BindingState::Reactive {
+                root_sources: existing_roots,
+                fallback_origin: existing_fallback,
+                ..
+            }) = env.bindings.get(&name)
+            {
+                my_roots.extend(existing_roots.iter().cloned());
+                if my_fallback.is_none() {
+                    my_fallback.clone_from(existing_fallback);
+                }
             }
-        }
-
-        env.bindings.insert(
-            name,
-            BindingInfo {
-                kind,
+            BindingState::Reactive {
                 known_non_dep,
                 root_sources: my_roots,
                 fallback_origin: my_fallback,
                 provenance_deps: prov.clone(),
-            },
-        );
+            }
+        };
+
+        env.register_state(name, state);
     }
 }
 
@@ -1256,7 +1336,7 @@ fn detect_fallback_origin(expr: &Expr, raw_places: &[DepPlace], env: &BindingEnv
         .filter(|p| {
             env.bindings
                 .get(&p.root_name())
-                .is_some_and(|b| b.kind == BindingKind::Reactive)
+                .is_some_and(|b| matches!(b, BindingState::Reactive { .. }))
         })
         .collect();
     let [only] = reactive_places.as_slice() else {
@@ -1266,12 +1346,18 @@ fn detect_fallback_origin(expr: &Expr, raw_places: &[DepPlace], env: &BindingEnv
         return None;
     };
     let dep_name = dep_id.to_string();
-    let dep_info = env.bindings.get(&dep_name)?;
-    if env.is_unmoved(&dep_name) && !dep_info.known_non_dep {
+    let BindingState::Reactive {
+        known_non_dep,
+        fallback_origin,
+        ..
+    } = env.bindings.get(&dep_name)?
+    else {
+        return None;
+    };
+    if env.is_unmoved(&dep_name) && !known_non_dep {
         return Some(dep_id.clone());
     }
-    dep_info
-        .fallback_origin
+    fallback_origin
         .as_ref()
         .filter(|origin| env.is_unmoved(&origin.to_string()))
         .cloned()
@@ -1292,8 +1378,8 @@ fn detect_state_get_origin(expr: &Expr, env: &BindingEnv) -> Option<Ident> {
     }
     let ident = &p.path.segments[0].ident;
     let name = ident.to_string();
-    let info = env.bindings.get(&name)?;
-    if info.kind == BindingKind::Reactive && env.is_unmoved(&name) {
+    let state = env.bindings.get(&name)?;
+    if matches!(state, BindingState::Reactive { .. }) && env.is_unmoved(&name) {
         Some(ident.clone())
     } else {
         None
@@ -1491,8 +1577,13 @@ fn rsx_node_worth_dynamic_cache(node: &RsxNode, env: &BindingEnv) -> bool {
                             && p.path.segments.len() == 1
                         {
                             let name = p.path.segments[0].ident.to_string();
-                            if let Some(info) = env.bindings.get(&name) {
-                                return info.known_non_dep || info.provenance_deps.is_some();
+                            if let Some(BindingState::Reactive {
+                                known_non_dep,
+                                provenance_deps,
+                                ..
+                            }) = env.bindings.get(&name)
+                            {
+                                return *known_non_dep || provenance_deps.is_some();
                             }
                         }
                     }
@@ -1520,7 +1611,7 @@ fn expr_iterates_unbacked_field(expr: &Expr, env: &BindingEnv) -> bool {
                             if env
                                 .bindings
                                 .get(&base_name)
-                                .is_some_and(|b| b.fallback_origin.is_none())
+                                .is_some_and(|b| b.fallback_origin().is_none())
                             {
                                 return true;
                             }
@@ -1937,7 +2028,7 @@ fn expr_is_impure_inner(
                 if env
                     .bindings
                     .get(&name)
-                    .is_some_and(|b| b.kind == BindingKind::ImpureRef)
+                    .is_some_and(|b| matches!(b, BindingState::ImpureRef))
                 {
                     return true;
                 }
@@ -2934,22 +3025,23 @@ fn try_memoize_provider_call(
 
     let recv = &call.receiver;
     if eff.places.is_empty() {
-        let box_slot = alloc.alloc();
+        let box_slot = alloc.alloc_value().tokens();
         return syn::parse2(quote! {{
-            let __mires_ctx_val = if #cache_ident.is_sentinel(#box_slot) {
+            let __mires_slot = #box_slot;
+            let __mires_ctx_val = if #cache_ident.is_sentinel(__mires_slot) {
                 let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
-                #cache_ident.set(#box_slot, __mires_bv);
+                #cache_ident.set_value(__mires_slot, __mires_bv);
                 __mires_bv
             } else {
-                #cache_ident.get(#box_slot)
+                #cache_ident.get_value(__mires_slot)
             };
             (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
         }})
         .ok();
     }
 
-    let dep_slots: Vec<u32> = eff.places.iter().map(|_| alloc.alloc()).collect();
-    let box_slot = alloc.alloc();
+    let dep_slots: Vec<DepSlotIdx> = eff.places.iter().map(|_| alloc.alloc_dep()).collect();
+    let box_slot = alloc.alloc_value().tokens();
     let dep_vars: Vec<Ident> = (0..eff.places.len())
         .map(|i| format_ident!("__mires_d{i}", span = Span::mixed_site()))
         .collect();
@@ -2958,10 +3050,12 @@ fn try_memoize_provider_call(
         quote! { let #dv = #probe; }
     });
     let dirty_checks = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
-        quote! { #cache_ident.dep_key_changed(#slot, #dv) }
+        let slot_tokens = slot.tokens();
+        quote! { #cache_ident.dep_key_changed(#slot_tokens, #dv) }
     });
     let store_deps = dep_slots.iter().zip(&dep_vars).map(|(slot, dv)| {
-        quote! { #cache_ident.set_dep_key(#slot, #dv); }
+        let slot_tokens = slot.tokens();
+        quote! { #cache_ident.set_dep_key(#slot_tokens, #dv); }
     });
 
     syn::parse2(quote! {{
@@ -2971,13 +3065,14 @@ fn try_memoize_provider_call(
         )]
         use ::mires_react::__private::MemoDepFallback as _;
         #(#probe_stmts)*
+        let __mires_slot = #box_slot;
         let __mires_ctx_val = if #(#dirty_checks)||* {
             let __mires_bv = ::mires_react::__private::mires::HostBox::new(#val_arg).as_value();
             #(#store_deps)*
-            #cache_ident.set(#box_slot, __mires_bv);
+            #cache_ident.set_value(__mires_slot, __mires_bv);
             __mires_bv
         } else {
-            #cache_ident.get(#box_slot)
+            #cache_ident.get_value(__mires_slot)
         };
         (#recv).__mires_provider_boxed(__mires_ctx_val, #children_arg)
     }})
@@ -3179,7 +3274,7 @@ fn try_rewrite_keyed_collect(
 
     let (kc_ident, kc_init) = match src {
         KeyedCacheSource::MemoSlot { alloc, cache_ident } => {
-            let slot = alloc.alloc();
+            let slot = alloc.alloc_keyed().tokens();
             let id = Ident::new("__mires_kc", Span::mixed_site());
             let init = quote! {
                 let #id = ::mires_react::__private::KeyedCache::from_slot(#cache_ident, #slot);
@@ -3194,14 +3289,18 @@ fn try_rewrite_keyed_collect(
         }
     };
 
-    rewrite_tail_keyed_component_in_expr(&mut cl.body, &kc_ident);
+    let active_ident = Ident::new("__mires_active", Span::mixed_site());
+    let active_ref_ident = Ident::new("__mires_active_ref", Span::mixed_site());
+    rewrite_tail_keyed_component_in_expr(&mut cl.body, &active_ref_ident);
     let rewritten_collect = Expr::MethodCall(collect_mc.clone());
 
     syn::parse2(quote! {{
         #kc_init
-        #kc_ident.begin_list();
-        let __mires_list = #rewritten_collect;
-        #kc_ident.finish_list();
+        let __mires_list = {
+            let #active_ident = #kc_ident.begin_list();
+            let #active_ref_ident = &#active_ident;
+            #rewritten_collect
+        };
         __mires_list
     }})
     .ok()
@@ -3249,7 +3348,7 @@ fn closure_body_has_tail_keyed_component(expr: &Expr) -> bool {
     }
 }
 
-fn expand_keyed_component_cached(tokens: TokenStream, kc_ident: &Ident) -> Option<Expr> {
+fn expand_keyed_component_cached(tokens: TokenStream, active_ref_ident: &Ident) -> Option<Expr> {
     let RsxNode::Component(comp) = rsx::parse_rsx_tokens(tokens).ok()? else {
         return None;
     };
@@ -3259,21 +3358,24 @@ fn expand_keyed_component_cached(tokens: TokenStream, kc_ident: &Ident) -> Optio
     let key_expr = rsx::expand_key_val(key, &mut plain);
     let path = &comp.path;
     syn::parse2(quote! {
-        #path::__mires_render_keyed_cached(&#kc_ident, #key_expr, #built_props)
+        #path::__mires_render_keyed_cached(#active_ref_ident, #key_expr, #built_props)
     })
     .ok()
 }
 
-fn rewrite_tail_keyed_component_in_expr(expr: &mut Expr, kc_ident: &Ident) {
+fn rewrite_tail_keyed_component_in_expr(expr: &mut Expr, active_ref_ident: &Ident) {
     match unwrap_expr_mut(expr) {
         Expr::Macro(mac) if is_rsx_macro(mac) => {
-            if let Some(rewritten) = expand_keyed_component_cached(mac.mac.tokens.clone(), kc_ident)
+            if let Some(rewritten) =
+                expand_keyed_component_cached(mac.mac.tokens.clone(), active_ref_ident)
             {
                 *expr = rewritten;
             }
         }
         Expr::Block(eb) if eb.label.is_none() => match eb.block.stmts.last_mut() {
-            Some(Stmt::Expr(tail, None)) => rewrite_tail_keyed_component_in_expr(tail, kc_ident),
+            Some(Stmt::Expr(tail, None)) => {
+                rewrite_tail_keyed_component_in_expr(tail, active_ref_ident)
+            }
             Some(stmt @ Stmt::Macro(_)) => {
                 let maybe_tokens = match stmt {
                     Stmt::Macro(sm)
@@ -3284,7 +3386,8 @@ fn rewrite_tail_keyed_component_in_expr(expr: &mut Expr, kc_ident: &Ident) {
                     _ => None,
                 };
                 if let Some(tokens) = maybe_tokens {
-                    if let Some(rewritten) = expand_keyed_component_cached(tokens, kc_ident) {
+                    if let Some(rewritten) = expand_keyed_component_cached(tokens, active_ref_ident)
+                    {
                         *stmt = Stmt::Expr(rewritten, None);
                     }
                 }
@@ -3292,7 +3395,7 @@ fn rewrite_tail_keyed_component_in_expr(expr: &mut Expr, kc_ident: &Ident) {
             _ => {}
         },
         Expr::Call(ec) if ec.args.len() == 1 => {
-            rewrite_tail_keyed_component_in_expr(&mut ec.args[0], kc_ident);
+            rewrite_tail_keyed_component_in_expr(&mut ec.args[0], active_ref_ident);
         }
         _ => {}
     }

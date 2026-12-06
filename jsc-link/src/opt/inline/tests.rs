@@ -6,13 +6,11 @@
 use super::*;
 use crate::analysis::callgraph;
 use crate::jir::interns::StrId;
-use crate::jir::repr::{Carrier, FuncBuilder, Root};
+use crate::jir::repr::{BlockTarget, Carrier, FuncBuilder, RCallee, Root, SwitchCase};
 use crate::jir::semantic::{
     AbiSignature, BinaryOp, ConstTree, DefinitionId, InlineHint, ItemId, Signature, TypeId,
 };
-use crate::jir::types::{
-    IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
-};
+use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 use crate::jir::OriginId;
 
 const O: OriginId = OriginId(0);
@@ -53,18 +51,13 @@ impl Prog {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: true,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -73,7 +66,6 @@ impl Prog {
                 peeled: I32,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -133,8 +125,7 @@ impl Prog {
                     func.item,
                     crate::lower::js::host::ItemEntry {
                         name: name.as_str().to_owned(),
-                        params: func.sig.abi.parameters as usize,
-                        abi_known: true,
+                        params: Some(func.sig.abi.parameters as usize),
                         result: Some(func.sig.result),
                         arguments: func.sig.arguments.clone(),
                         caller_location: func.sig.abi.caller_location,
@@ -204,7 +195,7 @@ fn measurement(func: &Func, metadata: &Metadata<'_>) -> Measurement {
         .flat_map(|block| block.all_ops())
         .filter_map(|op| {
             let OpKind::Call {
-                callee: Callee::Direct { link_name, .. },
+                callee: RCallee::Direct { link_name, .. },
                 ..
             } = op.kind
             else {
@@ -253,15 +244,13 @@ fn calls_g(prog: &mut Prog) -> Func {
     let r = b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -311,15 +300,13 @@ fn recursion_is_refused() {
     let r = b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_name,
             },
-            function: None,
             args: vec![x],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -345,18 +332,16 @@ fn a_budget_overrun_declines_the_whole_site() {
         let _ = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 0,
                         local_hash: 99,
                     },
                     symbol: ext,
                 },
-                function: None,
                 args: vec![x],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -441,15 +426,15 @@ fn a_host_calling_callee_is_refused() {
     let r = b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(3),
                 link_name: host,
             },
-            function: None,
             args: vec![x],
             track_caller: CallerLocation::None,
-            semantic: CallSemantic::Host,
-            host: None,
+            semantic: CallSemantic::Host(rcgjs_object::jir::semantic::HostPayload::Block(
+                rcgjs_object::jir::interns::BytesId(0),
+            )),
         },
         I32,
         O,
@@ -495,15 +480,15 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
             col: 4,
         });
         OriginTable {
-            origins: vec![Origin {
+            origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
                 kind: OriginKind::Statement,
                 source: Some(source),
                 local_name: None,
                 inline_stack: Vec::new(),
-            }],
+            }]),
             statements: Vec::new(),
-            terminators: Vec::new(),
-            locals: Vec::new(),
+            terminators: rcgjs_object::index_vec::IndexVec::new(),
+            locals: rcgjs_object::index_vec::IndexVec::new(),
             item_path: file,
             root: Some(source),
         }
@@ -583,7 +568,7 @@ fn cross_object_import_preserves_metadata_and_rolls_back_as_one_transaction() {
         }
         if failure == Some("type") {
             let mut ty = provider.interns.ty(I32).unwrap().clone();
-            ty.layout.needs_drop = true;
+            ty.layout.drop = rcgjs_object::jir::types::DropKind::Structural;
             provider.interns.types.replace(ty);
         }
         let f_name = JsName::new("f".to_owned());
@@ -734,18 +719,13 @@ fn origin_invalid_uses_fallback_origin_on_import() {
         name: None,
         kind: TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: true,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -754,20 +734,12 @@ fn origin_invalid_uses_fallback_origin_on_import() {
             peeled: I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
         },
     });
-    let provider_origins = OriginTable {
-        origins: Vec::new(),
-        statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: Vec::new(),
-        item_path: StrId(0),
-        root: None,
-    };
+    let provider_origins = OriginTable::empty(StrId(0));
     let provider_header = Header {
         jir_schema: crate::jir::JIR_SCHEMA,
         rustc_version_hash: 7,
@@ -781,15 +753,15 @@ fn origin_invalid_uses_fallback_origin_on_import() {
     let mut caller_interns = provider.clone();
     let g_str = caller_interns.intern_str("g");
     let caller_origins = OriginTable {
-        origins: vec![Origin {
+        origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
             kind: OriginKind::Statement,
             source: None,
             local_name: None,
             inline_stack: Vec::new(),
-        }],
+        }]),
         statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: vec![O],
+        terminators: rcgjs_object::index_vec::IndexVec::new(),
+        locals: rcgjs_object::index_vec::IndexVec::from(vec![O]),
         item_path: g_str,
         root: None,
     };
@@ -823,15 +795,13 @@ fn origin_invalid_uses_fallback_origin_on_import() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -957,15 +927,13 @@ fn unused_track_caller_param_is_stripped_and_inlined() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::Site(fact),
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -998,8 +966,8 @@ fn dead_constant_branch_is_cleaned_before_pricing() {
         RTerm::Switch {
             scrut: flag,
             scrut_ty: I32,
-            cases: vec![(0, b_live, Vec::new())],
-            default: (b_dead, Vec::new()),
+            cases: vec![SwitchCase::bare(0, b_live)],
+            default: BlockTarget::bare(b_dead),
         },
     );
     let mut dead_acc = x;
@@ -1055,15 +1023,13 @@ fn dead_constant_branch_is_cleaned_before_pricing() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![zero, p],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1124,15 +1090,13 @@ fn forwarded_track_caller_call_receives_site_fact_when_inlined() {
     let forwarded = through_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(3),
                 link_name: line_of_caller_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1145,15 +1109,13 @@ fn forwarded_track_caller_call_receives_site_fact_when_inlined() {
     let res = caller_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: through_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::Site(site_fact),
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1174,7 +1136,7 @@ fn forwarded_track_caller_call_receives_site_fact_when_inlined() {
         .flat_map(|b| b.all_ops())
         .filter_map(|op| match &op.kind {
             OpKind::Call {
-                callee: Callee::Direct { item, .. },
+                callee: RCallee::Direct { item, .. },
                 track_caller,
                 ..
             } => Some((*item, *track_caller)),
@@ -1223,15 +1185,13 @@ fn track_caller_callee_with_assert_is_refused_in_non_track_caller_site() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::Site(site_fact),
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1264,15 +1224,13 @@ fn sole_caller_negative_net_lifts_two_x_caller_limit() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![fx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1320,7 +1278,7 @@ fn sole_caller_negative_net_lifts_two_x_caller_limit() {
                 let mut refs = BTreeSet::new();
                 for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                     if let OpKind::Call {
-                        callee: Callee::Direct { .. },
+                        callee: RCallee::Direct { .. },
                         ..
                     } = &op.kind
                     {
@@ -1374,15 +1332,13 @@ fn sole_caller_inlines_host_boundary_while_multi_caller_declines() {
         let call = f_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: h_str,
                 },
-                function: None,
                 args: vec![fx],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -1434,15 +1390,13 @@ fn sole_caller_calling_host_boundary_twice_declines() {
     let first = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: h_str,
             },
-            function: None,
             args: vec![fx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1450,15 +1404,13 @@ fn sole_caller_calling_host_boundary_twice_declines() {
     let second = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: h_str,
             },
-            function: None,
             args: vec![first],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1486,11 +1438,7 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
             pointee: I32,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1500,7 +1448,6 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
             peeled: REF_I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1532,7 +1479,7 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
     let exit = f_b.block();
     f_b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
     f_b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: fx }, O);
-    f_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(header, Vec::new()));
+    f_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(header)));
     let rx = f_b.op(
         header,
         OpKind::BorrowView {
@@ -1546,15 +1493,13 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
     let call = f_b.op(
         header,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![rx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -1575,8 +1520,8 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
         RTerm::Switch {
             scrut: cond,
             scrut_ty: I32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (header, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(header),
         },
     );
     f_b.terminate(exit, RTerm::Return(Some(call)));
@@ -1621,7 +1566,7 @@ fn loop_virtualizable_sole_caller_retains_sole_credit_and_size_limit() {
                 let mut refs = BTreeSet::new();
                 for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                     if let OpKind::Call {
-                        callee: Callee::Direct { .. },
+                        callee: RCallee::Direct { .. },
                         ..
                     } = &op.kind
                     {
@@ -1674,7 +1619,6 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -1700,22 +1644,13 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
                 local_hash: 10,
             },
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: pair_name,
                 fields: pair_fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
@@ -1730,11 +1665,7 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
             pointee: PAIR,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: empty_js_facts(REF_MUT_PAIR),
     });
     prog.interns.intern_type(TypeDescriptor {
@@ -1746,36 +1677,30 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
                 local_hash: 11,
             },
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: none_name,
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: some_name,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: I32,
-                        offset: 4,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: I32,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: empty_js_facts(OPT_I32),
     });
 
@@ -1805,7 +1730,7 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
     let fx = f_b.param(I32, O);
     let header = f_b.block();
     let exit = f_b.block();
-    f_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(header, Vec::new()));
+    f_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(header)));
     let pair_v = f_b.op(header, OpKind::Const(ConstTree::Unit), PAIR, O);
     let r_pair = f_b.op(
         header,
@@ -1821,15 +1746,13 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
         let _ = f_b.op(
             header,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: g_str,
                 },
-                function: None,
                 args: vec![r_pair],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             OPT_I32,
             O,
@@ -1840,8 +1763,8 @@ fn bounded_loop_virtualization_admits_up_to_560b_iterator_step() {
         RTerm::Switch {
             scrut: fx,
             scrut_ty: I32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (header, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(header),
         },
     );
     f_b.terminate(exit, RTerm::Return(Some(fx)));
@@ -1943,15 +1866,13 @@ fn shared_callee_footprint_up_to_96_bytes_inlines_when_shrinking() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![fx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -2038,15 +1959,13 @@ fn declines_inline_never_even_for_tiny_sole_caller() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![fx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -2065,9 +1984,7 @@ fn declines_inline_never_even_for_tiny_sole_caller() {
 #[test]
 fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
     use crate::jir::origin::SourceFact;
-    use crate::jir::types::{
-        FieldDescriptor, FieldKey, NominalForm, PointerForm, VariantDescriptor,
-    };
+    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm};
 
     let mut prog = Prog::new();
     let file = prog.strid("caller_site.rs");
@@ -2097,7 +2014,6 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -2107,11 +2023,7 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
         id: str_ty,
         name: None,
         kind: TypeKind::Str,
-        layout: LayoutFacts {
-            sized: false,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(false),
         js: js_facts(str_ty),
     });
     prog.interns.intern_type(TypeDescriptor {
@@ -2121,13 +2033,7 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
             pointee: str_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(8),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Str),
             ..js_facts(ref_str_ty)
@@ -2138,20 +2044,13 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             ..js_facts(u32_ty)
         },
@@ -2178,25 +2077,14 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
         name: Some(loc_name),
         kind: TypeKind::Adt {
             def: item(99).definition,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: loc_name,
-                logical_discr: 0,
-                physical_tag: None,
                 fields: loc_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(16),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
@@ -2211,13 +2099,7 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
             pointee: loc_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..js_facts(ref_loc_ty)
@@ -2275,15 +2157,13 @@ fn used_track_caller_location_param_is_substituted_when_site_fact_known() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::Site(site_fact),
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         u32_ty,
         O,
@@ -2327,15 +2207,15 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
     use std::borrow::Cow;
 
     let build_origins = |fact| OriginTable {
-        origins: vec![Origin {
+        origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
             source: Some(fact),
             local_name: None,
             kind: OriginKind::Statement,
             inline_stack: Vec::new(),
-        }],
+        }]),
         statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: Vec::new(),
+        terminators: rcgjs_object::index_vec::IndexVec::new(),
+        locals: rcgjs_object::index_vec::IndexVec::new(),
         item_path: StrId(0),
         root: None,
     };
@@ -2403,11 +2283,10 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
         let call = f_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: g_str,
                 },
-                function: None,
                 args: vec![p],
                 track_caller: if forward_in_track_caller {
                     CallerLocation::None
@@ -2415,7 +2294,6 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
                     CallerLocation::Site(site_fact)
                 },
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             OriginId(0),
@@ -2510,15 +2388,13 @@ fn track_caller_dead_assert_folds_and_live_assert_declines() {
         let call = f_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: g_str,
                 },
-                function: None,
                 args: vec![sixteen],
                 track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             OriginId(0),
@@ -2682,15 +2558,13 @@ fn multi_site_sole_caller_batching_inlines_when_single_sites_have_positive_net()
         cur = f_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(2),
                     link_name: g_str,
                 },
-                function: None,
                 args: vec![cur],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -2775,46 +2649,23 @@ fn multi_site_sole_caller_batching_inlines_when_single_sites_have_positive_net()
 #[test]
 fn track_caller_live_assert_inlines_and_imports_panic_dep_from_summary() {
     use crate::jir::origin::{Origin, OriginKind, OriginTable, SourceFact};
-    use crate::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
-    use rcgjs_object::item::{ItemKind, Linkage};
-    use rcgjs_object::object::BlobRef;
+    use crate::jir::summary::ItemSummary;
     use std::borrow::Cow;
 
-    let make_summary = |deps: Vec<&str>| ItemSummary {
-        key: SemanticKey {
-            link_name: "f".to_owned(),
-            item: None,
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: Availability::Available,
-        deps: deps.into_iter().map(str::to_owned).collect(),
-        abi: None,
-        physical: None,
-        kind: ItemKind::Fn,
-        linkage: Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: ItemClass::empty(),
+    let make_summary = |deps: Vec<&str>| {
+        ItemSummary::synthetic_available(JsName::from("f"), None)
+            .with_deps(deps.into_iter().map(JsName::from).collect())
     };
     let build_origins = |fact| OriginTable {
-        origins: vec![Origin {
+        origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
             source: Some(fact),
             local_name: None,
             kind: OriginKind::Statement,
             inline_stack: Vec::new(),
-        }],
+        }]),
         statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: Vec::new(),
+        terminators: rcgjs_object::index_vec::IndexVec::new(),
+        locals: rcgjs_object::index_vec::IndexVec::new(),
         item_path: StrId(0),
         root: None,
     };
@@ -2877,15 +2728,13 @@ fn track_caller_live_assert_inlines_and_imports_panic_dep_from_summary() {
     let call = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: g_str,
             },
-            function: None,
             args: vec![p],
             track_caller: CallerLocation::Site(site_fact),
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         OriginId(0),
@@ -2964,9 +2813,7 @@ fn track_caller_live_assert_inlines_and_imports_panic_dep_from_summary() {
 #[test]
 fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
     use crate::jir::semantic::StandardOperation;
-    use crate::jir::types::{
-        FieldDescriptor, FieldKey, NominalForm, PointerForm, VariantDescriptor,
-    };
+    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm};
 
     let mut prog = Prog::new();
     let vec_ty = TypeId(20);
@@ -2982,7 +2829,6 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -2997,25 +2843,14 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
         name: Some(vec_name),
         kind: TypeKind::Adt {
             def: item(80).definition,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: vec_name,
-                logical_discr: 0,
-                physical_tag: None,
                 fields: vec_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             fields: vec_fields,
@@ -3029,13 +2864,7 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
             pointee: vec_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..js_base(ref_vec_ty)
@@ -3076,8 +2905,8 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
         RTerm::Switch {
             scrut: cmp,
             scrut_ty: I32,
-            cases: vec![(1, then_bb, Vec::new())],
-            default: (else_bb, Vec::new()),
+            cases: vec![SwitchCase::bare(1, then_bb)],
+            default: BlockTarget::bare(else_bb),
         },
     );
     min_b.terminate(then_bb, RTerm::Return(Some(b)));
@@ -3126,15 +2955,13 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
     let c1 = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: id_str,
             },
-            function: None,
             args: vec![px],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -3142,15 +2969,13 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
     let c2 = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(4),
                 link_name: len_str,
             },
-            function: None,
             args: vec![pv],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::VecLen),
-            host: None,
         },
         I32,
         O,
@@ -3158,15 +2983,13 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
     let c3 = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(3),
                 link_name: min_str,
             },
-            function: None,
             args: vec![c1, c2],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -3219,7 +3042,7 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
                 let mut refs = BTreeSet::new();
                 for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                     if let OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         ..
                     } = &op.kind
                     {
@@ -3256,13 +3079,10 @@ fn speed_tiny_leaves_inline_past_caller_cap_and_measurement_noise() {
 fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() {
     use crate::jir::origin::{Origin, OriginKind, OriginTable, SourceFact};
     use crate::jir::semantic::StandardOperation;
-    use crate::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use crate::jir::summary::ItemSummary;
     use crate::jir::types::{
-        AllocatorIdentity, FieldDescriptor, FieldKey, NominalForm, PointerForm,
-        RepresentationCandidate, VariantDescriptor,
+        AllocatorIdentity, FieldDescriptor, FieldKey, PointerForm, RepresentationCandidate,
     };
-    use rcgjs_object::item::{ItemKind, Linkage};
-    use rcgjs_object::object::BlobRef;
     use std::borrow::Cow;
 
     let mut prog = Prog::new();
@@ -3286,7 +3106,6 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -3295,11 +3114,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         id: str_ty,
         name: None,
         kind: TypeKind::Str,
-        layout: LayoutFacts {
-            sized: false,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(false),
         js: js_base(str_ty),
     });
     // Real `core::panic::Location` stores `file: NonNull<str>` (peels to `RawPointer { pointee: Str }`).
@@ -3310,13 +3125,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
             pointee: str_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(8),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::FatSlice),
             ..js_base(raw_str_ty)
@@ -3327,20 +3136,13 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             ..js_base(u32_ty)
         },
@@ -3350,20 +3152,13 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(1),
-            align: Some(1),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 8,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             }),
             byte_element: true,
             ..js_base(u8_ty)
@@ -3373,15 +3168,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         id: unit_ty,
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(0),
-            align: Some(1),
-            zst: true,
-            one_zst: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::zst(),
         js: js_base(unit_ty),
     });
     let loc_name = prog.strid("Location");
@@ -3410,25 +3197,14 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         name: Some(loc_name),
         kind: TypeKind::Adt {
             def: item(91).definition,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: loc_name,
-                logical_discr: 0,
-                physical_tag: None,
                 fields: loc_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(16),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             fields: loc_fields,
@@ -3442,13 +3218,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
             pointee: loc_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..js_base(ref_loc_ty)
@@ -3460,29 +3230,18 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         name: Some(vec_name),
         kind: TypeKind::Adt {
             def: item(92).definition,
-            form: NominalForm::Struct,
             args: vec![u8_ty],
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: vec_name,
-                logical_discr: 0,
-                physical_tag: None,
                 fields: Vec::new(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..Default::default()
+            },
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(12),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            candidate: RepresentationCandidate::Vec,
-            allocator: AllocatorIdentity::Global,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             ..js_base(vec_u8_ty)
@@ -3495,13 +3254,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
             pointee: vec_u8_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..js_base(ref_vec_u8_ty)
@@ -3514,13 +3267,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
             pointee: vec_u8_ty,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..js_base(mut_vec_u8_ty)
@@ -3555,15 +3302,13 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
     let _slice = idx_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(9),
                 link_name: native_as_slice_s,
             },
-            function: None,
             args: vec![p_vec],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
-            host: None,
         },
         u32_ty,
         O,
@@ -3626,30 +3371,26 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
     f_b.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(3),
                 link_name: vec_resize_s,
             },
-            function: None,
             args: vec![pmv, pi, px],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::VecResize),
-            host: None,
         },
         O,
     );
     let got = f_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: vec_index_s,
             },
-            function: None,
             args: vec![pv, pi],
             track_caller: CallerLocation::Site(site_fact),
             semantic: CallSemantic::Standard(StandardOperation::VecIndex),
-            host: None,
         },
         u32_ty,
         O,
@@ -3666,8 +3407,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         item(9),
         crate::lower::js::host::ItemEntry {
             name: "rcgjs_vec_as_slice".to_owned(),
-            params: 1,
-            abi_known: true,
+            params: Some(1),
             result: Some(u32_ty),
             arguments: vec![ref_vec_u8_ty],
             caller_location: false,
@@ -3678,43 +3418,19 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         },
     );
     let make_origins = |fact| OriginTable {
-        origins: vec![Origin {
+        origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
             source: Some(fact),
             local_name: None,
             kind: OriginKind::Statement,
             inline_stack: Vec::new(),
-        }],
+        }]),
         statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: Vec::new(),
+        terminators: rcgjs_object::index_vec::IndexVec::new(),
+        locals: rcgjs_object::index_vec::IndexVec::new(),
         item_path: StrId(0),
         root: None,
     };
-    let make_summary = || ItemSummary {
-        key: SemanticKey {
-            link_name: "f".to_owned(),
-            item: None,
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: Availability::Available,
-        deps: Vec::new(),
-        abi: None,
-        physical: None,
-        kind: ItemKind::Fn,
-        linkage: Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: ItemClass::empty(),
-    };
+    let make_summary = || ItemSummary::synthetic_available(JsName::from("f"), None);
 
     let f_name = JsName::new("caller".to_owned());
     let idx_name = JsName::new("vec_index".to_owned());
@@ -3771,7 +3487,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
                     matches!(
                         &op.kind,
                         OpKind::Call {
-                            callee: Callee::Direct { item: id, .. },
+                            callee: RCallee::Direct { item: id, .. },
                             ..
                         } if *id == item(2)
                     )
@@ -3813,7 +3529,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         .flat_map(|b| b.all_ops())
         .filter_map(|op| match &op.kind {
             OpKind::Call {
-                callee: Callee::Direct { item, .. },
+                callee: RCallee::Direct { item, .. },
                 ..
             } => Some(*item),
             _ => None,
@@ -3839,15 +3555,13 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
     let cres = c_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(99),
                 link_name: helper_str,
             },
-            function: None,
             args: vec![cx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -3861,19 +3575,20 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
     let loop_bb = f_b.block();
     let exit_bb = f_b.block();
     let lp = f_b.block_param(loop_bb, I32, O);
-    f_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(loop_bb, vec![x0]));
+    f_b.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(loop_bb, vec![x0])),
+    );
     let in_loop = f_b.op(
         loop_bb,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: closure_str,
             },
-            function: None,
             args: vec![lp],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -3883,23 +3598,21 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
         RTerm::Switch {
             scrut: in_loop,
             scrut_ty: I32,
-            cases: vec![(0, exit_bb, vec![in_loop])],
-            default: (loop_bb, vec![in_loop]),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(exit_bb, vec![in_loop]))],
+            default: BlockTarget::new(loop_bb, vec![in_loop]),
         },
     );
     let ep = f_b.block_param(exit_bb, I32, O);
     let after_loop = f_b.op(
         exit_bb,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: closure_str,
             },
-            function: None,
             args: vec![ep],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -3945,7 +3658,7 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
                         matches!(
                             &op.kind,
                             OpKind::Call {
-                                callee: Callee::Direct { item: id, .. },
+                                callee: RCallee::Direct { item: id, .. },
                                 ..
                             } if *id == item(2)
                         )
@@ -3983,7 +3696,7 @@ fn speed_sole_caller_loop_closure_above_640b_inlines_both_sites() {
             matches!(
                 &op.kind,
                 OpKind::Call {
-                    callee: Callee::Direct { item: id, .. },
+                    callee: RCallee::Direct { item: id, .. },
                     ..
                 } if *id == item(2)
             )
@@ -4006,15 +3719,13 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
     let hcall = hb.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(1),
                 link_name: eval_link,
             },
-            function: None,
             args: vec![hp],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -4031,23 +3742,21 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
         RTerm::Switch {
             scrut: ep,
             scrut_ty: I32,
-            cases: vec![(0, b_base, Vec::new())],
-            default: (b_rec, Vec::new()),
+            cases: vec![SwitchCase::bare(0, b_base)],
+            default: BlockTarget::bare(b_rec),
         },
     );
     eb.terminate(b_base, RTerm::Return(Some(ep)));
     let ecall = eb.op(
         b_rec,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(2),
                 link_name: helper_link,
             },
-            function: None,
             args: vec![ep],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -4090,7 +3799,7 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
                     matches!(
                         &op.kind,
                         OpKind::Call {
-                            callee: Callee::Direct { item: id, .. },
+                            callee: RCallee::Direct { item: id, .. },
                             ..
                         } if *id == item(2)
                     )
@@ -4127,7 +3836,7 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
             matches!(
                 &op.kind,
                 OpKind::Call {
-                    callee: Callee::Direct { item: id, .. },
+                    callee: RCallee::Direct { item: id, .. },
                     ..
                 } if *id == item(2)
             )
@@ -4141,7 +3850,7 @@ fn sole_caller_mutually_recursive_helper_inlines_and_terminates() {
             matches!(
                 &op.kind,
                 OpKind::Call {
-                    callee: Callee::Direct { item: id, .. },
+                    callee: RCallee::Direct { item: id, .. },
                     ..
                 } if *id == item(1)
             )
@@ -4172,15 +3881,15 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
             col: 4,
         });
         OriginTable {
-            origins: vec![Origin {
+            origins: rcgjs_object::index_vec::IndexVec::from(vec![Origin {
                 kind: OriginKind::Statement,
                 source: Some(source),
                 local_name: None,
                 inline_stack: Vec::new(),
-            }],
+            }]),
             statements: Vec::new(),
-            terminators: Vec::new(),
-            locals: Vec::new(),
+            terminators: rcgjs_object::index_vec::IndexVec::new(),
+            locals: rcgjs_object::index_vec::IndexVec::new(),
             item_path: file,
             root: Some(source),
         }
@@ -4290,19 +3999,20 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
         let loop_bb = fb.block();
         let exit_bb = fb.block();
         let lp = fb.block_param(loop_bb, ref_i32, O);
-        fb.terminate(FuncBuilder::ENTRY, RTerm::Goto(loop_bb, vec![p]));
+        fb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(loop_bb, vec![p])),
+        );
         let res = fb.op(
             loop_bb,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(100),
                     link_name: g_str,
                 },
-                function: None,
                 args: vec![lp],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -4312,8 +4022,8 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
             RTerm::Switch {
                 scrut: res,
                 scrut_ty: I32,
-                cases: vec![(0, exit_bb, vec![res])],
-                default: (loop_bb, vec![lp]),
+                cases: vec![SwitchCase::new(0, BlockTarget::new(exit_bb, vec![res]))],
+                default: BlockTarget::new(loop_bb, vec![lp]),
             },
         );
         let ep = fb.block_param(exit_bb, I32, O);
@@ -4431,7 +4141,7 @@ fn wavefront_parallel_cross_object_import_and_budget_fallback() {
 
     let caller_uk = InternsPool::universe_key(&metadata[&JsName::new("f_0".to_owned())]);
     let committed_interns = shared_interns
-        .get(&caller_uk)
+        .get(&caller_uk.as_raw())
         .expect("committed caller universe returned in shared_interns");
     assert!(committed_interns.ty(array_ty).is_some());
 
@@ -4515,15 +4225,13 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
     let br = bb.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(99),
                 link_name: ext_str,
             },
-            function: None,
             args: vec![bx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -4538,7 +4246,10 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
     let p0 = fb.param(I32, O);
     let loop_bbs: Vec<_> = (0..6).map(|_| fb.block()).collect();
     let cold_bbs: Vec<_> = (0..28).map(|_| fb.block()).collect();
-    fb.terminate(FuncBuilder::ENTRY, RTerm::Goto(loop_bbs[0], vec![p0]));
+    fb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(loop_bbs[0], vec![p0])),
+    );
     let mut loop_params = Vec::new();
     for &b in &loop_bbs {
         loop_params.push(fb.block_param(b, I32, O));
@@ -4548,34 +4259,33 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
         let v = fb.op(
             loop_bbs[i],
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: *litem,
                     link_name: *lstr,
                 },
-                function: None,
                 args: vec![loop_params[i]],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
         );
-        fb.terminate(loop_bbs[i], RTerm::Goto(loop_bbs[i + 1], vec![v]));
+        fb.terminate(
+            loop_bbs[i],
+            RTerm::Goto(BlockTarget::new(loop_bbs[i + 1], vec![v])),
+        );
     }
     // Block `loop_bbs[5]`: op 0 is `leaf_5`, op 1 is `big_helper` (blocks `leaf_5` in batch).
     let v5 = fb.op(
         loop_bbs[5],
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: leaf_strs[5].2,
                 link_name: leaf_strs[5].1,
             },
-            function: None,
             args: vec![loop_params[5]],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -4583,15 +4293,13 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
     let v6 = fb.op(
         loop_bbs[5],
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item(50),
                 link_name: big_str,
             },
-            function: None,
             args: vec![v5],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         O,
@@ -4601,8 +4309,8 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
         RTerm::Switch {
             scrut: v6,
             scrut_ty: I32,
-            cases: vec![(0, cold_bbs[0], vec![v6])],
-            default: (loop_bbs[0], vec![v6]),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(cold_bbs[0], vec![v6]))],
+            default: BlockTarget::new(loop_bbs[0], vec![v6]),
         },
     );
     let mut cold_params = Vec::new();
@@ -4612,7 +4320,7 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
     for i in 0..(cold_bbs.len() - 1) {
         fb.terminate(
             cold_bbs[i],
-            RTerm::Goto(cold_bbs[i + 1], vec![cold_params[i]]),
+            RTerm::Goto(BlockTarget::new(cold_bbs[i + 1], vec![cold_params[i]])),
         );
     }
     fb.terminate(
@@ -4666,7 +4374,7 @@ fn speed_hot_loop_tiny_exempt_batch_commits_in_one_measurement() {
                         matches!(
                             &op.kind,
                             OpKind::Call {
-                                callee: Callee::Direct { item: id, .. },
+                                callee: RCallee::Direct { item: id, .. },
                                 ..
                             } if *id != item(99)
                         )
@@ -4738,29 +4446,30 @@ fn speed_cold_batch_triggers_at_32_blocks_and_8_cold_sites() {
     for &b in &bbs {
         bparams.push(fb.block_param(b, I32, O));
     }
-    fb.terminate(FuncBuilder::ENTRY, RTerm::Goto(bbs[0], vec![p0]));
+    fb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(bbs[0], vec![p0])),
+    );
     for i in 0..bbs.len() {
         let mut val = bparams[i];
         if i < callees.len() {
             val = fb.op(
                 bbs[i],
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: callees[i].2,
                         link_name: callees[i].1,
                     },
-                    function: None,
                     args: vec![val],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 I32,
                 O,
             );
         }
         if i + 1 < bbs.len() {
-            fb.terminate(bbs[i], RTerm::Goto(bbs[i + 1], vec![val]));
+            fb.terminate(bbs[i], RTerm::Goto(BlockTarget::new(bbs[i + 1], vec![val])));
         } else {
             fb.terminate(bbs[i], RTerm::Return(Some(val)));
         }
@@ -4850,20 +4559,46 @@ fn translation_validation_inlining_preserves_semantics() {
     };
     let hooks = rcgjs_interp::Hooks::new(&hook);
     let cases: Vec<rcgjs_interp::InputCase> = vec![
-        Box::new(|_| vec![rcgjs_interp::Value::int(0, 32, true)]),
-        Box::new(|_| vec![rcgjs_interp::Value::int(41, 32, true)]),
-        Box::new(|_| vec![rcgjs_interp::Value::int((-10_i32) as u32 as u128, 32, true)]),
-        Box::new(|_| vec![rcgjs_interp::Value::int(i32::MAX as u32 as u128, 32, true)]),
+        Box::new(|_| {
+            vec![rcgjs_interp::Value::from_int(
+                0,
+                rcgjs_interp::IntWidth::W32,
+                true,
+            )]
+        }),
+        Box::new(|_| {
+            vec![rcgjs_interp::Value::from_int(
+                41,
+                rcgjs_interp::IntWidth::W32,
+                true,
+            )]
+        }),
+        Box::new(|_| {
+            vec![rcgjs_interp::Value::from_int(
+                (-10_i32) as u32 as u128,
+                rcgjs_interp::IntWidth::W32,
+                true,
+            )]
+        }),
+        Box::new(|_| {
+            vec![rcgjs_interp::Value::from_int(
+                i32::MAX as u32 as u128,
+                rcgjs_interp::IntWidth::W32,
+                true,
+            )]
+        }),
     ];
-    rcgjs_interp::compare_funcs_with_callees(
+    rcgjs_interp::compare_funcs_resolved(
         &f_before,
         &f_after,
         &prog.interns.types,
         &prog.interns,
         &hooks,
-        Some(&before_callees),
-        None,
-        true,
+        rcgjs_interp::CalleeResolution::WithMaps {
+            before: Some(&before_callees),
+            after: None,
+            trace: rcgjs_interp::ResolvedCallTrace::Ignore,
+        },
         &cases,
     )
     .expect("inlining must preserve observable JIR-R semantics");

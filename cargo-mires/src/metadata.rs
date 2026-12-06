@@ -8,8 +8,9 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::cli::{
-    normalize_cfg_spec, normalize_reexport_crate, BuildCliOptions, DiscoverChunks, MessageFormat,
-    OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, TargetSelection,
+    normalize_reexport_crate, BuildCliOptions, CfgSpec, DiscoverChunks, EntryRole, MessageFormat,
+    OutputFormat, PanicFmt, PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
+    TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -46,7 +47,7 @@ pub struct PackageInfo {
 pub struct ChunkRequest {
     pub name: String,
     pub entry: String,
-    pub role: Option<String>,
+    pub role: Option<EntryRole>,
 }
 
 /// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
@@ -67,19 +68,17 @@ pub struct ResolvedConfig {
     pub cargo_release: bool,
     pub debug_names: bool,
     pub format: OutputFormat,
-    pub runtime: RuntimeMode,
+    pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
-    pub npm: bool,
-    pub npm_config: ResolvedNpmConfig,
+    pub npm: Option<ResolvedNpmConfig>,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
     pub out_dir: PathBuf,
-    pub shim_module: String,
     pub chunks: Vec<ChunkRequest>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: DiscoverChunks,
-    pub cfgs: Vec<String>,
+    pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
     pub message_format: MessageFormat,
 }
@@ -94,28 +93,48 @@ pub struct PackageContext {
     pub config: ResolvedConfig,
 }
 
-/// Raw `[package.metadata.mires]` table deserialized from `cargo metadata` JSON.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
+/// Validated `[package.metadata.mires]` table parsed from `cargo metadata` JSON.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MiresMetadata {
-    pub format: Option<String>,
-    pub runtime: Option<String>,
+    pub format: Option<OutputFormat>,
+    pub runtime: Option<RuntimeMode>,
     pub dts: Option<bool>,
     pub source_map: Option<bool>,
-    pub profile: Option<String>,
+    pub profile: Option<Profile>,
     pub out_dir: Option<String>,
     pub npm: Option<NpmMetadata>,
     pub shim_module: Option<String>,
-    pub panic: Option<String>,
-    #[serde(alias = "panic_fmt")]
-    pub panic_fmt: Option<String>,
-    pub chunks: Option<ChunksMetadata>,
-    pub islands: Option<Vec<String>>,
+    pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
+    pub chunks: Vec<ChunkRequest>,
     pub shared_chunk: Option<String>,
-    pub discover_chunks: Option<String>,
-    pub cfgs: Option<Vec<String>>,
-    #[serde(default)]
+    pub discover_chunks: Option<DiscoverChunks>,
+    pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
+}
+
+/// Raw `[package.metadata.mires]` wire shape deserialized before validation.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct RawMiresMetadata {
+    format: Option<String>,
+    runtime: Option<String>,
+    dts: Option<bool>,
+    source_map: Option<bool>,
+    profile: Option<String>,
+    out_dir: Option<String>,
+    npm: Option<NpmMetadata>,
+    shim_module: Option<String>,
+    panic: Option<String>,
+    #[serde(alias = "panic_fmt")]
+    panic_fmt: Option<String>,
+    chunks: Option<ChunksMetadata>,
+    islands: Option<Vec<String>>,
+    shared_chunk: Option<String>,
+    discover_chunks: Option<String>,
+    cfgs: Option<Vec<String>>,
+    #[serde(default)]
+    reexport: Vec<String>,
 }
 
 /// Flexible npm packaging specification in `[package.metadata.mires]`.
@@ -209,24 +228,35 @@ pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
     parse_metadata_json(&output.stdout, opts, cwd.as_deref())
 }
 
-/// Optional metadata lookup used by `cargo mires sysroot` when invoked inside a crate.
+/// Optional metadata lookup used by `cargo mires sysroot` and `cargo mires test` when invoked
+/// inside a crate.
+///
+/// Returns `Ok(None)` when invoked outside a Cargo workspace or when no single package is
+/// selectable, while propagating `Err(...)` if the selected package contains invalid
+/// `[package.metadata.mires]` fields.
 pub fn try_load_sysroot_metadata(
     manifest_path: Option<&Path>,
     package: Option<&str>,
-) -> Option<MiresMetadata> {
+) -> Result<Option<MiresMetadata>> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1", "--no-deps"]);
     if let Some(path) = manifest_path {
         cmd.arg("--manifest-path").arg(path);
     }
-    let output = cmd.output().ok()?;
+    let Ok(output) = cmd.output() else {
+        return Ok(None);
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let meta: CargoMetadata = serde_json::from_slice(&output.stdout).ok()?;
+    let Ok(meta) = serde_json::from_slice::<CargoMetadata>(&output.stdout) else {
+        return Ok(None);
+    };
     let cwd = std::env::current_dir().ok();
-    let pkg = select_package(&meta, package, manifest_path, cwd.as_deref()).ok()?;
-    parse_mires_metadata(&pkg.metadata).ok()
+    let Ok(pkg) = select_package(&meta, package, manifest_path, cwd.as_deref()) else {
+        return Ok(None);
+    };
+    MiresMetadata::parse_validated(&pkg.metadata).map(Some)
 }
 
 fn parse_metadata_json(
@@ -424,16 +454,124 @@ fn is_bin_target(target: &CargoTarget) -> bool {
     target.kind.iter().any(|k| k == "bin")
 }
 
-/// Extract `[package.metadata.mires]` from the package's `metadata` JSON value.
-pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadata> {
-    let Some(mires_val) = metadata.get("mires") else {
-        return Ok(MiresMetadata::default());
-    };
-    if mires_val.is_null() {
-        return Ok(MiresMetadata::default());
+impl MiresMetadata {
+    /// Extract and validate `[package.metadata.mires]` from the package's `metadata` JSON value.
+    pub fn parse_validated(metadata: &serde_json::Value) -> Result<Self> {
+        let Some(mires_val) = metadata.get("mires") else {
+            return Ok(Self::default());
+        };
+        if mires_val.is_null() {
+            return Ok(Self::default());
+        }
+        let raw: RawMiresMetadata = serde_json::from_value(mires_val.clone()).map_err(|err| {
+            MiresError::Config(format!("invalid `[package.metadata.mires]`: {err}"))
+        })?;
+        raw.validate()
     }
-    serde_json::from_value(mires_val.clone())
-        .map_err(|err| MiresError::Config(format!("invalid `[package.metadata.mires]`: {err}")))
+}
+
+impl RawMiresMetadata {
+    fn validate(self) -> Result<MiresMetadata> {
+        let format = parse_opt_field(
+            "format",
+            self.format.as_deref(),
+            OutputFormat::parse,
+            "esm` or `script",
+        )?;
+        let runtime = parse_opt_field(
+            "runtime",
+            self.runtime.as_deref(),
+            RuntimeMode::parse,
+            "inline`, `external`, or `none",
+        )?;
+        let profile = parse_opt_field(
+            "profile",
+            self.profile.as_deref(),
+            Profile::parse,
+            "dev`, `release`, `release-speed`, or `release-size",
+        )?;
+        let panic = parse_opt_field(
+            "panic",
+            self.panic.as_deref(),
+            PanicMode::parse,
+            "unwind` or `abort",
+        )?;
+        let panic_fmt = parse_opt_field(
+            "panic-fmt",
+            self.panic_fmt.as_deref(),
+            PanicFmt::parse,
+            "minimal` or `full",
+        )?;
+        let discover_chunks = parse_opt_field(
+            "discover-chunks",
+            self.discover_chunks.as_deref(),
+            DiscoverChunks::parse,
+            "auto`, `on`, or `off",
+        )?;
+
+        if let Some(NpmMetadata::Table(table)) = &self.npm {
+            if let Some(name) = &table.name {
+                if name.trim().is_empty() {
+                    return Err(MiresError::Config(
+                        "invalid `[package.metadata.mires.npm].name`: value must not be empty"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
+        let chunks = parse_metadata_chunks(self.chunks.as_ref(), self.islands.as_deref())?;
+
+        let mut cfgs = Vec::new();
+        if let Some(raw_cfgs) = self.cfgs {
+            for raw in raw_cfgs {
+                let parsed = CfgSpec::parse(&raw).map_err(|_| {
+                    MiresError::Config(format!(
+                        "invalid `[package.metadata.mires].cfgs` entry `{raw}` \
+                         (expected `<ident>` or `<ident>=\"<value>\"`)"
+                    ))
+                })?;
+                if !cfgs.contains(&parsed) {
+                    cfgs.push(parsed);
+                }
+            }
+        }
+
+        let mut reexport = Vec::new();
+        for raw in self.reexport {
+            let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
+                MiresError::Config(format!(
+                    "invalid `[package.metadata.mires].reexport` crate name `{raw}`"
+                ))
+            })?;
+            if !reexport.contains(&normalized) {
+                reexport.push(normalized);
+            }
+        }
+
+        Ok(MiresMetadata {
+            format,
+            runtime,
+            dts: self.dts,
+            source_map: self.source_map,
+            profile,
+            out_dir: self.out_dir,
+            npm: self.npm,
+            shim_module: self.shim_module,
+            panic,
+            panic_fmt,
+            chunks,
+            shared_chunk: self.shared_chunk,
+            discover_chunks,
+            cfgs,
+            reexport,
+        })
+    }
+}
+
+/// Extract and validate `[package.metadata.mires]` from the package's `metadata` JSON value.
+pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadata> {
+    MiresMetadata::parse_validated(metadata)
 }
 
 /// Merge CLI options, `[package.metadata.mires]`, and defaults with strict precedence:
@@ -444,78 +582,36 @@ pub fn merge_config(
     manifest_dir: &Path,
     target_dir: &Path,
 ) -> Result<ResolvedConfig> {
-    let meta_format = parse_opt_field(
-        "format",
-        meta.format.as_deref(),
-        OutputFormat::parse,
-        "esm` or `script",
-    )?;
-    let meta_runtime = parse_opt_field(
-        "runtime",
-        meta.runtime.as_deref(),
-        RuntimeMode::parse,
-        "inline`, `external`, or `none",
-    )?;
-    let meta_profile = parse_opt_field(
-        "profile",
-        meta.profile.as_deref(),
-        Profile::parse,
-        "dev`, `release`, `release-speed`, or `release-size",
-    )?;
-    let meta_panic = parse_opt_field(
-        "panic",
-        meta.panic.as_deref(),
-        PanicMode::parse,
-        "unwind` or `abort",
-    )?;
-    let meta_panic_fmt = parse_opt_field(
-        "panic-fmt",
-        meta.panic_fmt.as_deref(),
-        PanicFmt::parse,
-        "minimal` or `full",
-    )?;
-    let meta_discover_chunks = parse_opt_field(
-        "discover-chunks",
-        meta.discover_chunks.as_deref(),
-        DiscoverChunks::parse,
-        "auto`, `on`, or `off",
-    )?;
-
-    let chunks = collect_chunks(cli, meta)?;
-    let cfgs = collect_cfgs(cli, meta)?;
-    let reexport = collect_reexports(cli, meta)?;
+    let chunks = collect_chunks(cli, meta);
+    let cfgs = collect_cfgs(cli, meta);
+    let reexport = collect_reexports(cli, meta);
     let has_chunking = !chunks.is_empty();
 
-    let format = cli.format.or(meta_format).unwrap_or(OutputFormat::Esm);
-    let runtime = cli.runtime.or(meta_runtime).unwrap_or(if has_chunking {
+    let format = cli.format.or(meta.format).unwrap_or(OutputFormat::Esm);
+    let runtime_mode = cli.runtime.or(meta.runtime).unwrap_or(if has_chunking {
         RuntimeMode::External
     } else {
         RuntimeMode::Inline
     });
+    let runtime = ResolvedRuntime::resolve(
+        runtime_mode,
+        format,
+        cli.shim_module.clone().or_else(|| meta.shim_module.clone()),
+    );
     let dts = cli.dts.or(meta.dts).unwrap_or(format == OutputFormat::Esm);
     let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
-    let (npm, npm_config) = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
-    let panic = cli.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
+    let npm = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
+    let panic = cli.panic.or(meta.panic).unwrap_or(PanicMode::Abort);
     let discover_chunks = cli
         .discover_chunks
-        .or(meta_discover_chunks)
+        .or(meta.discover_chunks)
         .unwrap_or(DiscoverChunks::Auto);
 
-    let profile = if let Some(explicit) = cli.profile {
-        explicit
-    } else if cli.release {
-        match meta_profile {
-            Some(p) if p.is_release() => p,
-            _ => Profile::ReleaseSpeed,
-        }
-    } else {
-        meta_profile.unwrap_or(Profile::Dev)
-    };
-
-    let cargo_release = cli.release || profile.is_release();
+    let (profile, cargo_release) =
+        ProfileSelection::resolve_with_metadata(cli.profile, meta.profile);
     let panic_fmt = cli
         .panic_fmt
-        .or(meta_panic_fmt)
+        .or(meta.panic_fmt)
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
 
     let out_dir = if let Some(dir) = &cli.out_dir {
@@ -531,15 +627,6 @@ pub fn merge_config(
         target_dir.join("mires")
     };
 
-    let shim_module = cli
-        .shim_module
-        .clone()
-        .or_else(|| meta.shim_module.clone())
-        .unwrap_or_else(|| match format {
-            OutputFormat::Esm => "./shim.mjs".to_owned(),
-            OutputFormat::Script => "./shim.js".to_owned(),
-        });
-
     let shared_chunk = cli
         .shared_chunk
         .clone()
@@ -554,11 +641,9 @@ pub fn merge_config(
         dts,
         source_map,
         npm,
-        npm_config,
         panic,
         panic_fmt,
         out_dir,
-        shim_module,
         chunks,
         shared_chunk,
         discover_chunks,
@@ -571,7 +656,7 @@ pub fn merge_config(
 fn resolve_npm_config(
     cli_npm: Option<bool>,
     meta_npm: Option<&NpmMetadata>,
-) -> Result<(bool, ResolvedNpmConfig)> {
+) -> Result<Option<ResolvedNpmConfig>> {
     let (meta_enabled, config) = match meta_npm {
         None => (None, ResolvedNpmConfig::default()),
         Some(NpmMetadata::Enabled(enabled)) => (Some(*enabled), ResolvedNpmConfig::default()),
@@ -598,12 +683,15 @@ fn resolve_npm_config(
         }
     };
     let enabled = cli_npm.or(meta_enabled).unwrap_or(false);
-    Ok((enabled, config))
+    Ok(enabled.then_some(config))
 }
 
-fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<ChunkRequest>> {
+fn parse_metadata_chunks(
+    meta_chunks: Option<&ChunksMetadata>,
+    meta_islands: Option<&[String]>,
+) -> Result<Vec<ChunkRequest>> {
     let mut chunks = Vec::new();
-    if let Some(spec) = &meta.chunks {
+    if let Some(spec) = meta_chunks {
         match spec {
             ChunksMetadata::Map(map) => {
                 for (name, entry) in map {
@@ -648,7 +736,7 @@ fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<Chu
             }
         }
     }
-    if let Some(islands) = &meta.islands {
+    if let Some(islands) = meta_islands {
         for item in islands {
             let (name, entry) = match item.split_once(':') {
                 Some((n, e)) => (n, e),
@@ -664,49 +752,37 @@ fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<Chu
                 ChunkRequest {
                     name: name.to_owned(),
                     entry: entry.to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
             );
         }
     }
+    Ok(chunks)
+}
+
+fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<ChunkRequest> {
+    let mut chunks = meta.chunks.clone();
     for item in &cli.chunks {
-        let (name, entry) = item.split_once(':').ok_or_else(|| {
-            MiresError::Cli(format!(
-                "invalid `--chunk` entry `{item}` (expected `<name>:<entry>`)"
-            ))
-        })?;
-        if name.is_empty() || entry.is_empty() {
-            return Err(MiresError::Cli(format!("invalid `--chunk` entry `{item}`")));
-        }
         upsert_chunk(
             &mut chunks,
             ChunkRequest {
-                name: name.to_owned(),
-                entry: entry.to_owned(),
-                role: Some("main".to_owned()),
+                name: item.name.clone(),
+                entry: item.entry.clone(),
+                role: Some(EntryRole::Main),
             },
         );
     }
     for item in &cli.islands {
-        let (name, entry) = match item.split_once(':') {
-            Some((n, e)) => (n.to_owned(), e.to_owned()),
-            None => (item.clone(), format!("__island_{item}")),
-        };
-        if name.is_empty() || entry.is_empty() {
-            return Err(MiresError::Cli(format!(
-                "invalid `--island` entry `{item}`"
-            )));
-        }
         upsert_chunk(
             &mut chunks,
             ChunkRequest {
-                name,
-                entry,
-                role: Some("island".to_owned()),
+                name: item.name.clone(),
+                entry: item.entry.clone(),
+                role: Some(EntryRole::Island),
             },
         );
     }
-    Ok(chunks)
+    chunks
 }
 
 fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
@@ -717,68 +793,48 @@ fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
     }
 }
 
-fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<String>> {
+fn collect_cfgs(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<CfgSpec> {
     let mut out = Vec::new();
-    if let Some(meta_cfgs) = &meta.cfgs {
-        for raw in meta_cfgs {
-            let normalized = normalize_cfg_spec(raw).map_err(|_| {
-                MiresError::Config(format!(
-                    "invalid `[package.metadata.mires].cfgs` entry `{raw}` \
-                     (expected `<ident>` or `<ident>=\"<value>\"`)"
-                ))
-            })?;
-            if !out.contains(&normalized) {
-                out.push(normalized);
-            }
+    for spec in &meta.cfgs {
+        if !out.contains(spec) {
+            out.push(spec.clone());
         }
     }
-    let mut cli_override_keys: BTreeSet<String> = BTreeSet::new();
-    let mut normalized_cli = Vec::with_capacity(cli.cfgs.len());
-    for raw in &cli.cfgs {
-        let normalized = normalize_cfg_spec(raw)?;
-        if let Some((key, _)) = normalized.split_once('=') {
-            cli_override_keys.insert(key.to_owned());
-        }
-        normalized_cli.push(normalized);
-    }
+    let cli_override_keys: BTreeSet<&str> = cli
+        .cfgs
+        .iter()
+        .filter_map(|spec| match spec {
+            CfgSpec::KeyValue { key, .. } => Some(key.as_str()),
+            CfgSpec::Flag(_) => None,
+        })
+        .collect();
     if !cli_override_keys.is_empty() {
-        out.retain(|existing| {
-            !existing
-                .split_once('=')
-                .is_some_and(|(key, _)| cli_override_keys.contains(key))
+        out.retain(|existing| match existing {
+            CfgSpec::KeyValue { key, .. } => !cli_override_keys.contains(key.as_str()),
+            CfgSpec::Flag(_) => true,
         });
     }
-    for spec in normalized_cli {
-        if !out.contains(&spec) {
-            out.push(spec);
+    for spec in &cli.cfgs {
+        if !out.contains(spec) {
+            out.push(spec.clone());
         }
     }
-    Ok(out)
+    out
 }
 
-fn collect_reexports(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<String>> {
+fn collect_reexports(cli: &BuildCliOptions, meta: &MiresMetadata) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in &meta.reexport {
-        let normalized = normalize_reexport_crate(raw).ok_or_else(|| {
-            MiresError::Config(format!(
-                "invalid `[package.metadata.mires].reexport` crate name `{raw}`"
-            ))
-        })?;
-        if !out.contains(&normalized) {
-            out.push(normalized);
+    for name in &meta.reexport {
+        if !out.contains(name) {
+            out.push(name.clone());
         }
     }
-    for raw in &cli.reexport {
-        let normalized = normalize_reexport_crate(raw).ok_or_else(|| {
-            MiresError::Cli(format!(
-                "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
-            ))
-        })?;
-        if !out.contains(&normalized) {
-            out.push(normalized);
+    for name in &cli.reexport {
+        if !out.contains(name) {
+            out.push(name.clone());
         }
     }
-    Ok(out)
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -985,6 +1041,7 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::ChunkArg;
 
     #[test]
     fn defaults_match_specification() {
@@ -1002,37 +1059,34 @@ mod tests {
         assert!(!cfg.cargo_release);
         assert!(!cfg.debug_names);
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, RuntimeMode::Inline);
+        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
-        assert!(!cfg.npm);
-        assert_eq!(cfg.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(cfg.npm, None);
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
-        assert_eq!(cfg.shim_module, "./shim.mjs");
         assert!(cfg.reexport.is_empty());
     }
 
     #[test]
     fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         let meta = MiresMetadata {
-            format: Some("script".to_owned()),
-            runtime: Some("external".to_owned()),
+            format: Some(OutputFormat::Script),
+            runtime: Some(RuntimeMode::External),
             dts: Some(true),
             source_map: Some(false),
-            profile: Some("release-size".to_owned()),
+            profile: Some(Profile::ReleaseSize),
             out_dir: Some("dist".to_owned()),
             npm: Some(NpmMetadata::Enabled(true)),
             shim_module: Some("./runtime/rt.mjs".to_owned()),
-            panic: Some("unwind".to_owned()),
-            panic_fmt: Some("full".to_owned()),
-            chunks: None,
-            islands: None,
+            panic: Some(PanicMode::Unwind),
+            panic_fmt: Some(PanicFmt::Full),
+            chunks: Vec::new(),
             shared_chunk: None,
-            discover_chunks: Some("off".to_owned()),
-            cfgs: None,
-            reexport: vec!["shared-models".to_owned(), "ui_kit".to_owned()],
+            discover_chunks: Some(DiscoverChunks::Off),
+            cfgs: Vec::new(),
+            reexport: vec!["shared_models".to_owned(), "ui_kit".to_owned()],
         };
 
         // Metadata beats defaults
@@ -1045,14 +1099,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.format, OutputFormat::Script);
-        assert_eq!(cfg.runtime, RuntimeMode::External);
+        assert_eq!(
+            cfg.runtime,
+            ResolvedRuntime::External {
+                shim_module: "./runtime/rt.mjs".to_owned()
+            }
+        );
         assert!(cfg.dts);
         assert!(!cfg.source_map);
         assert_eq!(cfg.profile, Profile::ReleaseSize);
         assert!(cfg.cargo_release);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/my-pkg/dist"));
-        assert!(cfg.npm);
-        assert_eq!(cfg.shim_module, "./runtime/rt.mjs");
+        assert_eq!(cfg.npm, Some(ResolvedNpmConfig::default()));
         assert_eq!(cfg.panic, PanicMode::Unwind);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.discover_chunks, DiscoverChunks::Off);
@@ -1061,13 +1119,16 @@ mod tests {
             vec!["shared_models".to_owned(), "ui_kit".to_owned()]
         );
 
-        // CLI beats metadata (and merges + deduplicates reexports after `-` -> `_` normalization)
+        // CLI beats metadata (and merges + deduplicates reexports)
         let cli_override = BuildCliOptions {
             format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::None),
             dts: Some(false),
             source_map: Some(true),
-            profile: Some(Profile::Dev),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::Dev,
+                cargo_release: false,
+            }),
             debug_names: true,
             out_dir: Some(PathBuf::from("override-out")),
             npm: Some(false),
@@ -1077,12 +1138,8 @@ mod tests {
             shim_module: Some("topcoat-dom".to_owned()),
             shared_chunk: Some("common".to_owned()),
             message_format: Some(MessageFormat::Json),
-            cfgs: vec!["topcoat_client".to_owned()],
-            reexport: vec![
-                "shared_models".to_owned(),
-                "extra-api".to_owned(),
-                "extra_api".to_owned(),
-            ],
+            cfgs: vec![CfgSpec::parse("topcoat_client").unwrap()],
+            reexport: vec!["shared_models".to_owned(), "extra_api".to_owned()],
             ..Default::default()
         };
         let cfg2 = merge_config(
@@ -1093,21 +1150,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg2.format, OutputFormat::Esm);
-        assert_eq!(cfg2.runtime, RuntimeMode::None);
+        assert_eq!(cfg2.runtime, ResolvedRuntime::None);
         assert!(!cfg2.dts);
         assert!(cfg2.source_map);
         assert_eq!(cfg2.profile, Profile::Dev);
         assert!(!cfg2.cargo_release);
         assert!(cfg2.debug_names);
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
-        assert!(!cfg2.npm);
+        assert_eq!(cfg2.npm, None);
         assert_eq!(cfg2.panic, PanicMode::Abort);
         assert_eq!(cfg2.panic_fmt, PanicFmt::Minimal);
         assert_eq!(cfg2.discover_chunks, DiscoverChunks::On);
-        assert_eq!(cfg2.shim_module, "topcoat-dom");
         assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));
         assert_eq!(cfg2.message_format, MessageFormat::Json);
-        assert_eq!(cfg2.cfgs, vec!["topcoat_client".to_owned()]);
+        assert_eq!(cfg2.cfgs, vec![CfgSpec::parse("topcoat_client").unwrap()]);
         assert_eq!(
             cfg2.reexport,
             vec![
@@ -1116,13 +1172,33 @@ mod tests {
                 "extra_api".to_owned(),
             ]
         );
+
+        // CLI `--shim-module` applies when runtime is External.
+        let cli_ext = BuildCliOptions {
+            runtime: Some(RuntimeMode::External),
+            shim_module: Some("topcoat-dom".to_owned()),
+            ..Default::default()
+        };
+        let cfg_ext = merge_config(
+            &cli_ext,
+            &meta,
+            Path::new("/ws/my-pkg"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_ext.runtime,
+            ResolvedRuntime::External {
+                shim_module: "topcoat-dom".to_owned()
+            }
+        );
     }
 
     #[test]
     fn release_flag_and_script_dts_and_chunking_defaults() {
         // --release upgrades default dev to release-speed
         let cli_release = BuildCliOptions {
-            release: true,
+            profile: Some(ProfileSelection::Release),
             ..Default::default()
         };
         let cfg = merge_config(
@@ -1138,7 +1214,7 @@ mod tests {
 
         // --release respects release-size from metadata
         let meta_size = MiresMetadata {
-            profile: Some("release-size".to_owned()),
+            profile: Some(Profile::ReleaseSize),
             ..Default::default()
         };
         let cfg_size = merge_config(
@@ -1165,10 +1241,12 @@ mod tests {
         assert!(!cfg_script.dts);
 
         // islands/chunking defaults runtime to external and assigns island role
-        let meta_islands = MiresMetadata {
-            islands: Some(vec!["counter".to_owned(), "search:search_init".to_owned()]),
-            ..Default::default()
-        };
+        let meta_islands = parse_mires_metadata(&serde_json::json!({
+            "mires": {
+                "islands": ["counter", "search:search_init"]
+            }
+        }))
+        .unwrap();
         let cfg_islands = merge_config(
             &BuildCliOptions::default(),
             &meta_islands,
@@ -1176,27 +1254,35 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg_islands.runtime, RuntimeMode::External);
+        assert_eq!(
+            cfg_islands.runtime,
+            ResolvedRuntime::External {
+                shim_module: "./shim.mjs".to_owned()
+            }
+        );
         assert_eq!(
             cfg_islands.chunks,
             vec![
                 ChunkRequest {
                     name: "counter".to_owned(),
                     entry: "counter".to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
                 ChunkRequest {
                     name: "search".to_owned(),
                     entry: "search_init".to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
             ]
         );
 
         // CLI --island defaults entry to `__island_<NAME>` and overrides metadata
         let cli_chunks = BuildCliOptions {
-            chunks: vec!["app:boot".to_owned()],
-            islands: vec!["counter".to_owned(), "modal:open_modal".to_owned()],
+            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
+            islands: vec![
+                ChunkArg::parse_island_cli("counter").unwrap(),
+                ChunkArg::parse_island_cli("modal:open_modal").unwrap(),
+            ],
             ..Default::default()
         };
         let cfg_cli_chunks = merge_config(
@@ -1212,22 +1298,22 @@ mod tests {
                 ChunkRequest {
                     name: "counter".to_owned(),
                     entry: "__island_counter".to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
                 ChunkRequest {
                     name: "search".to_owned(),
                     entry: "search_init".to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
                 ChunkRequest {
                     name: "app".to_owned(),
                     entry: "boot".to_owned(),
-                    role: Some("main".to_owned()),
+                    role: Some(EntryRole::Main),
                 },
                 ChunkRequest {
                     name: "modal".to_owned(),
                     entry: "open_modal".to_owned(),
-                    role: Some("island".to_owned()),
+                    role: Some(EntryRole::Island),
                 },
             ]
         );
@@ -1286,11 +1372,14 @@ mod tests {
                 name: "demo_lib".to_owned()
             }
         );
-        assert_eq!(ctx.config.runtime, RuntimeMode::External);
+        assert_eq!(
+            ctx.config.runtime,
+            ResolvedRuntime::External {
+                shim_module: "./rt.mjs".to_owned()
+            }
+        );
         assert_eq!(ctx.config.out_dir, PathBuf::from("/ws/demo-lib/dist"));
-        assert_eq!(ctx.config.shim_module, "./rt.mjs");
-        assert!(ctx.config.npm);
-        assert_eq!(ctx.config.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(ctx.config.npm, Some(ResolvedNpmConfig::default()));
         assert_eq!(
             ctx.config.reexport,
             vec!["shared_models".to_owned(), "ui_kit".to_owned()]
@@ -1312,8 +1401,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(cfg_true.npm);
-        assert_eq!(cfg_true.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(cfg_true.npm, Some(ResolvedNpmConfig::default()));
 
         let meta_false = parse_mires_metadata(&serde_json::json!({
             "mires": { "npm": false }
@@ -1328,8 +1416,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(!cfg_false.npm);
-        assert_eq!(cfg_false.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(cfg_false.npm, None);
 
         let cfg_cli_enable = merge_config(
             &BuildCliOptions {
@@ -1341,7 +1428,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(cfg_cli_enable.npm);
+        assert_eq!(cfg_cli_enable.npm, Some(ResolvedNpmConfig::default()));
     }
 
     #[test]
@@ -1374,27 +1461,27 @@ mod tests {
         .unwrap();
 
         // Presence of `[package.metadata.mires.npm]` defaults `enabled` to `true`.
-        assert!(cfg.npm);
-        assert_eq!(cfg.npm_config.name.as_deref(), Some("@myorg/pkg"));
+        let npm_cfg = cfg.npm.as_ref().expect("npm enabled");
+        assert_eq!(npm_cfg.name.as_deref(), Some("@myorg/pkg"));
         assert_eq!(
-            cfg.npm_config.dependencies,
+            npm_cfg.dependencies,
             BTreeMap::from([("lodash-es".to_owned(), "^4.17.21".to_owned())])
         );
         assert_eq!(
-            cfg.npm_config.peer_dependencies,
+            npm_cfg.peer_dependencies,
             BTreeMap::from([
                 ("react".to_owned(), ">=18".to_owned()),
                 ("react-dom".to_owned(), ">=18".to_owned()),
             ])
         );
-        assert_eq!(cfg.npm_config.side_effects, Some(false));
-        assert_eq!(cfg.npm_config.keywords, vec!["rust", "mires", "esm"]);
+        assert_eq!(npm_cfg.side_effects, Some(false));
+        assert_eq!(npm_cfg.keywords, vec!["rust", "mires", "esm"]);
         assert_eq!(
-            cfg.npm_config.repository.as_deref(),
+            npm_cfg.repository.as_deref(),
             Some("https://github.com/myorg/pkg")
         );
 
-        // CLI `--no-npm` disables emission while preserving parsed config.
+        // CLI `--no-npm` disables npm emission cleanly (`None`).
         let cfg_disabled = merge_config(
             &BuildCliOptions {
                 npm: Some(false),
@@ -1405,8 +1492,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(!cfg_disabled.npm);
-        assert_eq!(cfg_disabled.npm_config.name.as_deref(), Some("@myorg/pkg"));
+        assert_eq!(cfg_disabled.npm, None);
     }
 
     #[test]
@@ -1422,8 +1508,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(cfg_empty.npm);
-        assert_eq!(cfg_empty.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(cfg_empty.npm, Some(ResolvedNpmConfig::default()));
 
         let disabled_table = parse_mires_metadata(&serde_json::json!({
             "mires": {
@@ -1441,11 +1526,7 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(!cfg_disabled.npm);
-        assert_eq!(
-            cfg_disabled.npm_config.name.as_deref(),
-            Some("@org/disabled")
-        );
+        assert_eq!(cfg_disabled.npm, None);
 
         let cfg_reenabled = merge_config(
             &BuildCliOptions {
@@ -1457,9 +1538,8 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert!(cfg_reenabled.npm);
         assert_eq!(
-            cfg_reenabled.npm_config.name.as_deref(),
+            cfg_reenabled.npm.as_ref().and_then(|c| c.name.as_deref()),
             Some("@org/disabled")
         );
     }
@@ -1471,83 +1551,28 @@ mod tests {
         }))
         .is_err());
 
-        let empty_name = MiresMetadata {
-            npm: Some(NpmMetadata::Table(NpmTableMetadata {
-                name: Some("   ".to_owned()),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &empty_name,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
+        assert!(parse_mires_metadata(&serde_json::json!({
+            "mires": { "npm": { "name": "   " } }
+        }))
         .is_err());
     }
 
     #[test]
     fn rejects_invalid_metadata_values() {
-        let bad = MiresMetadata {
-            format: Some("amd".to_owned()),
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &bad,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .is_err());
-
-        let bad_discover = MiresMetadata {
-            discover_chunks: Some("never".to_owned()),
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &bad_discover,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .is_err());
-
-        let bad_profile = MiresMetadata {
-            profile: Some("report".to_owned()),
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &bad_profile,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .is_err());
-
-        let bad_reexport = MiresMetadata {
-            reexport: vec!["123bad".to_owned()],
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &bad_reexport,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .is_err());
-
-        let bad_panic_fmt = MiresMetadata {
-            panic_fmt: Some("compact".to_owned()),
-            ..Default::default()
-        };
-        assert!(merge_config(
-            &BuildCliOptions::default(),
-            &bad_panic_fmt,
-            Path::new("/ws"),
-            Path::new("/ws/target"),
-        )
-        .is_err());
+        for raw in [
+            serde_json::json!({ "mires": { "format": "amd" } }),
+            serde_json::json!({ "mires": { "runtime": "cdn" } }),
+            serde_json::json!({ "mires": { "discover-chunks": "never" } }),
+            serde_json::json!({ "mires": { "profile": "report" } }),
+            serde_json::json!({ "mires": { "panic": "catch" } }),
+            serde_json::json!({ "mires": { "reexport": ["123bad"] } }),
+            serde_json::json!({ "mires": { "panic-fmt": "compact" } }),
+        ] {
+            assert!(
+                MiresMetadata::parse_validated(&raw).is_err(),
+                "expected invalid metadata to be rejected: {raw}"
+            );
+        }
     }
 
     #[test]
@@ -1556,17 +1581,17 @@ mod tests {
             "mires": { "panic-fmt": "full" }
         }))
         .unwrap();
-        assert_eq!(meta_kebab.panic_fmt.as_deref(), Some("full"));
+        assert_eq!(meta_kebab.panic_fmt, Some(PanicFmt::Full));
 
         let meta_snake = parse_mires_metadata(&serde_json::json!({
             "mires": { "panic_fmt": "full" }
         }))
         .unwrap();
-        assert_eq!(meta_snake.panic_fmt.as_deref(), Some("full"));
+        assert_eq!(meta_snake.panic_fmt, Some(PanicFmt::Full));
 
         // Release profile defaults to Minimal, metadata overrides to Full, CLI overrides metadata.
         let cli_release = BuildCliOptions {
-            release: true,
+            profile: Some(ProfileSelection::Release),
             ..Default::default()
         };
         let cfg_meta = merge_config(
@@ -1580,7 +1605,7 @@ mod tests {
         assert_eq!(cfg_meta.panic_fmt, PanicFmt::Full);
 
         let cli_override = BuildCliOptions {
-            release: true,
+            profile: Some(ProfileSelection::Release),
             panic_fmt: Some(PanicFmt::Minimal),
             ..Default::default()
         };
@@ -1691,18 +1716,18 @@ mod tests {
         let meta = parse_mires_metadata(&raw).unwrap();
         assert_eq!(
             meta.cfgs,
-            Some(vec![
-                "topcoat_client".to_owned(),
-                "getrandom_backend=\"unsupported\"".to_owned(),
-                "mode=\"ssr\"".to_owned(),
-            ])
+            vec![
+                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
+                CfgSpec::parse("mode=\"ssr\"").unwrap(),
+            ]
         );
 
         let cli = BuildCliOptions {
             cfgs: vec![
-                "mode=\"csr\"".to_owned(),
-                "extra_flag".to_owned(),
-                "topcoat_client".to_owned(),
+                CfgSpec::parse("mode=\"csr\"").unwrap(),
+                CfgSpec::parse("extra_flag").unwrap(),
+                CfgSpec::parse("topcoat_client").unwrap(),
             ],
             ..Default::default()
         };
@@ -1711,28 +1736,48 @@ mod tests {
         assert_eq!(
             resolved.cfgs,
             vec![
-                "topcoat_client".to_owned(),
-                "getrandom_backend=\"unsupported\"".to_owned(),
-                "mode=\"csr\"".to_owned(),
-                "extra_flag".to_owned(),
+                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap(),
+                CfgSpec::parse("mode=\"csr\"").unwrap(),
+                CfgSpec::parse("extra_flag").unwrap(),
             ]
         );
 
         // Invalid cfg entry in `[package.metadata.mires].cfgs` fails with a config error.
-        let bad = MiresMetadata {
-            cfgs: Some(vec!["not-valid-ident".to_owned()]),
-            ..Default::default()
-        };
-        let err = merge_config(
-            &BuildCliOptions::default(),
-            &bad,
-            Path::new("/ws/app"),
-            Path::new("/ws/target"),
-        )
+        let err = parse_mires_metadata(&serde_json::json!({
+            "mires": { "cfgs": ["not-valid-ident"] }
+        }))
         .unwrap_err();
         assert!(
             err.to_string().contains("[package.metadata.mires].cfgs"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn try_load_sysroot_metadata_propagates_invalid_mires_metadata() {
+        let dir =
+            crate::util::TempDirGuard::create_unique(&std::env::temp_dir(), "bad-meta").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            r#"[package]
+name = "bad_meta_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.mires]
+panic = "bogus"
+"#,
+        )
+        .unwrap();
+
+        let err = try_load_sysroot_metadata(Some(&manifest), None).unwrap_err();
+        assert!(
+            err.to_string().contains("[package.metadata.mires].panic"),
+            "unexpected error: {err}"
         );
     }
 }

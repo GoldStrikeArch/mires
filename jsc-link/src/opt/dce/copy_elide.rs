@@ -7,7 +7,7 @@ use crate::jir::repr::{
     Carrier, CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CastKind, DropGlue, TypeId, UnaryOp};
-use crate::jir::types::{NominalForm, TypeKind};
+use crate::jir::types::{AdtKind, TypeKind};
 use crate::jir::TypeTable;
 
 use super::super::cfg::{substitute_chained, Cfg};
@@ -68,7 +68,7 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
 
     type PtrMetaDef = (RBlockId, usize, ValueId);
     let mut defs: BTreeMap<(ValueId, TypeId), Vec<PtrMetaDef>> = BTreeMap::new();
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.all_ops().enumerate() {
             let Some(res) = op.result else {
                 continue;
@@ -93,7 +93,7 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
             }
             defs.entry((peel(*v), rdef.ty))
                 .or_default()
-                .push((block.id, op_idx, res));
+                .push((block_id, op_idx, res));
         }
     }
     if defs.values().all(|list| list.len() <= 1) {
@@ -172,7 +172,7 @@ pub(super) fn forward_single_store_cells(
     let mut loads: Vec<Vec<(RBlockId, usize, Option<ValueId>)>> = vec![Vec::new(); n_cells];
     let mut moved: BTreeSet<ValueId> = BTreeSet::new();
 
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
                 moved.insert(m);
@@ -184,14 +184,14 @@ pub(super) fn forward_single_store_cells(
                         if stores[c].is_some() {
                             disqualified[c] = true;
                         } else {
-                            stores[c] = Some((block.id, op_idx, *v));
+                            stores[c] = Some((block_id, op_idx, *v));
                         }
                     }
                 }
                 OpKind::CellLoad(cell) => {
                     let c = cell.0 as usize;
                     if c < n_cells && !disqualified[c] {
-                        loads[c].push((block.id, op_idx, op.result));
+                        loads[c].push((block_id, op_idx, op.result));
                     }
                 }
                 OpKind::BorrowView {
@@ -268,7 +268,7 @@ pub(super) fn forward_single_store_cells(
         return false;
     }
     for (lb, li, v) in rewrites {
-        if let Some(op) = func.blocks[lb].op_mut(li) {
+        if let Some(op) = func.blocks[lb].plain_ops.get_mut(li) {
             op.kind = OpKind::Copy(v);
         }
     }
@@ -352,10 +352,9 @@ fn is_thin_indirect_pointee(table: &TypeTable, pt: TypeId) -> bool {
 fn is_single_field_wrapper(table: &TypeTable, ty: TypeId) -> bool {
     match table.get(table.peeled(ty)).map(|d| &d.kind) {
         Some(TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
             ..
-        }) => variants.len() == 1 && variants[0].fields.len() == 1,
+        }) => fields.len() == 1,
         Some(TypeKind::Tuple(elems)) => elems.len() == 1,
         _ => false,
     }
@@ -392,27 +391,27 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
     let n_values = func.values.len();
     let mut moved: BTreeSet<ValueId> = BTreeSet::new();
     let mut def_pos: Vec<Option<(RBlockId, Option<usize>)>> = vec![None; n_values];
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for &p in &block.params {
-            def_pos[p.0 as usize] = Some((block.id, None));
+            def_pos[p.0 as usize] = Some((block_id, None));
         }
         for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
                 moved.insert(m);
             }
             if let Some(res) = op.result {
-                def_pos[res.0 as usize] = Some((block.id, Some(op_idx)));
+                def_pos[res.0 as usize] = Some((block_id, Some(op_idx)));
             }
         }
     }
 
     let mut state: Vec<RoundtripLat> = vec![RoundtripLat::Bottom; n_values];
     let mut seeded = false;
-    for block in &func.blocks {
-        if !doms.is_reachable(block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(block_id) {
             continue;
         }
-        if block.id.0 > 0 {
+        if block_id.0 > 0 {
             for &p in &block.params {
                 if func.values[p].carrier == Carrier::Baseline {
                     state[p.0 as usize] = RoundtripLat::Top;
@@ -553,12 +552,12 @@ fn solve_roundtrip_fixpoint(
     let incoming = cfg.reachable_incoming_args(func);
     loop {
         let mut progress = false;
-        for block in &func.blocks {
-            if !doms.is_reachable(block.id) {
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(block_id) {
                 continue;
             }
-            if block.id.0 > 0 {
-                let edges = &incoming[block.id.0 as usize];
+            if block_id.0 > 0 {
+                let edges = &incoming[block_id.0 as usize];
                 for (pos, &param) in block.params.iter().enumerate() {
                     if func.values[param].carrier != Carrier::Baseline {
                         continue;
@@ -819,7 +818,7 @@ fn collect_untainted_consumers(
                                     },
                                     Some(res),
                                 ) if func.values[res].carrier == Carrier::Baseline
-                                    && dominates_op(src_ref, block.id, op_idx) =>
+                                    && dominates_op(src_ref, b_id, op_idx) =>
                                 {
                                     if let Some(new_kind) = rewrite_raw_to_ref_consumer(
                                         table, src_ref, src_ty, pointee, peel_depth, *to,
@@ -850,7 +849,7 @@ fn collect_untainted_consumers(
                                 },
                                 Some(res),
                             ) if func.values[res].carrier == Carrier::Baseline
-                                && dominates_op(src_ref, block.id, op_idx) =>
+                                && dominates_op(src_ref, b_id, op_idx) =>
                             {
                                 let res_ty = func.values[res].ty;
                                 if let Some(new_kind) = rewrite_raw_to_ref_consumer(
@@ -876,7 +875,7 @@ fn collect_untainted_consumers(
                             Some(res),
                         ) if func.values[res].carrier == Carrier::Baseline
                             && table.pointee(src_ty) == Some(func.values[res].ty)
-                            && dominates_op(src_ref, block.id, op_idx) =>
+                            && dominates_op(src_ref, b_id, op_idx) =>
                         {
                             consumers.push((b_id, op_idx, root, OpKind::Deref(src_ref)));
                             true
@@ -892,7 +891,7 @@ fn collect_untainted_consumers(
                                 ..
                             } if table.ptr_info(src_ty).is_some_and(|(pt, is_mut, is_raw)| {
                                 !is_raw && is_mut && pt == func.values[*v].ty
-                            }) && dominates_op(src_ref, block.id, op_idx) =>
+                            }) && dominates_op(src_ref, b_id, op_idx) =>
                             {
                                 consumers.push((
                                     b_id,
@@ -970,7 +969,7 @@ pub(super) fn elide_ref_raw_roundtrips(
     let consumers = collect_untainted_consumers(func, table, &cfg_ref.doms, &seed.def_pos, &prov);
     let changed = !consumers.is_empty();
     for (b_id, op_idx, new_kind) in consumers {
-        if let Some(op) = func.blocks[b_id].op_mut(op_idx) {
+        if let Some(op) = func.blocks[b_id].plain_ops.get_mut(op_idx) {
             op.kind = new_kind;
         }
     }
@@ -987,38 +986,22 @@ mod tests {
     };
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        TransparentField, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TransparentField,
+        TypeDescriptor, TypeId, TypeKind,
     };
     use crate::jir::TypeTable;
     use rcgjs_object::index_vec::IndexVec;
 
     fn mk_desc(id: TypeId, kind: TypeKind, size: u64, needs_clone: bool) -> TypeDescriptor {
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.clamp(1, 8)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect: needs_clone,
@@ -1028,7 +1011,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1057,7 +1039,7 @@ mod tests {
             t_u32,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -1070,20 +1052,15 @@ mod tests {
                     local_hash: 10,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(1),
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: t_u32,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -1096,8 +1073,7 @@ mod tests {
                     local_hash: 11,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(2),
                     fields: vec![
                         FieldDescriptor {
@@ -1111,12 +1087,8 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -1129,20 +1101,15 @@ mod tests {
                     local_hash: 12,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(3),
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: t_inner,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -1205,7 +1172,6 @@ mod tests {
                 result: t_inner,
                 abi: AbiSignature::default(),
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -1235,7 +1201,6 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     Op {
@@ -1297,7 +1262,6 @@ mod tests {
                 result: t_outer,
                 abi: AbiSignature::default(),
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -1337,7 +1301,6 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     Op {
@@ -1409,7 +1372,6 @@ mod tests {
                 result: t_unit,
                 abi: AbiSignature::default(),
             },
-            params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -1439,7 +1401,6 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![
                     Op {

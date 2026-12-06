@@ -11,7 +11,7 @@ use crate::any::Any;
 use crate::boxed::Box;
 use crate::io;
 use crate::marker::PhantomData;
-use crate::num::NonZeroUsize;
+use crate::num::{NonZeroU64, NonZeroUsize};
 use crate::string::String;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::time::Duration;
@@ -31,7 +31,7 @@ pub type Result<T> = core_crate::result::Result<T, Box<dyn Any + Send + 'static>
 
 /// A unique identifier for a running thread.
 #[derive(Eq, PartialEq, Clone, Copy, Hash, Debug)]
-pub struct ThreadId(u64);
+pub struct ThreadId(NonZeroU64);
 
 /// A handle to a thread.
 #[derive(Clone, Debug)]
@@ -145,7 +145,9 @@ where
 #[must_use]
 #[inline]
 pub fn current() -> Thread {
-    Thread { id: ThreadId(1) }
+    Thread {
+        id: ThreadId(NonZeroU64::MIN),
+    }
 }
 
 /// Cooperatively gives up a timeslice (no-op on single-threaded JS).
@@ -186,6 +188,5 @@ pub fn park_timeout(dur: Duration) {
 /// Returns an estimate of the default amount of parallelism a program should use (`1`).
 #[inline]
 pub fn available_parallelism() -> io::Result<NonZeroUsize> {
-    // SAFETY: `1` is non-zero.
-    Ok(unsafe { NonZeroUsize::new_unchecked(1) })
+    Ok(NonZeroUsize::MIN)
 }

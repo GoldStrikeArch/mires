@@ -26,18 +26,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DropGlue,
-    GlobalReference, StandardOperation, UnaryOp, VtableEntry,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference,
+    StandardOperation, UnaryOp, VtableMethod,
 };
 use rcgjs_object::jir::types::{
-    FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, FieldKey, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 
 use crate::analysis::byte_views::{
@@ -89,29 +91,60 @@ fn str_prov_debug_enabled() -> bool {
 }
 
 /// Whole-program `&str` provenance analysis result.
+///
+/// Encoding the result as a 3-state enum eliminates the impossible `(fat_str: false,
+/// string_provenance_observed: true)` and `(fat_str: false, non-empty trigger_funcs)` states.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct StrProvenancePlan {
-    /// Whether any reachable non-stdlib function observes `&str` pointer/offset provenance.
-    pub fat_str: bool,
-    /// Whether pointer provenance on an owned `String` (e.g. `String::as_ptr`, `String::as_bytes`
-    /// on `String`, `ptr::eq` on `&str`, solo exposed address, or `String::as_str()`/`deref()`
-    /// feeding a provenance sink) was observed. When `false`, universal native `{ s, cap }`
-    /// `String` remains sound even under `fat_str = true`.
-    pub string_provenance_observed: bool,
-    /// Non-stdlib functions that directly observe `&str` provenance.
-    pub trigger_funcs: BTreeSet<JsName>,
+pub enum StrProvenancePlan {
+    /// No reachable non-stdlib function observes `&str` pointer/offset provenance; primitive JS
+    /// string lowering stays active.
+    #[default]
+    Primitive,
+    /// Fat-slice `&str` (`{ $b, $o, $l }`) is required, while owned-`String` provenance is
+    /// unobserved — so universal native `{ s, cap }` `String` remains sound.
+    FatDecoupled {
+        /// Non-stdlib functions that directly observe `&str` provenance.
+        trigger_funcs: BTreeSet<JsName>,
+    },
+    /// Fat-slice `&str` is required AND owned-`String` provenance was observed (or forced via
+    /// `JSC_STR_PROVENANCE=fat`), disabling universal native `{ s, cap }` `String`.
+    FatObserved {
+        /// Non-stdlib functions that directly observe `&str` provenance (empty when forced via
+        /// `JSC_STR_PROVENANCE=fat`).
+        trigger_funcs: BTreeSet<JsName>,
+    },
 }
 
-/// Region-scoped `&str` partitioning result.
+impl StrProvenancePlan {
+    /// Whether `&str` must use fat-slice `{ $b, $o, $l }` representation.
+    #[cfg(test)]
+    pub fn is_fat(&self) -> bool {
+        !matches!(self, Self::Primitive)
+    }
+
+    /// Whether pointer provenance on an owned `String` was observed (or forced).
+    pub fn string_provenance_observed(&self) -> bool {
+        matches!(self, Self::FatObserved { .. })
+    }
+
+    /// Returns `(string_provenance_observed, trigger_funcs)` when fat-slice `&str` is active.
+    fn fat_details(&self) -> Option<(bool, &BTreeSet<JsName>)> {
+        match self {
+            Self::Primitive => None,
+            Self::FatDecoupled { trigger_funcs } => Some((false, trigger_funcs)),
+            Self::FatObserved { trigger_funcs } => Some((true, trigger_funcs)),
+        }
+    }
+}
+
+/// Active payload of a sound region-scoped `&str` partition.
 ///
-/// When `enabled == true`, only functions in `fat_only` and `$fstr` clones of `shared_clones`
-/// (plus `fat_statics` and `fat_vtables` clones) are lowered with `fat_str = true`, while all
-/// remaining functions stay on fast byte-string (`fat_str = false`) lowering (`bstr`, `fmt_kernel`,
-/// inline `NativeString` / `fast_str_op` ops, whole-program ASCII elision).
+/// Only functions in `fat_only` and `$fstr` clones of `shared_clones` (plus `fat_statics` and
+/// `fat_vtables` clones) are lowered with `fat_str = true`, while all remaining functions stay on
+/// fast byte-string (`fat_str = false`) lowering (`bstr`, `fmt_kernel`, inline `NativeString` /
+/// `fast_str_op` ops, whole-program ASCII elision).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct FatStrRegion {
-    /// Whether sound region-scoped partitioning succeeded with at least one function outside `R`.
-    pub enabled: bool,
+pub struct ActiveFatStrRegion {
     /// Functions exclusive to `R` (lowered in place with `fat_str = true`).
     pub fat_only: BTreeSet<JsName>,
     /// Functions in `R \ R_up` also called from `!R`: original stays in `!R` (`fat_str = false`),
@@ -126,12 +159,41 @@ pub struct FatStrRegion {
     pub exit_str_params: BTreeMap<JsName, usize>,
     /// Live `ItemKind::Static` items referenced exclusively by `R` whose type carries `&str`.
     pub fat_statics: BTreeSet<JsName>,
-    /// Live `BodyKind::Vtable` items referenced exclusively by `R` whose methods may need `$fstr`
+    /// Live `Body::Vtable` items referenced exclusively by `R` whose methods may need `$fstr`
     /// remapping.
     pub fat_only_vtables: BTreeSet<JsName>,
-    /// Live `BodyKind::Vtable` items shared by both `R` and `!R` whose `&str`-carrying methods
+    /// Live `Body::Vtable` items shared by both `R` and `!R` whose `&str`-carrying methods
     /// require a `$fstr` vtable clone for `R`.
     pub shared_vtables: BTreeSet<JsName>,
+}
+
+/// Region-scoped `&str` partitioning result.
+///
+/// Makes contradictory `(enabled: false, non-empty partition sets)` states unrepresentable.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum FatStrRegion {
+    /// Region-scoped partitioning failed closed or was not requested.
+    #[default]
+    Disabled,
+    /// Sound region-scoped partitioning succeeded with at least one function outside `R`.
+    Active(Box<ActiveFatStrRegion>),
+}
+
+impl FatStrRegion {
+    /// Whether sound region-scoped partitioning succeeded.
+    #[cfg(test)]
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    /// Borrows the active partition payload when enabled.
+    #[cfg(test)]
+    pub fn active(&self) -> Option<&ActiveFatStrRegion> {
+        match self {
+            Self::Disabled => None,
+            Self::Active(region) => Some(region),
+        }
+    }
 }
 
 /// Computes whether the reachable program requires fat-slice `{ $b, $o, $l }` `&str` provenance.
@@ -143,7 +205,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     native_bodies: &BTreeMap<JsName, NativeBody>,
     extra_roots: &[String],
 ) -> bool {
-    analyze_plan(table, funcs, native_bodies, extra_roots).fat_str
+    analyze_plan(table, funcs, native_bodies, extra_roots).is_fat()
 }
 
 /// Same as [`analyze_reachable`] with an explicit [`StrProvenanceMode`] (used by tests).
@@ -155,7 +217,7 @@ pub fn analyze_reachable_with_mode<F: std::borrow::Borrow<Func>>(
     extra_roots: &[String],
     mode: StrProvenanceMode,
 ) -> bool {
-    analyze_plan_with_mode(table, funcs, native_bodies, extra_roots, mode).fat_str
+    analyze_plan_with_mode(table, funcs, native_bodies, extra_roots, mode).is_fat()
 }
 
 /// Computes the whole-program `&str` provenance plan (fat-slice demand + `String` provenance
@@ -206,9 +268,7 @@ fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
                 eprintln!("[str-prov] forced fat_str=true via JSC_STR_PROVENANCE=fat");
             }
             return AnalysisState {
-                plan: StrProvenancePlan {
-                    fat_str: true,
-                    string_provenance_observed: true,
+                plan: StrProvenancePlan::FatObserved {
                     trigger_funcs: BTreeSet::new(),
                 },
                 std_crate_ids: BTreeSet::new(),
@@ -222,7 +282,7 @@ fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
                 eprintln!("[str-prov] forced fat_str=false via JSC_STR_PROVENANCE=off");
             }
             return AnalysisState {
-                plan: StrProvenancePlan::default(),
+                plan: StrProvenancePlan::Primitive,
                 std_crate_ids: BTreeSet::new(),
                 active_funcs: Vec::new(),
                 host_delegated_funcs: Vec::new(),
@@ -262,7 +322,7 @@ fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
 
     let mut trigger_funcs = BTreeSet::new();
     let mut string_provenance_observed = false;
-    let mut func_from_string: HashMap<&'a str, Vec<bool>> = HashMap::new();
+    let mut func_from_string: HashMap<&'a str, IndexVec<ValueId, bool>> = HashMap::new();
     for (&idx, (hits, from_str)) in non_std_indices.iter().zip(demand_results) {
         let af = &active_funcs[idx];
         if !hits.is_empty() {
@@ -304,12 +364,15 @@ fn analyze_plan_with_state<'a, F: std::borrow::Borrow<Func>>(
             active_funcs.len()
         );
     }
+    let plan = if !triggered {
+        StrProvenancePlan::Primitive
+    } else if string_provenance_observed {
+        StrProvenancePlan::FatObserved { trigger_funcs }
+    } else {
+        StrProvenancePlan::FatDecoupled { trigger_funcs }
+    };
     AnalysisState {
-        plan: StrProvenancePlan {
-            fat_str: triggered,
-            string_provenance_observed,
-            trigger_funcs,
-        },
+        plan,
         std_crate_ids,
         active_funcs,
         host_delegated_funcs,
@@ -467,14 +530,14 @@ fn build_summary_dependents(
     let n = active_funcs.len();
     let per_func = crate::par::map(active_funcs, |af| {
         let ty_table = &af.interns.types;
-        let can_obs = !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std);
+        let can_obs = !af.func.params().is_empty() && !is_std_alignment_helper(af.name, af.is_std);
         let mut direct_callees: Vec<usize> = Vec::new();
         let mut coerced_fns: Vec<usize> = Vec::new();
         for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         ..
                     } => {
                         if let Some(callee_idx) =
@@ -578,7 +641,7 @@ fn compute_all_summaries(
                 false,
             );
             let keep_taint =
-                !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std);
+                !af.func.params().is_empty() && !is_std_alignment_helper(af.name, af.is_std);
             let taint = if keep_taint {
                 (val_taint, addr_taint)
             } else {
@@ -616,7 +679,7 @@ fn compute_all_summaries(
             .into_iter()
             .filter(|&idx| {
                 let af = &active_funcs[idx];
-                !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std)
+                !af.func.params().is_empty() && !is_std_alignment_helper(af.name, af.is_std)
             })
             .collect();
         let lookup = Some(&*summaries);
@@ -634,7 +697,7 @@ fn compute_all_summaries(
     let mut obs_dirty: Vec<usize> = (0..n)
         .filter(|&idx| {
             let af = &active_funcs[idx];
-            !af.func.params.is_empty() && !is_std_alignment_helper(af.name, af.is_std)
+            !af.func.params().is_empty() && !is_std_alignment_helper(af.name, af.is_std)
         })
         .collect();
 
@@ -772,9 +835,8 @@ fn is_std_item(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bool {
         || item.crate_name == "alloc"
         || item
             .jir
-            .body
-            .as_ref()
-            .is_some_and(|b| std_crate_ids.contains(&b.item.definition.crate_id))
+            .body()
+            .is_some_and(|b| std_crate_ids.contains(&b.item().definition.crate_id))
 }
 
 fn is_std_alignment_helper(name: &JsName, is_std: bool) -> bool {
@@ -817,8 +879,7 @@ fn is_fmt_arguments_template_field(
     };
     let TypeKind::Adt {
         def,
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &desc.kind
     else {
@@ -832,10 +893,7 @@ fn is_fmt_arguments_template_field(
             return false;
         }
     }
-    let [variant] = variants.as_slice() else {
-        return false;
-    };
-    let [f0, f1] = variant.fields.as_slice() else {
+    let [f0, f1] = fields.as_slice() else {
         return false;
     };
     let field_name = |key: FieldKey| match key {
@@ -869,7 +927,7 @@ fn is_byte_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
 fn is_owned_string(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(table.peeled(ty))
-        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
 }
 
 fn is_str_bytes_carrier(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<u64>) -> bool {
@@ -891,7 +949,7 @@ fn is_string_or_ref_string(table: &TypeTable, ty: TypeId) -> bool {
     };
     table
         .get(inner)
-        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
 }
 
 fn is_ptr_cmp_op(op: BinaryOp) -> bool {
@@ -1006,17 +1064,17 @@ impl FuncFacts {
                     ..
                 } => {
                     term_uses[scrut.0 as usize] = true;
-                    for (_, _, args) in cases {
-                        for a in args {
+                    for case in cases {
+                        for a in &case.target.args {
                             term_uses[a.0 as usize] = true;
                         }
                     }
-                    for a in &default.1 {
+                    for a in &default.args {
                         term_uses[a.0 as usize] = true;
                     }
                 }
-                RTerm::Goto(_, args) => {
-                    for a in args {
+                RTerm::Goto(target) => {
+                    for a in &target.args {
                         term_uses[a.0 as usize] = true;
                     }
                 }
@@ -1024,10 +1082,10 @@ impl FuncFacts {
                     term_uses[v.0 as usize] = true;
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
-                    for a in &normal.1 {
+                    for a in &normal.args {
                         term_uses[a.0 as usize] = true;
                     }
-                    for a in &unwind.1 {
+                    for a in &unwind.args {
                         term_uses[a.0 as usize] = true;
                     }
                 }
@@ -1237,39 +1295,131 @@ enum ParamKind {
     StrRaw,
 }
 
+/// Non-empty bitmask of contributing function parameters (`0..64`) paired with their strongest
+/// provenance kind, making a non-`Direct` kind with an empty parameter mask unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ParamMaskKind {
+    #[default]
+    None,
+    Present {
+        mask: NonZeroU64,
+        kind: ParamKind,
+    },
+}
+
+impl ParamMaskKind {
+    fn param(idx: u8) -> Self {
+        Self::Present {
+            mask: NonZeroU64::new(1u64 << idx).expect("non-zero single parameter bit"),
+            kind: ParamKind::Direct,
+        }
+    }
+
+    fn mask(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Present { mask, .. } => mask.get(),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, x) | (x, Self::None) => x,
+            (Self::Present { mask: m1, kind: k1 }, Self::Present { mask: m2, kind: k2 }) => {
+                Self::Present {
+                    mask: m1 | m2,
+                    kind: k1.max(k2),
+                }
+            }
+        }
+    }
+
+    fn with_kind(self, kind: ParamKind) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Present { mask, .. } => Self::Present { mask, kind },
+        }
+    }
+
+    fn upgrade_kind(self, min_kind: ParamKind) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Present { mask, kind } => Self::Present {
+                mask,
+                kind: kind.max(min_kind),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ParamTaint {
-    /// Bitmask of parameters (`0..64`) contributing to this value.
-    params: u64,
-    /// Strongest provenance kind among those parameters.
-    kind: ParamKind,
+    /// Contributing parameters (`0..64`) and their strongest provenance kind, when non-empty.
+    params: ParamMaskKind,
     /// Whether a local/const `StrRaw` pointer (not from a parameter) also contributes.
     local_str_raw: bool,
 }
 
 impl ParamTaint {
     const NONE: Self = Self {
-        params: 0,
-        kind: ParamKind::Direct,
+        params: ParamMaskKind::None,
         local_str_raw: false,
     };
 
     const LOCAL_STR_RAW: Self = Self {
-        params: 0,
-        kind: ParamKind::Direct,
+        params: ParamMaskKind::None,
         local_str_raw: true,
     };
 
     fn param(idx: u8) -> Self {
         Self {
-            params: 1u64 << idx,
-            kind: ParamKind::Direct,
+            params: ParamMaskKind::param(idx),
             local_str_raw: false,
         }
     }
 
     fn is_empty(self) -> bool {
-        self.params == 0 && !self.local_str_raw
+        self.params.is_empty() && !self.local_str_raw
+    }
+
+    fn param_mask(self) -> u64 {
+        self.params.mask()
+    }
+
+    fn is_pure_str_bytes(self) -> bool {
+        !self.local_str_raw
+            && matches!(
+                self.params,
+                ParamMaskKind::Present {
+                    kind: ParamKind::StrBytes,
+                    ..
+                }
+            )
+    }
+
+    fn is_pure_direct_param(self) -> bool {
+        !self.local_str_raw
+            && matches!(
+                self.params,
+                ParamMaskKind::Present {
+                    kind: ParamKind::Direct,
+                    ..
+                }
+            )
+    }
+
+    fn has_str_raw_param(self) -> bool {
+        matches!(
+            self.params,
+            ParamMaskKind::Present {
+                kind: ParamKind::StrRaw,
+                ..
+            }
+        )
     }
 
     fn join(self, other: Self) -> Self {
@@ -1280,17 +1430,15 @@ impl ParamTaint {
             return self;
         }
         Self {
-            params: self.params | other.params,
-            kind: self.kind.max(other.kind),
+            params: self.params.join(other.params),
             local_str_raw: self.local_str_raw | other.local_str_raw,
         }
     }
 
     fn upgrade_str_raw(self) -> Self {
-        if self.params != 0 {
+        if !self.params.is_empty() {
             Self {
-                params: self.params,
-                kind: ParamKind::StrRaw,
+                params: self.params.with_kind(ParamKind::StrRaw),
                 local_str_raw: self.local_str_raw,
             }
         } else {
@@ -1299,14 +1447,9 @@ impl ParamTaint {
     }
 
     fn upgrade_str_bytes(self) -> Self {
-        if self.params != 0 {
-            Self {
-                params: self.params,
-                kind: self.kind.max(ParamKind::StrBytes),
-                local_str_raw: self.local_str_raw,
-            }
-        } else {
-            self
+        Self {
+            params: self.params.upgrade_kind(ParamKind::StrBytes),
+            local_str_raw: self.local_str_raw,
         }
     }
 }
@@ -1323,6 +1466,22 @@ impl Lattice for ParamTaint {
             true
         } else {
             false
+        }
+    }
+}
+
+/// Lossless identity of a single JIR operation site `(block, op_idx)` inside a function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OpSite {
+    block: RBlockId,
+    op_idx: u32,
+}
+
+impl OpSite {
+    fn new(block: RBlockId, op_idx: usize) -> Self {
+        Self {
+            block,
+            op_idx: op_idx as u32,
         }
     }
 }
@@ -1356,9 +1515,9 @@ trait StrTaintPolicy {
 
     fn seed(func: &Func, state: &mut DataflowState<TaintPair<Self::Taint>>);
     fn is_tainted(t: Self::Taint) -> bool;
-    fn str_raw(base: Self::Taint, site: u32) -> Self::Taint;
-    fn str_bytes(base: Self::Taint, site: u32) -> Self::Taint;
-    fn local_str_raw(site: u32) -> Self::Taint;
+    fn str_raw(base: Self::Taint, site: OpSite) -> Self::Taint;
+    fn str_bytes(base: Self::Taint, site: OpSite) -> Self::Taint;
+    fn local_str_raw(site: OpSite) -> Self::Taint;
     fn aggregate_field_allowed(
         t: Self::Taint,
         agg_ty: TypeId,
@@ -1381,7 +1540,7 @@ impl StrTaintPolicy for SummaryTaintPolicy {
     type Taint = ParamTaint;
 
     fn seed(func: &Func, state: &mut DataflowState<TaintPair<ParamTaint>>) {
-        for (idx, &param) in func.params.iter().enumerate().take(64) {
+        for (idx, &param) in func.params().iter().enumerate().take(64) {
             state.join_val(
                 param,
                 &TaintPair {
@@ -1396,15 +1555,15 @@ impl StrTaintPolicy for SummaryTaintPolicy {
         !t.is_empty()
     }
 
-    fn str_raw(base: ParamTaint, _site: u32) -> ParamTaint {
+    fn str_raw(base: ParamTaint, _site: OpSite) -> ParamTaint {
         base.upgrade_str_raw()
     }
 
-    fn str_bytes(base: ParamTaint, _site: u32) -> ParamTaint {
+    fn str_bytes(base: ParamTaint, _site: OpSite) -> ParamTaint {
         base.upgrade_str_bytes()
     }
 
-    fn local_str_raw(_site: u32) -> ParamTaint {
+    fn local_str_raw(_site: OpSite) -> ParamTaint {
         ParamTaint::LOCAL_STR_RAW
     }
 
@@ -1415,8 +1574,7 @@ impl StrTaintPolicy for SummaryTaintPolicy {
         std_crate_ids: &BTreeSet<u64>,
         allow_str_bytes: &mut Option<bool>,
     ) -> bool {
-        !(ft.kind == ParamKind::StrBytes
-            && !ft.local_str_raw
+        !(ft.is_pure_str_bytes()
             && !*allow_str_bytes
                 .get_or_insert_with(|| is_str_bytes_carrier(ty_table, agg_ty, std_crate_ids)))
     }
@@ -1434,13 +1592,11 @@ impl StrTaintPolicy for SummaryTaintPolicy {
         if !next.is_empty() {
             if is_const_str_ref(ty_table, res_ty) {
                 return ParamTaint {
-                    params: next.params,
-                    kind: ParamKind::Direct,
+                    params: next.params.with_kind(ParamKind::Direct),
                     local_str_raw: false,
                 };
             } else if is_owned_string(ty_table, res_ty)
-                || (next.kind == ParamKind::StrBytes
-                    && !next.local_str_raw
+                || (next.is_pure_str_bytes()
                     && !is_str_bytes_carrier(ty_table, res_ty, std_crate_ids))
             {
                 return ParamTaint::NONE;
@@ -1461,15 +1617,15 @@ impl StrTaintPolicy for DemandTaintPolicy {
         t.is_tainted()
     }
 
-    fn str_raw(_base: DemandTaint, site: u32) -> DemandTaint {
+    fn str_raw(_base: DemandTaint, site: OpSite) -> DemandTaint {
         DemandTaint::One(StrOrigin::StrRaw(site))
     }
 
-    fn str_bytes(_base: DemandTaint, site: u32) -> DemandTaint {
+    fn str_bytes(_base: DemandTaint, site: OpSite) -> DemandTaint {
         DemandTaint::One(StrOrigin::StrBytes(site))
     }
 
-    fn local_str_raw(site: u32) -> DemandTaint {
+    fn local_str_raw(site: OpSite) -> DemandTaint {
         DemandTaint::One(StrOrigin::StrRaw(site))
     }
 
@@ -1554,7 +1710,7 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
     ) -> TaintPair<P::Taint> {
         let ty_table = &self.interns.types;
         let res_ty = func.values[res].ty;
-        let site = site_id(block_idx, op_idx);
+        let site = OpSite::new(block_idx, op_idx);
         let mut val = P::Taint::bottom();
         let mut addr = P::Taint::bottom();
 
@@ -1660,7 +1816,7 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
                 _ => {}
             },
             OpKind::Call {
-                callee: Callee::Direct { link_name, .. },
+                callee: RCallee::Direct { link_name, .. },
                 args,
                 ..
             } => {
@@ -1716,7 +1872,7 @@ fn transfer_str_cast<P: StrTaintPolicy>(
     from: TypeId,
     to: TypeId,
     vt: P::Taint,
-    site: u32,
+    site: OpSite,
     is_transmute: bool,
 ) -> P::Taint {
     if is_const_str_ref(ty_table, from) {
@@ -1867,7 +2023,7 @@ fn dispatch_op_sinks<S: ProvenanceOpSink>(
             }
         }
         OpKind::Call {
-            callee: Callee::Direct { link_name, .. },
+            callee: RCallee::Direct { link_name, .. },
             args,
             ..
         } => {
@@ -1934,13 +2090,15 @@ impl SummarySink<'_> {
             return;
         }
         let prev_solo = self.out.param_solo_obs;
-        if a.local_str_raw || b.local_str_raw || a.params == 0 || b.params == 0 {
-            self.out.param_solo_obs |= a.params | b.params;
+        let a_mask = a.param_mask();
+        let b_mask = b.param_mask();
+        if a.local_str_raw || b.local_str_raw || a_mask == 0 || b_mask == 0 {
+            self.out.param_solo_obs |= a_mask | b_mask;
         } else {
-            for_each_bit(a.params, |p1| {
-                for_each_bit(b.params, |p2| {
+            for_each_bit(a_mask, |p1| {
+                for_each_bit(b_mask, |p2| {
                     if p1 == p2 {
-                        if a.kind == ParamKind::StrRaw || b.kind == ParamKind::StrRaw {
+                        if a.has_str_raw_param() || b.has_str_raw_param() {
                             self.out.param_solo_obs |= 1u64 << p1;
                         }
                         // Otherwise same-parameter subtraction/comparison cancels out!
@@ -1966,16 +2124,17 @@ impl SummarySink<'_> {
         pair_label: &str,
         solo_on_non_direct_return: bool,
     ) {
-        let can_ret_addr = vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
+        let can_ret_addr = vt.is_pure_direct_param();
+        let mask = vt.param_mask();
         if use_out.purely_returned {
             if can_ret_addr {
-                self.out.param_ret_addr |= vt.params;
+                self.out.param_ret_addr |= mask;
             } else if solo_on_non_direct_return && self.collect_obs && !self.ignore_obs {
-                self.out.param_solo_obs |= vt.params;
+                self.out.param_solo_obs |= mask;
             }
         } else if self.collect_obs {
             if use_out.escapes_or_solo && !self.ignore_obs {
-                self.out.param_solo_obs |= vt.params;
+                self.out.param_solo_obs |= mask;
             }
             for &partner in &use_out.pair_partners {
                 self.record_pair(
@@ -1999,7 +2158,7 @@ impl ProvenanceOpSink for SummarySink<'_> {
 
     fn on_exposed_addr(&mut self, ptr_val: ValueId, exposed_res: ValueId) -> ControlFlow<()> {
         let vt = self.val_taint[ptr_val.0 as usize];
-        let can_ret_addr = vt.params != 0 && vt.kind == ParamKind::Direct && !vt.local_str_raw;
+        let can_ret_addr = vt.is_pure_direct_param();
         if self.collect_obs || can_ret_addr {
             let use_out = classify_exposed_addr_uses(self.func, self.facts, exposed_res);
             self.record_exposed_use(vt, &use_out, "expose_pair", true);
@@ -2031,7 +2190,7 @@ impl ProvenanceOpSink for SummarySink<'_> {
         _arg_idx: usize,
         arg: ValueId,
     ) -> ControlFlow<()> {
-        self.out.param_solo_obs |= self.val_taint[arg.0 as usize].params;
+        self.out.param_solo_obs |= self.val_taint[arg.0 as usize].param_mask();
         ControlFlow::Continue(())
     }
 
@@ -2062,10 +2221,8 @@ impl ProvenanceOpSink for SummarySink<'_> {
     ) -> ControlFlow<()> {
         let need_uses = self.collect_obs
             || args.iter().enumerate().take(64).any(|(i, a)| {
-                (ret_addr_mask & (1u64 << i)) != 0 && {
-                    let at = self.val_taint[a.0 as usize];
-                    at.params != 0 && at.kind == ParamKind::Direct && !at.local_str_raw
-                }
+                (ret_addr_mask & (1u64 << i)) != 0
+                    && self.val_taint[a.0 as usize].is_pure_direct_param()
             });
         if need_uses {
             let use_out = classify_exposed_addr_uses(self.func, self.facts, res);
@@ -2105,8 +2262,8 @@ impl ProvenanceOpSink for SummarySink<'_> {
                         .summaries
                         .and_then(|s| self.interns.str(inst.link_name).and_then(|n| s.get(n)))
                     {
-                        if csum.param_solo_obs & 1 != 0 && !self.func.params.is_empty() {
-                            let p0_ty = self.func.values[self.func.params[0]].ty;
+                        if csum.param_solo_obs & 1 != 0 && !self.func.params().is_empty() {
+                            let p0_ty = self.func.values[self.func.params()[0]].ty;
                             if matches!(
                                 value::kind(self.ty_table, self.ty_table.peeled(p0_ty)),
                                 Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
@@ -2174,33 +2331,36 @@ fn collect_summary_obs(
             if let RTerm::Return(Some(ret_v)) = block.term {
                 let ret_ty = func.values[ret_v].ty;
                 let rt = val_taint[ret_v.0 as usize];
-                if rt.params != 0 {
+                if let ParamMaskKind::Present { mask, kind } = rt.params {
+                    let params = mask.get();
                     if is_const_str_ref(ty_table, ret_ty) {
-                        sink.out.param_ret_passthrough |= rt.params;
+                        sink.out.param_ret_passthrough |= params;
                     } else if is_owned_string(ty_table, ret_ty) {
                         // Fresh heap allocation; does not alias parameter provenance.
                     } else {
-                        match rt.kind {
+                        match kind {
                             ParamKind::StrRaw => {
                                 if is_std && is_byte_slice_ref(ty_table, ret_ty) {
-                                    sink.out.param_ret_str_bytes |= rt.params;
+                                    sink.out.param_ret_str_bytes |= params;
                                 } else {
-                                    sink.out.param_ret_str_raw |= rt.params;
+                                    sink.out.param_ret_str_raw |= params;
                                 }
                             }
                             ParamKind::StrBytes => {
                                 if is_str_bytes_carrier(ty_table, ret_ty, std_crate_ids) {
-                                    sink.out.param_ret_str_bytes |= rt.params;
+                                    sink.out.param_ret_str_bytes |= params;
                                 }
                             }
                             ParamKind::Direct => {
-                                for_each_bit(rt.params, |param| {
+                                for_each_bit(params, |param| {
                                     let bit = 1u64 << param;
                                     // Special case: `String::as_bytes(&self) -> &[u8]` /
                                     // `String::as_ptr(&self) -> *const u8` access `self.vec`
                                     // directly inside `alloc` without going through `&str`.
-                                    let p_ty =
-                                        func.params.get(param as usize).map(|v| func.values[*v].ty);
+                                    let p_ty = func
+                                        .params()
+                                        .get(param as usize)
+                                        .map(|v| func.values[*v].ty);
                                     if p_ty.is_some_and(|t| is_string_or_ref_string(ty_table, t)) {
                                         if is_raw_ptr(ty_table, ret_ty) {
                                             sink.out.param_ret_str_raw |= bit;
@@ -2233,7 +2393,7 @@ fn collect_summary_obs(
     // stdlib helpers either take raw pointers (`ptr::eq`, `offset_from`, `Pointer::fmt`) or compare
     // TWO `&str` parameters (`str::substr_range`, recorded in `param_pair_obs`).
     if collect_obs && is_std && out.param_solo_obs != 0 {
-        for (i, p) in func.params.iter().enumerate() {
+        for (i, p) in func.params().iter().enumerate() {
             if i < 64 && is_const_str_ref(ty_table, func.values[*p].ty) {
                 out.param_solo_obs &= !(1u64 << i);
             }
@@ -2263,9 +2423,9 @@ fn collect_summary_obs(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StrOrigin {
     /// Direct raw pointer from `&str` (or `String::as_ptr`).
-    StrRaw(u32),
+    StrRaw(OpSite),
     /// Byte slice `&[u8]` derived from one specific `str::as_bytes()` / `String::as_bytes()` site.
-    StrBytes(u32),
+    StrBytes(OpSite),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2320,10 +2480,6 @@ fn same_single_str_bytes(a: DemandTaint, b: DemandTaint) -> bool {
     )
 }
 
-fn site_id(b_idx: RBlockId, o_idx: usize) -> u32 {
-    (b_idx.0 << 16) ^ (o_idx as u32)
-}
-
 struct DemandHit {
     reason: String,
     may_observe_string: bool,
@@ -2332,18 +2488,18 @@ struct DemandHit {
 /// Lazily-evaluated per-value boolean flags queried by [`check_demand_op`] only when a demand hit
 /// needs to check `from_string` or `const_or_static_str` origin.
 enum LazyFlags<'a, 'b> {
-    Fixed(&'a [bool]),
+    Fixed(&'a IndexVec<ValueId, bool>),
     FromString {
         af: &'a ActiveFunc<'b>,
         summaries: &'a SummaryTable<'b>,
-        computed: Option<Vec<bool>>,
+        computed: Option<IndexVec<ValueId, bool>>,
     },
 }
 
 impl LazyFlags<'_, '_> {
     fn get(&mut self, v: ValueId) -> bool {
         match self {
-            Self::Fixed(flags) => flags[v.0 as usize],
+            Self::Fixed(flags) => flags[v],
             Self::FromString {
                 af,
                 summaries,
@@ -2351,7 +2507,7 @@ impl LazyFlags<'_, '_> {
             } => {
                 let flags =
                     computed.get_or_insert_with(|| propagate_from_string(af, &af.facts, summaries));
-                flags[v.0 as usize]
+                flags[v]
             }
         }
     }
@@ -2361,7 +2517,7 @@ fn detect_func_demands<'a>(
     af: &ActiveFunc<'a>,
     std_crate_ids: &BTreeSet<u64>,
     summaries: &SummaryTable<'a>,
-) -> (Vec<DemandHit>, Option<Vec<bool>>) {
+) -> (Vec<DemandHit>, Option<IndexVec<ValueId, bool>>) {
     let func = af.func;
     let interns = af.interns;
     let ty_table = &interns.types;
@@ -2421,14 +2577,14 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
             return;
         }
         let ty_table = &self.interns.types;
-        for (idx, val) in func.values.iter().enumerate() {
+        for (val_id, val) in func.values.iter_enumerated() {
             if is_string_or_ref_string(ty_table, val.ty) {
-                state.values[idx] = true;
+                state.join_val(val_id, &true);
             }
         }
-        for (idx, cell) in func.cells.iter().enumerate() {
+        for (cell_id, cell) in func.cells.iter_enumerated() {
             if is_string_or_ref_string(ty_table, cell.ty) {
-                state.cells[idx] = true;
+                state.join_cell(cell_id, &true);
             }
         }
     }
@@ -2484,7 +2640,7 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
                 {
                     return true;
                 }
-                let Callee::Direct { link_name, .. } = callee else {
+                let RCallee::Direct { link_name, .. } = callee else {
                     return false;
                 };
                 self.interns
@@ -2513,7 +2669,7 @@ fn propagate_bool_origin(
     facts: &FuncFacts,
     summaries: &SummaryTable<'_>,
     mode: BoolOriginMode,
-) -> Vec<bool> {
+) -> IndexVec<ValueId, bool> {
     let mut transfer = BoolOriginTransfer {
         interns: af.interns,
         summaries,
@@ -2526,7 +2682,7 @@ fn propagate_from_string(
     af: &ActiveFunc<'_>,
     facts: &FuncFacts,
     summaries: &SummaryTable<'_>,
-) -> Vec<bool> {
+) -> IndexVec<ValueId, bool> {
     propagate_bool_origin(af, facts, summaries, BoolOriginMode::FromString)
 }
 
@@ -2536,17 +2692,11 @@ fn tree_has_const_or_static_str(tree: &ConstTree) -> bool {
             node,
             ConstTree::Str(_)
                 | ConstTree::Global {
-                    target: GlobalReference::Static { .. },
+                    target: GlobalReference::Static(_),
                     ..
                 }
-                | ConstTree::StaticField {
-                    target: GlobalReference::Static { .. },
-                    ..
-                }
-                | ConstTree::StaticSlice {
-                    target: GlobalReference::Static { .. },
-                    ..
-                }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
         ) {
             ControlFlow::Break(())
         } else {
@@ -2634,39 +2784,51 @@ fn count_type_str_leaves(
         Some(TypeKind::Tuple(elems)) => elems.iter().fold(StrLeafCount::Zero, |acc, &e| {
             acc.add(count_type_str_leaves(table, e, seen))
         }),
-        Some(TypeKind::Adt {
-            form,
-            variants,
-            args,
-            ..
-        }) => {
+        Some(TypeKind::Adt { kind, args, .. }) => {
             if is_owned_string(table, peeled) {
                 StrLeafCount::Zero
-            } else if variants.is_empty() {
-                args.iter().fold(StrLeafCount::Zero, |acc, &a| {
-                    if count_type_str_leaves(table, a, seen) == StrLeafCount::Zero {
-                        acc
-                    } else {
-                        StrLeafCount::Many
-                    }
-                })
             } else {
-                let mut worst = StrLeafCount::Zero;
-                for v in variants {
-                    let v_count = v.fields.iter().fold(StrLeafCount::Zero, |acc, f| {
-                        acc.add(count_type_str_leaves(table, f.ty, seen))
-                    });
-                    if matches!(form, NominalForm::Union) {
-                        worst = worst.add(v_count);
-                    } else {
-                        worst = match (worst, v_count) {
-                            (StrLeafCount::Many, _) | (_, StrLeafCount::Many) => StrLeafCount::Many,
-                            (StrLeafCount::One, _) | (_, StrLeafCount::One) => StrLeafCount::One,
-                            (StrLeafCount::Zero, StrLeafCount::Zero) => StrLeafCount::Zero,
-                        };
+                match kind {
+                    AdtKind::Opaque => args.iter().fold(StrLeafCount::Zero, |acc, &a| {
+                        if count_type_str_leaves(table, a, seen) == StrLeafCount::Zero {
+                            acc
+                        } else {
+                            StrLeafCount::Many
+                        }
+                    }),
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        fields.iter().fold(StrLeafCount::Zero, |acc, f| {
+                            acc.add(count_type_str_leaves(table, f.ty, seen))
+                        })
+                    }
+                    AdtKind::Enum { variants, .. } if variants.is_empty() => {
+                        args.iter().fold(StrLeafCount::Zero, |acc, &a| {
+                            if count_type_str_leaves(table, a, seen) == StrLeafCount::Zero {
+                                acc
+                            } else {
+                                StrLeafCount::Many
+                            }
+                        })
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        let mut worst = StrLeafCount::Zero;
+                        for v in variants {
+                            let v_count = v.fields.iter().fold(StrLeafCount::Zero, |acc, f| {
+                                acc.add(count_type_str_leaves(table, f.ty, seen))
+                            });
+                            worst = match (worst, v_count) {
+                                (StrLeafCount::Many, _) | (_, StrLeafCount::Many) => {
+                                    StrLeafCount::Many
+                                }
+                                (StrLeafCount::One, _) | (_, StrLeafCount::One) => {
+                                    StrLeafCount::One
+                                }
+                                (StrLeafCount::Zero, StrLeafCount::Zero) => StrLeafCount::Zero,
+                            };
+                        }
+                        worst
                     }
                 }
-                worst
             }
         }
         _ => StrLeafCount::Zero,
@@ -2678,7 +2840,7 @@ fn count_type_str_leaves(
 fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
     let table = &af.interns.types;
     af.func
-        .params
+        .params()
         .iter()
         .fold(StrLeafCount::Zero, |acc, &param| {
             let mut seen = BTreeSet::new();
@@ -2693,28 +2855,30 @@ fn func_param_str_leaves(af: &ActiveFunc<'_>) -> StrLeafCount {
 fn collect_table_address_taken_funcs(table: &BTreeMap<JsName, LinkItem>) -> HashSet<&str> {
     let mut taken = HashSet::new();
     for item in table.values() {
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
-        match &body.kind {
-            BodyKind::Vtable { entries, .. } => {
-                for entry in entries {
-                    match entry {
-                        VtableEntry::Drop(Some(d)) | VtableEntry::Method(d) => {
-                            if let Some(name) = interns.str(d.link_name) {
-                                taken.insert(name);
-                            }
+        match body {
+            Body::Vtable(vtable) => {
+                if let Some(d) = &vtable.drop_in_place {
+                    if let Some(name) = interns.str(d.link_name) {
+                        taken.insert(name);
+                    }
+                }
+                for entry in &vtable.methods {
+                    if let VtableMethod::Method(d) = entry {
+                        if let Some(name) = interns.str(d.link_name) {
+                            taken.insert(name);
                         }
-                        _ => {}
                     }
                 }
             }
-            BodyKind::Static { init, .. } => {
-                visit_const_fn_names(init, interns, &mut |name| {
+            Body::Static(static_body) => {
+                visit_const_fn_names(&static_body.init, interns, &mut |name| {
                     taken.insert(name);
                 });
             }
-            BodyKind::Function { .. } => {}
+            Body::Function(_) => {}
         }
     }
     taken
@@ -2728,7 +2892,7 @@ fn check_multi_leaf_string_provenance<'a>(
     active_funcs: &[ActiveFunc<'a>],
     summaries: &SummaryTable<'a>,
     trigger_funcs: &BTreeSet<JsName>,
-    func_from_string: &HashMap<&str, Vec<bool>>,
+    func_from_string: &HashMap<&str, IndexVec<ValueId, bool>>,
 ) -> bool {
     let by_name: HashMap<&'a str, &ActiveFunc<'a>> = active_funcs
         .iter()
@@ -2744,7 +2908,7 @@ fn check_multi_leaf_string_provenance<'a>(
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         ..
                     } => {
                         if let Some(callee) = af.interns.str(*link_name) {
@@ -2807,29 +2971,30 @@ fn check_multi_leaf_string_provenance<'a>(
             }
         }
     }
-    let mut from_string_cache: HashMap<&str, Vec<bool>> = HashMap::new();
+    let mut from_string_cache: HashMap<&str, IndexVec<ValueId, bool>> = HashMap::new();
     while let Some(callee_name) = queue.pop_front() {
         if let Some(callers) = callers_of.get(callee_name) {
             for &caller in callers {
-                let fs: &[bool] = if let Some(v) = func_from_string.get(caller.name.as_str()) {
-                    v.as_slice()
+                let fs: &IndexVec<ValueId, bool> = if let Some(v) =
+                    func_from_string.get(caller.name.as_str())
+                {
+                    v
                 } else {
                     from_string_cache
                         .entry(caller.name.as_str())
                         .or_insert_with(|| propagate_from_string(caller, &caller.facts, summaries))
-                        .as_slice()
                 };
                 // Check if `caller` passes a `from_string` value into `callee_name`.
                 for &b_idx in caller.facts.flow.reached_blocks() {
                     for op in caller.func.blocks[b_idx].all_ops() {
                         if let OpKind::Call {
-                            callee: Callee::Direct { link_name, .. },
+                            callee: RCallee::Direct { link_name, .. },
                             args,
                             ..
                         } = &op.kind
                         {
                             if caller.interns.str(*link_name) == Some(callee_name)
-                                && args.iter().any(|a| fs[a.0 as usize])
+                                && args.iter().any(|&a| fs[a])
                             {
                                 return true;
                             }
@@ -2879,27 +3044,29 @@ fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
             TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
                 walk(table, *element, seen)
             }
-            TypeKind::Adt { args, .. } => {
+            TypeKind::Adt { args, kind, .. } => {
                 if is_owned_string(table, peeled) {
                     return false;
                 }
                 args.iter().any(|a| walk(table, *a, seen))
-                    || table
-                        .variants(peeled)
-                        .iter()
-                        .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen)))
+                    || match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                 upvars.iter().any(|u| walk(table, *u, seen))
             }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                ..
-            } => upvars
+            TypeKind::Coroutine(coro) => coro
+                .upvars
                 .iter()
                 .copied()
-                .chain(saved_locals.iter().map(|(_, t)| *t))
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
                 .any(|u| walk(table, u, seen)),
             _ => false,
         }
@@ -2909,7 +3076,7 @@ fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
 
 fn func_has_mut_str_param(af: &ActiveFunc<'_>) -> bool {
     let table = &af.interns.types;
-    af.func.params.iter().any(|&p| {
+    af.func.params().iter().any(|&p| {
         let ty = table.peeled(af.func.values[p].ty);
         matches!(
             table.get(ty).map(|d| &d.kind),
@@ -2924,7 +3091,7 @@ fn func_sig_may_carry_str(af: &ActiveFunc<'_>) -> bool {
     ty_may_carry_str(table, af.func.sig.result)
         || af
             .func
-            .params
+            .params()
             .iter()
             .any(|&p| ty_may_carry_str(table, af.func.values[p].ty))
 }
@@ -2952,14 +3119,14 @@ fn collect_const_region_refs<'a>(
                     vtables.insert(name);
                 }
             }
-            ConstTreeRef::Global(GlobalReference::Function { link_name, .. }) => {
-                if let Some(name) = interns.str(*link_name) {
+            ConstTreeRef::Global(GlobalReference::Function(target)) => {
+                if let Some(name) = interns.str(target.link_name) {
                     fn_ptrs.insert(name);
                 }
             }
-            ConstTreeRef::Global(GlobalReference::Static { link_name, .. })
-            | ConstTreeRef::StaticAccess(GlobalReference::Static { link_name, .. }) => {
-                if let Some(name) = interns.str(*link_name) {
+            ConstTreeRef::Global(GlobalReference::Static(stat))
+            | ConstTreeRef::StaticAccess(stat) => {
+                if let Some(name) = interns.str(stat.link_name) {
                     statics.insert(name);
                 }
             }
@@ -2998,6 +3165,18 @@ fn native_body_mentions_any(stmts: &[crate::jsast::Stmt], targets: &BTreeSet<JsN
         found: bool,
     }
     impl crate::jsast::Visit for Finder<'_> {
+        fn visit_assign_target(&mut self, target: &crate::jsast::AssignTarget) {
+            if self.found {
+                return;
+            }
+            if let crate::jsast::AssignTarget::Ident(name) = target {
+                if self.targets.contains(name.as_str()) {
+                    self.found = true;
+                    return;
+                }
+            }
+            crate::jsast::walk_assign_target(self, target);
+        }
         fn visit_expr(&mut self, expr: &crate::jsast::Expr) {
             if self.found {
                 return;
@@ -3144,14 +3323,24 @@ fn collect_func_region_refs<'a, 'n>(
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        ..
-                    }
-                    | OpKind::Drop {
-                        glue: DropGlue::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         ..
                     } => {
                         if let Some(callee) = af.interns.str(*link_name) {
+                            if by_name.contains_key(callee) {
+                                callees.insert(callee);
+                            } else if !native_bodies.is_empty() {
+                                if let Some((rk, _)) = native_bodies.get_key_value(callee) {
+                                    repr_refs.insert(rk.as_str());
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(callee) = af.interns.str(target.link_name) {
                             if by_name.contains_key(callee) {
                                 callees.insert(callee);
                             } else if !native_bodies.is_empty() {
@@ -3236,8 +3425,11 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         host_delegated_funcs,
         mut summaries,
     } = analyze_plan_with_state(table, funcs, native_bodies, extra_roots, mode, true);
-    if !plan.fat_str || plan.trigger_funcs.is_empty() {
-        return FatStrRegion::default();
+    let Some((string_provenance_observed, trigger_funcs)) = plan.fat_details() else {
+        return FatStrRegion::Disabled;
+    };
+    if trigger_funcs.is_empty() {
+        return FatStrRegion::Disabled;
     }
 
     for af in &host_delegated_funcs {
@@ -3258,34 +3450,36 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     let mut all_static_names: HashSet<&str> = HashSet::new();
     let mut address_taken: HashSet<&str> = HashSet::new();
     for (name, item) in table {
-        let Some(body) = item.jir.body.as_ref() else {
+        let Some(body) = item.jir.body() else {
             continue;
         };
-        match &body.kind {
-            BodyKind::Vtable { entries, .. } => {
+        match body {
+            Body::Vtable(vtable) => {
                 all_vtable_names.insert(name.as_str());
                 if let Some(interns) = item.jir.interns() {
-                    for entry in entries {
-                        match entry {
-                            VtableEntry::Drop(Some(d)) | VtableEntry::Method(d) => {
-                                if let Some(mname) = interns.str(d.link_name) {
-                                    address_taken.insert(mname);
-                                }
+                    if let Some(d) = &vtable.drop_in_place {
+                        if let Some(mname) = interns.str(d.link_name) {
+                            address_taken.insert(mname);
+                        }
+                    }
+                    for entry in &vtable.methods {
+                        if let VtableMethod::Method(d) = entry {
+                            if let Some(mname) = interns.str(d.link_name) {
+                                address_taken.insert(mname);
                             }
-                            _ => {}
                         }
                     }
                 }
             }
-            BodyKind::Static { init, .. } => {
+            Body::Static(static_body) => {
                 all_static_names.insert(name.as_str());
                 if let Some(interns) = item.jir.interns() {
-                    visit_const_fn_names(init, interns, &mut |fname| {
+                    visit_const_fn_names(&static_body.init, interns, &mut |fname| {
                         address_taken.insert(fname);
                     });
                 }
             }
-            BodyKind::Function { .. } => {}
+            Body::Function(_) => {}
         }
     }
 
@@ -3341,7 +3535,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             return false;
         };
         matches!(
-            item.jir.body.as_ref().map(|b| b.semantic),
+            item.jir.body().and_then(Body::semantic),
             Some(BodySemantic::Standard(op))
                 if (fast_str_hooks_enabled && op.is_fast_str_op())
                     || (native_string_enabled
@@ -3360,13 +3554,13 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             || by_name
                 .get(name)
                 .and_then(|af| table.get(af.name))
-                .is_some_and(|item| item.linkage.exported)
+                .is_some_and(|item| item.linkage.is_exported())
     };
 
-    let const_str_in_demands = !plan.string_provenance_observed
+    let const_str_in_demands = !string_provenance_observed
         && any_const_or_static_str_in_demands(
             &active_funcs,
-            &plan.trigger_funcs,
+            trigger_funcs,
             &std_crate_ids,
             &summaries,
         );
@@ -3385,7 +3579,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
             return None;
         }
-        if af.func.params.first().is_some_and(|&p| {
+        if af.func.params().first().is_some_and(|&p| {
             let ty = af.func.values[p].ty;
             af.interns.types.is_zst(ty)
                 && matches!(
@@ -3396,7 +3590,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             return None;
         }
         let mut str_param_idx = None;
-        for (idx, &p) in af.func.params.iter().enumerate() {
+        for (idx, &p) in af.func.params().iter().enumerate() {
             let pty = af.func.values[p].ty;
             if ty_may_carry_str(&af.interns.types, pty) {
                 if !is_const_str_ref(&af.interns.types, pty) || str_param_idx.is_some() {
@@ -3413,14 +3607,14 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             if s.param_solo_obs != 0 {
                 let single_buffer_internal_only = str_param_idx.is_some_and(|idx| {
                     idx < 64
-                        && !plan.string_provenance_observed
+                        && !string_provenance_observed
                         && !const_str_in_demands
                         && (s.param_solo_obs & !(1u64 << idx)) == 0
                         && s.param_ret_addr == 0
                         && s.param_ret_str_raw == 0
                         && s.param_ret_str_bytes == 0
                         && !s.returns_str_raw
-                        && af.func.params.iter().enumerate().all(|(j, &p)| {
+                        && af.func.params().iter().enumerate().all(|(j, &p)| {
                             j == idx
                                 || is_pure_non_ptr_scalar(&af.interns.types, af.func.values[p].ty)
                         })
@@ -3440,8 +3634,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
     };
 
     // Step 1: Upward provenance closure (`r_up`).
-    let mut r_up: BTreeSet<&str> = plan
-        .trigger_funcs
+    let mut r_up: BTreeSet<&str> = trigger_funcs
         .iter()
         .filter_map(|n| by_name.get(n.as_str()).map(|af| af.name.as_str()))
         .collect();
@@ -3484,57 +3677,58 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         let Some((_, item)) = table.get_key_value(vname) else {
             return (false, false, Vec::new(), Vec::new());
         };
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(vtable), Some(interns)) = (
+            item.jir.body().and_then(Body::as_vtable),
+            item.jir.interns(),
+        ) else {
             return (false, false, Vec::new(), Vec::new());
         };
-        let BodyKind::Vtable {
-            concrete, entries, ..
-        } = &body.kind
-        else {
-            return (false, false, Vec::new(), Vec::new());
-        };
-        let mut carries_str = ty_may_carry_str(&interns.types, *concrete);
+        let mut carries_str = ty_may_carry_str(&interns.types, vtable.concrete);
         let mut has_unmanaged_str_method = false;
         let mut methods = Vec::new();
         let mut supers = Vec::new();
-        for entry in entries {
-            match entry {
-                VtableEntry::Method(d) | VtableEntry::Drop(Some(d)) => {
-                    if let Some(mname) = interns.str(d.link_name) {
-                        if let Some(&maf) = by_name.get(mname) {
-                            if func_sig_may_carry_str(maf) {
-                                carries_str = true;
-                            }
-                            methods.push(maf.name.as_str());
-                        } else if let Some(mitem) = table.get(mname) {
-                            let sig_carries = mitem
-                                .jir
-                                .body
-                                .as_ref()
-                                .zip(mitem.jir.interns())
-                                .is_some_and(|(mb, mi)| {
-                                    ty_may_carry_str(&mi.types, mb.signature.result)
-                                        || mb
-                                            .signature
-                                            .arguments
-                                            .iter()
-                                            .any(|&a| ty_may_carry_str(&mi.types, a))
-                                });
-                            if sig_carries {
-                                carries_str = true;
-                                has_unmanaged_str_method = true;
-                            }
-                        }
+        let mut record_method = |link_name| {
+            if let Some(mname) = interns.str(link_name) {
+                if let Some(&maf) = by_name.get(mname) {
+                    if func_sig_may_carry_str(maf) {
+                        carries_str = true;
+                    }
+                    methods.push(maf.name.as_str());
+                } else if let Some(mitem) = table.get(mname) {
+                    let sig_carries = mitem
+                        .jir
+                        .body()
+                        .and_then(Body::as_fn)
+                        .zip(mitem.jir.interns())
+                        .is_some_and(|(mb, mi)| {
+                            ty_may_carry_str(&mi.types, mb.signature.result)
+                                || mb
+                                    .signature
+                                    .arguments
+                                    .iter()
+                                    .any(|&a| ty_may_carry_str(&mi.types, a))
+                        });
+                    if sig_carries {
+                        carries_str = true;
+                        has_unmanaged_str_method = true;
                     }
                 }
-                VtableEntry::TraitVPtr(sv) => {
+            }
+        };
+        if let Some(d) = &vtable.drop_in_place {
+            record_method(d.link_name);
+        }
+        for entry in &vtable.methods {
+            match entry {
+                VtableMethod::Method(d) => record_method(d.link_name),
+                VtableMethod::TraitVPtr(sv) => {
                     if let Some(sname) = interns.str(*sv) {
                         if let Some(&k) = all_vtable_names.get(sname) {
                             supers.push(k);
                         }
                     }
                 }
-                _ => {}
+                VtableMethod::Vacant => {}
             }
         }
         (carries_str, has_unmanaged_str_method, methods, supers)
@@ -3563,7 +3757,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         if ty_may_carry_str(&af.interns.types, af.func.sig.result) {
             return None;
         }
-        if af.func.params.first().is_some_and(|&p| {
+        if af.func.params().first().is_some_and(|&p| {
             let ty = af.func.values[p].ty;
             af.interns.types.is_zst(ty)
                 && matches!(
@@ -3574,7 +3768,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             return None;
         }
         let mut str_param_idx = None;
-        for (idx, &p) in af.func.params.iter().enumerate() {
+        for (idx, &p) in af.func.params().iter().enumerate() {
             let pty = af.func.values[p].ty;
             if ty_may_carry_str(&af.interns.types, pty) {
                 if !is_const_str_ref(&af.interns.types, pty) || str_param_idx.is_some() {
@@ -3783,15 +3977,15 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             let Some(st_item) = table.get(st) else {
                 continue;
             };
-            let Some((body, interns)) = st_item.jir.body.as_ref().zip(st_item.jir.interns()) else {
+            let Some((body, interns)) = st_item.jir.body().zip(st_item.jir.interns()) else {
                 continue;
             };
-            if let BodyKind::Static { init, .. } = &body.kind {
+            if let Some(static_body) = body.as_static() {
                 let mut init_vts = BTreeSet::new();
                 let mut init_sts = BTreeSet::new();
                 let mut init_fps = BTreeSet::new();
                 collect_const_region_refs(
-                    init,
+                    &static_body.init,
                     interns,
                     &mut init_vts,
                     &mut init_sts,
@@ -3846,10 +4040,15 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         let Some((st_key, st_item)) = table.get_key_value(st) else {
             continue;
         };
-        let Some((body, interns)) = st_item.jir.body.as_ref().zip(st_item.jir.interns()) else {
+        let Some((static_body, interns)) = st_item
+            .jir
+            .body()
+            .and_then(Body::as_static)
+            .zip(st_item.jir.interns())
+        else {
             continue;
         };
-        if !ty_may_carry_str(&interns.types, body.signature.result) {
+        if !ty_may_carry_str(&interns.types, static_body.ty) {
             continue;
         }
         if bstr_statics.contains(st) {
@@ -3859,11 +4058,17 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
             return FatStrRegion::default();
         }
         fat_statics_set.insert(st_key.clone());
-        if let BodyKind::Static { init, .. } = &body.kind {
+        {
             let mut init_vts = BTreeSet::new();
             let mut init_sts = BTreeSet::new();
             let mut init_fps = BTreeSet::new();
-            collect_const_region_refs(init, interns, &mut init_vts, &mut init_sts, &mut init_fps);
+            collect_const_region_refs(
+                &static_body.init,
+                interns,
+                &mut init_vts,
+                &mut init_sts,
+                &mut init_fps,
+            );
             for vt in init_vts {
                 let (carries, _, _, _) = vtable_info(vt);
                 if carries && !fat_vtables_all.contains(vt) {
@@ -3950,7 +4155,12 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         for &rname in rrefs {
             let carries = table
                 .get(rname)
-                .and_then(|item| item.jir.body.as_ref().zip(item.jir.interns()))
+                .and_then(|item| {
+                    item.jir
+                        .body()
+                        .and_then(Body::as_fn)
+                        .zip(item.jir.interns())
+                })
                 .is_some_and(|(b, i)| {
                     ty_may_carry_str(&i.types, b.signature.result)
                         || b.signature
@@ -4099,8 +4309,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    FatStrRegion {
-        enabled: true,
+    FatStrRegion::Active(Box::new(ActiveFatStrRegion {
         fat_only,
         shared_clones,
         entry_str_params,
@@ -4108,7 +4317,7 @@ pub fn compute_fat_region_with_mode<F: std::borrow::Borrow<Func>>(
         fat_statics: fat_statics_set,
         fat_only_vtables,
         shared_vtables,
-    }
+    }))
 }
 
 fn propagate_demand_taint(
@@ -4342,7 +4551,7 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
 
     fn on_other_op(&mut self, op: &Op) -> ControlFlow<DemandHit> {
         if let OpKind::Call {
-            callee: Callee::Indirect { .. } | Callee::Virtual { .. } | Callee::Foreign { .. },
+            callee: RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Foreign { .. },
             args,
             ..
         } = &op.kind
@@ -4403,7 +4612,7 @@ fn check_demand_op(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mires_jir_ssa::repr::{Carrier, RBlock, ValueDef};
+    use mires_jir_ssa::repr::{BlockTarget, Carrier, RBlock, RCallee, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{
         AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
@@ -4411,11 +4620,11 @@ mod tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
+        AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId, Signature,
+        StaticBody, StaticRef, VtableBody, VtableMethod,
     };
     use rcgjs_object::jir::types::{
-        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm, PointerForm,
-        TypeDescriptor, TypeMeta, VariantDescriptor,
+        FieldDescriptor, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
     };
 
     struct FixtureBuilder {
@@ -4441,26 +4650,20 @@ mod tests {
         is_indirect: bool,
     ) -> TypeDescriptor {
         let id = TypeId(id);
+        let align = std::num::NonZeroU64::new(size.unwrap_or(1).max(1)).unwrap();
+        let layout = match size {
+            Some(sz) => LayoutFacts::sized(sz, align),
+            None => LayoutFacts::unsized_layout(0, align),
+        };
         TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size,
-                align: Some(size.unwrap_or(1).max(1)),
-                sized: size.is_some(),
-                zst: size == Some(0),
-                ..LayoutFacts::default()
-            },
+            layout,
             js: JsFacts {
                 int: int.map(|(signed, bits)| IntFacts {
                     signed,
-                    bits,
-                    repr: if bits > 32 {
-                        IntRepr::BigInt
-                    } else {
-                        IntRepr::Number
-                    },
+                    width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
                 }),
                 is_indirect,
                 needs_clone: false,
@@ -4468,13 +4671,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: matches!(int, Some((false, 8))),
                 pointer_form,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -4498,8 +4699,8 @@ mod tests {
             types.insert(make_desc(
                 0,
                 TypeKind::Integer {
-                    bits: 8,
                     signed: false,
+                    width: rcgjs_object::jir::types::IntWidth::W8,
                 },
                 Some(1),
                 Some((false, 8)),
@@ -4509,8 +4710,8 @@ mod tests {
             types.insert(make_desc(
                 1,
                 TypeKind::Integer {
-                    bits: 32,
                     signed: false,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
                 Some(4),
                 Some((false, 32)),
@@ -4586,10 +4787,12 @@ mod tests {
                         crate_id: 99,
                         local_hash: 1,
                     },
-                    form: NominalForm::Struct,
                     args: Vec::new(),
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 Some(8),
                 None,
@@ -4603,10 +4806,12 @@ mod tests {
                         crate_id: 1,
                         local_hash: 1,
                     },
-                    form: NominalForm::Struct,
                     args: Vec::new(),
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 Some(8),
                 None,
@@ -4648,7 +4853,7 @@ mod tests {
             for r in refs {
                 ref_set.insert(JsName::new((*r).to_owned()));
             }
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id,
@@ -4656,16 +4861,23 @@ mod tests {
                     },
                     instantiation: 1,
                 },
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let mut jir = LinkJir::default();
-            jir.use_interns(self.interns.clone());
-            jir.body = Some(body);
+            });
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                js_name.clone(),
+                Some(body.item()),
+            )
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                std::sync::Arc::new(self.interns.clone()),
+                crate::opts::StrRepr::Bytes,
+            );
             let item = LinkItem {
                 name: js_name.clone(),
                 kind: ItemKind::Fn,
@@ -4726,11 +4938,9 @@ mod tests {
                 arguments: param_tys,
                 result: result_ty,
             },
-            params: params.clone(),
             values: IndexVec::from(values),
             cells: IndexVec::new(),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params,
                 plain_ops: ops,
                 term,
@@ -4978,7 +5188,7 @@ mod tests {
                 op(
                     Some(4),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -4988,11 +5198,9 @@ mod tests {
                             },
                             link_name: offset_sym,
                         },
-                        function: None,
                         args: vec![ValueId(2), ValueId(3)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
             ],
@@ -5233,7 +5441,7 @@ mod tests {
                 op(
                     Some(4),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -5243,11 +5451,9 @@ mod tests {
                             },
                             link_name: as_usize_sym,
                         },
-                        function: None,
                         args: vec![ValueId(2)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
                 op(
@@ -5296,7 +5502,7 @@ mod tests {
                 op(
                     Some(3),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -5306,11 +5512,9 @@ mod tests {
                             },
                             link_name: memchr_sym,
                         },
-                        function: None,
                         args: vec![ValueId(2), ValueId(1)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
             ],
@@ -5465,7 +5669,7 @@ mod tests {
             vec![op(
                 Some(1),
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 1,
@@ -5475,11 +5679,9 @@ mod tests {
                         },
                         link_name: core_fn_sym,
                     },
-                    function: None,
                     args: vec![ValueId(0)],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             )],
             RTerm::Return(Some(ValueId(1))),
@@ -5519,9 +5721,8 @@ mod tests {
                     crate_id: args_crate_id,
                     local_hash: 42,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: variant_name,
                     fields: vec![
                         FieldDescriptor {
@@ -5535,12 +5736,8 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             Some(8),
             None,
@@ -5596,7 +5793,7 @@ mod tests {
                 op(
                     Some(4),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 1,
@@ -5606,25 +5803,21 @@ mod tests {
                             },
                             link_name: core_noop_sym,
                         },
-                        function: None,
                         args: vec![],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
                 op(
                     Some(5),
                     OpKind::Call {
-                        callee: Callee::Virtual {
+                        callee: RCallee::Virtual {
                             slot: 3,
                             receiver: fb.ptr_u8_ty,
                         },
-                        function: None,
                         args: vec![ValueId(1), ValueId(3)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
             ],
@@ -5808,11 +6001,11 @@ mod tests {
             func,
         )]);
         assert!(
-            plan.fat_str,
+            plan.is_fat(),
             "winnow-style relative subslice offset must enable fat_str"
         );
         assert!(
-            !plan.string_provenance_observed,
+            !plan.string_provenance_observed(),
             "pure &str relative offset without String must keep string_provenance_observed = false"
         );
     }
@@ -5867,7 +6060,7 @@ mod tests {
             &[],
             ptr_eq_fn,
         )]);
-        assert!(plan_eq.fat_str && plan_eq.string_provenance_observed);
+        assert!(plan_eq.is_fat() && plan_eq.string_provenance_observed());
 
         // Case 2: `String` feeding relative `offset_from` -> `string_provenance_observed = true`.
         let mut fb2 = FixtureBuilder::new();
@@ -5880,17 +6073,20 @@ mod tests {
                     crate_id: 2,
                     local_hash: 40,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             Some(12),
             None,
             None,
             true,
         );
-        s_desc.meta.candidate = rcgjs_object::jir::types::RepresentationCandidate::String;
+        s_desc.adt_meta_mut().unwrap().candidate =
+            rcgjs_object::jir::types::RepresentationCandidate::String;
         fb2.interns.types.insert(s_desc);
         fb2.interns.types.insert(make_desc(
             41,
@@ -5994,7 +6190,7 @@ mod tests {
             str_from_string,
         )]);
         assert!(
-            plan_str.fat_str && plan_str.string_provenance_observed,
+            plan_str.is_fat() && plan_str.string_provenance_observed(),
             "String-derived bytes reaching offset_from must fail closed"
         );
     }
@@ -6022,7 +6218,7 @@ mod tests {
                     op(
                         Some(1),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ItemId {
                                     definition: DefinitionId {
                                         crate_id: 99,
@@ -6032,17 +6228,15 @@ mod tests {
                                 },
                                 link_name: parse_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     op(
                         Some(2),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ItemId {
                                     definition: DefinitionId {
                                         crate_id: 99,
@@ -6052,11 +6246,9 @@ mod tests {
                                 },
                                 link_name: shared_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     op(
@@ -6083,7 +6275,7 @@ mod tests {
                     op(
                         Some(1),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ItemId {
                                     definition: DefinitionId {
                                         crate_id: 99,
@@ -6093,17 +6285,15 @@ mod tests {
                                 },
                                 link_name: trigger_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0), ValueId(0)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     op(
                         Some(2),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ItemId {
                                     definition: DefinitionId {
                                         crate_id: 99,
@@ -6113,11 +6303,9 @@ mod tests {
                                 },
                                 link_name: shared_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     op(
@@ -6220,7 +6408,7 @@ mod tests {
             let mut blocks = IndexVec::new();
             for bi in 0..shared_blocks {
                 let term = if bi + 1 < shared_blocks {
-                    RTerm::Goto(RBlockId((bi + 1) as u32), Vec::new())
+                    RTerm::Goto(BlockTarget::bare(RBlockId((bi + 1) as u32)))
                 } else {
                     RTerm::Return(Some(ValueId(1)))
                 };
@@ -6237,7 +6425,6 @@ mod tests {
                     Vec::new()
                 };
                 blocks.push(RBlock {
-                    id: RBlockId(bi as u32),
                     params: if bi == 0 {
                         vec![ValueId(0)]
                     } else {
@@ -6260,7 +6447,6 @@ mod tests {
                     result: fb.usize_ty,
                     abi: AbiSignature::default(),
                 },
-                params: vec![ValueId(0)],
                 cells: IndexVec::new(),
                 values: IndexVec::from(vec![
                     ValueDef {
@@ -6319,7 +6505,7 @@ mod tests {
 
         // Small shared downward helper (< 24 blocks) -> cloned into `shared_clones`.
         let small = build_graph(2);
-        assert!(small.enabled, "region partitioning must succeed");
+        let small = small.active().expect("region partitioning must succeed");
         assert!(small.fat_only.contains(&JsName::new("parse_entry".into())));
         assert!(small
             .fat_only
@@ -6338,10 +6524,9 @@ mod tests {
 
         // Large shared downward helper (>= 24 blocks) -> routed through `$f2b` exit adapter.
         let large = build_graph(26);
-        assert!(
-            large.enabled,
-            "region partitioning with exit adapter must succeed"
-        );
+        let large = large
+            .active()
+            .expect("region partitioning with exit adapter must succeed");
         assert!(
             large.shared_clones.is_empty(),
             "large shared single-&str callee must use exit adapter rather than cloning"
@@ -6367,21 +6552,16 @@ mod tests {
                     crate_id: 2,
                     local_hash: 45,
                 },
-                form: NominalForm::Struct,
                 args: vec![str_ty],
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: arc_name,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: fb.ptr_str_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             Some(8),
             None,
@@ -6465,7 +6645,7 @@ mod tests {
             &[],
             exported_trigger,
         )]);
-        assert!(!region.enabled, "exported trigger must fail closed");
+        assert!(!region.is_enabled(), "exported trigger must fail closed");
     }
 
     #[test]
@@ -6532,7 +6712,7 @@ mod tests {
             vec![op(
                 Some(1),
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 99,
@@ -6542,11 +6722,9 @@ mod tests {
                         },
                         link_name: entry_sym,
                     },
-                    function: None,
                     args: vec![ValueId(0)],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             )],
             RTerm::Return(Some(ValueId(1))),
@@ -6620,7 +6798,7 @@ mod tests {
             vec![op(
                 Some(2),
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 99,
@@ -6630,11 +6808,9 @@ mod tests {
                         },
                         link_name: push_str_sym,
                     },
-                    function: None,
                     args: vec![ValueId(0), ValueId(1)],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             )],
             RTerm::Return(None),
@@ -6652,9 +6828,7 @@ mod tests {
         // Vtable item referencing `buf_write_str`.
         let mut vt_refs = BTreeSet::new();
         vt_refs.insert(JsName::new("buf_write_str".to_owned()));
-        let mut vt_jir = LinkJir::default();
-        vt_jir.use_interns(fb.interns.clone());
-        vt_jir.body = Some(Body {
+        let vt_body = Body::Vtable(VtableBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 99,
@@ -6662,29 +6836,35 @@ mod tests {
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Vtable {
-                concrete: fb.user_struct_ty,
-                trait_ref: Some(trait_def),
-                entries: vec![VtableEntry::Method(
-                    rcgjs_object::jir::semantic::DirectItemRef {
-                        item: ItemId {
-                            definition: DefinitionId {
-                                crate_id: 99,
-                                local_hash: 3,
-                            },
-                            instantiation: 1,
+            concrete: fb.user_struct_ty,
+            trait_ref: Some(trait_def),
+            drop_in_place: None,
+            size: 8,
+            align: std::num::NonZeroU64::new(8).unwrap(),
+            methods: vec![VtableMethod::Method(
+                rcgjs_object::jir::semantic::DirectItemRef {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 99,
+                            local_hash: 3,
                         },
-                        link_name: write_str_sym,
+                        instantiation: 1,
                     },
-                )],
-            },
-            semantic: BodySemantic::Ordinary,
-            signature: rcgjs_object::jir::semantic::Signature {
-                arguments: Vec::new(),
-                result: fb.unit_ty,
-                abi: push_str_fn.sig.abi,
-            },
+                    link_name: write_str_sym,
+                },
+            )],
         });
+        let vt_jir = LinkJir::from_decoded(
+            crate::jir::summary::ItemSummary::synthetic_available(
+                vtable_name.clone(),
+                Some(vt_body.item()),
+            )
+            .with_kind(ItemKind::Vtable),
+            vt_body,
+            crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+            std::sync::Arc::new(fb.interns.clone()),
+            crate::opts::StrRepr::Bytes,
+        );
         let vt_item = LinkItem {
             name: vtable_name.clone(),
             kind: ItemKind::Vtable,
@@ -6770,7 +6950,9 @@ mod tests {
             true,
             StrProvenanceMode::Auto,
         );
-        assert!(region.enabled, "region should activate around fat_entry");
+        let region = region
+            .active()
+            .expect("region should activate around fat_entry");
         assert!(
             region.fat_only_vtables.contains(&vtable_name),
             "inlined unsize vtable must enter fat_only_vtables"
@@ -6798,7 +6980,7 @@ mod tests {
             StrProvenanceMode::Auto,
         );
         assert!(
-            !declined_region.enabled,
+            !declined_region.is_enabled(),
             "vtable with unmanaged &str method must fail closed"
         );
     }
@@ -6855,10 +7037,10 @@ mod tests {
                     op(
                         Some(0),
                         OpKind::Const(ConstTree::Global {
-                            target: GlobalReference::Static {
+                            target: GlobalReference::Static(StaticRef {
                                 definition: inner_def,
                                 link_name: inner_sym,
-                            },
+                            }),
                             offset: 0,
                         }),
                     ),
@@ -6904,17 +7086,17 @@ mod tests {
                     op(
                         Some(0),
                         OpKind::Const(ConstTree::Global {
-                            target: GlobalReference::Static {
+                            target: GlobalReference::Static(StaticRef {
                                 definition: outer_def,
                                 link_name: outer_sym,
-                            },
+                            }),
                             offset: 0,
                         }),
                     ),
                     op(
                         Some(1),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ItemId {
                                     definition: DefinitionId {
                                         crate_id: 99,
@@ -6924,18 +7106,15 @@ mod tests {
                                 },
                                 link_name: entry_sym,
                             },
-                            function: None,
                             args: vec![],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                 ],
                 RTerm::Return(Some(ValueId(1))),
             );
 
-            let abi = main_fn.sig.abi;
             let make_static_item = |name: &JsName,
                                     def: DefinitionId,
                                     ty: TypeId,
@@ -6943,24 +7122,26 @@ mod tests {
                                     refs: &[&str],
                                     interns: &Interns|
              -> LinkItem {
-                let mut jir = LinkJir::default();
-                jir.use_interns(interns.clone());
-                jir.body = Some(Body {
+                let body = Body::Static(StaticBody {
                     item: ItemId {
                         definition: def,
                         instantiation: 1,
                     },
-                    kind: BodyKind::Static {
-                        mutable: false,
-                        init,
-                    },
-                    semantic: BodySemantic::Ordinary,
-                    signature: rcgjs_object::jir::semantic::Signature {
-                        arguments: Vec::new(),
-                        result: ty,
-                        abi,
-                    },
+                    ty,
+                    mutable: false,
+                    init,
                 });
+                let jir = LinkJir::from_decoded(
+                    crate::jir::summary::ItemSummary::synthetic_available(
+                        name.clone(),
+                        Some(body.item()),
+                    )
+                    .with_kind(ItemKind::Static),
+                    body,
+                    crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                    std::sync::Arc::new(interns.clone()),
+                    crate::opts::StrRepr::Bytes,
+                );
                 LinkItem {
                     name: name.clone(),
                     kind: ItemKind::Static,
@@ -6993,10 +7174,10 @@ mod tests {
                     outer_def,
                     ref_inner_ty,
                     ConstTree::Global {
-                        target: GlobalReference::Static {
+                        target: GlobalReference::Static(StaticRef {
                             definition: inner_def,
                             link_name: inner_sym,
-                        },
+                        }),
                         offset: 0,
                     },
                     &["INNER_STR_STATIC"],
@@ -7055,11 +7236,11 @@ mod tests {
         };
 
         assert!(
-            run_case(false).enabled,
+            run_case(false).is_enabled(),
             "control case: disjoint statics should keep fat region enabled"
         );
         assert!(
-            !run_case(true).enabled,
+            !run_case(true).is_enabled(),
             "shared `&str` static reached transitively through `!R` outer static must fail closed"
         );
     }
@@ -7093,7 +7274,7 @@ mod tests {
                 op(
                     Some(0),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -7103,18 +7284,16 @@ mod tests {
                             },
                             link_name: entry_sym,
                         },
-                        function: None,
                         args: vec![],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
                 op(Some(1), OpKind::Const(ConstTree::Str(lit_sym))),
                 op(
                     Some(2),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -7124,11 +7303,9 @@ mod tests {
                             },
                             link_name: mid_sym,
                         },
-                        function: None,
                         args: vec![ValueId(1)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
             ],
@@ -7180,7 +7357,7 @@ mod tests {
                 op(
                     Some(4),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: 99,
@@ -7190,11 +7367,9 @@ mod tests {
                             },
                             link_name: mid_sym,
                         },
-                        function: None,
                         args: vec![ValueId(0)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 ),
             ],
@@ -7212,7 +7387,7 @@ mod tests {
             vec![op(
                 Some(1),
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 99,
@@ -7222,11 +7397,9 @@ mod tests {
                         },
                         link_name: leaf_sym,
                     },
-                    function: None,
                     args: vec![ValueId(0)],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             )],
             RTerm::Return(None),
@@ -7301,7 +7474,9 @@ mod tests {
             true,
             StrProvenanceMode::Auto,
         );
-        assert!(region.enabled, "region should activate around fat_entry");
+        let region = region
+            .active()
+            .expect("region should activate around fat_entry");
         assert!(region.fat_only.contains(&entry_k));
         assert!(
             region.shared_clones.contains(&mid_k),

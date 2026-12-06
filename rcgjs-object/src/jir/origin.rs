@@ -14,13 +14,24 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::index_vec::Idx;
+use crate::index_vec::{Idx, IndexVec};
 
 use super::interns::StrId;
+use super::semantic::{BlockId, LocalId};
 
 /// An index into [`OriginTable::origins`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct OriginId(pub u32);
+
+impl Idx for OriginId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("OriginId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// An index into [`super::interns::Interns::source_facts`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -149,13 +160,13 @@ pub enum OriginKind {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OriginTable {
     /// The origin values `statements`/`terminators`/`locals`/`inline_stack` index into.
-    pub origins: Vec<Origin>,
+    pub origins: IndexVec<OriginId, Origin>,
     /// One per statement, block-major.
     pub statements: Vec<OriginId>,
     /// One per block.
-    pub terminators: Vec<OriginId>,
+    pub terminators: IndexVec<BlockId, OriginId>,
     /// One per local.
-    pub locals: Vec<OriginId>,
+    pub locals: IndexVec<LocalId, OriginId>,
     /// The item's path as rustc prints it (`def_path_str` with no trimmed paths).
     pub item_path: StrId,
     /// The item's own definition span.
@@ -163,8 +174,21 @@ pub struct OriginTable {
 }
 
 impl OriginTable {
+    /// Creates an empty [`OriginTable`] carrying only `item_path` (useful for synthetic items and
+    /// tests).
+    pub fn empty(item_path: StrId) -> Self {
+        Self {
+            origins: IndexVec::new(),
+            statements: Vec::new(),
+            terminators: IndexVec::new(),
+            locals: IndexVec::new(),
+            item_path,
+            root: None,
+        }
+    }
+
     pub fn origin(&self, id: OriginId) -> Option<&Origin> {
-        self.origins.get(id.0 as usize)
+        self.origins.get(id)
     }
 
     /// The origin of the `index`-th statement in block-major order.
@@ -172,11 +196,11 @@ impl OriginTable {
         self.statements.get(index).and_then(|id| self.origin(*id))
     }
 
-    pub fn terminator(&self, block: usize) -> Option<&Origin> {
+    pub fn terminator(&self, block: BlockId) -> Option<&Origin> {
         self.terminators.get(block).and_then(|id| self.origin(*id))
     }
 
-    pub fn local(&self, local: usize) -> Option<&Origin> {
+    pub fn local(&self, local: LocalId) -> Option<&Origin> {
         self.locals.get(local).and_then(|id| self.origin(*id))
     }
 }

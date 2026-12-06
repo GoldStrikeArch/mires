@@ -492,9 +492,39 @@ pub(crate) enum UnknownJsEntry {
 }
 
 /// Summary of entries observed in one `#[js(..)]` schema attribute.
-pub(crate) struct ParsedJsAttrOutcome {
-    pub(crate) has_recognized: bool,
-    pub(crate) has_other: bool,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AttrParseOutcome {
+    /// No entries were present inside `#[js()]`.
+    #[default]
+    Empty,
+    /// Only recognized schema entries were present.
+    RecognizedOnly,
+    /// Only unrecognized entries were present (when preserved).
+    OtherOnly,
+    /// Both recognized and unrecognized entries were present.
+    Mixed,
+}
+
+impl AttrParseOutcome {
+    pub(crate) fn note_recognized(&mut self) {
+        *self = match *self {
+            Self::Empty | Self::RecognizedOnly => Self::RecognizedOnly,
+            Self::OtherOnly | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    pub(crate) fn note_other(&mut self) {
+        *self = match *self {
+            Self::Empty | Self::OtherOnly => Self::OtherOnly,
+            Self::RecognizedOnly | Self::Mixed => Self::Mixed,
+        };
+    }
+
+    /// Whether a `#[js(..)]` attribute with this outcome should be retained when stripping
+    /// recognized-only attributes.
+    pub(crate) fn should_keep_when_stripping(self) -> bool {
+        !matches!(self, Self::RecognizedOnly)
+    }
 }
 
 /// One raw syntactic entry inside a container/variant/field `#[js(..)]` schema attribute.
@@ -551,43 +581,231 @@ impl JsVariantOpts {
     }
 }
 
+/// Behavioral codec mode for one struct/enum field (`#[js(..)]` / `#[js_export(..)]`).
+///
+/// `Skip` is mutually exclusive with `default` and `skip_if_none` (skipped fields already omit on
+/// output and construct via `Default::default()` on input).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FieldCodecMode {
+    /// `#[js(skip)]`: omit from JS output and construct via `Default::default()` on JS input.
+    Skip,
+    /// Field is included in JS output/input with optional fallback and `Option::None` omission.
+    Include { default: bool, skip_if_none: bool },
+}
+
+impl Default for FieldCodecMode {
+    fn default() -> Self {
+        Self::Include {
+            default: false,
+            skip_if_none: false,
+        }
+    }
+}
+
+impl FieldCodecMode {
+    pub(crate) const fn is_default_mode(self) -> bool {
+        matches!(
+            self,
+            Self::Include {
+                default: false,
+                skip_if_none: false,
+            }
+        )
+    }
+
+    pub(crate) const fn is_skip(self) -> bool {
+        matches!(self, Self::Skip)
+    }
+
+    pub(crate) const fn has_default(self) -> bool {
+        matches!(self, Self::Include { default: true, .. })
+    }
+
+    pub(crate) const fn skip_if_none(self) -> bool {
+        matches!(
+            self,
+            Self::Include {
+                skip_if_none: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn to_wire_flags(self) -> ExportFieldFlags {
+        match self {
+            Self::Skip => ExportFieldFlags::Skip,
+            Self::Include {
+                default,
+                skip_if_none,
+            } => ExportFieldFlags::Include {
+                default,
+                skip_if_none,
+            },
+        }
+    }
+
+    pub(crate) fn set_skip(&mut self, span: Span, attr_name: &str) -> syn::Result<()> {
+        match *self {
+            Self::Skip => Err(syn::Error::new(
+                span,
+                format!("duplicate `skip` in `#[{attr_name}(..)]`"),
+            )),
+            Self::Include {
+                default: false,
+                skip_if_none: false,
+            } => {
+                *self = Self::Skip;
+                Ok(())
+            }
+            Self::Include { default: true, .. } => Err(syn::Error::new(
+                span,
+                "`skip` cannot be combined with `default` (skipped fields already use \
+                 `Default::default()`)",
+            )),
+            Self::Include {
+                skip_if_none: true, ..
+            } => Err(syn::Error::new(
+                span,
+                "`skip` cannot be combined with `skip_serializing_if_none`",
+            )),
+        }
+    }
+
+    pub(crate) fn set_default(&mut self, span: Span, attr_name: &str) -> syn::Result<()> {
+        match self {
+            Self::Skip => Err(syn::Error::new(
+                span,
+                "`default` cannot be combined with `skip` (skipped fields already use \
+                 `Default::default()`)",
+            )),
+            Self::Include { default: true, .. } => Err(syn::Error::new(
+                span,
+                format!("duplicate `default` in `#[{attr_name}(..)]`"),
+            )),
+            Self::Include { default, .. } => {
+                *default = true;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn set_skip_if_none(&mut self, span: Span, attr_name: &str) -> syn::Result<()> {
+        match self {
+            Self::Skip => Err(syn::Error::new(
+                span,
+                "`skip_serializing_if_none` cannot be combined with `skip`",
+            )),
+            Self::Include {
+                skip_if_none: true, ..
+            } => Err(syn::Error::new(
+                span,
+                format!("duplicate `skip_serializing_if_none` in `#[{attr_name}(..)]`"),
+            )),
+            Self::Include { skip_if_none, .. } => {
+                *skip_if_none = true;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn merge(&mut self, incoming: Self, span: Span) -> syn::Result<()> {
+        match (*self, incoming) {
+            (
+                _,
+                Self::Include {
+                    default: false,
+                    skip_if_none: false,
+                },
+            ) => Ok(()),
+            (
+                Self::Include {
+                    default: false,
+                    skip_if_none: false,
+                },
+                other,
+            ) => {
+                *self = other;
+                Ok(())
+            }
+            (Self::Skip, Self::Skip) => Err(syn::Error::new(span, "duplicate `skip` on field")),
+            (
+                Self::Skip,
+                Self::Include {
+                    skip_if_none: true, ..
+                },
+            )
+            | (
+                Self::Include {
+                    skip_if_none: true, ..
+                },
+                Self::Skip,
+            ) => Err(syn::Error::new(
+                span,
+                "`skip` cannot be combined with `skip_serializing_if_none`",
+            )),
+            (Self::Skip, Self::Include { default: true, .. })
+            | (Self::Include { default: true, .. }, Self::Skip) => Err(syn::Error::new(
+                span,
+                "`skip` cannot be combined with `default` (skipped fields already use \
+                 `Default::default()`)",
+            )),
+            (
+                Self::Include {
+                    default: d1,
+                    skip_if_none: s1,
+                },
+                Self::Include {
+                    default: d2,
+                    skip_if_none: s2,
+                },
+            ) => {
+                if d1 && d2 {
+                    return Err(syn::Error::new(span, "duplicate `default` on field"));
+                }
+                if s1 && s2 {
+                    return Err(syn::Error::new(
+                        span,
+                        "duplicate `skip_serializing_if_none` on field",
+                    ));
+                }
+                *self = Self::Include {
+                    default: d1 || d2,
+                    skip_if_none: s1 || s2,
+                };
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Field-level `#[js(..)]` / `#[js_export(..)]` schema options.
 #[derive(Default)]
 pub(crate) struct JsFieldOpts {
     pub(crate) rename: Option<(Span, String)>,
-    pub(crate) skip: Option<Span>,
-    pub(crate) default: Option<Span>,
-    pub(crate) skip_serializing_if_none: Option<Span>,
+    pub(crate) mode: FieldCodecMode,
 }
 
 impl JsFieldOpts {
     pub(crate) fn is_empty(&self) -> bool {
-        self.rename.is_none()
-            && self.skip.is_none()
-            && self.default.is_none()
-            && self.skip_serializing_if_none.is_none()
+        self.rename.is_none() && self.mode.is_default_mode()
     }
 
     pub(crate) fn flags(&self) -> ExportFieldFlags {
-        ExportFieldFlags {
-            skip: self.skip.is_some(),
-            default: self.default.is_some(),
-            skip_if_none: self.skip_serializing_if_none.is_some(),
-        }
+        self.mode.to_wire_flags()
     }
 }
 
 impl UnknownJsEntry {
     fn reject_or_preserve(
         self,
-        outcome: &mut ParsedJsAttrOutcome,
+        outcome: &mut AttrParseOutcome,
         span: Span,
         message: impl FnOnce() -> String,
     ) -> syn::Result<()> {
         match self {
             Self::Reject => Err(syn::Error::new(span, message())),
             Self::Preserve => {
-                outcome.has_other = true;
+                outcome.note_other();
                 Ok(())
             }
         }
@@ -609,22 +827,19 @@ fn parse_one_js_container_attr(
     attr: &Attribute,
     out: &mut JsContainerOpts,
     unknown: UnknownJsEntry,
-) -> syn::Result<ParsedJsAttrOutcome> {
+) -> syn::Result<AttrParseOutcome> {
     let entries = attr.parse_args_with(Punctuated::<JsSchemaEntry, Token![,]>::parse_terminated)?;
-    let mut outcome = ParsedJsAttrOutcome {
-        has_recognized: false,
-        has_other: false,
-    };
+    let mut outcome = AttrParseOutcome::Empty;
     for entry in entries {
         match entry {
             JsSchemaEntry::Crate(span, path) => {
                 set_once(&mut out.crate_path, span, path, "crate", "js")?;
-                outcome.has_recognized = true;
+                outcome.note_recognized();
             }
             JsSchemaEntry::KeyVal(key, val) => match key.to_string().as_str() {
                 "rename_all" => {
                     set_js_rename_all(&mut out.rename_all, &val)?;
-                    outcome.has_recognized = true;
+                    outcome.note_recognized();
                 }
                 "tag" => {
                     if out.tag.is_some() {
@@ -647,7 +862,7 @@ fn parse_one_js_container_attr(
                         ));
                     }
                     out.tag = Some((val.span(), tag));
-                    outcome.has_recognized = true;
+                    outcome.note_recognized();
                 }
                 other => unknown.reject_or_preserve(&mut outcome, key.span(), || {
                     format!(
@@ -699,7 +914,7 @@ pub(crate) fn take_js_container_opts(
             continue;
         }
         let outcome = parse_one_js_container_attr(&attr, &mut out, UnknownJsEntry::Preserve)?;
-        if keep_js_attrs || outcome.has_other || !outcome.has_recognized {
+        if keep_js_attrs || outcome.should_keep_when_stripping() {
             kept.push(attr);
         }
     }
@@ -712,12 +927,9 @@ pub(crate) fn parse_one_js_variant_attr(
     attr: &Attribute,
     out: &mut JsVariantOpts,
     unknown: UnknownJsEntry,
-) -> syn::Result<ParsedJsAttrOutcome> {
+) -> syn::Result<AttrParseOutcome> {
     let entries = attr.parse_args_with(Punctuated::<JsSchemaEntry, Token![,]>::parse_terminated)?;
-    let mut outcome = ParsedJsAttrOutcome {
-        has_recognized: false,
-        has_other: false,
-    };
+    let mut outcome = AttrParseOutcome::Empty;
     for entry in entries {
         match entry {
             JsSchemaEntry::KeyVal(key, val) => match key.to_string().as_str() {
@@ -736,11 +948,11 @@ pub(crate) fn parse_one_js_variant_attr(
                         ));
                     }
                     out.rename = Some((val.span(), value));
-                    outcome.has_recognized = true;
+                    outcome.note_recognized();
                 }
                 "rename_all" => {
                     set_js_rename_all(&mut out.rename_all, &val)?;
-                    outcome.has_recognized = true;
+                    outcome.note_recognized();
                 }
                 other => unknown.reject_or_preserve(&mut outcome, key.span(), || {
                     format!("unknown variant `#[js(..)]` attribute `{other}`")
@@ -785,12 +997,9 @@ pub(crate) fn parse_one_js_field_attr(
     attr: &Attribute,
     out: &mut JsFieldOpts,
     unknown: UnknownJsEntry,
-) -> syn::Result<ParsedJsAttrOutcome> {
+) -> syn::Result<AttrParseOutcome> {
     let entries = attr.parse_args_with(Punctuated::<JsSchemaEntry, Token![,]>::parse_terminated)?;
-    let mut outcome = ParsedJsAttrOutcome {
-        has_recognized: false,
-        has_other: false,
-    };
+    let mut outcome = AttrParseOutcome::Empty;
     for entry in entries {
         match entry {
             JsSchemaEntry::KeyVal(key, val) => match key.to_string().as_str() {
@@ -802,7 +1011,7 @@ pub(crate) fn parse_one_js_field_attr(
                         "rename",
                         "js",
                     )?;
-                    outcome.has_recognized = true;
+                    outcome.note_recognized();
                 }
                 other => unknown.reject_or_preserve(&mut outcome, key.span(), || {
                     format!("unknown field `#[js(..)]` attribute `{other}`")
@@ -817,22 +1026,16 @@ pub(crate) fn parse_one_js_field_attr(
                     ));
                 }
                 "skip" => {
-                    set_once(&mut out.skip, key.span(), key.span(), "skip", "js")?;
-                    outcome.has_recognized = true;
+                    out.mode.set_skip(key.span(), "js")?;
+                    outcome.note_recognized();
                 }
                 "default" => {
-                    set_once(&mut out.default, key.span(), key.span(), "default", "js")?;
-                    outcome.has_recognized = true;
+                    out.mode.set_default(key.span(), "js")?;
+                    outcome.note_recognized();
                 }
                 "skip_serializing_if_none" => {
-                    set_once(
-                        &mut out.skip_serializing_if_none,
-                        key.span(),
-                        key.span(),
-                        "skip_serializing_if_none",
-                        "js",
-                    )?;
-                    outcome.has_recognized = true;
+                    out.mode.set_skip_if_none(key.span(), "js")?;
+                    outcome.note_recognized();
                 }
                 other => unknown.reject_or_preserve(&mut outcome, key.span(), || {
                     format!(
@@ -858,7 +1061,7 @@ pub(crate) fn parse_js_field_opts(attrs: &[Attribute]) -> syn::Result<JsFieldOpt
 
 fn parse_all_js_attrs<T: Default>(
     attrs: &[Attribute],
-    parse_one: fn(&Attribute, &mut T, UnknownJsEntry) -> syn::Result<ParsedJsAttrOutcome>,
+    parse_one: fn(&Attribute, &mut T, UnknownJsEntry) -> syn::Result<AttrParseOutcome>,
 ) -> syn::Result<T> {
     let mut out = T::default();
     for attr in attrs {

@@ -16,12 +16,14 @@ pub use crate::events::{
     ChangeEvent, FocusEvent, FormEvent, KeyboardEvent, MouseEvent, SyntheticEvent,
 };
 pub use crate::memo_cache::{
-    memo_eval_probe, memo_sentinel, KeyedCache, MemoCache, MemoDep, MemoDepFallback, MemoDepProbe,
-    MemoEvalBoxed, MemoEvalProbe, MemoSlot, MemoSlotBoxed, MemoSlotProbe,
+    memo_eval_probe, memo_sentinel, ActiveKeyedList, DepSlot, KeyedCache, KeyedSlot, MemoCache,
+    MemoDep, MemoDepFallback, MemoDepProbe, MemoEvalBoxed, MemoEvalProbe, MemoSlot, MemoSlotBoxed,
+    MemoSlotProbe, ValueSlot,
 };
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_child,
-    ssr_html_element, ssr_html_node, ssr_with_context, SsrAttrVal, SsrChild,
+    ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_with_context, SsrAttrVal, SsrCarrier,
+    SsrChild, SsrHtml,
 };
 
 /// Immediately aborts an active compiled SSR pass and falls back to `react-dom/server`.
@@ -493,7 +495,7 @@ pub fn register_component<P>(
 #[must_use]
 pub fn register_component_with_ssr<P>(
     func: mires::JsFn<(mires::JsValue,), Element>,
-    ssr_func: mires::JsFn<(mires::JsValue,), Element>,
+    ssr_func: mires::JsFn<(mires::JsValue,), mires::JsValue>,
     name: &str,
     refresh_id: &str,
 ) -> Component<P> {

@@ -271,7 +271,7 @@ fn byte_slice_ptr_reinterprets_non_byte(
     let Some(elem) = slice_pointee_elem(table, result_ty) else {
         return false;
     };
-    if table.get(table.peeled(elem)).and_then(|d| d.layout.size) != Some(1) {
+    if table.get(table.peeled(elem)).and_then(|d| d.layout.size()) != Some(1) {
         return false;
     }
     for _ in 0..8 {
@@ -290,7 +290,7 @@ fn byte_slice_ptr_reinterprets_non_byte(
                 let from_size = table
                     .pointee(*from)
                     .and_then(|pt| table.get(table.peeled(pt)))
-                    .and_then(|d| d.layout.size);
+                    .and_then(|d| d.layout.size());
                 return from_size != Some(1);
             }
             _ => return false,
@@ -305,7 +305,7 @@ mod tests {
     use crate::jir::repr::{CarrierPolicy, FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId};
     use crate::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind, TypeMeta,
+        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeKind,
     };
     use crate::jir::OriginId;
 
@@ -327,7 +327,6 @@ mod tests {
             peeled,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -336,26 +335,24 @@ mod tests {
 
     fn table() -> TypeTable {
         let mut table = TypeTable::new();
-        for (id, bits) in [(U32, 32), (U8, 8)] {
+        for (id, width) in [
+            (U32, rcgjs_object::jir::types::IntWidth::W32),
+            (U8, rcgjs_object::jir::types::IntWidth::W8),
+        ] {
             let mut facts = js(id);
             facts.int = Some(IntFacts {
                 signed: false,
-                bits,
-                repr: IntRepr::Number,
+                width,
             });
-            facts.byte_element = bits == 8;
+            facts.byte_element = width == rcgjs_object::jir::types::IntWidth::W8;
             table.insert(TypeDescriptor {
                 id,
                 name: None,
                 kind: TypeKind::Integer {
                     signed: false,
-                    bits,
+                    width,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: facts,
             });
         }
@@ -364,7 +361,6 @@ mod tests {
             name: None,
             kind: TypeKind::Slice(U8),
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: js(SLICE),
         });
         for (id, pointee, form, raw) in [
@@ -388,11 +384,7 @@ mod tests {
                         mutable: false,
                     }
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: facts,
             });
         }
@@ -478,13 +470,7 @@ mod tests {
                 element: U8,
                 length: 16,
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(16),
-                align: Some(1),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::MIN),
             js: arr_facts,
         });
         let mut raw_arr_facts = js(RAW_ARR_U8);
@@ -496,13 +482,7 @@ mod tests {
                 pointee: ARR_U8,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                align: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: raw_arr_facts,
         });
 

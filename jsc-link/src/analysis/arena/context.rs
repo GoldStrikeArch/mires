@@ -4,15 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+    CellId, Dominators, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm, Root,
+    ValueId,
 };
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue, ItemId,
-    StandardOperation, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
+    UnaryOp,
 };
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::heap::{
     global_vec_elem_ty, is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field,
@@ -21,7 +22,7 @@ use crate::lower::js::value;
 
 use super::fixpoint::{
     join_value_class, CandidateFieldKind, CandidateFieldsMap, CtorFieldSrc, ElemCtorSummary,
-    FieldWriteSite, ValueArenaClass,
+    FieldWriteSite, ValueArenaClass, WriteSiteKind,
 };
 use super::param_bounds::find_counted_push_loop_details;
 use super::preconditions::is_allowed_inner_idx_vec_op;
@@ -31,10 +32,97 @@ use super::{
     vec_ref_elem_def, width_max, ArenaFieldKind, ArenaHandle, ReturnArenaIndex,
 };
 
-pub(super) type CallRetArenaEntry = (ItemId, Vec<(usize, Option<u32>, DefinitionId, ArenaHandle)>);
-pub(super) type WorklistPushes = BTreeMap<(CellId, Option<u32>), Vec<(RBlockId, usize, ValueId)>>;
-pub(super) type ParamArenaKey = (ItemId, usize, usize, Option<u32>, DefinitionId);
+/// Arena argument passed to an ordinary direct call returning an index.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CallArgArena {
+    pub arg_idx: usize,
+    pub holder_field: Option<u32>,
+    pub elem_def: DefinitionId,
+    pub handle: ArenaHandle,
+}
+
+/// Direct call returning a scalar that may be covered by `ReturnArenaIndex`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CallRetArenaEntry {
+    pub callee: ItemId,
+    pub arg_arenas: Vec<CallArgArena>,
+}
+
+/// Push site into a local worklist `Vec` cell (or tuple field thereof).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WorklistPushSite {
+    pub block: RBlockId,
+    pub op_idx: usize,
+    pub value: ValueId,
+}
+
+pub(super) type WorklistPushes = BTreeMap<(CellId, Option<u32>), Vec<WorklistPushSite>>;
+
+/// Key identifying a candidate `(callee, idx_param)` proven valid for `(arena_param, holder_field)`.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct ParamArenaKey {
+    pub callee: ItemId,
+    pub idx_param: usize,
+    pub arena_param: usize,
+    pub holder_field: Option<u32>,
+    pub elem_def: DefinitionId,
+}
+
 pub(super) type ParamArenaCandidateMap = BTreeMap<ParamArenaKey, Option<u128>>;
+
+/// Defining site and arena identity of an SSA `.len()` value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ArenaLenDef {
+    pub block: RBlockId,
+    pub op_idx: usize,
+    pub elem_def: DefinitionId,
+    pub handle: ArenaHandle,
+}
+
+/// A `VecPush` site on a monotone arena inside one function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ArenaPushSite {
+    pub block: RBlockId,
+    pub op_idx: usize,
+    pub elem_def: DefinitionId,
+    pub handle: ArenaHandle,
+}
+
+/// Counted `0..N` single-push loop induction variable for a local arena.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CountedPushIv {
+    pub push_block: RBlockId,
+    pub push_op_idx: usize,
+    pub iv_canon: ValueId,
+    pub elem_def: DefinitionId,
+    pub handle: ArenaHandle,
+}
+
+/// Arena field (scalar or inner `Vec<Idx>` element) from which an SSA value was loaded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct FieldLoadOrigin {
+    pub elem_def: DefinitionId,
+    pub field: u32,
+    pub handle: ArenaHandle,
+}
+
+/// Non-arena `< arena.len` fact established by an assert, indexing op, or switch edge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LtArenaFact {
+    pub block: RBlockId,
+    pub op_idx: Option<usize>,
+    pub value_canon: ValueId,
+    pub elem_def: DefinitionId,
+    pub handle: ArenaHandle,
+}
+
+/// `v == c` or `v != c` fact established on a single-predecessor switch edge into `block`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ConstCmpFact {
+    pub block: RBlockId,
+    pub value_canon: ValueId,
+    pub constant: u128,
+}
 
 /// Read-only arena candidate tables passed into [`ArenaContextBuilder::build`].
 pub(super) struct ArenaScanTables<'a> {
@@ -56,14 +144,14 @@ pub(super) struct FuncArenaContext {
     pub val_arena: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     /// Which `(elem_def, ArenaHandle)` a `usize`/`u32` SSA value is the exact `.len` of, along
     /// with its defining `(block, op_idx)`.
-    pub len_of_arena_defs: IndexVec<ValueId, Option<(RBlockId, usize, DefinitionId, ArenaHandle)>>,
-    /// All `VecPush` sites `(block, op_idx, elem_def, handle)` on monotone arenas in this function.
-    pub push_sites: Vec<(RBlockId, usize, DefinitionId, ArenaHandle)>,
-    /// Counted `0..N` single-push loop induction variables `(push_block, push_op_idx, iv_canon, elem_def, handle)`.
-    pub counted_push_ivs: Vec<(RBlockId, usize, ValueId, DefinitionId, ArenaHandle)>,
-    /// Which `(elem_def, field, ArenaHandle)` an SSA value was loaded from (scalar field or element
-    /// of a `Vec<Idx>` field).
-    pub loaded_from: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle, bool)>>,
+    pub len_of_arena_defs: IndexVec<ValueId, Option<ArenaLenDef>>,
+    /// All `VecPush` sites on monotone arenas in this function.
+    pub push_sites: Vec<ArenaPushSite>,
+    /// Counted `0..N` single-push loop induction variables.
+    pub counted_push_ivs: Vec<CountedPushIv>,
+    /// Which arena field (scalar field or element of a `Vec<Idx>` field) an SSA value was loaded
+    /// from.
+    pub loaded_from: IndexVec<ValueId, Option<FieldLoadOrigin>>,
     /// Which `(elem_def, ArenaHandle)` an SSA value is a pre-push length of (after push completes).
     pub pre_push_valid: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     /// Direct calls returning a value that might be a `ReturnArenaIndex`.
@@ -75,12 +163,12 @@ pub(super) struct FuncArenaContext {
     pub worklist_popped: IndexVec<ValueId, Option<(CellId, Option<u32>)>>,
     /// All distinct `ArenaHandle`s seen per `elem_def` in this function.
     pub arenas_per_def: BTreeMap<DefinitionId, BTreeSet<ArenaHandle>>,
-    /// Non-arena `< arena.len` facts: `(block, op_idx_or_none, value_canon, elem_def, handle)`.
-    pub lt_arena_facts: Vec<(RBlockId, Option<usize>, ValueId, DefinitionId, ArenaHandle)>,
+    /// Non-arena `< arena.len` facts.
+    pub lt_arena_facts: Vec<LtArenaFact>,
     /// `v != c` facts established on a single-predecessor switch edge into `block`.
-    pub ne_const_facts: Vec<(RBlockId, ValueId, u128)>,
+    pub ne_const_facts: Vec<ConstCmpFact>,
     /// `v == c` facts established on a single-predecessor switch edge into `block`.
-    pub eq_const_facts: Vec<(RBlockId, ValueId, u128)>,
+    pub eq_const_facts: Vec<ConstCmpFact>,
     /// Block-param incoming edge arguments `param -> Vec<(pred_block, arg_val)>`.
     pub param_incoming: IndexVec<ValueId, Vec<(RBlockId, ValueId)>>,
 }
@@ -119,16 +207,16 @@ pub(super) struct ArenaContextBuilder<'a> {
     elem_ref_arena: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     field_ref_arena: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle)>>,
     inner_vec_slice_arena: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle)>>,
-    loaded_from: IndexVec<ValueId, Option<(DefinitionId, u32, ArenaHandle, bool)>>,
+    loaded_from: IndexVec<ValueId, Option<FieldLoadOrigin>>,
     pre_push_valid: IndexVec<ValueId, Option<(DefinitionId, ArenaHandle)>>,
     call_ret_arenas: IndexVec<ValueId, Option<CallRetArenaEntry>>,
     arenas_per_def: BTreeMap<DefinitionId, BTreeSet<ArenaHandle>>,
-    len_of_arena_defs: IndexVec<ValueId, Option<(RBlockId, usize, DefinitionId, ArenaHandle)>>,
-    push_sites: Vec<(RBlockId, usize, DefinitionId, ArenaHandle)>,
-    counted_push_ivs: Vec<(RBlockId, usize, ValueId, DefinitionId, ArenaHandle)>,
-    lt_arena_facts: Vec<(RBlockId, Option<usize>, ValueId, DefinitionId, ArenaHandle)>,
-    ne_const_facts: Vec<(RBlockId, ValueId, u128)>,
-    eq_const_facts: Vec<(RBlockId, ValueId, u128)>,
+    len_of_arena_defs: IndexVec<ValueId, Option<ArenaLenDef>>,
+    push_sites: Vec<ArenaPushSite>,
+    counted_push_ivs: Vec<CountedPushIv>,
+    lt_arena_facts: Vec<LtArenaFact>,
+    ne_const_facts: Vec<ConstCmpFact>,
+    eq_const_facts: Vec<ConstCmpFact>,
     worklist_field_pushes: WorklistPushes,
     worklist_popped: IndexVec<ValueId, Option<(CellId, Option<u32>)>>,
 }
@@ -164,10 +252,10 @@ impl<'a> ArenaContextBuilder<'a> {
         let doms = Dominators::of(func);
         let mut defs = IndexVec::from_elem(None, n);
         let mut canon = IndexVec::from_fn(n, |v| v);
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (i, op) in block.all_ops().enumerate() {
                 if let Some(res) = op.result {
-                    defs[res] = Some((block.id, i));
+                    defs[res] = Some((block_id, i));
                 }
             }
         }
@@ -200,14 +288,14 @@ impl<'a> ArenaContextBuilder<'a> {
 
         let mut param_incoming: IndexVec<ValueId, Vec<(RBlockId, ValueId)>> =
             IndexVec::from_fn(n, |_| Vec::new());
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (target, args) in block.term.edges() {
                 if target.0 == 0 {
                     continue;
                 }
                 for (pos, &arg) in args.iter().enumerate() {
                     if let Some(&param) = func.blocks[target].params.get(pos) {
-                        param_incoming[param].push((block.id, arg));
+                        param_incoming[param].push((block_id, arg));
                     }
                 }
             }
@@ -247,7 +335,7 @@ impl<'a> ArenaContextBuilder<'a> {
 
     fn seed_arena_roots(&mut self) {
         // Seed entry params.
-        for (p_idx, &p_val) in self.func.params.iter().enumerate() {
+        for (p_idx, &p_val) in self.func.params().iter().enumerate() {
             let p_ty = self.func.values[p_val].ty;
             if let Some(def) = slice_elem_def(self.types, p_ty)
                 .or_else(|| vec_ref_elem_def(self.types, p_ty))
@@ -439,7 +527,11 @@ impl<'a> ArenaContextBuilder<'a> {
                 } else if let Some(def) = adt_def_of(self.types, bty) {
                     if let Some(h) = self.elem_ref_arena[*base] {
                         if h.0 == def {
-                            self.loaded_from[res] = Some((def, *field, h.1, false));
+                            self.loaded_from[res] = Some(FieldLoadOrigin {
+                                elem_def: def,
+                                field: *field,
+                                handle: h.1,
+                            });
                         }
                     }
                 }
@@ -471,16 +563,22 @@ impl<'a> ArenaContextBuilder<'a> {
                 } else if let Some(h) = self.elem_ref_arena[*ptr] {
                     self.elem_ref_arena[res] = Some(h);
                 } else if let Some((def, field, handle)) = self.field_ref_arena[*ptr] {
-                    let is_vec_elem = self.is_vec_idx_field(def, field);
-                    self.loaded_from[res] = Some((def, field, handle, is_vec_elem));
+                    self.loaded_from[res] = Some(FieldLoadOrigin {
+                        elem_def: def,
+                        field,
+                        handle,
+                    });
                 } else if value::pointee_of(self.types, self.func.values[*ptr].ty).is_some() {
                     if let Some((def, handle)) = self.deref_vec_len_borrow(*ptr) {
                         self.len_of_arena[res] = Some((def, handle));
                     } else if let Some((def, field, handle)) =
                         self.deref_elem_field_borrow(*ptr, true)
                     {
-                        let is_vec_elem = self.is_vec_idx_field(def, field);
-                        self.loaded_from[res] = Some((def, field, handle, is_vec_elem));
+                        self.loaded_from[res] = Some(FieldLoadOrigin {
+                            elem_def: def,
+                            field,
+                            handle,
+                        });
                     }
                 }
             }
@@ -549,12 +647,17 @@ impl<'a> ArenaContextBuilder<'a> {
                     }
                 }
                 CallSemantic::Ordinary => {
-                    if let Callee::Direct { item, .. } = callee {
+                    if let RCallee::Direct { item, .. } = callee {
                         if is_unsigned_index_ty(self.types, rty).is_some() {
                             let mut arg_arenas = Vec::new();
                             for (ai, &av) in args.iter().enumerate() {
                                 if let Some((def, handle)) = self.val_arena[av] {
-                                    arg_arenas.push((ai, None, def, handle));
+                                    arg_arenas.push(CallArgArena {
+                                        arg_idx: ai,
+                                        holder_field: None,
+                                        elem_def: def,
+                                        handle,
+                                    });
                                 }
                                 if let Some((def, hf, handle)) = resolve_holder_arg(
                                     self.func,
@@ -563,11 +666,19 @@ impl<'a> ArenaContextBuilder<'a> {
                                     av,
                                     self.tables.active_defs,
                                 ) {
-                                    arg_arenas.push((ai, Some(hf), def, handle));
+                                    arg_arenas.push(CallArgArena {
+                                        arg_idx: ai,
+                                        holder_field: Some(hf),
+                                        elem_def: def,
+                                        handle,
+                                    });
                                 }
                             }
                             if !arg_arenas.is_empty() {
-                                self.call_ret_arenas[res] = Some((*item, arg_arenas));
+                                self.call_ret_arenas[res] = Some(CallRetArenaEntry {
+                                    callee: *item,
+                                    arg_arenas,
+                                });
                             }
                         }
                     }
@@ -817,16 +928,16 @@ impl<'a> ArenaContextBuilder<'a> {
 
         let mut preds: IndexVec<RBlockId, Vec<RBlockId>> =
             IndexVec::from_fn(self.func.blocks.len(), |_| Vec::new());
-        for b in &self.func.blocks {
+        for (bid, b) in self.func.blocks.iter_enumerated() {
             for s in b.term.successors() {
-                if !preds[s].contains(&b.id) {
-                    preds[s].push(b.id);
+                if !preds[s].contains(&bid) {
+                    preds[s].push(bid);
                 }
             }
         }
 
         // 1. Executed `Assert` ops and `VecIndex`/`VecIndexMut` calls (which assert `idx < vec.len`).
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for (oi, op) in block.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Assert {
@@ -845,13 +956,13 @@ impl<'a> ArenaContextBuilder<'a> {
                             {
                                 if matches!(self.types.int_info(*ty), Some((false, _))) {
                                     if let Some((def, handle)) = arena_of_len(*r) {
-                                        self.lt_arena_facts.push((
-                                            block.id,
-                                            Some(oi),
-                                            self.canon[*l],
-                                            def,
+                                        self.lt_arena_facts.push(LtArenaFact {
+                                            block: block_id,
+                                            op_idx: Some(oi),
+                                            value_canon: self.canon[*l],
+                                            elem_def: def,
                                             handle,
-                                        ));
+                                        });
                                     }
                                 }
                             }
@@ -869,13 +980,13 @@ impl<'a> ArenaContextBuilder<'a> {
                             .is_some() =>
                     {
                         if let Some((def, handle)) = self.val_arena[args[0]] {
-                            self.lt_arena_facts.push((
-                                block.id,
-                                Some(oi),
-                                self.canon[args[1]],
-                                def,
+                            self.lt_arena_facts.push(LtArenaFact {
+                                block: block_id,
+                                op_idx: Some(oi),
+                                value_canon: self.canon[args[1]],
+                                elem_def: def,
                                 handle,
-                            ));
+                            });
                         }
                     }
                     _ => {}
@@ -884,8 +995,8 @@ impl<'a> ArenaContextBuilder<'a> {
         }
 
         // 2. Single-predecessor `Switch` edges.
-        for block in self.func.blocks.iter().skip(1) {
-            let [pred] = preds[block.id].as_slice() else {
+        for (block_id, _block) in self.func.blocks.iter_enumerated().skip(1) {
+            let [pred] = preds[block_id].as_slice() else {
                 continue;
             };
             let RTerm::Switch {
@@ -899,25 +1010,32 @@ impl<'a> ArenaContextBuilder<'a> {
             };
             let mut entering: Vec<Option<u128>> = cases
                 .iter()
-                .filter(|(_, t, _)| *t == block.id)
-                .map(|(v, _, _)| Some(*v))
+                .filter(|case| case.target.block == block_id)
+                .map(|case| Some(case.value))
                 .collect();
-            if default.0 == block.id {
+            if default.block == block_id {
                 entering.push(None);
             }
             if let [None] = entering.as_slice() {
-                for &(cv, _, _) in cases {
-                    self.ne_const_facts.push((block.id, self.canon[*scrut], cv));
+                for case in cases {
+                    self.ne_const_facts.push(ConstCmpFact {
+                        block: block_id,
+                        value_canon: self.canon[*scrut],
+                        constant: case.value,
+                    });
                 }
             } else if let [Some(cv)] = entering.as_slice() {
-                self.eq_const_facts
-                    .push((block.id, self.canon[*scrut], *cv));
+                self.eq_const_facts.push(ConstCmpFact {
+                    block: block_id,
+                    value_canon: self.canon[*scrut],
+                    constant: *cv,
+                });
             }
 
             let positive = match entering.as_slice() {
                 [Some(0)] => false,
                 [Some(1)] => true,
-                [None] if cases.iter().all(|(v, _, _)| *v == 0) => true,
+                [None] if cases.iter().all(|case| case.value == 0) => true,
                 _ => continue,
             };
             let sc = self.canon[*scrut];
@@ -933,28 +1051,54 @@ impl<'a> ArenaContextBuilder<'a> {
                 match (*op, positive) {
                     (BinaryOp::Lt, true) => {
                         if let Some((def, handle)) = arena_of_len(*r) {
-                            self.lt_arena_facts
-                                .push((block.id, None, self.canon[*l], def, handle));
+                            self.lt_arena_facts.push(LtArenaFact {
+                                block: block_id,
+                                op_idx: None,
+                                value_canon: self.canon[*l],
+                                elem_def: def,
+                                handle,
+                            });
                         }
                     }
                     (BinaryOp::Gt, true) => {
                         if let Some((def, handle)) = arena_of_len(*l) {
-                            self.lt_arena_facts
-                                .push((block.id, None, self.canon[*r], def, handle));
+                            self.lt_arena_facts.push(LtArenaFact {
+                                block: block_id,
+                                op_idx: None,
+                                value_canon: self.canon[*r],
+                                elem_def: def,
+                                handle,
+                            });
                         }
                     }
                     (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => {
                         if let Some(c) = const_of(*r) {
-                            self.ne_const_facts.push((block.id, self.canon[*l], c));
+                            self.ne_const_facts.push(ConstCmpFact {
+                                block: block_id,
+                                value_canon: self.canon[*l],
+                                constant: c,
+                            });
                         } else if let Some(c) = const_of(*l) {
-                            self.ne_const_facts.push((block.id, self.canon[*r], c));
+                            self.ne_const_facts.push(ConstCmpFact {
+                                block: block_id,
+                                value_canon: self.canon[*r],
+                                constant: c,
+                            });
                         }
                     }
                     (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => {
                         if let Some(c) = const_of(*r) {
-                            self.eq_const_facts.push((block.id, self.canon[*l], c));
+                            self.eq_const_facts.push(ConstCmpFact {
+                                block: block_id,
+                                value_canon: self.canon[*l],
+                                constant: c,
+                            });
                         } else if let Some(c) = const_of(*l) {
-                            self.eq_const_facts.push((block.id, self.canon[*r], c));
+                            self.eq_const_facts.push(ConstCmpFact {
+                                block: block_id,
+                                value_canon: self.canon[*r],
+                                constant: c,
+                            });
                         }
                     }
                     _ => {}
@@ -971,7 +1115,12 @@ impl<'a> ArenaContextBuilder<'a> {
             if let Some((lb, li)) = self.defs[lv] {
                 let clv = self.canon[lv];
                 if self.len_of_arena_defs[clv].is_none() {
-                    self.len_of_arena_defs[clv] = Some((lb, li, def, handle));
+                    self.len_of_arena_defs[clv] = Some(ArenaLenDef {
+                        block: lb,
+                        op_idx: li,
+                        elem_def: def,
+                        handle,
+                    });
                 }
             }
         }
@@ -999,11 +1148,11 @@ impl<'a> ArenaContextBuilder<'a> {
                         if ac == pc {
                             continue;
                         }
-                        if let Some((lb, _li, def, handle)) = self.len_of_arena_defs[ac] {
-                            if self.doms.dominates(lb, pred_b) {
+                        if let Some(len_def) = self.len_of_arena_defs[ac] {
+                            if self.doms.dominates(len_def.block, pred_b) {
                                 match target {
-                                    None => target = Some((def, handle)),
-                                    Some(prev) if prev == (def, handle) => {}
+                                    None => target = Some((len_def.elem_def, len_def.handle)),
+                                    Some(prev) if prev == (len_def.elem_def, len_def.handle) => {}
                                     Some(_) => {
                                         all_ok = false;
                                         break;
@@ -1020,7 +1169,12 @@ impl<'a> ArenaContextBuilder<'a> {
                     }
                     if all_ok {
                         if let Some((def, handle)) = target {
-                            self.len_of_arena_defs[pc] = Some((b, 0, def, handle));
+                            self.len_of_arena_defs[pc] = Some(ArenaLenDef {
+                                block: b,
+                                op_idx: 0,
+                                elem_def: def,
+                                handle,
+                            });
                         }
                     }
                 }
@@ -1063,8 +1217,13 @@ impl<'a> ArenaContextBuilder<'a> {
                 cid,
                 &cell_borrows_local,
             ) {
-                self.counted_push_ivs
-                    .push((push_b, push_oi, iv_c, def, ArenaHandle::VecCell(cid)));
+                self.counted_push_ivs.push(CountedPushIv {
+                    push_block: push_b,
+                    push_op_idx: push_oi,
+                    iv_canon: iv_c,
+                    elem_def: def,
+                    handle: ArenaHandle::VecCell(cid),
+                });
             }
         }
     }
@@ -1132,11 +1291,10 @@ impl<'a> ArenaContextBuilder<'a> {
                                         elem_def: def,
                                         field: fi,
                                         arena_handle: handle,
-                                        value: a0,
-                                        const_override: None,
-                                        pre_push_len: None,
-                                        is_vec_push: true,
-                                        local_post_check_ok: false,
+                                        kind: WriteSiteKind::VecIdxPush {
+                                            value: a0,
+                                            local_post_check_ok: false,
+                                        },
                                     });
                                 }
                             }
@@ -1153,6 +1311,18 @@ impl<'a> ArenaContextBuilder<'a> {
                                 continue;
                             }
                             if let Some((def, fi, handle)) = self.field_ref_arena[arg] {
+                                let kind = if self.is_vec_idx_field(def, fi) {
+                                    WriteSiteKind::VecIdxPush {
+                                        value: arg,
+                                        local_post_check_ok: false,
+                                    }
+                                } else {
+                                    WriteSiteKind::ScalarValue {
+                                        value: arg,
+                                        pre_push_len: None,
+                                        local_post_check_ok: false,
+                                    }
+                                };
                                 write_sites.push(FieldWriteSite {
                                     func_idx: self.func_idx,
                                     block: b,
@@ -1160,11 +1330,7 @@ impl<'a> ArenaContextBuilder<'a> {
                                     elem_def: def,
                                     field: fi,
                                     arena_handle: handle,
-                                    value: arg,
-                                    const_override: None,
-                                    pre_push_len: None,
-                                    is_vec_push: self.is_vec_idx_field(def, fi),
-                                    local_post_check_ok: false,
+                                    kind,
                                 });
                             }
                         }
@@ -1184,6 +1350,21 @@ impl<'a> ArenaContextBuilder<'a> {
                             if let Some(cfields) = self.tables.candidate_fields.get(&def) {
                                 if let Some(&ckind) = cfields.get(field) {
                                     if let Some((_, handle)) = self.elem_ref_arena[*base] {
+                                        let kind = match ckind {
+                                            CandidateFieldKind::VecIdx { .. } => {
+                                                WriteSiteKind::VecIdxPush {
+                                                    value: *v,
+                                                    local_post_check_ok: false,
+                                                }
+                                            }
+                                            CandidateFieldKind::Scalar { .. } => {
+                                                WriteSiteKind::ScalarValue {
+                                                    value: *v,
+                                                    pre_push_len: None,
+                                                    local_post_check_ok: false,
+                                                }
+                                            }
+                                        };
                                         write_sites.push(FieldWriteSite {
                                             func_idx: self.func_idx,
                                             block: b,
@@ -1191,14 +1372,7 @@ impl<'a> ArenaContextBuilder<'a> {
                                             elem_def: def,
                                             field: *field,
                                             arena_handle: handle,
-                                            value: *v,
-                                            const_override: None,
-                                            pre_push_len: None,
-                                            is_vec_push: matches!(
-                                                ckind,
-                                                CandidateFieldKind::VecIdx { .. }
-                                            ),
-                                            local_post_check_ok: false,
+                                            kind,
                                         });
                                     } else {
                                         disqualified.insert(def);
@@ -1226,7 +1400,12 @@ impl<'a> ArenaContextBuilder<'a> {
         let recv = args[0];
         let val = args[1];
         if let Some((def, handle)) = self.val_arena[recv] {
-            self.push_sites.push((b, op_idx, def, handle));
+            self.push_sites.push(ArenaPushSite {
+                block: b,
+                op_idx,
+                elem_def: def,
+                handle,
+            });
             let Some(cfields) = self.tables.candidate_fields.get(&def) else {
                 return;
             };
@@ -1268,11 +1447,11 @@ impl<'a> ArenaContextBuilder<'a> {
                                     elem_def: def,
                                     field: fi,
                                     arena_handle: handle,
-                                    value: fv,
-                                    const_override: None,
-                                    pre_push_len: pre_len,
-                                    is_vec_push: false,
-                                    local_post_check_ok: post_ok,
+                                    kind: WriteSiteKind::ScalarValue {
+                                        value: fv,
+                                        pre_push_len: pre_len,
+                                        local_post_check_ok: post_ok,
+                                    },
                                 });
                             }
                             CandidateFieldKind::VecIdx { .. } => {
@@ -1284,11 +1463,10 @@ impl<'a> ArenaContextBuilder<'a> {
                                         elem_def: def,
                                         field: fi,
                                         arena_handle: handle,
-                                        value: fv,
-                                        const_override: None,
-                                        pre_push_len: None,
-                                        is_vec_push: true,
-                                        local_post_check_ok: false,
+                                        kind: WriteSiteKind::VecIdxPush {
+                                            value: fv,
+                                            local_post_check_ok: false,
+                                        },
                                     });
                                 }
                             }
@@ -1296,7 +1474,7 @@ impl<'a> ArenaContextBuilder<'a> {
                     }
                 }
                 OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args: ctor_args,
                     ..
                 } if self
@@ -1317,11 +1495,11 @@ impl<'a> ArenaContextBuilder<'a> {
                                         elem_def: def,
                                         field: fi,
                                         arena_handle: handle,
-                                        value: arg_v,
-                                        const_override: None,
-                                        pre_push_len: pre_len,
-                                        is_vec_push: false,
-                                        local_post_check_ok: post_ok,
+                                        kind: WriteSiteKind::ScalarValue {
+                                            value: arg_v,
+                                            pre_push_len: pre_len,
+                                            local_post_check_ok: post_ok,
+                                        },
                                     });
                                 } else {
                                     disqualified.insert(def);
@@ -1338,15 +1516,26 @@ impl<'a> ArenaContextBuilder<'a> {
                                     elem_def: def,
                                     field: fi,
                                     arena_handle: handle,
-                                    value: peeled_val,
-                                    const_override: Some(*const_v),
-                                    pre_push_len: None,
-                                    is_vec_push: false,
-                                    local_post_check_ok: false,
+                                    kind: WriteSiteKind::ScalarConst(*const_v),
                                 });
                             }
                             (CandidateFieldKind::VecIdx { .. }, Some(CtorFieldSrc::EmptyVec)) => {}
                             _ => {
+                                let kind = match ckind {
+                                    CandidateFieldKind::VecIdx { .. } => {
+                                        WriteSiteKind::VecIdxPush {
+                                            value: peeled_val,
+                                            local_post_check_ok: false,
+                                        }
+                                    }
+                                    CandidateFieldKind::Scalar { .. } => {
+                                        WriteSiteKind::ScalarValue {
+                                            value: peeled_val,
+                                            pre_push_len: None,
+                                            local_post_check_ok: false,
+                                        }
+                                    }
+                                };
                                 write_sites.push(FieldWriteSite {
                                     func_idx: self.func_idx,
                                     block: b,
@@ -1354,11 +1543,7 @@ impl<'a> ArenaContextBuilder<'a> {
                                     elem_def: def,
                                     field: fi,
                                     arena_handle: handle,
-                                    value: peeled_val,
-                                    const_override: None,
-                                    pre_push_len: None,
-                                    is_vec_push: matches!(ckind, CandidateFieldKind::VecIdx { .. }),
-                                    local_post_check_ok: false,
+                                    kind,
                                 });
                             }
                         }
@@ -1378,11 +1563,10 @@ impl<'a> ArenaContextBuilder<'a> {
                 elem_def: def,
                 field: fi,
                 arena_handle: handle,
-                value: val,
-                const_override: None,
-                pre_push_len: None,
-                is_vec_push: true,
-                local_post_check_ok: post_ok,
+                kind: WriteSiteKind::VecIdxPush {
+                    value: val,
+                    local_post_check_ok: post_ok,
+                },
             });
         }
     }
@@ -1399,9 +1583,20 @@ impl<'a> ArenaContextBuilder<'a> {
         if let Some((def, fi, handle)) =
             self.field_ref_arena[ptr].or_else(|| self.deref_elem_field_borrow(ptr, true))
         {
-            let is_vec = self.is_vec_idx_field(def, fi);
             let post_ok =
                 matches!(handle, ArenaHandle::VecCell(c) if local_post_check_cells.contains(&c));
+            let kind = if self.is_vec_idx_field(def, fi) {
+                WriteSiteKind::VecIdxPush {
+                    value: v,
+                    local_post_check_ok: post_ok,
+                }
+            } else {
+                WriteSiteKind::ScalarValue {
+                    value: v,
+                    pre_push_len: None,
+                    local_post_check_ok: post_ok,
+                }
+            };
             write_sites.push(FieldWriteSite {
                 func_idx: self.func_idx,
                 block: b,
@@ -1409,14 +1604,22 @@ impl<'a> ArenaContextBuilder<'a> {
                 elem_def: def,
                 field: fi,
                 arena_handle: handle,
-                value: v,
-                const_override: None,
-                pre_push_len: None,
-                is_vec_push: is_vec,
-                local_post_check_ok: post_ok,
+                kind,
             });
         } else if let Some(pt) = value::pointee_of(self.types, self.func.values[ptr].ty) {
             if let Some((def, fi, handle)) = self.deref_elem_field_borrow(ptr, false) {
+                let kind = if is_unsigned_vec_ty(self.types, pt).is_some() {
+                    WriteSiteKind::VecIdxPush {
+                        value: v,
+                        local_post_check_ok: false,
+                    }
+                } else {
+                    WriteSiteKind::ScalarValue {
+                        value: v,
+                        pre_push_len: None,
+                        local_post_check_ok: false,
+                    }
+                };
                 write_sites.push(FieldWriteSite {
                     func_idx: self.func_idx,
                     block: b,
@@ -1424,11 +1627,7 @@ impl<'a> ArenaContextBuilder<'a> {
                     elem_def: def,
                     field: fi,
                     arena_handle: handle,
-                    value: v,
-                    const_override: None,
-                    pre_push_len: None,
-                    is_vec_push: is_unsigned_vec_ty(self.types, pt).is_some(),
-                    local_post_check_ok: false,
+                    kind,
                 });
             }
         }
@@ -1465,7 +1664,7 @@ pub(super) fn resolve_holder_arg(
     active_defs: &[DefinitionId],
 ) -> Option<(DefinitionId, u32, ArenaHandle)> {
     // Entry parameter `&mut Holder` passed directly.
-    if let Some((p_idx, _)) = func.params.iter().enumerate().find(|(_, &pv)| pv == av) {
+    if let Some((p_idx, _)) = func.params().iter().enumerate().find(|(_, &pv)| pv == av) {
         let p_ty = func.values[av].ty;
         for &def in active_defs {
             let hfs = holder_vec_fields(types, p_ty, def);
@@ -1500,29 +1699,29 @@ fn elem_drop_cannot_read_fields(types: &TypeTable, elem_ty: TypeId) -> bool {
         let Some(desc) = types.get(ty) else {
             return false;
         };
-        if !desc.layout.needs_drop {
+        if !desc.layout.needs_drop() {
             return true;
         }
         if !seen.insert(ty) {
             return false;
         }
-        if desc.meta.candidate == rcgjs_object::jir::types::RepresentationCandidate::String {
+        if desc.candidate() == rcgjs_object::jir::types::RepresentationCandidate::String {
             return true;
         }
         if is_direct_global_vec_ty(types, ty) {
             return global_vec_elem_ty(types, ty).is_some_and(|e| safe_ty(types, e, seen));
         }
-        if desc.layout.has_own_drop {
+        if desc.layout.has_own_drop() {
             return false;
         }
         match &desc.kind {
-            TypeKind::Adt {
-                form: NominalForm::Struct | NominalForm::Enum,
-                variants,
-                ..
-            } => variants
-                .iter()
-                .all(|v| v.fields.iter().all(|f| safe_ty(types, f.ty, seen))),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } => fields.iter().all(|f| safe_ty(types, f.ty, seen)),
+                AdtKind::Enum { variants, .. } => variants
+                    .iter()
+                    .all(|v| v.fields.iter().all(|f| safe_ty(types, f.ty, seen))),
+                AdtKind::Union { .. } | AdtKind::Opaque => false,
+            },
             TypeKind::Tuple(elems) => elems.iter().all(|&e| safe_ty(types, e, seen)),
             TypeKind::Array { element, .. } => safe_ty(types, *element, seen),
             _ => false,
@@ -1587,7 +1786,7 @@ impl<'a> WorklistCollector<'a> {
         propagate_cell_borrows(func, doms, &mut cell_ref_map);
 
         let mut opt_pop_cell: IndexVec<ValueId, Option<CellId>> = IndexVec::from_elem(None, n);
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (oi, op) in block.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } if !collector.disqualified.contains(cell) => {
@@ -1613,7 +1812,7 @@ impl<'a> WorklistCollector<'a> {
                                     args,
                                     ..
                                 }) if !args.is_empty() => {
-                                    collector.record_init_array(*cell, (block.id, oi), args[0]);
+                                    collector.record_init_array(*cell, (block_id, oi), args[0]);
                                 }
                                 _ => {
                                     collector.disqualified.insert(*cell);
@@ -1635,7 +1834,7 @@ impl<'a> WorklistCollector<'a> {
                                     | StandardOperation::NativeVecPush
                                         if args.len() >= 2 =>
                                     {
-                                        collector.record_push(cid, (block.id, oi), args[1]);
+                                        collector.record_push(cid, (block_id, oi), args[1]);
                                     }
                                     StandardOperation::VecPop | StandardOperation::NativeVecPop => {
                                         if let Some(res) = op.result {
@@ -1799,7 +1998,11 @@ impl<'a> WorklistCollector<'a> {
         self.pushes
             .entry((cid, None))
             .or_default()
-            .push((block, op_idx, val));
+            .push(WorklistPushSite {
+                block,
+                op_idx,
+                value: val,
+            });
         let p = peel_copy_move_local(self.func, self.defs, val);
         if let Some((db, di)) = self.defs[p.0 as usize] {
             if let Some(OpKind::Aggregate { fields, .. }) =
@@ -1809,7 +2012,11 @@ impl<'a> WorklistCollector<'a> {
                     self.pushes
                         .entry((cid, Some(fi as u32)))
                         .or_default()
-                        .push((block, op_idx, fv));
+                        .push(WorklistPushSite {
+                            block,
+                            op_idx,
+                            value: fv,
+                        });
                 }
             }
         }
@@ -1882,47 +2089,45 @@ impl ValueClassifier<'_> {
                 return ValueArenaClass::AlwaysValid;
             }
         }
-        if let Some((lb, li, ld, lh)) = self.ctx.len_of_arena_defs[cv] {
-            if ld == self.elem_def && lh == self.handle {
+        if let Some(len_def) = self.ctx.len_of_arena_defs[cv] {
+            if len_def.elem_def == self.elem_def && len_def.handle == self.handle {
                 let dom_lt = |a: (RBlockId, usize), b: (RBlockId, usize)| {
                     (a.0 == b.0 && a.1 < b.1) || (a.0 != b.0 && self.ctx.doms.dominates(a.0, b.0))
                 };
                 let dom_le = |a: (RBlockId, usize), b: (RBlockId, usize)| {
                     (a.0 == b.0 && a.1 <= b.1) || (a.0 != b.0 && self.ctx.doms.dominates(a.0, b.0))
                 };
-                if self.ctx.push_sites.iter().any(|&(pb, pi, pd, ph)| {
-                    pd == self.elem_def
-                        && ph == self.handle
-                        && dom_lt((lb, li), (pb, pi))
-                        && dom_le((pb, pi), (block, op_idx))
+                if self.ctx.push_sites.iter().any(|push| {
+                    push.elem_def == self.elem_def
+                        && push.handle == self.handle
+                        && dom_lt((len_def.block, len_def.op_idx), (push.block, push.op_idx))
+                        && dom_le((push.block, push.op_idx), (block, op_idx))
                 }) {
                     return ValueArenaClass::AlwaysValid;
                 }
             }
         }
         // Counted `0..N` unconditional single-push loop induction var.
-        if self
-            .ctx
-            .counted_push_ivs
-            .iter()
-            .any(|&(pb, pi, iv_c, pd, ph)| {
-                iv_c == cv
-                    && pd == self.elem_def
-                    && ph == self.handle
-                    && ((pb == block && pi <= op_idx)
-                        || (pb != block && self.ctx.doms.dominates(pb, block)))
-            })
-        {
+        if self.ctx.counted_push_ivs.iter().any(|iv| {
+            iv.iv_canon == cv
+                && iv.elem_def == self.elem_def
+                && iv.handle == self.handle
+                && ((iv.push_block == block && iv.push_op_idx <= op_idx)
+                    || (iv.push_block != block && self.ctx.doms.dominates(iv.push_block, block)))
+        }) {
             return ValueArenaClass::AlwaysValid;
         }
 
         // 2. Dominating non-arena `< arena.len` fact on the SAME arena handle!
-        for &(fb, foi, fv, fd, fh) in &self.ctx.lt_arena_facts {
-            if fd == self.elem_def && fh == self.handle && fv == cv {
-                let dom = if fb == block {
-                    foi.is_none_or(|i| i < op_idx)
+        for fact in &self.ctx.lt_arena_facts {
+            if fact.elem_def == self.elem_def
+                && fact.handle == self.handle
+                && fact.value_canon == cv
+            {
+                let dom = if fact.block == block {
+                    fact.op_idx.is_none_or(|i| i < op_idx)
                 } else {
-                    self.ctx.doms.dominates(fb, block)
+                    self.ctx.doms.dominates(fact.block, block)
                 };
                 if dom {
                     return ValueArenaClass::AlwaysValid;
@@ -1944,11 +2149,9 @@ impl ValueClassifier<'_> {
         }
 
         // 4. Loaded from a proven field (or `Vec<Idx>` field) of the SAME arena handle!
-        if let Some((ld, lf, lh, _is_vec)) =
-            self.ctx.loaded_from[value].or(self.ctx.loaded_from[cv])
-        {
-            if ld == self.elem_def && lh == self.handle {
-                if let Some(&kind) = self.field_state.get(&(ld, lf)) {
+        if let Some(origin) = self.ctx.loaded_from[value].or(self.ctx.loaded_from[cv]) {
+            if origin.elem_def == self.elem_def && origin.handle == self.handle {
+                if let Some(&kind) = self.field_state.get(&(origin.elem_def, origin.field)) {
                     return match kind {
                         ArenaFieldKind::AlwaysValid | ArenaFieldKind::VecOfValidIndices => {
                             ValueArenaClass::AlwaysValid
@@ -1966,17 +2169,17 @@ impl ValueClassifier<'_> {
         }
 
         // 5. Returned from a `ReturnArenaIndex` direct call on the SAME arena handle!
-        if let Some((callee_item, arg_arenas)) = self.ctx.call_ret_arenas[value]
+        if let Some(entry) = self.ctx.call_ret_arenas[value]
             .as_ref()
             .or(self.ctx.call_ret_arenas[cv].as_ref())
         {
-            if let Some(ret) = self.ret_idx_state.get(callee_item) {
+            if let Some(ret) = self.ret_idx_state.get(&entry.callee) {
                 if ret.elem_def == self.elem_def
-                    && arg_arenas.iter().any(|&(ai, hf, d, h)| {
-                        ai == ret.arena_param
-                            && hf == ret.holder_field
-                            && d == self.elem_def
-                            && h == self.handle
+                    && entry.arg_arenas.iter().any(|arg| {
+                        arg.arg_idx == ret.arena_param
+                            && arg.holder_field == ret.holder_field
+                            && arg.elem_def == self.elem_def
+                            && arg.handle == self.handle
                     })
                 {
                     return match ret.sentinel {
@@ -1997,7 +2200,7 @@ impl ValueClassifier<'_> {
         if let Some(param_candidates) = self.param_candidates {
             if let Some((pi, _)) = self
                 .func
-                .params
+                .params()
                 .iter()
                 .enumerate()
                 .find(|(_, &pv)| self.ctx.canon(pv) == cv)
@@ -2008,9 +2211,14 @@ impl ValueClassifier<'_> {
                     _ => (None, None),
                 };
                 if let Some(ap) = ap {
-                    if let Some(&sent) =
-                        param_candidates.get(&(self.func.item, pi, ap, hf, self.elem_def))
-                    {
+                    let key = ParamArenaKey {
+                        callee: self.func.item,
+                        idx_param: pi,
+                        arena_param: ap,
+                        holder_field: hf,
+                        elem_def: self.elem_def,
+                    };
+                    if let Some(&sent) = param_candidates.get(&key) {
                         return match sent {
                             None => ValueArenaClass::AlwaysValid,
                             Some(s) => {
@@ -2039,8 +2247,9 @@ impl ValueClassifier<'_> {
             if let Some(push_list) = self.ctx.worklist_field_pushes.get(&(cid, field_opt)) {
                 if !push_list.is_empty() {
                     let mut acc: Option<ValueArenaClass> = None;
-                    for &(pb, poi, pv) in push_list {
-                        let c = self.classify_rec(pb, poi, pv, None, visited);
+                    for push in push_list {
+                        let c =
+                            self.classify_rec(push.block, push.op_idx, push.value, None, visited);
                         acc = Some(match acc {
                             None => c,
                             Some(prev) => join_value_class(prev, c),
@@ -2089,11 +2298,11 @@ impl ValueClassifier<'_> {
         value: ValueId,
     ) -> Option<ValueArenaClass> {
         let cv = self.ctx.canon(value);
-        let b = &self.func.blocks[block];
-        let has_assert_in = |start_blk: &mires_jir_ssa::repr::RBlock, start: usize| -> bool {
-            let mut cur_b = start_blk;
+        let has_assert_in = |start_id: RBlockId, start: usize| -> bool {
+            let mut cur_id = start_id;
             let mut idx0 = start;
             for _ in 0..3 {
+                let cur_b = &self.func.blocks[cur_id];
                 for (i, op) in cur_b.all_ops().enumerate().skip(idx0) {
                     let is_bounds_check = matches!(
                         &op.kind,
@@ -2109,17 +2318,13 @@ impl ValueClassifier<'_> {
                         }
                     );
                     if is_bounds_check
-                        && self
-                            .ctx
-                            .lt_arena_facts
-                            .iter()
-                            .any(|&(fb, foi, fv, fd, fh)| {
-                                fb == cur_b.id
-                                    && foi == Some(i)
-                                    && fv == cv
-                                    && fd == self.elem_def
-                                    && fh == self.handle
-                            })
+                        && self.ctx.lt_arena_facts.iter().any(|fact| {
+                            fact.block == cur_id
+                                && fact.op_idx == Some(i)
+                                && fact.value_canon == cv
+                                && fact.elem_def == self.elem_def
+                                && fact.handle == self.handle
+                        })
                     {
                         return true;
                     }
@@ -2154,8 +2359,8 @@ impl ValueClassifier<'_> {
                     }
                 }
                 match &cur_b.term {
-                    RTerm::Goto(next, args) if args.is_empty() && next != &cur_b.id => {
-                        cur_b = &self.func.blocks[*next];
+                    RTerm::Goto(target) if target.args.is_empty() && target.block != cur_id => {
+                        cur_id = target.block;
                         idx0 = 0;
                     }
                     _ => break,
@@ -2164,13 +2369,14 @@ impl ValueClassifier<'_> {
             false
         };
 
-        if has_assert_in(b, op_idx + 1) {
+        if has_assert_in(block, op_idx + 1) {
             return Some(ValueArenaClass::AlwaysValid);
         }
 
-        let mut cur_blk = b;
+        let mut cur_id = block;
         let mut start_i = op_idx + 1;
         let switch_blk = loop {
+            let cur_blk = &self.func.blocks[cur_id];
             for op in cur_blk.all_ops().skip(start_i) {
                 match &op.kind {
                     OpKind::Copy(_)
@@ -2187,8 +2393,8 @@ impl ValueClassifier<'_> {
             }
             match &cur_blk.term {
                 RTerm::Switch { .. } => break cur_blk,
-                RTerm::Goto(next, args) if args.is_empty() && next != &cur_blk.id => {
-                    cur_blk = &self.func.blocks[*next];
+                RTerm::Goto(target) if target.args.is_empty() && target.block != cur_id => {
+                    cur_id = target.block;
                     start_i = 0;
                 }
                 _ => return None,
@@ -2196,35 +2402,34 @@ impl ValueClassifier<'_> {
         };
         if let RTerm::Switch { cases, default, .. } = &switch_blk.term {
             let mut targets = Vec::new();
-            for &(_, t, _) in cases {
-                targets.push(t);
+            for case in cases {
+                targets.push(case.target.block);
             }
-            targets.push(default.0);
-            for &(_, fv, sentinel) in &self.ctx.eq_const_facts {
-                if fv != cv {
+            targets.push(default.block);
+            for eq_fact in &self.ctx.eq_const_facts {
+                if eq_fact.value_canon != cv {
                     continue;
                 }
+                let sentinel = eq_fact.constant;
                 let eq_ok = targets.iter().any(|&t| {
                     self.ctx
                         .eq_const_facts
                         .iter()
-                        .any(|&(fb, f, c)| fb == t && f == cv && c == sentinel)
+                        .any(|f| f.block == t && f.value_canon == cv && f.constant == sentinel)
                 });
                 if !eq_ok {
                     continue;
                 }
-                let all_other_assert = targets.iter().all(|&t| {
-                    self.ctx
-                        .eq_const_facts
-                        .iter()
-                        .any(|&(fb, f, c)| fb == t && f == cv && c == sentinel)
-                        || (self
-                            .ctx
-                            .ne_const_facts
+                let all_other_assert =
+                    targets.iter().all(|&t| {
+                        self.ctx
+                            .eq_const_facts
                             .iter()
-                            .any(|&(fb, f, c)| fb == t && f == cv && c == sentinel)
-                            && has_assert_in(&self.func.blocks[t], 0))
-                });
+                            .any(|f| f.block == t && f.value_canon == cv && f.constant == sentinel)
+                            || (self.ctx.ne_const_facts.iter().any(|f| {
+                                f.block == t && f.value_canon == cv && f.constant == sentinel
+                            }) && has_assert_in(t, 0))
+                    });
                 if all_other_assert {
                     return Some(ValueArenaClass::ValidOrSentinel(sentinel));
                 }
@@ -2243,5 +2448,5 @@ pub(super) fn value_ne_const_at(
     let cv = ctx.canon(v);
     ctx.ne_const_facts
         .iter()
-        .any(|&(fb, fv, fc)| fv == cv && fc == c && ctx.doms.dominates(fb, block))
+        .any(|f| f.value_canon == cv && f.constant == c && ctx.doms.dominates(f.block, block))
 }

@@ -4,12 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{CellId, Func, OpKind, RBlockId, RTerm, ValueId};
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, ItemId, StandardOperation,
 };
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::heap::global_vec_elem_ty;
+use crate::analysis::type_escape::TrackedSet;
 use crate::lower::js::value;
 
 use super::context::{ArenaContextBuilder, ArenaScanTables, FuncArenaContext, ValueClassifier};
@@ -35,6 +37,39 @@ pub(super) struct ElemCtorSummary {
     pub fields: Vec<CtorFieldSrc>,
 }
 
+/// Kind of write performed at a [`FieldWriteSite`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WriteSiteKind {
+    /// Pure constructor initializing a scalar field to a known constant (e.g. `NONE`).
+    ScalarConst(u128),
+    /// Write of an SSA scalar value to a scalar candidate field.
+    ScalarValue {
+        value: ValueId,
+        /// When this write occurs inside an `Aggregate` or pure constructor pushed onto
+        /// `arena_handle` at `(block, op_idx)`, records the pre-push length SSA value
+        /// (if `arena_handle.len()` was read before push).
+        pre_push_len: Option<ValueId>,
+        /// Whether this write happens to a local unescaped `Vec<Elem>` whose `Elem` has no custom
+        /// `Drop` impl, allowing post-checked writes (`Assert(v < arena.len)` before any
+        /// read/escape).
+        local_post_check_ok: bool,
+    },
+    /// Write or push affecting an inner `Vec<Idx>` candidate field.
+    VecIdxPush {
+        value: ValueId,
+        /// Whether this write happens to a local unescaped `Vec<Elem>` whose `Elem` has no custom
+        /// `Drop` impl, allowing post-checked writes.
+        local_post_check_ok: bool,
+    },
+}
+
+/// Whether a field write targets a scalar index field or an inner `Vec<Idx>` field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FieldTargetKind {
+    Scalar,
+    VecIdx,
+}
+
 /// Information about a single write to a candidate field `(elem_def, field)` inside one function.
 #[derive(Clone, Debug)]
 pub(super) struct FieldWriteSite {
@@ -44,18 +79,7 @@ pub(super) struct FieldWriteSite {
     pub elem_def: DefinitionId,
     pub field: u32,
     pub arena_handle: ArenaHandle,
-    pub value: ValueId,
-    /// When a pure constructor initializes a scalar field to a constant (e.g. `Tidy::new` setting
-    /// `default_ancestor: NONE, thread: NONE`), carries that exact constant directly.
-    pub const_override: Option<u128>,
-    /// When this write occurs inside an `Aggregate` pushed onto `arena_handle` at `(block, op_idx)`,
-    /// records the pre-push length SSA value (if `arena_handle.len()` was read before push).
-    pub pre_push_len: Option<ValueId>,
-    /// Whether this is a push into an inner `Vec<Idx>` field vs scalar write.
-    pub is_vec_push: bool,
-    /// Whether this write happens to a local unescaped `Vec<Elem>` whose `Elem` has no custom
-    /// `Drop` impl, allowing post-checked writes (`Assert(v < arena.len)` before any read/escape).
-    pub local_post_check_ok: bool,
+    pub kind: WriteSiteKind,
 }
 
 /// Candidate field type classification.
@@ -82,7 +106,9 @@ pub(super) enum ValueArenaClass {
 
 pub(super) fn analyze_arenas(program: &LiveProgram<'_>, facts: &mut ProgramBoundsFacts) {
     // Step 1: Discover candidate `elem_def`s from any `Vec<Elem, Global>` in user functions.
-    let mut disqualified = program.poisoned_defs.clone();
+    let TrackedSet::Specific(mut disqualified) = program.poisoned_defs.clone() else {
+        return;
+    };
     let mut candidate_fields = discover_candidates(program, &mut disqualified);
     if candidate_fields.is_empty() {
         return;
@@ -153,23 +179,26 @@ fn discover_candidates(
             let Some(desc) = types.get(peeled) else {
                 return;
             };
-            if desc.layout.zst || types.unsized_tail(peeled).is_some() {
+            if desc.layout.is_zst() || types.unsized_tail(peeled).is_some() {
                 return;
             }
             let TypeKind::Adt {
                 def,
-                form: NominalForm::Struct,
-                variants,
+                kind:
+                    AdtKind::Struct {
+                        fields: struct_fields,
+                        ..
+                    },
                 ..
             } = &desc.kind
             else {
                 return;
             };
-            if variants.len() != 1 || disqualified.contains(def) {
+            if disqualified.contains(def) {
                 return;
             }
             let mut fields = BTreeMap::new();
-            for (fi, field) in variants[0].fields.iter().enumerate() {
+            for (fi, field) in struct_fields.iter().enumerate() {
                 if let Some(bits) = is_unsigned_index_ty(types, field.ty) {
                     fields.insert(fi as u32, CandidateFieldKind::Scalar { bits });
                 } else if let Some(bits) = is_unsigned_vec_ty(types, field.ty) {
@@ -428,28 +457,63 @@ fn solve_arena_gfp(
                 changed = true;
                 continue;
             };
-            let class = if let Some(c) = site.const_override {
-                ValueArenaClass::Const(c)
-            } else {
-                let classifier = ValueClassifier {
-                    func,
-                    types: &interns.types,
-                    ctx,
-                    elem_def: site.elem_def,
-                    handle: site.arena_handle,
-                    field_state: &field_state,
-                    ret_idx_state: &ret_idx_state,
-                    param_candidates: None,
-                };
-                classifier.classify(
-                    site.block,
-                    site.op_idx,
-                    site.value,
-                    site.pre_push_len,
-                    site.local_post_check_ok,
-                )
+            let (class, target_kind) = match site.kind {
+                WriteSiteKind::ScalarConst(c) => {
+                    (ValueArenaClass::Const(c), FieldTargetKind::Scalar)
+                }
+                WriteSiteKind::ScalarValue {
+                    value,
+                    pre_push_len,
+                    local_post_check_ok,
+                } => {
+                    let classifier = ValueClassifier {
+                        func,
+                        types: &interns.types,
+                        ctx,
+                        elem_def: site.elem_def,
+                        handle: site.arena_handle,
+                        field_state: &field_state,
+                        ret_idx_state: &ret_idx_state,
+                        param_candidates: None,
+                    };
+                    (
+                        classifier.classify(
+                            site.block,
+                            site.op_idx,
+                            value,
+                            pre_push_len,
+                            local_post_check_ok,
+                        ),
+                        FieldTargetKind::Scalar,
+                    )
+                }
+                WriteSiteKind::VecIdxPush {
+                    value,
+                    local_post_check_ok,
+                } => {
+                    let classifier = ValueClassifier {
+                        func,
+                        types: &interns.types,
+                        ctx,
+                        elem_def: site.elem_def,
+                        handle: site.arena_handle,
+                        field_state: &field_state,
+                        ret_idx_state: &ret_idx_state,
+                        param_candidates: None,
+                    };
+                    (
+                        classifier.classify(
+                            site.block,
+                            site.op_idx,
+                            value,
+                            None,
+                            local_post_check_ok,
+                        ),
+                        FieldTargetKind::VecIdx,
+                    )
+                }
             };
-            let next_kind = merge_field_kind(cur_kind, class, site.is_vec_push);
+            let next_kind = merge_field_kind(cur_kind, class, target_kind);
             match next_kind {
                 None => {
                     field_state.remove(&key);
@@ -517,7 +581,7 @@ fn seed_return_arena_candidates(
             continue;
         };
         let mut param_arenas: BTreeMap<DefinitionId, Vec<(usize, Option<u32>)>> = BTreeMap::new();
-        for (p_idx, &p_val) in func.params.iter().enumerate() {
+        for (p_idx, &p_val) in func.params().iter().enumerate() {
             let p_ty = func.values[p_val].ty;
             if let Some(def) = slice_elem_def(types, p_ty)
                 .or_else(|| vec_ref_elem_def(types, p_ty))
@@ -558,11 +622,11 @@ fn verify_return_arena_index(
     cur: ReturnArenaIndex,
 ) -> Option<ReturnArenaIndex> {
     let mut acc: Option<ValueArenaClass> = None;
-    for block in &classifier.func.blocks {
+    for (block_id, block) in classifier.func.blocks.iter_enumerated() {
         let RTerm::Return(Some(ret_v)) = block.term else {
             continue;
         };
-        let cls = classifier.classify(block.id, block.op_count(), ret_v, None, false);
+        let cls = classifier.classify(block_id, block.op_count(), ret_v, None, false);
         acc = Some(match acc {
             None => cls,
             Some(prev) => join_value_class(prev, cls),
@@ -592,9 +656,9 @@ fn verify_return_arena_index(
 pub(super) fn merge_field_kind(
     cur: ArenaFieldKind,
     written: ValueArenaClass,
-    is_vec_push: bool,
+    target: FieldTargetKind,
 ) -> Option<ArenaFieldKind> {
-    if is_vec_push {
+    if target == FieldTargetKind::VecIdx {
         return match (cur, written) {
             (ArenaFieldKind::VecOfValidIndices, ValueArenaClass::AlwaysValid) => {
                 Some(ArenaFieldKind::VecOfValidIndices)
@@ -657,7 +721,8 @@ fn try_summarize_elem_ctor(
     // rejects any branching `Switch` or cycles) to the unique `Return(Some(ret_v))`.
     let mut path_blocks: Vec<RBlockId> = Vec::new();
     let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
-    let mut block_param_alias: Vec<Option<ValueId>> = vec![None; func.values.len()];
+    let mut block_param_alias: IndexVec<ValueId, Option<ValueId>> =
+        IndexVec::from_elem(None, func.values.len());
     let mut cur = RBlockId(0);
     let ret_v = loop {
         if !visited.insert(cur) || path_blocks.len() > 16 {
@@ -666,23 +731,24 @@ fn try_summarize_elem_ctor(
         path_blocks.push(cur);
         match &func.blocks[cur].term {
             RTerm::Return(Some(rv)) => break *rv,
-            RTerm::Goto(target, args) => {
-                let tparams = &func.blocks[*target].params;
-                for (pos, &arg) in args.iter().enumerate() {
+            RTerm::Goto(target) => {
+                let tparams = &func.blocks[target.block].params;
+                for (pos, &arg) in target.args.iter().enumerate() {
                     if let Some(&tp) = tparams.get(pos) {
-                        block_param_alias[tp.0 as usize] = Some(arg);
+                        block_param_alias[tp] = Some(arg);
                     }
                 }
-                cur = *target;
+                cur = target.block;
             }
             _ => return None,
         }
     };
-    let mut defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
+    let mut defs: IndexVec<ValueId, Option<&OpKind>> = IndexVec::from_elem(None, func.values.len());
     let mut cell_store_val: BTreeMap<CellId, Option<ValueId>> = BTreeMap::new();
-    let mut param_map: Vec<Option<usize>> = vec![None; func.values.len()];
-    for (idx, &p) in func.params.iter().enumerate() {
-        param_map[p.0 as usize] = Some(idx);
+    let mut param_map: IndexVec<ValueId, Option<usize>> =
+        IndexVec::from_elem(None, func.values.len());
+    for (idx, &p) in func.params().iter().enumerate() {
+        param_map[p] = Some(idx);
     }
     for b in &path_blocks {
         for op in func.blocks[*b].all_ops() {
@@ -720,17 +786,17 @@ fn try_summarize_elem_ctor(
                 _ => return None,
             }
             if let Some(res) = op.result {
-                defs[res.0 as usize] = Some(&op.kind);
+                defs[res] = Some(&op.kind);
             }
         }
     }
     let peel = |mut v: ValueId| -> ValueId {
         for _ in 0..8 {
-            if let Some(src) = block_param_alias[v.0 as usize] {
+            if let Some(src) = block_param_alias[v] {
                 v = src;
                 continue;
             }
-            match defs[v.0 as usize] {
+            match defs[v] {
                 Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
                 Some(OpKind::CellLoad(c)) => {
                     if let Some(Some(sv)) = cell_store_val.get(c) {
@@ -749,7 +815,7 @@ fn try_summarize_elem_ctor(
         variant: 0,
         fields,
         ..
-    } = defs[peel(ret_v).0 as usize]?
+    } = defs[peel(ret_v)]?
     else {
         return None;
     };
@@ -759,10 +825,10 @@ fn try_summarize_elem_ctor(
     let mut out = Vec::with_capacity(fields.len());
     for &fv in fields {
         let p = peel(fv);
-        if let Some(pi) = param_map[p.0 as usize] {
+        if let Some(pi) = param_map[p] {
             out.push(CtorFieldSrc::Param(pi));
         } else {
-            match defs[p.0 as usize] {
+            match defs[p] {
                 Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
                     let max = types
                         .int_info(types.peeled(func.values[p].ty))

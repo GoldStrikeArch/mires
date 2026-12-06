@@ -20,6 +20,61 @@ pub struct TsNamedBinding {
     pub is_type: bool,
 }
 
+/// Bindings imported by an ES module `import` clause.
+///
+/// Encodes the exact grammatical forms allowed by ES modules so impossible states such as
+/// simultaneous `* as Ns` and `{ A, B }` bindings cannot be represented.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImportBindings {
+    /// `import Foo from "./spec";`
+    Default(String),
+    /// `import * as Ns from "./spec";`
+    Namespace(String),
+    /// `import { A, B as C } from "./spec";`
+    Named(Vec<TsNamedBinding>),
+    /// `import Foo, * as Ns from "./spec";`
+    DefaultAndNamespace { default: String, namespace: String },
+    /// `import Foo, { A, B as C } from "./spec";`
+    DefaultAndNamed {
+        default: String,
+        named: Vec<TsNamedBinding>,
+    },
+}
+
+impl ImportBindings {
+    /// Returns the default import identifier, if present.
+    #[must_use]
+    pub fn default_binding(&self) -> Option<&str> {
+        match self {
+            Self::Default(name)
+            | Self::DefaultAndNamespace { default: name, .. }
+            | Self::DefaultAndNamed { default: name, .. } => Some(name.as_str()),
+            Self::Namespace(_) | Self::Named(_) => None,
+        }
+    }
+
+    /// Returns the namespace import identifier (`* as Ns`), if present.
+    #[must_use]
+    pub fn namespace_binding(&self) -> Option<&str> {
+        match self {
+            Self::Namespace(name)
+            | Self::DefaultAndNamespace {
+                namespace: name, ..
+            } => Some(name.as_str()),
+            Self::Default(_) | Self::Named(_) | Self::DefaultAndNamed { .. } => None,
+        }
+    }
+
+    /// Returns any named import bindings (`{ A, B as C }`).
+    #[must_use]
+    pub fn named(&self) -> &[TsNamedBinding] {
+        match self {
+            Self::Named(named) | Self::DefaultAndNamed { named, .. } => named.as_slice(),
+            Self::Default(_) | Self::Namespace(_) | Self::DefaultAndNamespace { .. } => &[],
+        }
+    }
+}
+
 /// A top-level `import` statement.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TsImport {
@@ -29,9 +84,7 @@ pub enum TsImport {
     Clause {
         specifier: String,
         is_type: bool,
-        default_binding: Option<String>,
-        namespace_binding: Option<String>,
-        named: Vec<TsNamedBinding>,
+        bindings: ImportBindings,
     },
     /// `import Foo = require("./spec");`
     EqualsRequire { alias: String, specifier: String },
@@ -65,6 +118,59 @@ pub enum TsExportDirective {
     ExportEquals(String),
     /// `export as namespace Ns;`
     AsNamespace(String),
+}
+
+/// Export visibility and JS binding name of a TypeScript declaration.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ExportKind {
+    /// Non-exported local declaration.
+    #[default]
+    Local,
+    /// Pulled in from an internal sub-file solely as a supporting handle type (not directly
+    /// exported from the entry JS module, so constructor/static bindings are omitted).
+    InternalTypeOnly,
+    /// Exported under its declared name (`alias: None`) or an explicit alias (`alias: Some(...)`).
+    Named { alias: Option<String> },
+    /// Default export (`export default ...`, `export = ...`, or `export { X as default }`).
+    Default,
+}
+
+impl ExportKind {
+    /// Whether this declaration is directly exported from its module.
+    #[must_use]
+    pub const fn is_exported(&self) -> bool {
+        matches!(self, Self::Named { .. } | Self::Default)
+    }
+
+    /// Whether this declaration is a default export.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// Whether this declaration is an internal supporting handle type pulled from a sub-file.
+    #[must_use]
+    pub const fn is_internal_only(&self) -> bool {
+        matches!(self, Self::InternalTypeOnly)
+    }
+
+    /// Returns the JavaScript export binding name for a declaration with `declared_name`.
+    #[must_use]
+    pub fn js_name<'a>(&'a self, declared_name: &'a str) -> &'a str {
+        match self {
+            Self::Default => "default",
+            Self::Named { alias: Some(alias) } => alias.as_str(),
+            Self::Local | Self::InternalTypeOnly | Self::Named { alias: None } => declared_name,
+        }
+    }
+
+    /// Promotes a local or internal-only declaration to a named export without overwriting an
+    /// existing default or aliased export.
+    pub fn mark_exported(&mut self) {
+        if matches!(self, Self::Local | Self::InternalTypeOnly) {
+            *self = Self::Named { alias: None };
+        }
+    }
 }
 
 /// Top-level or module/namespace-scoped declaration.
@@ -101,25 +207,25 @@ impl DtsItem {
     #[must_use]
     pub fn is_exported(&self) -> bool {
         match self {
-            Self::Function(f) => f.exported,
-            Self::Const(c) => c.exported,
-            Self::Class(c) => c.exported,
-            Self::Interface(i) => i.exported,
-            Self::TypeAlias(t) => t.exported,
-            Self::Enum(e) => e.exported,
-            Self::Namespace(n) => n.exported,
+            Self::Function(f) => f.export.is_exported(),
+            Self::Const(c) => c.export.is_exported(),
+            Self::Class(c) => c.export.is_exported(),
+            Self::Interface(i) => i.export.is_exported(),
+            Self::TypeAlias(t) => t.export.is_exported(),
+            Self::Enum(e) => e.export.is_exported(),
+            Self::Namespace(n) => n.export.is_exported(),
             Self::Module(_) | Self::Global(_) => true,
         }
     }
 
-    /// Whether this declaration represents a default export (`js_name == Some("default")`).
+    /// Whether this declaration represents a default export.
     #[must_use]
     pub fn is_default_export(&self) -> bool {
         match self {
-            Self::Function(f) => f.js_name.as_deref() == Some("default") || f.name == "default",
-            Self::Const(c) => c.js_name.as_deref() == Some("default") || c.name == "default",
-            Self::Class(c) => c.js_name.as_deref() == Some("default") || c.name == "default",
-            Self::Namespace(n) => n.js_name.as_deref() == Some("default"),
+            Self::Function(f) => f.export.is_default(),
+            Self::Const(c) => c.export.is_default(),
+            Self::Class(c) => c.export.is_default(),
+            Self::Namespace(n) => n.export.is_default(),
             Self::Interface(_)
             | Self::TypeAlias(_)
             | Self::Enum(_)
@@ -137,13 +243,35 @@ pub struct TsTypeParam {
     pub default: Option<TsType>,
 }
 
+/// Whether a parameter is required, optional (`x?: T`), or rest (`...xs: T[]`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ParamKind {
+    #[default]
+    Required,
+    Optional,
+    Rest,
+}
+
+impl ParamKind {
+    /// Returns `true` if this parameter is optional (`x?: T`).
+    #[must_use]
+    pub const fn is_optional(self) -> bool {
+        matches!(self, Self::Optional)
+    }
+
+    /// Returns `true` if this parameter is a variadic rest parameter (`...xs: T[]`).
+    #[must_use]
+    pub const fn is_rest(self) -> bool {
+        matches!(self, Self::Rest)
+    }
+}
+
 /// A function, method, or callback parameter.
 #[derive(Clone, Debug)]
 pub struct TsParam {
     pub name: String,
     pub ty: TsType,
-    pub optional: bool,
-    pub rest: bool,
+    pub kind: ParamKind,
 }
 
 /// A TypeScript function declaration (`export function foo<T>(...): Ret;`).
@@ -151,8 +279,7 @@ pub struct TsParam {
 pub struct TsFunction {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
-    pub js_name: Option<String>,
+    pub export: ExportKind,
     pub type_params: Vec<TsTypeParam>,
     pub params: Vec<TsParam>,
     pub return_type: Option<TsType>,
@@ -163,8 +290,7 @@ pub struct TsFunction {
 pub struct TsConst {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
-    pub js_name: Option<String>,
+    pub export: ExportKind,
     pub ty: TsType,
     pub mutable: bool,
 }
@@ -174,11 +300,7 @@ pub struct TsConst {
 pub struct TsClass {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
-    pub js_name: Option<String>,
-    /// True when pulled in from an internal sub-file solely as a supporting handle type (not
-    /// directly exported from the entry JS module, so constructor/static bindings are omitted).
-    pub internal_only: bool,
+    pub export: ExportKind,
     pub type_params: Vec<TsTypeParam>,
     pub extends: Option<TsTypeRef>,
     pub implements: Vec<TsTypeRef>,
@@ -235,7 +357,7 @@ pub enum TsClassMember {
 pub struct TsInterface {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
+    pub export: ExportKind,
     pub type_params: Vec<TsTypeParam>,
     pub extends: Vec<TsTypeRef>,
     pub members: Vec<TsInterfaceMember>,
@@ -283,7 +405,7 @@ pub enum TsInterfaceMember {
 pub struct TsTypeAlias {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
+    pub export: ExportKind,
     pub type_params: Vec<TsTypeParam>,
     pub ty: TsType,
 }
@@ -293,7 +415,7 @@ pub struct TsTypeAlias {
 pub struct TsEnum {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
+    pub export: ExportKind,
     pub members: Vec<TsEnumMember>,
 }
 
@@ -318,8 +440,7 @@ pub enum TsEnumValue {
 pub struct TsNamespace {
     pub doc: Option<String>,
     pub name: String,
-    pub exported: bool,
-    pub js_name: Option<String>,
+    pub export: ExportKind,
     pub items: Vec<DtsItem>,
 }
 
@@ -362,6 +483,15 @@ pub enum TsLiteral {
     Boolean(bool),
 }
 
+/// A TypeScript return type predicate (`x is T`, `asserts x`, or `asserts x is T`).
+#[derive(Clone, Debug)]
+pub enum TypePredicate {
+    /// Narrowing predicate (`param is Type`), returning `bool` at runtime.
+    Is(Box<TsType>),
+    /// Assertion predicate (`asserts param` or `asserts param is Type`), returning `void` at runtime.
+    Asserts(Option<Box<TsType>>),
+}
+
 /// A TypeScript type expression.
 #[derive(Clone, Debug)]
 pub enum TsType {
@@ -385,10 +515,7 @@ pub enum TsType {
     Union(Vec<TsType>),
     Intersection(Vec<TsType>),
     Parenthesized(Box<TsType>),
-    TypePredicate {
-        is_asserts: bool,
-        ty: Option<Box<TsType>>,
-    },
+    TypePredicate(TypePredicate),
     This,
     Unknown(String),
 }

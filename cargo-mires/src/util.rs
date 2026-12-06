@@ -1,9 +1,112 @@
-//! Shared pure-Rust utilities used across `build`, `compile`, `link`, `test_cmd`, and `sysroot_build`.
+//! Shared pure-Rust utilities used across `build`, `compile`, `link`, `test_cmd`, `toolchain`,
+//! and `sysroot_build`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+
+use crate::error::{io_err, Result};
+
+/// RAII guard that removes a temporary file on drop unless defused.
+#[derive(Debug)]
+pub struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    /// Wrap `path` so the file is automatically removed when this guard is dropped.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Borrow the guarded file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TempFileGuard path is present until defused or dropped")
+    }
+
+    /// Disarm automatic cleanup and return the owned file path.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "standard RAII guard defuse helper")
+    )]
+    #[must_use]
+    pub fn defuse(mut self) -> PathBuf {
+        self.path
+            .take()
+            .expect("TempFileGuard path is present until defused")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// RAII guard that recursively removes a temporary directory on drop unless defused.
+#[derive(Debug)]
+pub struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    /// Wrap an existing or planned directory `path` for automatic removal on drop.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// Create a fresh unique subdirectory under `parent` prefixed with `prefix` and wrap it in an
+    /// RAII cleanup guard.
+    pub fn create_unique(parent: &Path, prefix: &str) -> Result<Self> {
+        static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent)
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = UNIQUE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|err| io_err(format!("failed to create `{}`", dir.display()), err))?;
+        Ok(Self::new(dir))
+    }
+
+    /// Borrow the guarded directory path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TempDirGuard path is present until defused or dropped")
+    }
+
+    /// Disarm automatic cleanup (for example after atomically moving the directory into place) and
+    /// return the owned directory path.
+    #[must_use]
+    pub fn defuse(mut self) -> PathBuf {
+        self.path
+            .take()
+            .expect("TempDirGuard path is present until defused")
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
 
 /// Compute Cargo's `CARGO_TARGET_<UPPER_TRIPLE>_RUSTFLAGS` environment variable name.
 pub fn target_rustflags_env_name(target_name: &str) -> String {
@@ -134,5 +237,35 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert_ne!(a, b);
         assert_eq!(a, fingerprint(&["ab", "c"]));
+    }
+
+    #[test]
+    fn temp_guards_clean_up_on_drop_and_preserve_when_defused() {
+        let base = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-guard").unwrap();
+        let base_path = base.path().to_path_buf();
+
+        let auto_file = base_path.join("auto.txt");
+        fs::write(&auto_file, b"tmp").unwrap();
+        {
+            let _guard = TempFileGuard::new(auto_file.clone());
+            assert!(auto_file.is_file());
+        }
+        assert!(!auto_file.exists());
+
+        let kept_file = base_path.join("kept.txt");
+        fs::write(&kept_file, b"keep").unwrap();
+        {
+            let guard = TempFileGuard::new(kept_file.clone());
+            let path = guard.defuse();
+            assert_eq!(path, kept_file);
+        }
+        assert!(kept_file.is_file());
+
+        let kept_dir = TempDirGuard::create_unique(&base_path, "sub").unwrap();
+        let kept_dir_path = kept_dir.defuse();
+        assert!(kept_dir_path.is_dir());
+
+        drop(base);
+        assert!(!base_path.exists());
     }
 }

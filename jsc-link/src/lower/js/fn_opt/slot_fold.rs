@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, BinOp, Expr, Stmt, UnOp, Visit,
-    VisitMut,
+    self, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArgOrElem,
+    AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 use mires_jsast::ptr;
 
@@ -40,7 +41,10 @@ fn is_numeric_offset_expr(expr: &Expr) -> bool {
         Expr::Cond(_, t, e) => is_numeric_offset_expr(t) && is_numeric_offset_expr(e),
         _ => matches!(
             ast_util::math_call(expr),
-            Some(("imul", [_, _]) | ("clz32", [_]))
+            Some(
+                ("imul", [ArgOrElem::Value(_), ArgOrElem::Value(_)])
+                    | ("clz32", [ArgOrElem::Value(_)])
+            )
         ),
     }
 }
@@ -59,6 +63,12 @@ fn simplify_zero_add(expr: &mut Expr) {
 pub(super) fn fold_zero_offset_arith(body: &mut [Stmt]) {
     struct Folder;
     impl VisitMut for Folder {
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            walk_assign_target_mut(self, target);
+            if let AssignTarget::Index(_, idx) = target {
+                simplify_zero_add(idx);
+            }
+        }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             walk_expr_mut(self, expr);
             match expr {
@@ -257,19 +267,17 @@ fn is_readonly_slot_callee(callee: &Expr) -> bool {
     ast_util::is_panic_callee(callee)
         || ast_util::is_pure_math_callee(callee)
         || matches!(
-            ast_util::rt_member(callee),
+            ast_util::rt_shim_member(callee),
             Some(
-                "sfp"
-                    | "slice_from_parts"
-                    | "unwindow"
-                    | "slice"
-                    | "subslice"
-                    | "bstr_bytes"
-                    | "bstr_bytes_const"
-                    | "str_bytes"
-                    | "addr_diff"
-                    | "ptr_align_mask"
-                    | "ptr_is_null"
+                ShimHelper::Sfp
+                    | ShimHelper::SliceFromParts
+                    | ShimHelper::Unwindow
+                    | ShimHelper::BstrBytes
+                    | ShimHelper::BstrBytesConst
+                    | ShimHelper::StrBytes
+                    | ShimHelper::AddrDiff
+                    | ShimHelper::PtrAlignMask
+                    | ShimHelper::PtrIsNull
             )
         )
 }
@@ -286,12 +294,12 @@ fn expr_clobbers_slot(
         return true;
     }
     jsast::any_expr(expr, |e| match e {
-        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs.as_ref() {
-            Expr::Member(_, prop) => dep_props.iter().any(|p| p == prop),
-            Expr::Index(_, key) => {
+        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+            AssignTarget::Member(_, prop) => dep_props.iter().any(|p| p == prop),
+            AssignTarget::Index(_, key) => {
                 matches!(key.as_ref(), Expr::Str(prop) if dep_props.iter().any(|p| p == prop))
             }
-            _ => false,
+            AssignTarget::Ident(_) => false,
         },
         Expr::Call(c, _) => forbid_calls && !is_readonly_slot_callee(c),
         Expr::New(..) => forbid_calls,
@@ -311,12 +319,12 @@ fn stmt_clobbers_slot(
         return true;
     }
     ast_util::any_local_expr_in_stmts(std::slice::from_ref(stmt), |expr| match expr {
-        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs.as_ref() {
-            Expr::Member(_, prop) => dep_props.iter().any(|p| p == prop),
-            Expr::Index(_, key) => {
+        Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) => match lhs {
+            AssignTarget::Member(_, prop) => dep_props.iter().any(|p| p == prop),
+            AssignTarget::Index(_, key) => {
                 matches!(key.as_ref(), Expr::Str(prop) if dep_props.iter().any(|p| p == prop))
             }
-            _ => false,
+            AssignTarget::Ident(_) => false,
         },
         Expr::Call(c, _) => forbid_calls && !is_readonly_slot_callee(c),
         Expr::New(..) => forbid_calls,
@@ -325,10 +333,15 @@ fn stmt_clobbers_slot(
 }
 
 fn stmt_mentions_local(stmt: &Stmt, target: &str) -> bool {
-    ast_util::any_local_expr_in_stmts(
-        std::slice::from_ref(stmt),
-        |e| matches!(e, Expr::Ident(id) if id == target),
-    )
+    ast_util::any_local_expr_in_stmts(std::slice::from_ref(stmt), |e| {
+        matches!(e, Expr::Ident(id) if id == target)
+            || matches!(
+                e,
+                Expr::Assign(AssignTarget::Ident(id), _)
+                    | Expr::CompoundAssign(_, AssignTarget::Ident(id), _)
+                    if id == target
+            )
+    })
 }
 
 fn stmts_clobber_before_last_use(
@@ -362,7 +375,7 @@ fn stmts_clobber_before_last_use(
             };
             stmts_clobber_before_last_use(b, target, deps, dep_props, forbid_calls)
         }
-        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(_)) => {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(_), rhs)) => {
             expr_clobbers_slot(rhs, deps, dep_props, forbid_calls)
         }
         Stmt::ExprStmt(Expr::Seq(items)) => {
@@ -379,7 +392,7 @@ fn stmts_clobber_before_last_use(
                 return true;
             }
             match &items[last_item] {
-                Expr::Assign(lhs, rhs) if matches!(lhs.as_ref(), Expr::Ident(_)) => {
+                Expr::Assign(AssignTarget::Ident(_), rhs) => {
                     expr_clobbers_slot(rhs, deps, dep_props, forbid_calls)
                 }
                 other => expr_clobbers_slot(other, deps, dep_props, forbid_calls),
@@ -400,6 +413,17 @@ fn match_slot_prop_read(expr: &Expr) -> Option<(&str, bool)> {
         Some((name, false))
     } else {
         None
+    }
+}
+
+fn match_slot_prop_target(target: &AssignTarget) -> Option<(&str, bool)> {
+    match target {
+        AssignTarget::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(name) if prop == ptr::BUF => Some((name.as_str(), true)),
+            Expr::Ident(name) if prop == ptr::OFF => Some((name.as_str(), false)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -438,14 +462,6 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
             expr: &'a Expr,
             locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
-            if let Expr::CompoundAssign(_, lhs, rhs) = expr {
-                if let Some((name, _)) = match_slot_prop_read(lhs) {
-                    if locals.contains(name) {
-                        self.usage.entry(name.to_owned()).or_default().other += 1;
-                        return LocalUseMatch::ConsumedAndVisit(rhs);
-                    }
-                }
-            }
             if let Some((name, is_buf)) = match_slot_prop_read(expr) {
                 if locals.contains(name) {
                     let u = self.usage.entry(name.to_owned()).or_default();
@@ -461,10 +477,10 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
         }
         fn match_assign_lhs<'a>(
             &mut self,
-            lhs: &'a Expr,
+            lhs: &'a AssignTarget,
             locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
-            if let Some((name, _)) = match_slot_prop_read(lhs) {
+            if let Some((name, _)) = match_slot_prop_target(lhs) {
                 if locals.contains(name) {
                     self.usage.entry(name.to_owned()).or_default().other += 1;
                     return LocalUseMatch::Consumed;
@@ -504,6 +520,12 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            walk_assign_target_mut(self, target);
+            if let AssignTarget::Index(_, idx) = target {
+                simplify_zero_add(idx);
             }
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
@@ -572,12 +594,11 @@ pub(super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<Str
             let mut i = 0;
             while i < stmts.len() {
                 let matched = match &stmts[i] {
-                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
-                        Expr::Ident(n) => eligible.get(n).and_then(|&(br, or)| {
+                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                        eligible.get(n).and_then(|&(br, or)| {
                             match_slot_def(n, rhs).map(|d| (n.clone(), br, or, d))
-                        }),
-                        _ => None,
-                    },
+                        })
+                    }
                     Stmt::Let(n, Some(rhs)) => eligible.get(n).and_then(|&(br, or)| {
                         match_slot_def(n, rhs).map(|d| (n.clone(), br, or, d))
                     }),
@@ -668,11 +689,33 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
         usage: HashMap<String, (usize, usize, usize, usize)>,
         has_raw: bool,
     }
+    impl SfpScan {
+        fn match_index<'a>(
+            &mut self,
+            obj: &'a Expr,
+            idx: &'a Expr,
+            locals: &HashSet<String>,
+        ) -> LocalUseMatch<'a> {
+            if let Some(name) = ast_util::ident_member(obj, ptr::BUF) {
+                if locals.contains(name) && is_v_off_index(idx, name) {
+                    self.usage.entry(name.to_owned()).or_default().2 += 1;
+                    return match idx {
+                        Expr::Binary(_, _, r) => LocalUseMatch::ConsumedAndVisit(r),
+                        _ => LocalUseMatch::Consumed,
+                    };
+                }
+            }
+            LocalUseMatch::NoMatch
+        }
+    }
     impl LocalUsePolicy for SfpScan {
         fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
             let u = self.usage.entry(name.to_owned()).or_default();
             u.0 += 1;
-            u.1 += usize::from(matches!(ast_util::rt_call(rhs), Some(("sfp", [_, _]))));
+            u.1 += usize::from(matches!(
+                ast_util::rt_shim_call(rhs),
+                Some((ShimHelper::Sfp, [ArgOrElem::Value(_), ArgOrElem::Value(_)]))
+            ));
             true
         }
         fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
@@ -682,19 +725,11 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
         }
         fn match_assign_lhs<'a>(
             &mut self,
-            lhs: &'a Expr,
+            lhs: &'a AssignTarget,
             locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
-            if let Expr::Index(obj, idx) = lhs {
-                if let Some(name) = ast_util::ident_member(obj, ptr::BUF) {
-                    if locals.contains(name) && is_v_off_index(idx, name) {
-                        self.usage.entry(name.to_owned()).or_default().2 += 1;
-                        return match idx.as_ref() {
-                            Expr::Binary(_, _, r) => LocalUseMatch::ConsumedAndVisit(r),
-                            _ => LocalUseMatch::Consumed,
-                        };
-                    }
-                }
+            if let AssignTarget::Index(obj, idx) = lhs {
+                return self.match_index(obj, idx, locals);
             }
             LocalUseMatch::NoMatch
         }
@@ -703,7 +738,10 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
             expr: &'a Expr,
             locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
-            self.match_assign_lhs(expr, locals)
+            if let Expr::Index(obj, idx) = expr {
+                return self.match_index(obj, idx, locals);
+            }
+            LocalUseMatch::NoMatch
         }
         fn on_other_use(&mut self, name: &str, _in_closure: bool) {
             self.usage.entry(name.to_owned()).or_default().3 += 1;
@@ -732,7 +770,7 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
     impl VisitMut for Rewriter<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             let target_rhs = match stmt {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(n) if self.0.contains(n)) => {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if self.0.contains(n) => {
                     Some(rhs.as_mut())
                 }
                 Stmt::Let(name, Some(init)) if self.0.contains(name) => Some(init),
@@ -740,7 +778,9 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
                 _ => None,
             };
             if let Some(rhs) = target_rhs {
-                if let Some(("sfp", [p, len])) = ast_util::rt_call(rhs) {
+                if let Some((ShimHelper::Sfp, [ArgOrElem::Value(p), ArgOrElem::Value(len)])) =
+                    ast_util::rt_shim_call(rhs)
+                {
                     if jsast::is_droppable(len) || is_pure_len_expr(len) {
                         *rhs = p.clone();
                     }
@@ -762,17 +802,14 @@ mod tests {
     fn zero_offset_slot_and_sfp_deref_folds_work_and_guard_mutations() {
         let mut zbody = vec![
             jsast::assign_stmt(
-                jsast::id("p"),
-                jsast::object_of(vec![
-                    ("$b", jsast::id("a")),
-                    (
-                        "$o",
-                        jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("i")),
-                    ),
-                ]),
+                jsast::AssignTarget::ident("p"),
+                ptr::slot(
+                    jsast::id("a"),
+                    jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("i")),
+                ),
             ),
             jsast::assign_stmt(
-                jsast::id("z"),
+                jsast::AssignTarget::ident("z"),
                 jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("s")),
             ),
         ];
@@ -783,44 +820,28 @@ mod tests {
             "{zjs}"
         );
 
-        let slot_obj = jsast::object_of(vec![
-            ("$b", jsast::member(jsast::id("p"), "$b")),
-            (
-                "$o",
-                jsast::binary(
-                    BinOp::Add,
-                    jsast::member(jsast::id("p"), "$o"),
-                    jsast::id("i"),
-                ),
-            ),
-        ]);
-        let slot_deref = |slot: &str| {
-            jsast::index(
-                jsast::member(jsast::id(slot), "$b"),
-                jsast::member(jsast::id(slot), "$o"),
-            )
-        };
+        let slot_obj = ptr::slot(
+            ptr::slot_buf(jsast::id("p")),
+            jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("p")), jsast::id("i")),
+        );
+        let slot_deref = |slot: &str| ptr::slot_element(jsast::id(slot));
         let locals: HashSet<String> = ["slot", "s", "out"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         let mut body = vec![
-            jsast::assign_stmt(jsast::id("slot"), slot_obj.clone()),
-            jsast::assign_stmt(jsast::id("out"), slot_deref("slot")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("slot"), slot_obj.clone()),
+            jsast::assign_stmt(jsast::AssignTarget::ident("out"), slot_deref("slot")),
             jsast::assign_stmt(
-                jsast::id("s"),
-                jsast::rt_call("sfp", vec![jsast::id("p"), jsast::num(4.0)]),
+                jsast::AssignTarget::ident("s"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]),
             ),
             Stmt::Return(Some(jsast::binary(
                 BinOp::Add,
                 jsast::id("out"),
                 jsast::index(
-                    jsast::member(jsast::id("s"), "$b"),
-                    jsast::binary(
-                        BinOp::Add,
-                        jsast::member(jsast::id("s"), "$o"),
-                        jsast::id("i"),
-                    ),
+                    ptr::slot_buf(jsast::id("s")),
+                    jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("s")), jsast::id("i")),
                 ),
             ))),
         ];
@@ -835,8 +856,8 @@ mod tests {
         );
 
         let mut mutated = vec![
-            jsast::assign_stmt(jsast::id("slot"), slot_obj),
-            jsast::assign_stmt(jsast::id("i"), jsast::num(9.0)),
+            jsast::assign_stmt(jsast::AssignTarget::ident("slot"), slot_obj),
+            jsast::assign_stmt(jsast::AssignTarget::ident("i"), jsast::num(9.0)),
             Stmt::Return(Some(slot_deref("slot"))),
         ];
         fold_offset_slot_derefs(&mut mutated, &locals);
@@ -849,17 +870,10 @@ mod tests {
             jsast::cond(
                 jsast::binary(BinOp::StrictEq, jsast::id(n), jsast::num(0.0)),
                 jsast::id(base),
-                jsast::object_of(vec![
-                    ("$b", jsast::member(jsast::id(base), "$b")),
-                    (
-                        "$o",
-                        jsast::binary(
-                            BinOp::Add,
-                            jsast::member(jsast::id(base), "$o"),
-                            jsast::id(n),
-                        ),
-                    ),
-                ]),
+                ptr::slot(
+                    ptr::slot_buf(jsast::id(base)),
+                    jsast::binary(BinOp::Add, ptr::slot_off(jsast::id(base)), jsast::id(n)),
+                ),
             )
         };
         let locals: HashSet<String> = ["l", "o", "f", "j", "i"]
@@ -874,26 +888,29 @@ mod tests {
         //    Both `l` and `o` must collapse completely to `f = a.buf; j = n;`.
         let mut extend_body = vec![
             jsast::assign_stmt(
-                jsast::id("l"),
-                jsast::object_of(vec![
-                    ("$b", jsast::member(jsast::id("a"), "buf")),
-                    ("$o", jsast::num(0.0)),
-                ]),
+                jsast::AssignTarget::ident("l"),
+                ptr::slot(jsast::member(jsast::id("a"), "buf"), jsast::num(0.0)),
             ),
-            jsast::assign_stmt(jsast::id("o"), mk_cond_offset("l", "n")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("o"), mk_cond_offset("l", "n")),
             jsast::assign_stmt(
-                jsast::id("i"),
-                jsast::rt_call("sfp", vec![jsast::id("p"), jsast::id("e")]),
+                jsast::AssignTarget::ident("i"),
+                ast_util::call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::id("e")]),
             ),
             Stmt::If(
                 jsast::binary(BinOp::Gt, jsast::id("e"), jsast::num(0.0)),
                 vec![
-                    jsast::assign_stmt(jsast::id("f"), jsast::member(jsast::id("o"), "$b")),
-                    jsast::assign_stmt(jsast::id("j"), jsast::member(jsast::id("o"), "$o")),
-                    Stmt::ExprStmt(jsast::rt_call(
-                        "copy_nonoverlapping",
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("f"),
+                        ptr::slot_buf(jsast::id("o")),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("j"),
+                        ptr::slot_off(jsast::id("o")),
+                    ),
+                    Stmt::ExprStmt(ast_util::call_rt(
+                        ShimHelper::CopyNonoverlapping,
                         vec![
-                            jsast::object_of(vec![("$b", jsast::id("f")), ("$o", jsast::id("j"))]),
+                            ptr::slot(jsast::id("f"), jsast::id("j")),
                             jsast::id("i"),
                             jsast::id("e"),
                         ],
@@ -915,9 +932,15 @@ mod tests {
         // 2. Unknown base param `p`: preserves zero-offset guard on `$o` so string field keys
         //    `{ $b: obj, $o: "x" }` stay exact when `n === 0`, while eliminating `{ $b, $o }`.
         let mut param_body = vec![
-            jsast::assign_stmt(jsast::id("o"), mk_cond_offset("p", "n")),
-            jsast::assign_stmt(jsast::id("f"), jsast::member(jsast::id("o"), "$b")),
-            jsast::assign_stmt(jsast::id("j"), jsast::member(jsast::id("o"), "$o")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("o"), mk_cond_offset("p", "n")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("f"),
+                ptr::slot_buf(jsast::id("o")),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("j"),
+                ptr::slot_off(jsast::id("o")),
+            ),
         ];
         fold_offset_slot_derefs(&mut param_body, &locals);
         let param_js = jsast::stmt_to_string(&Stmt::Block(param_body));
@@ -931,15 +954,18 @@ mod tests {
         // 3. Negative: mutating call (`grow(a)`) before `f = o.$b` must block folding `l`.
         let mut call_body = vec![
             jsast::assign_stmt(
-                jsast::id("l"),
-                jsast::object_of(vec![
-                    ("$b", jsast::member(jsast::id("a"), "buf")),
-                    ("$o", jsast::num(0.0)),
-                ]),
+                jsast::AssignTarget::ident("l"),
+                ptr::slot(jsast::member(jsast::id("a"), "buf"), jsast::num(0.0)),
             ),
             Stmt::ExprStmt(jsast::call(jsast::id("grow"), vec![jsast::id("a")])),
-            jsast::assign_stmt(jsast::id("f"), jsast::member(jsast::id("l"), "$b")),
-            jsast::assign_stmt(jsast::id("j"), jsast::member(jsast::id("l"), "$o")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("f"),
+                ptr::slot_buf(jsast::id("l")),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("j"),
+                ptr::slot_off(jsast::id("l")),
+            ),
         ];
         fold_offset_slot_derefs(&mut call_body, &locals);
         assert!(
@@ -950,15 +976,21 @@ mod tests {
         // 4. Negative: aliased property write (`other.buf = newBuf`) before read blocks folding.
         let mut alias_body = vec![
             jsast::assign_stmt(
-                jsast::id("l"),
-                jsast::object_of(vec![
-                    ("$b", jsast::member(jsast::id("a"), "buf")),
-                    ("$o", jsast::num(0.0)),
-                ]),
+                jsast::AssignTarget::ident("l"),
+                ptr::slot(jsast::member(jsast::id("a"), "buf"), jsast::num(0.0)),
             ),
-            jsast::assign_stmt(jsast::member(jsast::id("other"), "buf"), jsast::id("nb")),
-            jsast::assign_stmt(jsast::id("f"), jsast::member(jsast::id("l"), "$b")),
-            jsast::assign_stmt(jsast::id("j"), jsast::member(jsast::id("l"), "$o")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("other"), "buf"),
+                jsast::id("nb"),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("f"),
+                ptr::slot_buf(jsast::id("l")),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("j"),
+                ptr::slot_off(jsast::id("l")),
+            ),
         ];
         fold_offset_slot_derefs(&mut alias_body, &locals);
         assert!(
@@ -968,13 +1000,16 @@ mod tests {
 
         // 5. Negative: mutating `o.$o += 1` or `o.$o = 5` must NOT fold `o`.
         let mut lhs_mut = vec![
-            jsast::assign_stmt(jsast::id("o"), mk_cond_offset("p", "n")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("o"), mk_cond_offset("p", "n")),
             Stmt::ExprStmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::member(jsast::id("o"), "$o"),
+                AssignTarget::member(jsast::id("o"), ptr::OFF),
                 jsast::num(1.0),
             )),
-            jsast::assign_stmt(jsast::id("f"), jsast::member(jsast::id("o"), "$b")),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("f"),
+                ptr::slot_buf(jsast::id("o")),
+            ),
         ];
         fold_offset_slot_derefs(&mut lhs_mut, &locals);
         assert!(

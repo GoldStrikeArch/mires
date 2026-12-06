@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
 use rcgjs_object::jir::types::{TypeKind, TypeTable};
 
@@ -46,15 +48,15 @@ impl<'a> ReturnVecLenCx<'a> {
         let n = func.values.len();
         let doms = Dominators::of(func);
         let mut defs = IndexVec::from_elem(None, n);
-        for b in &func.blocks {
+        for (bid, b) in func.blocks.iter_enumerated() {
             for (i, op) in b.all_ops().enumerate() {
                 if let Some(res) = op.result {
-                    defs[res] = Some((b.id, i));
+                    defs[res] = Some((bid, i));
                 }
             }
         }
         let mut param_idx = IndexVec::from_elem(None, n);
-        for (i, &p) in func.params.iter().enumerate() {
+        for (i, &p) in func.params().iter().enumerate() {
             param_idx[p] = Some(i);
         }
         Self {
@@ -258,23 +260,23 @@ impl<'a> ReturnVecLenCx<'a> {
         cell_init_len: &BTreeMap<CellId, ReturnVecLen>,
     ) -> Option<Vec<(RBlockId, ReturnVecLen)>> {
         let mut returns: Vec<(RBlockId, ReturnVecLen)> = Vec::new();
-        for b in &self.func.blocks {
+        for (bid, b) in self.func.blocks.iter_enumerated() {
             if let RTerm::Return(Some(ret_v)) = b.term {
                 if let Some(len_s) = self.vec_val_len(ret_v, cell_init_len) {
-                    returns.push((b.id, len_s));
+                    returns.push((bid, len_s));
                 } else {
                     let pv = peel_copy_move_local(self.func, self.defs.as_slice(), ret_v);
                     let pos = b.params.iter().position(|&p| p == pv)?;
                     let mut edge_rets = Vec::new();
                     let mut ok = true;
-                    for pred in &self.func.blocks {
+                    for (pred_id, pred) in self.func.blocks.iter_enumerated() {
                         for (target, args) in pred.term.edges() {
-                            if target == b.id {
+                            if target == bid {
                                 if let Some(len_s) = args
                                     .get(pos)
                                     .and_then(|&a| self.vec_val_len(a, cell_init_len))
                                 {
-                                    edge_rets.push((pred.id, len_s));
+                                    edge_rets.push((pred_id, len_s));
                                 } else {
                                     ok = false;
                                 }
@@ -317,9 +319,22 @@ impl<'a> ReturnVecLenCx<'a> {
                 continue;
             }
             let (false_blk, true_blk) = match cases.as_slice() {
-                [(0, fb, _)] => (*fb, default.0),
-                [(1, tb, _)] => (default.0, *tb),
-                [(0, fb, _), (1, tb, _)] | [(1, tb, _), (0, fb, _)] => (*fb, *tb),
+                [SwitchCase { value: 0, target }] => (target.block, default.block),
+                [SwitchCase { value: 1, target }] => (default.block, target.block),
+                [SwitchCase {
+                    value: 0,
+                    target: fb,
+                }, SwitchCase {
+                    value: 1,
+                    target: tb,
+                }]
+                | [SwitchCase {
+                    value: 1,
+                    target: tb,
+                }, SwitchCase {
+                    value: 0,
+                    target: fb,
+                }] => (fb.block, tb.block),
                 _ => continue,
             };
             if false_blk == true_blk {
@@ -375,7 +390,7 @@ pub(super) fn analyze_return_vec_elem_bounds(
             continue;
         }
         // Check each slice parameter as a potential bound target.
-        for (p_idx, &p_val) in func.params.iter().enumerate() {
+        for (p_idx, &p_val) in func.params().iter().enumerate() {
             let p_ty = func.values[p_val].ty;
             let Some(pt) = value::pointee_of(types, p_ty) else {
                 continue;
@@ -416,10 +431,10 @@ fn func_returns_vec_lt_param_slice(
     let doms = Dominators::of(func);
     let mut defs = IndexVec::from_elem(None, n);
     let mut canon = IndexVec::from_fn(n, |v| v);
-    for b in &func.blocks {
+    for (bid, b) in func.blocks.iter_enumerated() {
         for (i, op) in b.all_ops().enumerate() {
             if let Some(res) = op.result {
-                defs[res] = Some((b.id, i));
+                defs[res] = Some((bid, i));
             }
         }
     }
@@ -506,7 +521,7 @@ fn collect_slice_lt_asserts(
     }
 
     let mut checked_lt: Vec<(RBlockId, Option<usize>, ValueId)> = Vec::new();
-    for b in &func.blocks {
+    for (bid, b) in func.blocks.iter_enumerated() {
         for (oi, op) in b.all_ops().enumerate() {
             if let OpKind::Assert {
                 cond,
@@ -524,7 +539,7 @@ fn collect_slice_lt_asserts(
                     }) = func.blocks[db].op(di).map(|op| &op.kind)
                     {
                         if matches!(types.int_info(*ty), Some((false, _))) && len_vals[canon[*r]] {
-                            checked_lt.push((b.id, Some(oi), canon[*l]));
+                            checked_lt.push((bid, Some(oi), canon[*l]));
                         }
                     }
                 }
@@ -623,7 +638,7 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
         }
     }
 
-    for b in &cx.func.blocks {
+    for (bid, b) in cx.func.blocks.iter_enumerated() {
         for (oi, op) in b.all_ops().enumerate() {
             match &op.kind {
                 OpKind::CellStore { cell, v } if *cell == rc => {
@@ -665,7 +680,7 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
                     args,
                     ..
                 } if args.len() >= 2 && borrows[args[0]] => {
-                    pushed.push((b.id, oi, args[1]));
+                    pushed.push((bid, oi, args[1]));
                 }
                 OpKind::Call {
                     callee,
@@ -686,7 +701,7 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
                                 | StandardOperation::VecDrop
                         )
                     );
-                    let ok_rev = matches!(callee, Callee::Direct { .. })
+                    let ok_rev = matches!(callee, RCallee::Direct { .. })
                         && args.len() == 1
                         && mut_slices[args[0]]
                         && is_slice_reverse_call(cx.interns, callee);
@@ -733,8 +748,8 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
     true
 }
 
-fn is_slice_reverse_call(interns: &Interns, callee: &Callee) -> bool {
-    let Callee::Direct { link_name, .. } = callee else {
+fn is_slice_reverse_call(interns: &Interns, callee: &RCallee) -> bool {
+    let RCallee::Direct { link_name, .. } = callee else {
         return false;
     };
     let Some(name) = interns.str(*link_name) else {

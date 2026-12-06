@@ -5,50 +5,150 @@
 //! The answers come from [`crate::value`], [`crate::naming`], `coroutine_layout`, and `fn_sig`,
 //! evaluated once per type so link-time lowering in `jsc-link` never needs a `TyCtxt`.
 //!
-//! A descriptor is inserted as an [`TypeKind::Opaque`] placeholder before its components are
+//! A descriptor is inserted as a [`TypeKind::Opaque`] placeholder before its components are
 //! walked, so a recursive nominal type (`struct Node { next: Option<Box<Node>> }`) terminates, and
 //! replaced by the finished descriptor afterwards. Every id inserted on behalf of one item is
-//! recorded so a failed item can roll them back; a placeholder must never survive an item.
+//! tracked by an RAII [`TypeTxn`] guard that rolls them back automatically on [`Drop`] unless
+//! explicitly committed; a placeholder can never survive a failed item or `?` early return.
+
+use std::num::NonZeroU64;
 
 use rustc_abi::{FieldIdx, FieldsShape, Size, TagEncoding, VariantIdx, Variants};
+use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::{Interns, SigId, StrId};
 use rcgjs_object::jir::semantic::{DefinitionId, DirectItemRef};
 use rcgjs_object::jir::types::{
-    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
-    Niche, NominalDiscriminant, NominalForm, PointerForm, SigAbi, SigDescriptor, TransparentField,
-    TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+    AdtKind, BoundaryKind, CoroutineDesc, DropKind, EnumTagLayout, ExportFieldDefault,
+    ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth,
+    JsFacts, LayoutFacts, LayoutShape, Niche, PointerForm, SavedLocal, SavedLocalId, SigAbi,
+    SigDescriptor, TransparentField, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
 };
 
+use crate::naming::{ExportSchemaSource, Namer};
 use crate::value::{self, typing_env};
+
+/// RAII transaction guard over a shared [`Interns`] table.
+///
+/// Tracks every [`TypeId`] inserted during an encoding session and rolls back those type
+/// descriptors and any associated `export_schemas` automatically on [`Drop`] unless
+/// [`Self::commit`] is called.
+pub(crate) struct TypeTxn<'a> {
+    interns: &'a mut Interns,
+    inserted: Vec<TypeId>,
+    committed: bool,
+}
+
+impl<'a> TypeTxn<'a> {
+    pub(crate) fn new(interns: &'a mut Interns) -> Self {
+        Self {
+            interns,
+            inserted: Vec::new(),
+            committed: false,
+        }
+    }
+
+    pub(crate) fn interns(&self) -> &Interns {
+        self.interns
+    }
+
+    pub(crate) fn interns_mut(&mut self) -> &mut Interns {
+        self.interns
+    }
+
+    /// Inserts an [`TypeKind::Opaque`] placeholder for `id` if absent and records it for rollback.
+    pub(crate) fn insert_placeholder(&mut self, id: TypeId) -> bool {
+        if self.interns.has_type(id) {
+            return false;
+        }
+        self.interns.intern_type(placeholder(id));
+        self.inserted.push(id);
+        true
+    }
+
+    /// Snapshot of inserted type count, used to roll back a single failed nested [`TypeCx::type_id`]
+    /// call without disturbing earlier types in the same session.
+    pub(crate) fn mark(&self) -> usize {
+        self.inserted.len()
+    }
+
+    /// Rolls back every type descriptor and export schema inserted since `mark`.
+    pub(crate) fn rollback_to(&mut self, mark: usize) {
+        for id in self.inserted.drain(mark..) {
+            self.interns.types.remove(id);
+            self.interns.export_schemas.remove(&id);
+        }
+    }
+
+    /// Disarms automatic rollback so all inserted types and export schemas remain committed.
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+        self.inserted.clear();
+    }
+}
+
+impl Drop for TypeTxn<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback_to(0);
+        }
+    }
+}
 
 /// The state one type-encoding session shares with the body encoder.
 pub(crate) struct TypeCx<'a, 'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
-    /// The codegen unit, for the namer: a `FnDef` type carries the JavaScript name of the item
-    /// it resolves to.
-    pub(crate) cgu: &'a crate::cgu::CguCx<'tcx>,
-    pub(crate) interns: &'a mut Interns,
-    /// Every type id this session inserted, for rollback on failure.
-    pub(crate) inserted: Vec<TypeId>,
+    /// The codegen unit's namer: a `FnDef` type carries the JavaScript name of the item it
+    /// resolves to.
+    pub(crate) namer: &'a Namer<'tcx>,
+    /// Per-ADT boundary classification cache borrowed from [`crate::cgu::CguCx`].
+    pub(crate) boundary_kinds: &'a mut FxHashMap<DefId, BoundaryKind>,
+    /// RAII rollback guard over the unit's shared [`Interns`].
+    txn: TypeTxn<'a>,
     /// Monomorphic `Default::default` instances referenced by export schemas created in this
-    /// session, flushed into [`crate::cgu::CguCx`] once the enclosing item verifies cleanly.
+    /// session, returned from [`Self::commit`] once the enclosing item verifies cleanly.
     pending_defaults: Vec<Instance<'tcx>>,
 }
 
 impl<'a, 'tcx> TypeCx<'a, 'tcx> {
-    pub(crate) fn new(cgu: &'a crate::cgu::CguCx<'tcx>, interns: &'a mut Interns) -> Self {
+    pub(crate) fn new(
+        tcx: TyCtxt<'tcx>,
+        namer: &'a Namer<'tcx>,
+        interns: &'a mut Interns,
+        boundary_kinds: &'a mut FxHashMap<DefId, BoundaryKind>,
+    ) -> Self {
         Self {
-            tcx: cgu.tcx,
-            cgu,
-            interns,
-            inserted: Vec::new(),
+            tcx,
+            namer,
+            boundary_kinds,
+            txn: TypeTxn::new(interns),
             pending_defaults: Vec::new(),
         }
+    }
+
+    pub(crate) fn interns(&self) -> &Interns {
+        self.txn.interns()
+    }
+
+    pub(crate) fn interns_mut(&mut self) -> &mut Interns {
+        self.txn.interns_mut()
+    }
+
+    /// Commits the type transaction permanently and returns any monomorphic `Default::default`
+    /// instances discovered while recording export schemas.
+    pub(crate) fn commit(self) -> Vec<Instance<'tcx>> {
+        let Self {
+            txn,
+            pending_defaults,
+            ..
+        } = self;
+        txn.commit();
+        pending_defaults
     }
 
     /// Records the type's printed Rust path on its descriptor, which is what
@@ -59,7 +159,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     pub(crate) fn record_type_name(&mut self, ty: Ty<'tcx>) -> Result<(), EncodeDecline> {
         let id = self.type_id(ty)?;
         if self
-            .interns
+            .txn
+            .interns()
             .types
             .get(id)
             .is_none_or(|descriptor| descriptor.name.is_some())
@@ -67,7 +168,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             return Ok(());
         }
         let name = self.str(&type_name(ty));
-        if let Some(descriptor) = self.interns.types.get_mut(id) {
+        if let Some(descriptor) = self.txn.interns_mut().types.get_mut(id) {
             descriptor.name = Some(name);
         }
         Ok(())
@@ -86,8 +187,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let tcx = self.tcx;
         let instance =
             ty::Instance::resolve_closure(tcx, definition, arguments, ty::ClosureKind::FnOnce);
-        let item = super::encode::item_id(self.cgu, instance);
-        let name = self.cgu.namer.fn_name(instance).into_string();
+        let item = super::encode::item_id(tcx, instance);
+        let name = self.namer.fn_name(instance).into_string();
         Some(DirectItemRef {
             item,
             link_name: self.str(&name),
@@ -106,61 +207,53 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let instance = ty::Instance::try_resolve(tcx, typing_env(), definition, arguments)
             .ok()
             .flatten()?;
-        let item = super::encode::item_id(self.cgu, instance);
-        let name = self.cgu.namer.fn_name(instance).into_string();
+        let item = super::encode::item_id(tcx, instance);
+        let name = self.namer.fn_name(instance).into_string();
         Some(DirectItemRef {
             item,
             link_name: self.str(&name),
         })
     }
 
-    /// Removes every descriptor and export schema this session inserted. Called when the item fails
-    /// to encode.
-    pub(crate) fn rollback(&mut self) {
-        for id in std::mem::take(&mut self.inserted) {
-            self.interns.types.remove(id);
-            self.interns.export_schemas.remove(&id);
-        }
-        self.pending_defaults.clear();
-    }
-
-    /// Drains monomorphic `Default::default` instances discovered while recording export schemas.
-    pub(crate) fn take_pending_defaults(&mut self) -> Vec<Instance<'tcx>> {
-        std::mem::take(&mut self.pending_defaults)
-    }
-
     pub(crate) fn str(&mut self, value: &str) -> StrId {
-        self.interns.intern_str(value)
+        self.txn.interns_mut().intern_str(value)
     }
 
     /// The id of `ty`, describing it (and everything it mentions) on first use.
     ///
     /// `ty` must already be monomorphic and normalized.
     pub(crate) fn type_id(&mut self, ty: Ty<'tcx>) -> Result<TypeId, EncodeDecline> {
-        let tcx = self.tcx;
-        let id = TypeId(tcx.type_id_hash(ty).as_u128());
-        if self.interns.has_type(id) {
+        let id = TypeId(self.tcx.type_id_hash(ty).as_u128());
+        if self.txn.interns().has_type(id) {
             return Ok(id);
         }
+        let txn_mark = self.txn.mark();
+        let defaults_mark = self.pending_defaults.len();
         // Insert first so recursive nominal arguments cannot recurse forever.
-        self.interns.intern_type(placeholder(id));
-        self.inserted.push(id);
+        self.txn.insert_placeholder(id);
+        match self.describe_type(id, ty) {
+            Ok(descriptor) => {
+                self.txn.interns_mut().types.replace(descriptor);
+                Ok(id)
+            }
+            Err(decline) => {
+                self.txn.rollback_to(txn_mark);
+                self.pending_defaults.truncate(defaults_mark);
+                Err(decline)
+            }
+        }
+    }
 
+    fn describe_type(&mut self, id: TypeId, ty: Ty<'tcx>) -> Result<TypeDescriptor, EncodeDecline> {
         let kind = self.kind(ty)?;
         let layout = self.layout_facts(ty);
-        let mut meta = crate::jir::classify::type_meta(tcx, ty, &mut self.cgu.boundary_kinds_mut());
-        if let Some(tag) = crate::jir::classify::enum_tag_key(tcx, ty) {
-            if tag != crate::value::TAG {
-                meta.tag_key = Some(self.str(&tag));
-            }
-        }
         let js = self.js_facts(ty, &kind)?;
         if let ty::Adt(definition, arguments) = ty.kind() {
-            if let TypeKind::Adt { variants, .. } = &kind {
-                self.record_export_schema(id, *definition, arguments, variants);
+            if let TypeKind::Adt { kind: adt_kind, .. } = &kind {
+                self.record_export_schema(id, *definition, arguments, adt_kind);
             }
         }
-        self.interns.types.replace(TypeDescriptor {
+        Ok(TypeDescriptor {
             id,
             // Filled on demand by `record_type_name`: a printed path is a large string and only
             // the `type_name` intrinsic ever reads one, so paying for every type would put ~18 %
@@ -168,10 +261,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             name: None,
             kind,
             layout,
-            meta,
             js,
-        });
-        Ok(id)
+        })
     }
 
     /// Populates `Interns::export_schemas` for an ADT when it carries `#[js_export]` or
@@ -182,77 +273,107 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         id: TypeId,
         definition: ty::AdtDef<'tcx>,
         arguments: ty::GenericArgsRef<'tcx>,
-        variants: &[VariantDescriptor],
+        adt_kind: &AdtKind,
     ) {
-        let Some(loaded) = self.cgu.namer.export_schema_loaded(definition.did()) else {
+        let Some(loaded) = self.namer.export_schema_loaded(definition.did()) else {
             return;
         };
         let wire = &loaded.schema;
-        if wire.is_empty() && loaded.from_js_export {
+        if wire.is_empty() && loaded.source == ExportSchemaSource::JsExport {
             return;
         }
         let is_enum = definition.is_enum();
         let mut variant_names = Vec::new();
         let mut fields = Vec::new();
-        for (v_idx, (variant_def, variant_desc)) in definition
-            .variants()
-            .iter()
-            .zip(variants.iter())
-            .enumerate()
-        {
-            let rust_variant = variant_def.name.as_str();
-            if is_enum {
-                if let Some(js_var) = wire.variant_js_name(rust_variant) {
-                    if js_var != rust_variant {
-                        variant_names.push((v_idx as u32, self.str(js_var)));
+        let mut record_variant_fields =
+            |this: &mut Self,
+             v_idx: usize,
+             variant_def: &ty::VariantDef,
+             variant_fields: &[FieldDescriptor]| {
+                let rust_variant = variant_def.name.as_str();
+                if is_enum {
+                    if let Some(js_var) = wire.variant_js_name(rust_variant) {
+                        if js_var != rust_variant {
+                            variant_names.push((v_idx as u32, this.str(js_var)));
+                        }
                     }
                 }
-            }
-            let variant_opt = is_enum.then_some(rust_variant);
-            for (f_idx, (field_def, field_desc)) in variant_def
-                .fields
-                .iter()
-                .zip(variant_desc.fields.iter())
-                .enumerate()
-            {
-                let rust_field = field_def.name.as_str();
-                let wire_js_name = wire.field_js_name(variant_opt, rust_field);
-                let flags = wire.field_flags(variant_opt, rust_field);
-                let js_name = self.export_field_js_name(
-                    loaded.from_js_export,
-                    rust_field,
-                    wire_js_name,
-                    field_desc.key,
-                );
-                let default_fn = if flags.skip || flags.default {
-                    let field_ty = self
-                        .tcx
-                        .normalize_erasing_regions(typing_env(), field_def.ty(self.tcx, arguments));
-                    resolve_default_instance(self.tcx, field_ty).map(|inst| {
-                        let link_name = self.cgu.namer.fn_name(inst).into_string();
-                        let item = super::encode::item_id(self.cgu, inst);
-                        self.pending_defaults.push(inst);
-                        DirectItemRef {
-                            item,
-                            link_name: self.str(&link_name),
+                let variant_opt = is_enum.then_some(rust_variant);
+                for (f_idx, (field_def, field_desc)) in variant_def
+                    .fields
+                    .iter()
+                    .zip(variant_fields.iter())
+                    .enumerate()
+                {
+                    let rust_field = field_def.name.as_str();
+                    let wire_js_name = wire.field_js_name(variant_opt, rust_field);
+                    let flags = wire.field_flags(variant_opt, rust_field);
+                    let default_fn = if flags.needs_default() {
+                        let field_ty = this.tcx.normalize_erasing_regions(
+                            typing_env(),
+                            field_def.ty(this.tcx, arguments),
+                        );
+                        resolve_default_instance(this.tcx, field_ty).map(|inst| {
+                            let link_name = this.namer.fn_name(inst).into_string();
+                            let item = super::encode::item_id(this.tcx, inst);
+                            this.pending_defaults.push(inst);
+                            DirectItemRef {
+                                item,
+                                link_name: this.str(&link_name),
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    let policy = if flags.is_skip() {
+                        ExportFieldPolicy::Omit { default_fn }
+                    } else {
+                        let rename = this.export_field_js_name(
+                            loaded.source,
+                            rust_field,
+                            wire_js_name,
+                            field_desc.key,
+                        );
+                        let default = if flags.is_default() {
+                            ExportFieldDefault::Default(default_fn)
+                        } else {
+                            ExportFieldDefault::Required
+                        };
+                        ExportFieldPolicy::Wire {
+                            rename,
+                            default,
+                            skip_if_none: flags.skip_if_none(),
                         }
-                    })
-                } else {
-                    None
-                };
-                let field_schema = ExportFieldSchema {
-                    js_name,
-                    skip: flags.skip,
-                    default: flags.default,
-                    skip_if_none: flags.skip_if_none,
-                    default_fn,
-                };
-                if !field_schema.is_empty() {
-                    fields.push((v_idx as u32, f_idx as u32, field_schema));
+                    };
+                    if !policy.is_default_policy() {
+                        fields.push((v_idx as u32, f_idx as u32, policy));
+                    }
+                }
+            };
+        match adt_kind {
+            AdtKind::Struct {
+                fields: adt_fields, ..
+            }
+            | AdtKind::Union {
+                fields: adt_fields, ..
+            } => {
+                if let Some(variant_def) = definition.variants().iter().next() {
+                    record_variant_fields(self, 0, variant_def, adt_fields);
                 }
             }
+            AdtKind::Enum { variants, .. } => {
+                for (v_idx, (variant_def, variant_desc)) in definition
+                    .variants()
+                    .iter()
+                    .zip(variants.iter())
+                    .enumerate()
+                {
+                    record_variant_fields(self, v_idx, variant_def, &variant_desc.fields);
+                }
+            }
+            AdtKind::Opaque => {}
         }
-        self.interns.intern_export_schema(
+        self.txn.interns_mut().intern_export_schema(
             id,
             ExportSchema {
                 variant_names,
@@ -263,13 +384,13 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
 
     fn export_field_js_name(
         &mut self,
-        from_js_export: bool,
+        source: ExportSchemaSource,
         rust_field: &str,
         wire_js_name: Option<&str>,
         internal_key: FieldKey,
     ) -> Option<StrId> {
         let internal_str = match internal_key {
-            FieldKey::Name(internal_id) => self.interns.str(internal_id),
+            FieldKey::Name(internal_id) => self.txn.interns().str(internal_id),
             FieldKey::Index(_) | FieldKey::Transparent => None,
         };
         if let Some(wn) = wire_js_name {
@@ -278,7 +399,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         // For derived `ToJs`/`FromJs` structs/variants, unrenamed named fields whose Rust name was
         // escaped internally (JS reserved words such as `r#class` -> `_class`, or literal `TAG` ->
         // `TAG_`) still use their exact Rust spelling on the JSON/JS wire.
-        if !from_js_export
+        if source == ExportSchemaSource::DeriveCodec
             && !rust_field.starts_with(|c: char| c.is_ascii_digit())
             && matches!(internal_key, FieldKey::Name(_))
             && internal_str != Some(rust_field)
@@ -294,14 +415,14 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             ty::Bool => TypeKind::Bool,
             ty::Char => TypeKind::Char,
             ty::Int(_) | ty::Uint(_) => {
-                let (signed, bits) = value::int_info(tcx, ty)
+                let (signed, width) = value::int_info(tcx, ty)
                     .ok_or_else(|| EncodeDecline::IntegerWidth { ty: type_name(ty) })?;
-                TypeKind::Integer { signed, bits }
+                TypeKind::Integer { signed, width }
             }
-            ty::Float(ty::FloatTy::F16) => TypeKind::Float { bits: 16 },
-            ty::Float(ty::FloatTy::F32) => TypeKind::Float { bits: 32 },
-            ty::Float(ty::FloatTy::F64) => TypeKind::Float { bits: 64 },
-            ty::Float(ty::FloatTy::F128) => TypeKind::Float { bits: 128 },
+            ty::Float(ty::FloatTy::F16) => TypeKind::Float(FloatWidth::F16),
+            ty::Float(ty::FloatTy::F32) => TypeKind::Float(FloatWidth::F32),
+            ty::Float(ty::FloatTy::F64) => TypeKind::Float(FloatWidth::F64),
+            ty::Float(ty::FloatTy::F128) => TypeKind::Float(FloatWidth::F128),
             ty::Str => TypeKind::Str,
             ty::Never => TypeKind::Never,
             ty::Tuple(elements) => TypeKind::Tuple(
@@ -392,18 +513,21 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let output = self.type_id(sig.output())?;
         let abi = match sig.abi() {
             rustc_abi::ExternAbi::Rust => SigAbi::Rust,
-            rustc_abi::ExternAbi::RustCall => SigAbi::RustCall,
+            rustc_abi::ExternAbi::RustCall => {
+                let spread_arity = match sig.inputs().last() {
+                    Some(last) => match last.kind() {
+                        ty::Tuple(elements) => Some(
+                            u16::try_from(elements.len())
+                                .map_err(|_| EncodeDecline::SpreadTooLarge)?,
+                        ),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                SigAbi::RustCall { spread_arity }
+            }
             rustc_abi::ExternAbi::C { .. } => SigAbi::C,
             other => SigAbi::Other(self.str(other.as_str())),
-        };
-        let spread_arity = match (sig.abi(), sig.inputs().last()) {
-            (rustc_abi::ExternAbi::RustCall, Some(last)) => match last.kind() {
-                ty::Tuple(elements) => {
-                    Some(u16::try_from(elements.len()).map_err(|_| EncodeDecline::SpreadTooLarge)?)
-                }
-                _ => None,
-            },
-            _ => None,
         };
         let track_caller = definition.is_some_and(|definition| {
             tcx.codegen_fn_attrs(definition)
@@ -411,11 +535,10 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER)
         });
         let unwind = rustc_middle::ty::layout::fn_can_unwind(tcx, definition, sig.abi());
-        Ok(self.interns.intern_sig(SigDescriptor {
+        Ok(self.txn.interns_mut().intern_sig(SigDescriptor {
             inputs,
             output,
             abi,
-            spread_arity,
             track_caller,
             unwind,
         }))
@@ -434,86 +557,98 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             .map(|argument| self.type_id(argument))
             .collect::<Result<_, _>>()?;
         let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-        let direct_tag_size = layout.and_then(|layout| match &layout.variants {
-            Variants::Multiple {
-                tag,
-                tag_encoding: TagEncoding::Direct,
-                ..
-            } if definition.is_enum() => Some(tag.size(&tcx)),
-            _ => None,
-        });
-        let form = if definition.is_struct() {
-            NominalForm::Struct
-        } else if definition.is_enum() {
-            NominalForm::Enum
-        } else if definition.is_union() {
-            NominalForm::Union
-        } else {
-            NominalForm::Opaque
-        };
-        let layout_cx = LayoutCx::new(tcx, typing_env());
-        let mut variants = Vec::with_capacity(definition.variants().len());
-        for (variant_index, variant) in definition.variants().iter_enumerated() {
-            let variant_layout = layout.map(|layout| {
-                if definition.is_enum() {
-                    layout.for_variant(&layout_cx, variant_index)
-                } else {
-                    layout
+        let meta =
+            crate::jir::classify::adt_meta(tcx, ty, definition, arguments, self.boundary_kinds);
+        let kind = if definition.is_enum() {
+            let tag_layout = match layout.map(|l| &l.variants) {
+                Some(Variants::Multiple {
+                    tag,
+                    tag_encoding: TagEncoding::Direct,
+                    ..
+                }) => {
+                    let bytes = u8::try_from(tag.size(&tcx).bytes())
+                        .ok()
+                        .and_then(IntWidth::from_bytes)
+                        .ok_or_else(|| EncodeDecline::EnumTagWidth { ty: type_name(ty) })?;
+                    EnumTagLayout::Direct(bytes)
                 }
-            });
-            let mut fields = Vec::with_capacity(variant.fields.len());
-            for (field_index, field) in variant.fields.iter_enumerated() {
-                let field_ty =
-                    tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
-                let key = self.field_key(
-                    ty,
-                    definition.is_enum().then_some(variant_index),
-                    field_index,
-                );
-                fields.push(FieldDescriptor {
-                    key,
-                    ty: self.type_id(field_ty)?,
-                    offset: field_offset(variant_layout, field_index),
-                });
-            }
-            let (logical_discr, physical_tag) = if definition.is_enum() {
+                _ => layout
+                    .and_then(|layout| niche_facts(tcx, layout))
+                    .map_or(EnumTagLayout::None, EnumTagLayout::Niche),
+            };
+            let layout_cx = LayoutCx::new(tcx, typing_env());
+            let mut variants = Vec::with_capacity(definition.variants().len());
+            let mut result_ok_variant = None;
+            let result_ok_did = tcx.lang_items().result_ok_variant();
+            for (variant_index, variant) in definition.variants().iter_enumerated() {
+                let variant_layout =
+                    layout.map(|layout| layout.for_variant(&layout_cx, variant_index));
+                let mut fields = Vec::with_capacity(variant.fields.len());
+                for (field_index, field) in variant.fields.iter_enumerated() {
+                    let field_ty =
+                        tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
+                    let key = self.field_key(ty, Some(variant_index), field_index);
+                    fields.push(FieldDescriptor {
+                        key,
+                        ty: self.type_id(field_ty)?,
+                        offset: field_offset(variant_layout, field_index),
+                    });
+                }
                 let discriminant =
                     ty.discriminant_for_variant(tcx, variant_index)
                         .ok_or_else(|| EncodeDecline::VariantDiscriminant {
                             variant: variant_index.as_u32(),
                             ty: type_name(ty),
                         })?;
-                let logical = match value::int_info(tcx, discriminant.ty) {
-                    Some((signed, bits)) => value::resign(signed, bits, discriminant.val),
+                let logical_discr = match value::int_info(tcx, discriminant.ty) {
+                    Some((signed, width)) => value::resign(signed, width, discriminant.val),
                     None => discriminant.val as i128,
                 };
-                let physical = match direct_tag_size {
-                    Some(tag_size) => Some(
-                        physical_direct_discriminant(discriminant.val, tag_size)
-                            .ok_or_else(|| EncodeDecline::EnumTagWidth { ty: type_name(ty) })?,
-                    ),
-                    None => None,
-                };
-                (logical, physical)
+                if result_ok_did == Some(variant.def_id) {
+                    result_ok_variant = Some(variant_index.as_u32());
+                }
+                variants.push(VariantDescriptor {
+                    name: self.str(variant.name.as_str()),
+                    fields,
+                    logical_discr,
+                });
+            }
+            let tag_key = crate::jir::classify::enum_tag_key(tcx, ty)
+                .filter(|tag| tag != crate::value::TAG)
+                .map(|tag| self.str(&tag));
+            AdtKind::Enum {
+                variants,
+                tag_layout,
+                result_ok_variant,
+                tag_key,
+            }
+        } else if definition.is_struct() || definition.is_union() {
+            let variant = definition.non_enum_variant();
+            let mut fields = Vec::with_capacity(variant.fields.len());
+            for (field_index, field) in variant.fields.iter_enumerated() {
+                let field_ty =
+                    tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
+                let key = self.field_key(ty, None, field_index);
+                fields.push(FieldDescriptor {
+                    key,
+                    ty: self.type_id(field_ty)?,
+                    offset: field_offset(layout, field_index),
+                });
+            }
+            let name = self.str(variant.name.as_str());
+            if definition.is_struct() {
+                AdtKind::Struct { name, fields }
             } else {
-                (0, None)
-            };
-            variants.push(VariantDescriptor {
-                name: self.str(variant.name.as_str()),
-                fields,
-                logical_discr,
-                physical_tag,
-                result_ok: tcx.lang_items().result_ok_variant() == Some(variant.def_id),
-                saved_local_keys: Vec::new(),
-            });
-        }
-        let niche = layout.and_then(|layout| niche_facts(tcx, layout));
+                AdtKind::Union { name, fields }
+            }
+        } else {
+            AdtKind::Opaque
+        };
         Ok(TypeKind::Adt {
             def: definition_id(tcx, definition.did()),
             args,
-            form,
-            variants,
-            niche,
+            kind,
+            meta,
         })
     }
 
@@ -524,60 +659,42 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     ) -> Result<TypeKind, EncodeDecline> {
         let tcx = self.tcx;
         let upvars = self.upvars(arguments.as_coroutine().upvar_tys())?;
-        let (saved_locals, states, variants) = match tcx.coroutine_layout(definition, arguments) {
+        let (saved_locals, states) = match tcx.coroutine_layout(definition, arguments) {
             Ok(layout) => {
-                let mut saved_locals = Vec::with_capacity(layout.field_tys.len());
+                let mut saved_locals = IndexVec::with_capacity(layout.field_tys.len());
                 for (index, saved) in layout.field_tys.iter_enumerated() {
                     let saved_ty = tcx.normalize_erasing_regions(
                         typing_env(),
                         ty::EarlyBinder::bind(tcx, saved.ty).instantiate(tcx, arguments),
                     );
-                    saved_locals.push((index.as_u32(), self.type_id(saved_ty)?));
+                    let key = self.str(&format!("$s{}", index.as_u32()));
+                    let ty = self.type_id(saved_ty)?;
+                    saved_locals.push(SavedLocal { key, ty });
                 }
                 let mut states = Vec::with_capacity(layout.variant_fields.len());
-                let mut variants = Vec::with_capacity(layout.variant_fields.len());
                 for state_fields in layout.variant_fields.iter() {
-                    let mut state = Vec::with_capacity(state_fields.len());
-                    let mut fields = Vec::with_capacity(state_fields.len());
-                    let mut keys = Vec::with_capacity(state_fields.len());
-                    for saved in state_fields.iter() {
-                        let index = saved.as_u32();
-                        let key = self.str(&format!("$s{index}"));
-                        state.push(index);
-                        keys.push(key);
-                        fields.push(FieldDescriptor {
-                            key: FieldKey::Name(key),
-                            ty: saved_locals[index as usize].1,
-                            offset: 0,
-                        });
-                    }
+                    let state = state_fields
+                        .iter()
+                        .map(|saved| SavedLocalId(saved.as_u32()))
+                        .collect();
                     states.push(state);
-                    variants.push(VariantDescriptor {
-                        name: self.str(""),
-                        fields,
-                        logical_discr: variants.len() as i128,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: keys,
-                    });
                 }
-                (saved_locals, states, variants)
+                (saved_locals, states)
             }
             // A coroutine tainted by errors has no layout; it still describes as one with no
             // saved locals so the body that mentions it encodes.
-            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+            Err(_) => (IndexVec::new(), Vec::new()),
         };
-        Ok(TypeKind::Coroutine {
+        Ok(TypeKind::Coroutine(CoroutineDesc {
             def: definition_id(tcx, definition),
             upvars,
             saved_locals,
             states,
-            variants,
-        })
+        }))
     }
 
     /// Field key of `field` on `base` (already downcast to `variant`), interned directly into
-    /// `self.interns`.
+    /// this session's [`Interns`].
     fn field_key(
         &mut self,
         base: Ty<'tcx>,
@@ -586,8 +703,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     ) -> FieldKey {
         value::field_key(
             self.tcx,
-            &self.cgu.namer,
-            self.interns,
+            self.namer,
+            self.txn.interns_mut(),
             base,
             variant,
             field,
@@ -601,43 +718,53 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     fn layout_facts(&self, ty: Ty<'tcx>) -> LayoutFacts {
         let tcx = self.tcx;
         let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
-        let sized = layout.is_some_and(|layout| layout.is_sized());
-        LayoutFacts {
-            size: layout.filter(|_| sized).map(|layout| layout.size.bytes()),
-            // For an unsized struct, record the actual unpadded byte offset of its unsized tail
-            // field (`layout.fields.offset(tail_idx)`), NOT `layout.size` (which rustc rounds up
-            // to `layout.align` and would double-count trailing prefix padding in `size_of_val`).
-            unsized_prefix: layout.filter(|_| !sized).map(|layout| {
+        let shape = match layout {
+            Some(layout) if layout.is_sized() => LayoutShape::Sized {
+                size: layout.size.bytes(),
+                align: NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
+            },
+            Some(layout) => {
+                // For an unsized struct, record the actual unpadded byte offset of its unsized tail
+                // field (`layout.fields.offset(tail_idx)`), NOT `layout.size` (which rustc rounds
+                // up to `layout.align` and would double-count trailing prefix padding in
+                // `size_of_val`).
                 let peeled = value::peel_transparent(tcx, ty);
-                if let Some((tail_idx, _)) = value::unsized_tail_indexed(tcx, peeled) {
-                    let peeled_layout = tcx.layout_of(typing_env().as_query_input(peeled)).ok();
-                    field_offset(peeled_layout.or(Some(layout)), tail_idx)
-                } else {
-                    layout.size.bytes()
+                let prefix_size =
+                    if let Some((tail_idx, _)) = value::unsized_tail_indexed(tcx, peeled) {
+                        let peeled_layout = tcx.layout_of(typing_env().as_query_input(peeled)).ok();
+                        field_offset(peeled_layout.or(Some(layout)), tail_idx)
+                    } else {
+                        layout.size.bytes()
+                    };
+                LayoutShape::Unsized {
+                    prefix_size,
+                    align: NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
                 }
-            }),
-            align: layout.map(|layout| layout.align.abi.bytes()),
-            sized: ty.is_sized(tcx, typing_env()),
-            zst: value::is_zst(tcx, ty),
-            one_zst: layout.is_some_and(|layout| layout.is_1zst()),
-            needs_drop: ty.needs_drop(tcx, typing_env()),
-            has_own_drop: matches!(
-                ty.kind(),
-                ty::Adt(definition, _)
-                    if definition.has_dtor(tcx) || definition.async_destructor(tcx).is_some()
-            ),
-        }
+            }
+            None => LayoutShape::Unknown {
+                sized: ty.is_sized(tcx, typing_env()),
+            },
+        };
+        let has_own_drop = matches!(
+            ty.kind(),
+            ty::Adt(definition, _)
+                if definition.has_dtor(tcx) || definition.async_destructor(tcx).is_some()
+        );
+        let drop = if has_own_drop {
+            DropKind::Own
+        } else if ty.needs_drop(tcx, typing_env()) {
+            DropKind::Structural
+        } else {
+            DropKind::None
+        };
+        LayoutFacts { shape, drop }
     }
 
     fn js_facts(&mut self, ty: Ty<'tcx>, kind: &TypeKind) -> Result<JsFacts, EncodeDecline> {
         let tcx = self.tcx;
         let peeled_ty = value::peel_transparent(tcx, ty);
         let peeled = self.type_id(peeled_ty)?;
-        let int = value::int_info(tcx, peeled_ty).map(|(signed, bits)| IntFacts {
-            signed,
-            bits,
-            repr: value::int_repr(peeled_ty),
-        });
+        let int = value::int_info(tcx, peeled_ty).map(|(signed, width)| IntFacts { signed, width });
         let transparent = match value::transparent_field_indexed(tcx, ty) {
             Some((field, field_ty)) => Some(TransparentField {
                 field: field.as_u32(),
@@ -668,7 +795,6 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             peeled,
             unsized_tail,
             enum_repr,
-            is_primitive_enum: value::is_primitive_enum(tcx, ty),
             pointer_form,
             byte_element: value::is_byte_element(tcx, ty),
             fields,
@@ -723,13 +849,9 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let tcx = self.tcx;
         Ok(match kind {
             TypeKind::Adt {
-                form: NominalForm::Struct | NominalForm::Union,
-                variants,
+                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
                 ..
-            } => variants
-                .first()
-                .map(|variant| variant.fields.clone())
-                .unwrap_or_default(),
+            } => fields.clone(),
             TypeKind::Tuple(elements) => {
                 let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
                 elements
@@ -747,11 +869,21 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
                 ty: *element,
                 offset: 0,
             }],
-            TypeKind::Closure { upvars, .. }
-            | TypeKind::CoroutineClosure { upvars, .. }
-            | TypeKind::Coroutine { upvars, .. } => {
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                 let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
                 upvars
+                    .iter()
+                    .enumerate()
+                    .map(|(index, upvar)| FieldDescriptor {
+                        key: self.index_key(ty, index),
+                        ty: *upvar,
+                        offset: field_offset(layout, FieldIdx::from_usize(index)),
+                    })
+                    .collect()
+            }
+            TypeKind::Coroutine(coro) => {
+                let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok();
+                coro.upvars
                     .iter()
                     .enumerate()
                     .map(|(index, upvar)| FieldDescriptor {
@@ -783,7 +915,6 @@ fn placeholder(id: TypeId) -> TypeDescriptor {
         name: None,
         kind: TypeKind::Opaque,
         layout: LayoutFacts::default(),
-        meta: TypeMeta::default(),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -793,7 +924,6 @@ fn placeholder(id: TypeId) -> TypeDescriptor {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -815,18 +945,6 @@ fn field_offset(layout: Option<TyAndLayout<'_>>, index: FieldIdx) -> u64 {
         }
         FieldsShape::Primitive | FieldsShape::Union(_) | FieldsShape::Array { .. } => 0,
     }
-}
-
-/// The exact bits a logical discriminant occupies in a direct tag of `size` bytes.
-pub(crate) fn physical_direct_discriminant(value: u128, size: Size) -> Option<NominalDiscriminant> {
-    let bytes = u8::try_from(size.bytes()).ok()?;
-    if bytes == 0 || bytes > 16 {
-        return None;
-    }
-    Some(NominalDiscriminant {
-        bits: size.truncate(value),
-        bytes,
-    })
 }
 
 /// The niche facts of a `Variants::Multiple` layout with a niche tag encoding.
@@ -950,4 +1068,100 @@ pub(crate) fn definition_id(tcx: TyCtxt<'_>, definition: DefId) -> DefinitionId 
 /// The name of a type for a decline message, spelled with untrimmed paths.
 pub(crate) fn type_name(ty: Ty<'_>) -> String {
     rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema(interns: &mut Interns, name: &str) -> ExportSchema {
+        let js_name = interns.intern_str(name);
+        ExportSchema {
+            variant_names: vec![(0, js_name)],
+            fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn type_txn_rolls_back_placeholders_and_export_schemas_on_drop() {
+        let mut interns = Interns::new();
+        let existing_id = TypeId(1);
+        let mut existing = placeholder(existing_id);
+        existing.kind = TypeKind::Bool;
+        interns.intern_type(existing);
+        let existing_schema = sample_schema(&mut interns, "Existing");
+        interns.intern_export_schema(existing_id, existing_schema);
+
+        let failed_id = TypeId(2);
+        let result: Result<(), &str> = (|| {
+            let mut txn = TypeTxn::new(&mut interns);
+            assert!(txn.insert_placeholder(failed_id));
+            // Existing types are never re-inserted or marked for rollback.
+            assert!(!txn.insert_placeholder(existing_id));
+            let failed_schema = sample_schema(txn.interns_mut(), "Failed");
+            txn.interns_mut()
+                .intern_export_schema(failed_id, failed_schema);
+            assert!(txn.interns().has_type(failed_id));
+            assert!(txn.interns().export_schema(failed_id).is_some());
+            // Early return via `?` drops `txn` without calling `.commit()`.
+            Err("simulated encode decline")?;
+            txn.commit();
+            Ok(())
+        })();
+        assert!(result.is_err());
+
+        // Pre-existing committed state stays intact, while uncommitted placeholder and schema
+        // were rolled back automatically by `Drop`.
+        assert!(interns.has_type(existing_id));
+        assert!(interns.export_schema(existing_id).is_some());
+        assert!(!interns.has_type(failed_id));
+        assert!(interns.export_schema(failed_id).is_none());
+    }
+
+    #[test]
+    fn type_txn_commit_retains_inserted_types_and_export_schemas() {
+        let mut interns = Interns::new();
+        let id = TypeId(10);
+        {
+            let mut txn = TypeTxn::new(&mut interns);
+            assert!(txn.insert_placeholder(id));
+            let mut desc = placeholder(id);
+            desc.kind = TypeKind::Char;
+            txn.interns_mut().types.replace(desc);
+            let schema = sample_schema(txn.interns_mut(), "Committed");
+            txn.interns_mut().intern_export_schema(id, schema);
+            txn.commit();
+        }
+
+        assert_eq!(interns.ty(id).map(|desc| &desc.kind), Some(&TypeKind::Char));
+        assert!(interns.export_schema(id).is_some());
+    }
+
+    #[test]
+    fn type_txn_rollback_to_reverts_only_nested_slice() {
+        let mut interns = Interns::new();
+        let kept_id = TypeId(20);
+        let reverted_id = TypeId(21);
+        {
+            let mut txn = TypeTxn::new(&mut interns);
+            assert!(txn.insert_placeholder(kept_id));
+            let mut kept = placeholder(kept_id);
+            kept.kind = TypeKind::Bool;
+            txn.interns_mut().types.replace(kept);
+
+            let mark = txn.mark();
+            assert!(txn.insert_placeholder(reverted_id));
+            let schema = sample_schema(txn.interns_mut(), "Transient");
+            txn.interns_mut().intern_export_schema(reverted_id, schema);
+            txn.rollback_to(mark);
+
+            assert!(txn.interns().has_type(kept_id));
+            assert!(!txn.interns().has_type(reverted_id));
+            assert!(txn.interns().export_schema(reverted_id).is_none());
+            txn.commit();
+        }
+
+        assert!(interns.has_type(kept_id));
+        assert!(!interns.has_type(reverted_id));
+    }
 }

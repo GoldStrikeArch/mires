@@ -1,16 +1,17 @@
-//! Classification of rustc standard library operations and type metadata directly into JIR-S
-//! schema enums (`StandardOperation` and `TypeMeta`).
+//! Classification of rustc standard library operations and nominal ADT metadata directly into
+//! JIR-S schema enums (`StandardOperation` and `AdtMeta`).
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_hir::Mutability;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
+use rustc_hir::{LangItem, Mutability};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
-use rcgjs_object::jir::semantic::StandardOperation;
+use rcgjs_object::jir::semantic::{DropGlueLoop, StandardOperation};
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, BoundaryKind, IteratorIdentity, NominalAbi, PinnedBoundary,
-    RepresentationCandidate, TypeMeta,
+    AdtMeta, AllocatorIdentity, BoundaryKind, IteratorIdentity, NominalAbi, PinnedBoundary,
+    RepresentationCandidate,
 };
 
 use crate::value::typing_env;
@@ -129,6 +130,19 @@ fn free_fn_op<'tcx>(
     arguments: ty::GenericArgsRef<'tcx>,
     diag: Option<Symbol>,
 ) -> Option<StandardOperation> {
+    if tcx.intrinsic(definition).is_some() && tcx.item_name(definition).as_str() == "type_id_eq" {
+        let sig = tcx
+            .fn_sig(definition)
+            .instantiate(tcx, arguments)
+            .skip_binder();
+        if matches!(
+            sig.inputs(),
+            [a, b] if is_type_id_ty(tcx, *a) && is_type_id_ty(tcx, *b)
+        ) && sig.output().is_bool()
+        {
+            return Some(StandardOperation::TypeIdEq);
+        }
+    }
     if let Some(op) = format_to_string_operation(tcx, definition, arguments)
         .or_else(|| format_args_item_operation(tcx, definition, arguments))
     {
@@ -185,19 +199,31 @@ fn free_fn_op<'tcx>(
     }
 }
 
+/// Container metadata for an associated item call: either an inherent impl on a concrete owner
+/// type, a trait method / trait impl carrying trait identity, or an unresolved error-tainted impl.
+#[derive(Clone, Copy)]
+enum AssocContainerKind<'tcx> {
+    Inherent {
+        owner: Ty<'tcx>,
+        standard_impl: Option<RepresentationCandidate>,
+    },
+    Trait {
+        trait_id: DefId,
+        trait_diag: Option<Symbol>,
+        trait_item_diag: Option<Symbol>,
+        is_impl: bool,
+    },
+    UnresolvedTraitImpl,
+}
+
 /// Shared context precomputed once for an associated method/item candidate.
 struct AssocCall<'tcx> {
     tcx: TyCtxt<'tcx>,
     definition: DefId,
     arguments: ty::GenericArgsRef<'tcx>,
     diag: Option<Symbol>,
-    associated: ty::AssocItem,
     signature: ty::FnSig<'tcx>,
-    trait_id: Option<DefId>,
-    trait_diag: Option<Symbol>,
-    trait_item_diag: Option<Symbol>,
-    owner: Option<Ty<'tcx>>,
-    standard_impl: Option<RepresentationCandidate>,
+    container: AssocContainerKind<'tcx>,
     receiver_ty: Option<Ty<'tcx>>,
     receiver: Option<RepresentationCandidate>,
     result_ty: Ty<'tcx>,
@@ -209,13 +235,53 @@ impl<'tcx> AssocCall<'tcx> {
         self.diag.is_some_and(|sym| sym.as_str() == expected)
     }
 
+    fn inherent_owner(&self) -> Option<Ty<'tcx>> {
+        match self.container {
+            AssocContainerKind::Inherent { owner, .. } => Some(owner),
+            AssocContainerKind::Trait { .. } | AssocContainerKind::UnresolvedTraitImpl => None,
+        }
+    }
+
+    fn standard_impl(&self) -> Option<RepresentationCandidate> {
+        match self.container {
+            AssocContainerKind::Inherent { standard_impl, .. } => standard_impl,
+            AssocContainerKind::Trait { .. } | AssocContainerKind::UnresolvedTraitImpl => None,
+        }
+    }
+
+    fn trait_id(&self) -> Option<DefId> {
+        match self.container {
+            AssocContainerKind::Trait { trait_id, .. } => Some(trait_id),
+            AssocContainerKind::Inherent { .. } | AssocContainerKind::UnresolvedTraitImpl => None,
+        }
+    }
+
+    fn is_trait_impl(&self) -> bool {
+        matches!(
+            self.container,
+            AssocContainerKind::Trait { is_impl: true, .. }
+                | AssocContainerKind::UnresolvedTraitImpl
+        )
+    }
+
     fn has_trait_diag(&self, expected: &str) -> bool {
-        self.trait_diag.is_some_and(|sym| sym.as_str() == expected)
+        matches!(
+            self.container,
+            AssocContainerKind::Trait {
+                trait_diag: Some(sym),
+                ..
+            } if sym.as_str() == expected
+        )
     }
 
     fn has_trait_item_diag(&self, expected: &str) -> bool {
-        self.trait_item_diag
-            .is_some_and(|sym| sym.as_str() == expected)
+        matches!(
+            self.container,
+            AssocContainerKind::Trait {
+                trait_item_diag: Some(sym),
+                ..
+            } if sym.as_str() == expected
+        )
     }
 }
 
@@ -230,21 +296,40 @@ fn associated_item_op<'tcx>(
         .fn_sig(definition)
         .instantiate(tcx, arguments)
         .skip_binder();
-    let trait_item = associated.trait_item_def_id();
-    let trait_id = trait_item.map(|item| tcx.parent(item));
-    let trait_item_diag = trait_item.and_then(|item| tcx.get_diagnostic_name(item));
-    let trait_diag = trait_id.and_then(|id| tcx.get_diagnostic_name(id));
-    let inherent = matches!(associated.container, ty::AssocContainer::InherentImpl);
     // An unrelated impl can accept a standard value or return String. Only the owning standard
-    // impl gives these method names their semantic identity.
-    let owner = inherent.then(|| {
-        tcx.normalize_erasing_regions(
-            typing_env(),
-            tcx.type_of(tcx.parent(definition))
-                .instantiate(tcx, arguments),
-        )
-    });
-    let standard_impl = owner.and_then(|owner| standard_owner(tcx, owner));
+    // impl gives inherent method names their semantic identity.
+    let container = match associated.container {
+        ty::AssocContainer::InherentImpl => {
+            let owner = tcx.normalize_erasing_regions(
+                typing_env(),
+                tcx.type_of(tcx.parent(definition))
+                    .instantiate(tcx, arguments),
+            );
+            AssocContainerKind::Inherent {
+                owner,
+                standard_impl: standard_owner(tcx, owner),
+            }
+        }
+        ty::AssocContainer::Trait => {
+            let trait_id = tcx.parent(definition);
+            AssocContainerKind::Trait {
+                trait_id,
+                trait_diag: tcx.get_diagnostic_name(trait_id),
+                trait_item_diag: diag,
+                is_impl: false,
+            }
+        }
+        ty::AssocContainer::TraitImpl(Ok(trait_item)) => {
+            let trait_id = tcx.parent(trait_item);
+            AssocContainerKind::Trait {
+                trait_id,
+                trait_diag: tcx.get_diagnostic_name(trait_id),
+                trait_item_diag: tcx.get_diagnostic_name(trait_item),
+                is_impl: true,
+            }
+        }
+        ty::AssocContainer::TraitImpl(Err(_)) => AssocContainerKind::UnresolvedTraitImpl,
+    };
     let receiver_ty = signature.inputs().first().map(|ty| ty.peel_refs());
     let receiver = receiver_ty.and_then(|ty| standard_owner(tcx, ty));
     let result_ty = signature.output().peel_refs();
@@ -256,13 +341,8 @@ fn associated_item_op<'tcx>(
         definition,
         arguments,
         diag,
-        associated,
         signature,
-        trait_id,
-        trait_diag,
-        trait_item_diag,
-        owner,
-        standard_impl,
+        container,
         receiver_ty,
         receiver,
         result_ty,
@@ -270,6 +350,7 @@ fn associated_item_op<'tcx>(
     };
 
     fmt_op(&call, name)
+        .or_else(|| type_id_op(&call, name))
         .or_else(|| slice_op(&call, name))
         .or_else(|| vec_op(&call, name))
         .or_else(|| string_op(&call, name))
@@ -277,12 +358,119 @@ fn associated_item_op<'tcx>(
         .or_else(|| btree_map_iter_op(&call, name))
 }
 
+/// Whether `ty` is the compiler's `#[lang = "type_id"]` (`core::any::TypeId`) struct.
+fn is_type_id_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    tcx.lang_items()
+        .get(LangItem::TypeId)
+        .is_some_and(|type_id| matches!(ty.kind(), ty::Adt(def, _) if def.did() == type_id))
+}
+
+/// `<core::any::TypeId as core::cmp::PartialEq>::{eq, ne}`, identified purely from
+/// `LangItem::PartialEq` and `LangItem::TypeId`.
+fn type_id_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    let tcx = call.tcx;
+    if call.trait_id() != tcx.lang_items().eq_trait() {
+        return None;
+    }
+    let is_type_id_ref = |ty: Ty<'tcx>| {
+        matches!(
+            ty.kind(),
+            ty::Ref(_, pointee, Mutability::Not) if is_type_id_ty(tcx, *pointee)
+        )
+    };
+    if !matches!(
+        call.signature.inputs(),
+        [a, b] if is_type_id_ref(*a) && is_type_id_ref(*b)
+    ) || !call.signature.output().is_bool()
+    {
+        return None;
+    }
+    match name {
+        "eq" => Some(StandardOperation::TypeIdPartialEq),
+        "ne" => Some(StandardOperation::TypeIdPartialNe),
+        _ => None,
+    }
+}
+
+/// Returns the top-level module name inside `def_id`'s defining crate, if any.
+fn top_level_mod_name(tcx: TyCtxt<'_>, mut cur: DefId) -> Option<Symbol> {
+    while !cur.is_crate_root() {
+        let parent = tcx.parent(cur);
+        if parent.is_crate_root() {
+            return matches!(tcx.def_kind(cur), DefKind::Mod).then(|| tcx.item_name(cur));
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Whether `instance` is a `Drop::drop` implementation inside `alloc::vec` or `alloc::raw_vec`
+/// (e.g. `RawVec::drop`, `vec::into_iter::{IntoIter, DropGuard}::drop`), identified purely via
+/// `LangItem::Drop`, `sym::Vec`'s crate (`alloc`), and the rustc module hierarchy.
+pub(crate) fn is_std_container_drop<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
+    let ty::InstanceKind::Item(def_id) = instance.def else {
+        return false;
+    };
+    let Some(alloc_krate) = tcx.get_diagnostic_item(sym::Vec).map(|d| d.krate) else {
+        return false;
+    };
+    if def_id.krate != alloc_krate {
+        return false;
+    }
+    let Some(assoc) = tcx.opt_associated_item(def_id) else {
+        return false;
+    };
+    let ty::AssocContainer::TraitImpl(Ok(trait_item)) = assoc.container else {
+        return false;
+    };
+    if tcx.lang_items().drop_trait() != Some(tcx.parent(trait_item))
+        || assoc.name().as_str() != "drop"
+    {
+        return false;
+    }
+    top_level_mod_name(tcx, def_id).is_some_and(|name| matches!(name.as_str(), "vec" | "raw_vec"))
+}
+
+/// Classifies whether a compiler-generated `DropGlue` for `ty` targets a bounded standard
+/// iterator/guard (`alloc::vec::into_iter::{IntoIter, DropGuard}`), using `sym::Vec`'s crate
+/// (`alloc`) and rustc's module hierarchy.
+pub(crate) fn drop_glue_loop_bound<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> DropGlueLoop {
+    let ty::Adt(def, _) = ty.kind() else {
+        return DropGlueLoop::General;
+    };
+    let Some(alloc_krate) = tcx.get_diagnostic_item(sym::Vec).map(|d| d.krate) else {
+        return DropGlueLoop::General;
+    };
+    let def_id = def.did();
+    if def_id.krate != alloc_krate {
+        return DropGlueLoop::General;
+    }
+    if !matches!(tcx.item_name(def_id).as_str(), "IntoIter" | "DropGuard") {
+        return DropGlueLoop::General;
+    }
+    let mut cur = def_id;
+    while !cur.is_crate_root() {
+        let parent = tcx.parent(cur);
+        if matches!(tcx.def_kind(cur), DefKind::Mod)
+            && tcx.item_name(cur).as_str() == "into_iter"
+            && !parent.is_crate_root()
+            && matches!(tcx.def_kind(parent), DefKind::Mod)
+            && tcx.item_name(parent).as_str() == "vec"
+            && tcx.parent(parent).is_crate_root()
+        {
+            return DropGlueLoop::BoundedStd;
+        }
+        cur = parent;
+    }
+    DropGlueLoop::General
+}
+
 /// Formatting, `Display`/`ToString`, and float `FromStr` operations.
 fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     let tcx = call.tcx;
     if call.has_trait_diag("rcgjs_from_str")
         && name == "from_str"
-        && matches!(call.associated.container, ty::AssocContainer::TraitImpl(_))
+        && call.is_trait_impl()
         && matches!(call.signature.inputs(), [input] if is_shared_str_ref(*input))
     {
         let self_ty = tcx.normalize_erasing_regions(
@@ -347,7 +535,7 @@ fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
 /// Inherent `[T]` slice operations.
 fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     if !call
-        .owner
+        .inherent_owner()
         .is_some_and(|owner| matches!(owner.kind(), ty::Slice(_)))
         || !call
             .receiver_ty
@@ -373,7 +561,11 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
     let tcx = call.tcx;
     let lang = tcx.lang_items();
     if call.receiver == Some(RepresentationCandidate::Vec) {
-        if call.standard_impl == Some(RepresentationCandidate::Vec) {
+        if let AssocContainerKind::Inherent {
+            owner,
+            standard_impl: Some(RepresentationCandidate::Vec),
+        } = call.container
+        {
             return match name {
                 "len" => Some(StandardOperation::VecLen),
                 "capacity" => Some(StandardOperation::VecCapacity),
@@ -385,16 +577,12 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 "reserve_exact" => Some(StandardOperation::VecReserveExact),
                 "shrink_to_fit" => Some(StandardOperation::VecShrinkToFit),
                 "truncate" => Some(StandardOperation::VecTruncate),
-                "resize" => call
-                    .owner
-                    .and_then(|ty| vec_elem_ty(tcx, ty))
+                "resize" => vec_elem_ty(tcx, owner)
                     .is_some_and(is_trivial_clone_primitive_ty)
                     .then_some(StandardOperation::VecResize),
                 "remove" => Some(StandardOperation::VecRemove),
                 "swap_remove" => Some(StandardOperation::VecSwapRemove),
-                "extend_from_slice" => call
-                    .owner
-                    .and_then(|ty| vec_elem_ty(tcx, ty))
+                "extend_from_slice" => vec_elem_ty(tcx, owner)
                     .is_some_and(is_trivial_clone_primitive_ty)
                     .then_some(StandardOperation::VecExtendFromSlice),
                 "swap" => Some(StandardOperation::VecSwap),
@@ -411,7 +599,7 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 _ => None,
             };
         }
-        if lang.index_trait() == call.trait_id && name == "index" {
+        if lang.index_trait() == call.trait_id() && name == "index" {
             return match call.signature.inputs().get(1) {
                 Some(&ty) if is_usize_range_index(tcx, ty) => {
                     Some(StandardOperation::VecRangeIndex)
@@ -422,7 +610,7 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
                 _ => None,
             };
         }
-        if lang.index_mut_trait() == call.trait_id && name == "index_mut" {
+        if lang.index_mut_trait() == call.trait_id() && name == "index_mut" {
             return match call.signature.inputs().get(1) {
                 Some(&ty) if is_usize_range_index(tcx, ty) => {
                     Some(StandardOperation::VecRangeIndexMut)
@@ -440,13 +628,13 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
         {
             return Some(StandardOperation::VecClone);
         }
-        if lang.deref_trait() == call.trait_id && name == "deref" {
+        if lang.deref_trait() == call.trait_id() && name == "deref" {
             return Some(StandardOperation::VecAsSlice);
         }
-        if lang.deref_mut_trait() == call.trait_id && name == "deref_mut" {
+        if lang.deref_mut_trait() == call.trait_id() && name == "deref_mut" {
             return Some(StandardOperation::VecAsMutSlice);
         }
-        if lang.drop_trait() == call.trait_id && name == "drop" {
+        if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::VecDrop);
         }
         if call.has_trait_item_diag("rcgjs_extend")
@@ -472,7 +660,7 @@ fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation>
 fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     let lang = call.tcx.lang_items();
     if call.receiver == Some(RepresentationCandidate::String) {
-        if call.standard_impl == Some(RepresentationCandidate::String) {
+        if call.standard_impl() == Some(RepresentationCandidate::String) {
             return match name {
                 "len" => Some(StandardOperation::StringLen),
                 "capacity" => Some(StandardOperation::StringCapacity),
@@ -483,17 +671,17 @@ fn string_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperati
                 _ => None,
             };
         }
-        if lang.deref_trait() == call.trait_id && name == "deref" {
+        if lang.deref_trait() == call.trait_id() && name == "deref" {
             return Some(StandardOperation::StringAsStr);
         }
-        if lang.drop_trait() == call.trait_id && name == "drop" {
+        if lang.drop_trait() == call.trait_id() && name == "drop" {
             return Some(StandardOperation::StringDrop);
         }
         return None;
     }
 
     (call.result_owner == Some(RepresentationCandidate::String)
-        && call.standard_impl == Some(RepresentationCandidate::String)
+        && call.standard_impl() == Some(RepresentationCandidate::String)
         && name == "with_capacity")
         .then_some(StandardOperation::StringWithCapacity)
 }
@@ -503,8 +691,11 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
     let tcx = call.tcx;
     let lang = tcx.lang_items();
     if call.receiver == Some(RepresentationCandidate::BTreeMap) {
-        if call.standard_impl == Some(RepresentationCandidate::BTreeMap) {
-            let owner = call.owner?;
+        if let AssocContainerKind::Inherent {
+            owner,
+            standard_impl: Some(RepresentationCandidate::BTreeMap),
+        } = call.container
+        {
             let key_ty = btree_map_key_ty(tcx, owner).filter(|&k| is_native_map_key_ty(tcx, k))?;
             let valid_lookup = || {
                 call.signature.inputs().len() == 2
@@ -539,7 +730,7 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
                 _ => None,
             };
         }
-        if lang.drop_trait() == call.trait_id && name == "drop" {
+        if lang.drop_trait() == call.trait_id() && name == "drop" {
             return call
                 .receiver_ty
                 .and_then(|ty| btree_map_key_ty(tcx, ty))
@@ -582,7 +773,7 @@ fn btree_map_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
 
     (call.result_owner == Some(RepresentationCandidate::BTreeMap)
         && call.signature.inputs().is_empty()
-        && ((call.standard_impl == Some(RepresentationCandidate::BTreeMap) && name == "new")
+        && ((call.standard_impl() == Some(RepresentationCandidate::BTreeMap) && name == "new")
             || (call.has_trait_diag("Default") && name == "default"))
         && btree_map_key_ty(tcx, call.result_ty).is_some_and(|k| is_native_map_key_ty(tcx, k)))
     .then_some(StandardOperation::BTreeMapNew)
@@ -599,7 +790,7 @@ enum BTreeMapIterKind {
 /// `alloc::collections::btree_map::{Iter, Keys, Values, IntoIter}` trait impls
 /// (`Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `Clone`, `Default`, `Drop`).
 fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
-    if !matches!(call.associated.container, ty::AssocContainer::TraitImpl(_)) {
+    if !call.is_trait_impl() {
         return None;
     }
     let tcx = call.tcx;
@@ -659,7 +850,7 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
         });
     }
     if call
-        .trait_id
+        .trait_id()
         .is_some_and(|tid| is_exact_size_iterator_trait(tcx, tid))
         && name == "len"
         && ref_self
@@ -679,7 +870,7 @@ fn btree_map_iter_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
             BTreeMapIterKind::IntoIter => None,
         };
     }
-    if lang.drop_trait() == call.trait_id
+    if lang.drop_trait() == call.trait_id()
         && name == "drop"
         && mut_self
         && kind == BTreeMapIterKind::IntoIter
@@ -1240,7 +1431,7 @@ fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate
 
 /// Canonical JS↔Rust boundary classification for nominal ADT definition `did`.
 ///
-/// Shared by both JIR type-metadata encoding ([`type_meta`]) and `.d.mts` synthesis
+/// Shared by both JIR ADT-metadata encoding ([`adt_meta`]) and `.d.mts` synthesis
 /// (`crate::dts`) so TypeScript declarations and link-time boundary marshaling operate from one
 /// single source of truth.
 pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
@@ -1344,55 +1535,43 @@ fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
     None
 }
 
-pub(crate) fn type_meta<'tcx>(
+pub(crate) fn adt_meta<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
+    definition: ty::AdtDef<'tcx>,
+    arguments: ty::GenericArgsRef<'tcx>,
     boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
-) -> TypeMeta {
-    let (candidate, abi, boundary, allocator, boundary_kind) = match ty.kind() {
-        ty::Adt(definition, arguments) => {
-            let did = definition.did();
-            let candidate = classify_representation_candidate(tcx, ty, *definition, arguments);
-            let abi = if definition.repr().transparent() {
-                NominalAbi::Transparent
-            } else if definition.repr().c() {
-                NominalAbi::C
-            } else {
-                NominalAbi::Rust
-            };
-            let boundary = if is_host_boundary_ty(tcx, ty) {
-                PinnedBoundary::Host
-            } else {
-                PinnedBoundary::None
-            };
-            let matches_default = match candidate {
-                RepresentationCandidate::Box | RepresentationCandidate::Vec => {
-                    allocator_matches_global(tcx, arguments, 1)
-                }
-                RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
-                _ => None,
-            };
-            let allocator = allocator_identity(candidate, matches_default);
-            let boundary_kind = classify_boundary_cached(tcx, did, boundary_cache);
-            (candidate, abi, boundary, allocator, boundary_kind)
-        }
-        _ => (
-            RepresentationCandidate::None,
-            NominalAbi::Rust,
-            PinnedBoundary::None,
-            AllocatorIdentity::NotApplicable,
-            BoundaryKind::None,
-        ),
+) -> AdtMeta {
+    let did = definition.did();
+    let candidate = classify_representation_candidate(tcx, ty, definition, arguments);
+    let abi = if definition.repr().transparent() {
+        NominalAbi::Transparent
+    } else if definition.repr().c() {
+        NominalAbi::C
+    } else {
+        NominalAbi::Rust
     };
-    TypeMeta {
+    let boundary = if is_host_boundary_ty(tcx, ty) {
+        PinnedBoundary::Host
+    } else {
+        PinnedBoundary::None
+    };
+    let matches_default = match candidate {
+        RepresentationCandidate::Box | RepresentationCandidate::Vec => {
+            allocator_matches_global(tcx, arguments, 1)
+        }
+        RepresentationCandidate::BTreeMap => allocator_matches_global(tcx, arguments, 2),
+        _ => None,
+    };
+    let allocator = allocator_identity(candidate, matches_default);
+    let boundary_kind = classify_boundary_cached(tcx, did, boundary_cache);
+    AdtMeta {
         candidate,
         abi,
         boundary,
         allocator,
         iterator: iterator_identity(tcx, ty),
         boundary_kind,
-        // Interned into `TypeMeta::tag_key` by `TypeCx::type_id` via `enum_tag_key`.
-        tag_key: None,
     }
 }
 

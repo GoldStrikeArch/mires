@@ -74,9 +74,67 @@ use crate::jir::repr::{CellId, RBlockId, ValueId};
 use crate::jir::semantic::TypeId;
 use crate::jir::types::{TypeKind, TypeTable};
 
-/// The origin an op or value carries when the item was encoded without an origin table.
-/// `OriginTable::origin` answers `None` for it.
+/// Wire/IR sentinel origin carried by `mires_jir_ssa` ops encoded without an origin table.
+///
+/// Prefer [`origin_opt`] to convert raw [`OriginId`] values to `Option<OriginId>` at the lowering
+/// boundary rather than comparing against this sentinel directly.
 pub const NO_ORIGIN: OriginId = OriginId(u32::MAX);
+
+/// Converts a raw [`OriginId`] from JIR-R into `Option<OriginId>`, turning [`NO_ORIGIN`] into
+/// `None`.
+#[must_use]
+pub const fn origin_opt(id: OriginId) -> Option<OriginId> {
+    if id.0 == NO_ORIGIN.0 {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Collision-safe control names allocated together for functions containing `RTerm::Invoke`.
+///
+/// Guarantees that whenever a function has any protected invoke block, its per-block success flags,
+/// shared `$exception` binding, and `$caught` catch parameter are all present together.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvokePlan {
+    /// Per-invoke-block boolean/numeric completion flag name (`$invokeN`).
+    pub blocks: BTreeMap<RBlockId, String>,
+    /// Shared local holding the caught exception across cleanup blocks (`$exception`).
+    pub exception: String,
+    /// Catch-clause parameter name (`$caught`).
+    pub catch: String,
+}
+
+impl InvokePlan {
+    /// Returns `(success_flag, exception_local, catch_param)` for invoke block `block`.
+    #[must_use]
+    pub fn for_block(&self, block: RBlockId) -> Option<(&str, &str, &str)> {
+        let success = self.blocks.get(&block)?.as_str();
+        Some((success, self.exception.as_str(), self.catch.as_str()))
+    }
+
+    /// Returns the completion flag name for invoke block `block`.
+    #[must_use]
+    pub fn block_flag(&self, block: RBlockId) -> Option<&str> {
+        self.blocks.get(&block).map(String::as_str)
+    }
+
+    /// Iterates every prelude-declared local introduced for invoke lowering (all block flags plus
+    /// the shared exception binding; excludes the catch-clause parameter).
+    pub fn declared_locals(&self) -> impl Iterator<Item = &str> {
+        self.blocks
+            .values()
+            .map(String::as_str)
+            .chain(std::iter::once(self.exception.as_str()))
+    }
+
+    /// Iterates every control name introduced for invoke lowering (block flags, exception
+    /// binding, and catch parameter).
+    pub fn all_names(&self) -> impl Iterator<Item = &str> {
+        self.declared_locals()
+            .chain(std::iter::once(self.catch.as_str()))
+    }
+}
 
 /// The JavaScript name of the trailing caller `Location` parameter (v1
 /// `intrinsics::CALLER_LOCATION_PARAM`).
@@ -164,10 +222,9 @@ pub struct Plan {
     pub globals: BTreeSet<String>,
     /// Values whose expression is spelled at their single use site and never declared.
     pub inline: BTreeSet<ValueId>,
-    /// Collision-safe control names for protected operations and their exception.
-    pub invoke_names: BTreeMap<RBlockId, String>,
-    pub exception_name: Option<String>,
-    pub catch_name: Option<String>,
+    /// Collision-safe control names for protected operations and their exception, populated
+    /// together iff the function contains at least one `RTerm::Invoke`.
+    pub invoke: Option<InvokePlan>,
     /// The JavaScript name of every value.
     pub names: BTreeMap<ValueId, String>,
     /// Fat-slice values carried as local `buf`/`off`/`len` lanes. Uses that need the canonical

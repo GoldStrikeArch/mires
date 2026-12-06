@@ -16,6 +16,8 @@ pub use map::MapLowerConfig;
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::{EffectMask, ShimHelper};
+
 use crate::item::{JsName, LinkItem};
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
@@ -53,12 +55,13 @@ pub struct SemanticOp {
     pub slots: &'static [SlotRequirement],
     /// The carrier family the operation participates in.
     pub carriers: &'static [Carrier],
-    pub effects: Effects,
+    /// Canonical effect bitmask from the single-source runtime effect model.
+    pub effect_mask: EffectMask,
     /// The operation-specific half of validation: argument and return types beyond the slots.
     pub legality: fn(&LowerCx<'_>) -> Result<(), SemanticDecline>,
     pub lower: LowerFn,
-    /// Every `__rt.*` member a lowering of this op may reach.
-    pub helpers: &'static [&'static str],
+    /// Every canonical [`ShimHelper`] a lowering of this op may reach.
+    pub shim_helpers: &'static [ShimHelper],
     pub deps: Deps,
 }
 
@@ -66,16 +69,9 @@ pub struct SemanticOp {
 pub type LowerFn = fn(
     &LowerCx<'_>,
     Option<Carrier>,
-    &mut BTreeSet<&'static str>,
+    &mut BTreeSet<ShimHelper>,
     &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline>;
-
-/// What an operation does, as `analysis/effects.rs` consumes it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Effects {
-    pub can_throw: bool,
-    pub mutates: bool,
-}
 
 /// Linker facts a lowering needs beyond the shim.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,7 +206,7 @@ pub struct Rewrite {
     pub operation: StandardOperation,
     pub parameters: Vec<String>,
     pub statements: Vec<Stmt>,
-    pub runtime_helpers: BTreeSet<&'static str>,
+    pub runtime_helpers: BTreeSet<ShimHelper>,
     pub item_references: BTreeSet<JsName>,
 }
 
@@ -243,26 +239,14 @@ const VALUE_RECEIVER_BOX: &[SlotRequirement] = &[SlotRequirement::argument(
     NATIVE_BOX,
 )];
 
-const PURE: Effects = Effects {
-    can_throw: false,
-    mutates: false,
-};
-const THROWS: Effects = Effects {
-    can_throw: true,
-    mutates: false,
-};
-const MUTATES: Effects = Effects {
-    can_throw: false,
-    mutates: true,
-};
-const THROWS_AND_MUTATES: Effects = Effects {
-    can_throw: true,
-    mutates: true,
-};
+const PURE: EffectMask = EffectMask::PURE;
+const THROWS: EffectMask = EffectMask::MAY_THROW;
+const MUTATES: EffectMask = EffectMask::WRITES_HEAP;
+const THROWS_AND_MUTATES: EffectMask = EffectMask::MAY_THROW.union(EffectMask::WRITES_HEAP);
 
 macro_rules! op {
     ($name:ident, $id:ident, $parameters:expr, $slots:expr, $carriers:expr, $effects:expr,
-     $legality:path, $lower:path, $helpers:expr) => {
+     $legality:path, $lower:path, [$($helper:expr),* $(,)?]) => {
         op!(
             $name,
             $id,
@@ -272,21 +256,21 @@ macro_rules! op {
             $effects,
             $legality,
             $lower,
-            $helpers,
+            [$($helper),*],
             Deps::None
         );
     };
     ($name:ident, $id:ident, $parameters:expr, $slots:expr, $carriers:expr, $effects:expr,
-     $legality:path, $lower:path, $helpers:expr, $deps:expr) => {
+     $legality:path, $lower:path, [$($helper:expr),* $(,)?], $deps:expr) => {
         pub(super) static $name: SemanticOp = SemanticOp {
             id: StandardOperation::$id,
             parameters: $parameters,
             slots: $slots,
             carriers: $carriers,
-            effects: $effects,
+            effect_mask: $effects,
             legality: $legality,
             lower: $lower,
-            helpers: $helpers,
+            shim_helpers: &[$($helper),*],
             deps: $deps,
         };
     };
@@ -299,85 +283,85 @@ mod ops {
     use super::*;
 
     op!(BOX_DROP, BoxDrop, 1, MUT_RECEIVER_BOX, NATIVE_BOX, MUTATES,
-        drop::legality_box_drop, drop::box_drop, &[], Deps::BoxPointeeDropGlue);
+        drop::legality_box_drop, drop::box_drop, [], Deps::BoxPointeeDropGlue);
     op!(BTREE_MAP_NEW, BTreeMapNew, 0, RESULT_MAP, NATIVE_MAP, PURE,
-        map::legality_new, map::btree_map_new, &[]);
+        map::legality_new, map::btree_map_new, []);
     op!(BTREE_MAP_LEN, BTreeMapLen, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_len, map::btree_map_len, &[]);
+        map::legality_len, map::btree_map_len, []);
     op!(BTREE_MAP_IS_EMPTY, BTreeMapIsEmpty, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_is_empty, map::btree_map_is_empty, &[]);
+        map::legality_is_empty, map::btree_map_is_empty, []);
     op!(BTREE_MAP_CLEAR, BTreeMapClear, 1, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
-        map::legality_unit, map::btree_map_clear, &[]);
+        map::legality_unit, map::btree_map_clear, []);
     op!(BTREE_MAP_CONTAINS_KEY, BTreeMapContainsKey, 2, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_contains_key, map::btree_map_contains_key, &[]);
+        map::legality_contains_key, map::btree_map_contains_key, []);
     op!(BTREE_MAP_GET, BTreeMapGet, 2, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_get, map::btree_map_get, &[]);
+        map::legality_get, map::btree_map_get, []);
     op!(BTREE_MAP_GET_MUT, BTreeMapGetMut, 2, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
-        map::legality_get_mut, map::btree_map_get, &[]);
+        map::legality_get_mut, map::btree_map_get, []);
     op!(BTREE_MAP_INSERT, BTreeMapInsert, 3, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
-        map::legality_insert, map::btree_map_insert, &[]);
+        map::legality_insert, map::btree_map_insert, []);
     op!(BTREE_MAP_REMOVE, BTreeMapRemove, 2, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
-        map::legality_remove, map::btree_map_remove, &[]);
+        map::legality_remove, map::btree_map_remove, []);
     op!(BTREE_MAP_DROP, BTreeMapDrop, 1, MUT_RECEIVER_MAP, NATIVE_MAP, MUTATES,
-        map::legality_unit, map::btree_map_clear, &[]);
+        map::legality_unit, map::btree_map_clear, []);
     op!(BTREE_MAP_ITER, BTreeMapIter, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_NEXT, BTreeMapIterNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_NEXT_BACK, BTreeMapIterNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_SIZE_HINT, BTreeMapIterSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_LEN, BTreeMapIterLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_CLONE, BTreeMapIterClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_ITER_DEFAULT, BTreeMapIterDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS, BTreeMapKeys, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_NEXT, BTreeMapKeysNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_NEXT_BACK, BTreeMapKeysNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_SIZE_HINT, BTreeMapKeysSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_LEN, BTreeMapKeysLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_CLONE, BTreeMapKeysClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_KEYS_DEFAULT, BTreeMapKeysDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES, BTreeMapValues, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_NEXT, BTreeMapValuesNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_NEXT_BACK, BTreeMapValuesNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_SIZE_HINT, BTreeMapValuesSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_LEN, BTreeMapValuesLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_CLONE, BTreeMapValuesClone, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_VALUES_DEFAULT, BTreeMapValuesDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER, BTreeMapIntoIter, 1, VALUE_RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_NEXT, BTreeMapIntoIterNext, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_NEXT_BACK, BTreeMapIntoIterNextBack, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_SIZE_HINT, BTreeMapIntoIterSizeHint, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_LEN, BTreeMapIntoIterLen, 1, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_DROP, BTreeMapIntoIterDrop, 1, NO_SLOTS, NATIVE_MAP, MUTATES,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_INTO_ITER_DEFAULT, BTreeMapIntoIterDefault, 0, NO_SLOTS, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
     op!(BTREE_MAP_CLONE, BTreeMapClone, 1, RECEIVER_MAP, NATIVE_MAP, PURE,
-        map::legality_default, map::lower_default, &[]);
+        map::legality_default, map::lower_default, []);
 }
 
 /// The registry of whole-body standard operations (`BoxDrop` and `BTreeMap*`).
@@ -431,7 +415,7 @@ pub fn registry(operation: StandardOperation) -> Option<&'static SemanticOp> {
 /// Effect contract for well-known standard library operations, used by `analysis/effects.rs`
 /// and `analysis/callgraph.rs` so standard container/format calls do not require inspecting
 /// allocator or formatting bodies.
-fn standard_effects(operation: StandardOperation) -> Option<Effects> {
+fn standard_effect_mask(operation: StandardOperation) -> Option<EffectMask> {
     Some(match operation {
         StandardOperation::StringNew
         | StandardOperation::StringLen
@@ -541,16 +525,16 @@ fn standard_effects(operation: StandardOperation) -> Option<Effects> {
     })
 }
 
-/// Returns the sound effect summary for a standard call site, guarding `Clone`-invoking `Vec`
-/// and `BTreeMap` operations so only proven pure `Clone` elements bypass body inspection.
-pub fn call_effects_entry(
+/// Returns the canonical [`EffectMask`] summary for a standard call site, guarding `Clone`-invoking
+/// `Vec` and `BTreeMap` operations so only proven pure `Clone` elements bypass body inspection.
+pub fn call_effect_mask(
     operation: StandardOperation,
     types: Option<&TypeTable>,
     func: &crate::jir::repr::Func,
     result: Option<crate::jir::repr::ValueId>,
     args: &[crate::jir::repr::ValueId],
-) -> Option<Effects> {
-    let effects = standard_effects(operation)?;
+) -> Option<EffectMask> {
+    let effects = standard_effect_mask(operation)?;
     if operation == StandardOperation::BTreeMapClone {
         let types = types?;
         let map_val = *args.first()?;
@@ -561,8 +545,8 @@ pub fn call_effects_entry(
             map_ty = types.peeled(*pointee);
         }
         let map_desc = types.get(map_ty)?;
-        if map_desc.meta.candidate != RepresentationCandidate::BTreeMap
-            || map_desc.meta.allocator != AllocatorIdentity::Global
+        if map_desc.candidate() != RepresentationCandidate::BTreeMap
+            || map_desc.allocator() != AllocatorIdentity::Global
         {
             return None;
         }
@@ -574,8 +558,8 @@ pub fn call_effects_entry(
         let pure_clone = |d: &TypeDescriptor| {
             is_trivial_clone_primitive(d)
                 || is_shared_str(types, d.id)
-                || (d.meta.candidate == RepresentationCandidate::String
-                    && d.meta.allocator == AllocatorIdentity::Global)
+                || (d.candidate() == RepresentationCandidate::String
+                    && d.allocator() == AllocatorIdentity::Global)
         };
         return (pure_clone(key_desc) && pure_clone(val_desc)).then_some(effects);
     }
@@ -604,8 +588,8 @@ pub fn call_effects_entry(
         vec_ty = types.peeled(*pointee);
     }
     let vec_desc = types.get(vec_ty)?;
-    if vec_desc.meta.candidate != RepresentationCandidate::Vec
-        || vec_desc.meta.allocator != AllocatorIdentity::Global
+    if vec_desc.candidate() != RepresentationCandidate::Vec
+        || vec_desc.allocator() != AllocatorIdentity::Global
     {
         return None;
     }
@@ -622,17 +606,16 @@ pub(crate) fn is_trivial_clone_primitive(element: &TypeDescriptor) -> bool {
     matches!(
         element.kind,
         TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float { .. }
-    ) && !element.layout.needs_drop
-        && !element.layout.zst
-        && element.layout.sized
+    ) && !element.layout.needs_drop()
+        && !element.layout.is_zst()
+        && element.layout.is_sized()
 }
 
 /// Returns `(crate_name, item_path)` for an item's JIR origin metadata.
 pub(crate) fn item_origin_info<'a>(item: &'a LinkItem, interns: &'a Interns) -> (&'a str, &'a str) {
     let path = item
         .jir
-        .origins
-        .as_ref()
+        .origins()
         .and_then(|o| interns.str(o.item_path))
         .unwrap_or("");
     (item.crate_name.as_str(), path)
@@ -641,7 +624,9 @@ pub(crate) fn item_origin_info<'a>(item: &'a LinkItem, interns: &'a Interns) -> 
 /// Validates that the signature returns `()`.
 pub(crate) fn legality_unit_return(cx: &LowerCx<'_>) -> Result<(), SemanticDecline> {
     let result = type_get(cx.table, cx.sig.result)?;
-    if !matches!(&result.kind, TypeKind::Tuple(fields) if fields.is_empty()) || !result.layout.zst {
+    if !matches!(&result.kind, TypeKind::Tuple(fields) if fields.is_empty())
+        || !result.layout.is_zst()
+    {
         return Err(SemanticDecline::WrongReturnType);
     }
     Ok(())
@@ -656,7 +641,7 @@ pub fn support_of(
             let op = registry(operation).ok_or(SemanticDecline::UnsupportedOperation(operation))?;
             Ok((op, op.slots))
         }
-        BodySemantic::DropGlue(dropped) => {
+        BodySemantic::DropGlue { ty: dropped, .. } => {
             let argument = cx
                 .sig
                 .arguments
@@ -677,7 +662,7 @@ pub fn support_of(
             if value != dropped {
                 return Err(SemanticDecline::WrongArgumentType(0));
             }
-            match type_get(cx.table, dropped)?.meta.candidate {
+            match type_get(cx.table, dropped)?.candidate() {
                 RepresentationCandidate::Box => {
                     let op = registry(StandardOperation::BoxDrop)
                         .ok_or(SemanticDecline::NotAStandardOperation)?;
@@ -706,6 +691,7 @@ pub fn support_of(
             }
         }
         BodySemantic::Ordinary
+        | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
@@ -904,10 +890,10 @@ fn require_native_type(
         return Err(SemanticDecline::WrongNativeType(requirement.slot));
     };
     let descriptor = type_get(table, ty)?;
-    if descriptor.meta.candidate != candidate
-        || descriptor.meta.allocator != AllocatorIdentity::Global
-        || !descriptor.layout.sized
-        || descriptor.layout.zst
+    if descriptor.candidate() != candidate
+        || descriptor.allocator() != AllocatorIdentity::Global
+        || !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
     {
         return Err(SemanticDecline::WrongNativeType(requirement.slot));
     }
@@ -918,8 +904,8 @@ pub(crate) fn unsigned_bits(descriptor: &TypeDescriptor) -> Result<u32, Semantic
     match descriptor.kind {
         TypeKind::Integer {
             signed: false,
-            bits,
-        } => Ok(bits),
+            width,
+        } => Ok(width.bits()),
         _ => Err(SemanticDecline::WrongReturnType),
     }
 }

@@ -9,7 +9,7 @@ use mires::{js_bindings, js_opaque, HostHandle, JsArray, JsFn, JsObject, JsStrin
 /// An opaque React 19 element handle (`React.ReactElement`).
 #[js_opaque(ts = "React.ReactElement")]
 #[derive(Clone, Copy)]
-pub struct Element(pub HostHandle);
+pub struct Element(HostHandle);
 
 impl Element {
     /// Views this element as a [`ReactNode`].
@@ -37,7 +37,7 @@ impl From<Element> for ReactNode {
 /// JS array of nodes.
 #[js_opaque(ts = "React.ReactNode")]
 #[derive(Clone, Copy)]
-pub struct ReactNode(pub HostHandle);
+pub struct ReactNode(HostHandle);
 
 impl ReactNode {
     /// Returns an empty React node (`null`), which renders nothing.
@@ -91,7 +91,7 @@ impl<T: IntoReactNode> core::iter::FromIterator<T> for ReactNode {
 /// Copying a `Component<P>` copies the underlying JS function reference regardless of whether `P`
 /// implements `Copy`.
 #[js_opaque(ts = "React.ComponentType<any>")]
-pub struct Component<P = ()>(pub HostHandle, PhantomData<fn(P) -> Element>);
+pub struct Component<P = ()>(HostHandle, PhantomData<fn(P) -> Element>);
 
 impl<P> Clone for Component<P> {
     fn clone(&self) -> Self {

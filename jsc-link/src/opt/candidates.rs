@@ -20,7 +20,7 @@
 
 use crate::jir::semantic::TypeId;
 use crate::jir::types::{
-    BoundaryKind, EnumRepr, NominalAbi, NominalForm, PinnedBoundary, TypeKind, TypeTable,
+    AdtKind, BoundaryKind, EnumRepr, NominalAbi, PinnedBoundary, TypeKind, TypeTable,
 };
 
 /// The most fields a scalarized aggregate may have. Above it the per-field block parameters at a
@@ -41,16 +41,18 @@ pub struct EnumShape {
     pub variants: Vec<EnumVariantShape>,
 }
 
-/// The field types of `ty`, in field order, or `None` when a value of it may not be scalarized —
-/// asked of a type alone, so a multi-variant enum has no answer.
-///
-/// This is the question a caller that has only a *type* may ask: the flat call ABI rebuilds a
-/// parameter it took apart, and the fields of an enum depend on which variant the value it is
-/// handed happens to be. `variant` is the variant such a caller means, which is always 0.
-pub fn shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<TypeId>> {
+/// Shape of a non-multi-variant aggregate eligible for scalarization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScalarShape {
+    pub fields: Vec<TypeId>,
+    pub survives_copy: bool,
+}
+
+/// The scalarization shape of `ty`, or `None` when a value of it may not be scalarized — asked of
+/// a type alone, so a multi-variant enum has no answer.
+pub fn scalar_shape(table: &TypeTable, ty: TypeId) -> Option<ScalarShape> {
     if let Some(TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     }) = table.get(ty).map(|d| &d.kind)
     {
@@ -58,7 +60,12 @@ pub fn shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<TypeId>>
             return None;
         }
     }
-    variant_shape(table, ty, variant)
+    let fields = variant_shape(table, ty, 0)?;
+    let survives_copy = shape_survives_copy(table, &fields);
+    Some(ScalarShape {
+        fields,
+        survives_copy,
+    })
 }
 
 /// The field types of `ty`'s `variant`, in field order, or `None` when a value of that shape may
@@ -66,13 +73,13 @@ pub fn shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<TypeId>>
 pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<TypeId>> {
     let descriptor = table.get(ty)?;
     let layout = descriptor.layout;
-    if !layout.sized || layout.zst || layout.needs_drop {
+    if !layout.is_sized() || layout.is_zst() || layout.needs_drop() {
         return None;
     }
-    if descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
-        || descriptor.meta.candidate.is_special_repr()
-        || descriptor.meta.boundary_kind != BoundaryKind::None
+    if descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
+        || descriptor.candidate().is_special_repr()
+        || descriptor.boundary_kind() != BoundaryKind::None
     {
         return None;
     }
@@ -88,7 +95,7 @@ pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<
             own_fields()
         }
         TypeKind::Adt {
-            form: NominalForm::Struct,
+            kind: AdtKind::Struct { .. },
             ..
         } => {
             if variant != 0 {
@@ -110,12 +117,11 @@ pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<
             upvars.clone()
         }
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         } => {
             if !matches!(
-                descriptor.js.enum_repr,
+                table.enum_repr(ty),
                 Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
             ) || variants.iter().any(|v| v.fields.len() > MAX_FIELDS)
             {
@@ -141,13 +147,13 @@ pub fn variant_shape(table: &TypeTable, ty: TypeId, variant: u32) -> Option<Vec<
 pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
     let descriptor = table.get(ty)?;
     let layout = descriptor.layout;
-    if !layout.sized || layout.zst || layout.needs_drop {
+    if !layout.is_sized() || layout.is_zst() || layout.needs_drop() {
         return None;
     }
-    if descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
-        || descriptor.meta.candidate.is_special_repr()
-        || descriptor.meta.boundary_kind != BoundaryKind::None
+    if descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
+        || descriptor.candidate().is_special_repr()
+        || descriptor.boundary_kind() != BoundaryKind::None
     {
         return None;
     }
@@ -155,14 +161,13 @@ pub fn enum_shape(table: &TypeTable, ty: TypeId) -> Option<EnumShape> {
         return None;
     }
     if !matches!(
-        descriptor.js.enum_repr,
+        table.enum_repr(ty),
         Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
     ) {
         return None;
     }
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &descriptor.kind
     else {

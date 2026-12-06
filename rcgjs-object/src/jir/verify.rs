@@ -2,22 +2,26 @@
 //! after encoding and again after every decode so nothing downstream indexes out of bounds.
 //!
 //! What is checked: every `TypeId` resolves in the [`TypeTable`]; every `StrId`/`BytesId`/
-//! `SigId`/`SourceFactId` resolves in the [`Interns`]; locals and blocks are stored at their own
-//! index; local 0 of a function is the return place and the argument locals match the signature;
-//! statics and vtables carry no CFG; block, local, and type references inside statements and
-//! terminators are in range; `Callee::Virtual` dispatches on a `Dynamic` receiver; and (when an
-//! origin table is given) its lengths match the body. Enum-tag consistency and sorted unique type
-//! ids are checked by [`TypeTable::verify`].
+//! `SigId`/`SourceFactId` resolves in the [`Interns`]; local 0 of a function is the return place
+//! and the argument locals match the signature; block, local, and type references inside
+//! statements and terminators are in range; `Callee::Virtual` dispatches on a `Dynamic` receiver;
+//! and (when an origin table is given) its lengths match the body. Enum-tag consistency and sorted
+//! unique type ids are checked by [`TypeTable::verify`].
+//!
+//! Structural invariants made unrepresentable by the schema itself (local/block index identity,
+//! function-only fields on statics/vtables, vtable 3-slot header presence and non-zero align,
+//! static targets & non-empty paths on `ConstTree::StaticField`, `Callee::Indirect` function
+//! operand presence, and `CallSemantic::Host` payload coupling) need no runtime checks here.
 
 use std::fmt;
 
 use super::interns::{BytesId, Interns, StrId};
 use super::origin::{CallerLocation, OriginTable, SourceFactId};
 use super::semantic::{
-    AggregateKind, AssertMessage, BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, Callee,
-    ConstTree, Constant, DirectItemRef, DropGlue, GlobalReference, HostPayload, LocalId, LocalRole,
-    Operand, OperandKind, Place, Projection, Rvalue, StatementKind, StaticStep, Terminator, TypeId,
-    Unwind, VtableEntry,
+    AggregateKind, AssertMessage, BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic,
+    Callee, ConstTree, Constant, DirectItemRef, DropGlue, GlobalReference, HostPayload, LocalId,
+    LocalRole, Operand, OperandKind, Place, Projection, Rvalue, StatementKind, StaticStep,
+    Terminator, TypeId, Unwind, VtableMethod,
 };
 use super::types::{TypeKind, TypeTable};
 
@@ -155,51 +159,46 @@ impl Body {
         if !interns.export_schemas.is_empty() {
             interns.verify_export_schemas()?;
         }
-        types.require(self.signature.result, "function result")?;
-        for argument in &self.signature.arguments {
-            types.require(*argument, "function argument")?;
-        }
-        if let BodySemantic::DropGlue(ty) = self.semantic {
-            types.require(ty, "drop glue")?;
-        }
 
-        match &self.kind {
-            BodyKind::Function { locals, blocks } => {
-                for (index, local) in locals.iter().enumerate() {
-                    if local.id.0 as usize != index {
-                        return Err(VerifyError::new(format!(
-                            "late-IR local {} is stored at index {index}",
-                            local.id.0
-                        )));
-                    }
+        match self {
+            Body::Function(func) => {
+                types.require(func.signature.result, "function result")?;
+                for argument in &func.signature.arguments {
+                    types.require(*argument, "function argument")?;
+                }
+                if let BodySemantic::DropGlue { ty, .. } = func.semantic {
+                    types.require(ty, "drop glue")?;
+                }
+                for local in &func.locals {
                     types.require(local.ty, "local")?;
                 }
-                if let Some(spread) = self.signature.abi.spread {
-                    if (spread.local.0 as usize) >= locals.len() {
+                if let Some(spread) = func.signature.abi.spread {
+                    if (spread.local.0 as usize) >= func.locals.len() {
                         return Err(VerifyError::new(
                             "late-IR spread argument names a missing local",
                         ));
                     }
                 }
-                if locals.first().map(|local| local.role) != Some(LocalRole::Return) {
+                if func.locals.first().map(|local| local.role) != Some(LocalRole::Return) {
                     return Err(VerifyError::new(
                         "late-IR function local 0 is not the return place",
                     ));
                 }
-                if blocks.is_empty() {
+                if func.blocks.is_empty() {
                     return Err(VerifyError::new("late-IR function has no entry block"));
                 }
-                let arguments: Vec<_> = locals
+                let arguments: Vec<_> = func
+                    .locals
                     .iter()
                     .filter(|local| local.role == LocalRole::Argument)
                     .map(|local| local.ty)
                     .collect();
-                if arguments != self.signature.arguments {
+                if arguments != func.signature.arguments {
                     return Err(VerifyError::new(
                         "late-IR signature does not match argument locals",
                     ));
                 }
-                if locals[LocalId(0)].ty != self.signature.result {
+                if func.locals[LocalId(0)].ty != func.signature.result {
                     return Err(VerifyError::new(
                         "late-IR signature does not match the return local",
                     ));
@@ -207,58 +206,39 @@ impl Body {
                 let context = Context {
                     types,
                     interns,
-                    locals: locals.len(),
-                    blocks: blocks.len(),
+                    locals: func.locals.len(),
+                    blocks: func.blocks.len(),
                 };
-                for (index, block) in blocks.iter().enumerate() {
-                    if block.id.0 as usize != index {
-                        return Err(VerifyError::new(format!(
-                            "late-IR block {} is stored at index {index}",
-                            block.id.0
-                        )));
-                    }
+                for block in &func.blocks {
                     verify_block(block, &context)?;
                 }
             }
-            BodyKind::Static { init, .. } => {
-                if self.signature.abi.spread.is_some() {
-                    return Err(VerifyError::new(
-                        "late-IR spread argument names a missing local",
-                    ));
-                }
+            Body::Static(static_body) => {
+                types.require(static_body.ty, "static type")?;
                 let context = Context {
                     types,
                     interns,
                     locals: 0,
                     blocks: 0,
                 };
-                verify_const_tree(init, &context)?;
+                verify_const_tree(&static_body.init, &context)?;
             }
-            BodyKind::Vtable {
-                concrete, entries, ..
-            } => {
-                if self.signature.abi.spread.is_some() {
-                    return Err(VerifyError::new(
-                        "late-IR spread argument names a missing local",
-                    ));
-                }
-                types.require(*concrete, "vtable concrete type")?;
+            Body::Vtable(vtable) => {
+                types.require(vtable.concrete, "vtable concrete type")?;
                 let context = Context {
                     types,
                     interns,
                     locals: 0,
                     blocks: 0,
                 };
-                for entry in entries {
-                    match entry {
-                        VtableEntry::Drop(Some(item)) | VtableEntry::Method(item) => {
-                            context.item_ref(item)?;
-                        }
-                        VtableEntry::TraitVPtr(name) => context.str(*name)?,
-                        VtableEntry::Drop(None)
-                        | VtableEntry::Size(_)
-                        | VtableEntry::Align(_)
-                        | VtableEntry::Vacant => {}
+                if let Some(drop_fn) = &vtable.drop_in_place {
+                    context.item_ref(drop_fn)?;
+                }
+                for method in &vtable.methods {
+                    match method {
+                        VtableMethod::Method(item) => context.item_ref(item)?,
+                        VtableMethod::TraitVPtr(name) => context.str(*name)?,
+                        VtableMethod::Vacant => {}
                     }
                 }
             }
@@ -295,8 +275,8 @@ impl Body {
         let in_range =
             |ids: &[super::origin::OriginId]| ids.iter().all(|id| (id.0 as usize) < count);
         if !in_range(&origins.statements)
-            || !in_range(&origins.terminators)
-            || !in_range(&origins.locals)
+            || !in_range(origins.terminators.as_slice())
+            || !in_range(origins.locals.as_slice())
             || !origins
                 .origins
                 .iter()
@@ -399,8 +379,8 @@ fn verify_constant(constant: &Constant, context: &Context<'_>) -> Result<(), Ver
 
 fn verify_global(target: &GlobalReference, context: &Context<'_>) -> Result<(), VerifyError> {
     match target {
-        GlobalReference::Function { link_name, .. } => context.str(*link_name),
-        GlobalReference::Static { link_name, .. } => context.str(*link_name),
+        GlobalReference::Function(item) => context.str(item.link_name),
+        GlobalReference::Static(target) => context.str(target.link_name),
         GlobalReference::Type(ty) => context.ty(*ty),
     }
 }
@@ -409,7 +389,10 @@ fn verify_const_tree(tree: &ConstTree, context: &Context<'_>) -> Result<(), Veri
     match tree {
         ConstTree::Aggregate(fields)
         | ConstTree::Variant { fields, .. }
-        | ConstTree::Slice(fields) => fields
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => fields
             .iter()
             .try_for_each(|field| verify_const_tree(field, context)),
         ConstTree::Reference(value) => verify_const_tree(value, context),
@@ -424,12 +407,7 @@ fn verify_const_tree(tree: &ConstTree, context: &Context<'_>) -> Result<(), Veri
         }
         ConstTree::Global { target, .. } => verify_global(target, context),
         ConstTree::StaticField { target, path } => {
-            if !matches!(target, GlobalReference::Static { .. }) || path.is_empty() {
-                return Err(VerifyError::new(
-                    "late-IR static field constant must name a static with a non-empty path",
-                ));
-            }
-            verify_global(target, context)?;
+            context.str(target.link_name)?;
             for step in path {
                 if let StaticStep::Field(name) = step {
                     context.str(*name)?;
@@ -438,12 +416,7 @@ fn verify_const_tree(tree: &ConstTree, context: &Context<'_>) -> Result<(), Veri
             Ok(())
         }
         ConstTree::StaticSlice { target, path, .. } => {
-            if !matches!(target, GlobalReference::Static { .. }) {
-                return Err(VerifyError::new(
-                    "late-IR static slice constant must name a static",
-                ));
-            }
-            verify_global(target, context)?;
+            context.str(target.link_name)?;
             for step in path {
                 if let StaticStep::Field(name) = step {
                     context.str(*name)?;
@@ -510,8 +483,8 @@ fn verify_terminator(terminator: &Terminator, context: &Context<'_>) -> Result<(
             if let Some(target) = async_drop {
                 context.block(*target)?;
             }
-            if let DropGlue::Direct { link_name, .. } = glue {
-                context.str(*link_name)?;
+            if let DropGlue::Direct(item) = glue {
+                context.str(item.link_name)?;
             }
             Ok(())
         }
@@ -544,14 +517,16 @@ fn verify_terminator(terminator: &Terminator, context: &Context<'_>) -> Result<(
 }
 
 fn verify_call(call: &Call, context: &Context<'_>) -> Result<(), VerifyError> {
-    verify_operand(&call.function, context)?;
     match &call.callee {
-        Callee::Direct { item, link_name } => context.item_ref(&DirectItemRef {
-            item: *item,
-            link_name: *link_name,
-        })?,
+        Callee::Direct(item) => context.item_ref(item)?,
         Callee::Foreign { symbol, .. } => context.str(*symbol)?,
-        Callee::Indirect { signature } => context.ty(*signature)?,
+        Callee::Indirect {
+            function,
+            signature,
+        } => {
+            verify_operand(function, context)?;
+            context.ty(*signature)?;
+        }
         Callee::Intrinsic {
             name,
             types,
@@ -585,20 +560,21 @@ fn verify_call(call: &Call, context: &Context<'_>) -> Result<(), VerifyError> {
     if let CallerLocation::Site(location) = call.track_caller {
         context.source_fact(location)?;
     }
-    match &call.host {
-        Some(HostPayload::Extern(bytes)) | Some(HostPayload::Block(bytes)) => {
-            context.bytes(*bytes)?;
+    if let CallSemantic::Host(payload) = &call.semantic {
+        match payload {
+            HostPayload::Extern(bytes) | HostPayload::Block(bytes) => {
+                context.bytes(*bytes)?;
+            }
+            HostPayload::Marker {
+                section, helpers, ..
+            } => {
+                context.str(*section)?;
+                verify_helpers(helpers, context)?;
+            }
+            HostPayload::Map { marker } => {
+                context.str(*marker)?;
+            }
         }
-        Some(HostPayload::Marker {
-            section, helpers, ..
-        }) => {
-            context.str(*section)?;
-            verify_helpers(helpers, context)?;
-        }
-        Some(HostPayload::Map { marker }) => {
-            context.str(*marker)?;
-        }
-        None => {}
     }
     Ok(())
 }
@@ -657,10 +633,12 @@ fn verify_assert_message(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
     use crate::jir::origin::SourceFact;
-    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Local, Signature};
-    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Local, Signature};
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
 
     fn bool_table() -> (Interns, TypeId) {
         let mut interns = Interns::new();
@@ -669,13 +647,7 @@ mod tests {
             id: bool_ty,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                align: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -685,7 +657,6 @@ mod tests {
                 peeled: bool_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -696,55 +667,13 @@ mod tests {
 
     fn assert_body(bool_ty: TypeId, track_caller: CallerLocation) -> Body {
         use crate::index_vec::IndexVec;
-        Body {
+        Body::Function(FnBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
                     local_hash: 1,
                 },
                 instantiation: 0,
-            },
-            kind: BodyKind::Function {
-                locals: IndexVec::from(vec![
-                    Local {
-                        id: LocalId(0),
-                        role: LocalRole::Return,
-                        ty: bool_ty,
-                    },
-                    Local {
-                        id: LocalId(1),
-                        role: LocalRole::Argument,
-                        ty: bool_ty,
-                    },
-                ]),
-                blocks: IndexVec::from(vec![
-                    BasicBlock {
-                        id: BlockId(0),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Assert {
-                            condition: Operand {
-                                ty: bool_ty,
-                                kind: OperandKind::Copy(Place {
-                                    local: LocalId(1),
-                                    projection: Vec::new(),
-                                    ty: bool_ty,
-                                }),
-                            },
-                            expected: true,
-                            message: AssertMessage::NullPointer,
-                            target: BlockId(1),
-                            unwind: Unwind::Continue,
-                            track_caller,
-                        },
-                    },
-                    BasicBlock {
-                        id: BlockId(1),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Return,
-                    },
-                ]),
             },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
@@ -755,7 +684,43 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-        }
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: bool_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: bool_ty,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Assert {
+                        condition: Operand {
+                            ty: bool_ty,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: bool_ty,
+                            }),
+                        },
+                        expected: true,
+                        message: AssertMessage::NullPointer,
+                        target: BlockId(1),
+                        unwind: Unwind::Continue,
+                        track_caller,
+                    },
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        })
     }
 
     #[test]

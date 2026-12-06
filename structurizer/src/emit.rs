@@ -8,13 +8,36 @@ use crate::cfg::{BlockId, Cfg, Term};
 use crate::dom::Dom;
 use crate::dtree::{build_if, build_switch_sorted, DTree};
 use crate::order::Order;
-use crate::region::{Label, Region, Scrut, TmpId};
-use crate::{Options, StructureError, StructureStats};
+use crate::region::{CaseId, Label, Region, Scrut, SelId, SwitchArm, TmpId};
+use crate::{DispatchStats, Options, StructureError, StructureStats};
 
 /// A region tree that still refers to blocks instead of holding their
 /// payloads. `Block(b)` stands for the statements of `b`, a condition payload
 /// for the scrutinee of `b`'s terminator.
 pub(crate) type Skeleton = Region<BlockId, BlockId>;
+
+/// Internal emission failure: either hitting [`MAX_DEPTH`] (handled by
+/// [`crate::structure`] via whole-body dispatch fallback) or a structural error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EmitAbort {
+    TooDeep,
+    Error(StructureError),
+}
+
+impl EmitAbort {
+    fn into_structure_error(self) -> StructureError {
+        match self {
+            Self::TooDeep => StructureError::Internal("dispatch nesting exceeded depth limit"),
+            Self::Error(err) => err,
+        }
+    }
+}
+
+impl From<StructureError> for EmitAbort {
+    fn from(err: StructureError) -> Self {
+        Self::Error(err)
+    }
+}
 
 /// Bound on how deeply regions nest. Beyond this the emitted code would be
 /// hard on JavaScript parsers, and the recursive walks here would be hard on
@@ -94,18 +117,6 @@ impl ExitId {
     }
 }
 
-/// Identifies a case of a [`Region::Dispatch`] switch.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct CaseId(u32);
-
-impl CaseId {
-    const ENTRY: CaseId = CaseId(0);
-
-    fn raw(self) -> u32 {
-        self.0
-    }
-}
-
 /// Truncates the scope stack back to its saved length on drop, keeping early
 /// `?` returns fail-safe.
 struct ScopeGuard<'a> {
@@ -140,10 +151,10 @@ impl Drop for ScopeGuard<'_> {
     }
 }
 
-fn next_depth(depth: u32) -> Result<u32, StructureError> {
+fn next_depth(depth: u32) -> Result<u32, EmitAbort> {
     let next = depth + 1;
     if next > MAX_DEPTH {
-        return Err(StructureError::TooDeep);
+        return Err(EmitAbort::TooDeep);
     }
     Ok(next)
 }
@@ -169,7 +180,7 @@ enum SKind {
     /// Past the end of a labeled block: `break label`.
     Forward,
     /// Around the dispatch loop: `sel = case; continue`.
-    Dispatch { sel: TmpId, case: CaseId },
+    Dispatch { sel: SelId, case: CaseId },
 }
 
 /// One entry of the scope stack: the block reached by leaving `label` the way
@@ -201,7 +212,8 @@ pub(crate) struct Emitter<'a, S, C> {
     /// Set when some jump leaves a loop or a switch, so the code after it is
     /// known to be reachable.
     exit_used: Vec<bool>,
-    next_tmp: u32,
+    /// Shared monotonic allocator for both [`TmpId`] and [`SelId`].
+    next_var: u32,
 }
 
 impl<'a, S, C> Emitter<'a, S, C> {
@@ -210,43 +222,44 @@ impl<'a, S, C> Emitter<'a, S, C> {
         order: &'a Order,
         dom: &'a Dom,
         opts: &'a Options,
-        stats: StructureStats,
+        irreducible: bool,
     ) -> Emitter<'a, S, C> {
         Emitter {
             cfg,
             order,
             dom,
             opts,
-            stats,
+            stats: StructureStats {
+                irreducible,
+                dispatch: DispatchStats::None,
+            },
             visited: vec![false; cfg.blocks.len()],
             label_used: Vec::new(),
             exit_used: Vec::new(),
-            next_tmp: 0,
+            next_var: 0,
         }
     }
 
-    pub(crate) fn stats(&self) -> StructureStats {
-        self.stats
-    }
-
     /// The whole body as nested loops and labeled blocks.
-    pub(crate) fn run(&mut self) -> Result<Skeleton, StructureError> {
-        let entry = *self.order.rpo.first().ok_or(StructureError::EmptyCfg)?;
+    ///
+    /// Consumes `self` by value so a spent emitter can never be run twice.
+    pub(crate) fn run(mut self) -> Result<(Skeleton, StructureStats), EmitAbort> {
+        let entry = self.order.entry;
         let mut stack = Vec::new();
         let emitted = self.compile_block(entry, &mut stack, Ft::Return, 0)?;
         let skel = Region::seq(emitted.code);
         for &b in &self.order.rpo {
             if !self.visited[b.index()] {
-                return Err(StructureError::Internal(
-                    "a reachable block was not emitted",
-                ));
+                return Err(StructureError::Internal("a reachable block was not emitted").into());
             }
         }
-        Ok(self.drop_unused_labels(skel))
+        let skel = self.drop_unused_labels(skel);
+        Ok((skel, self.stats))
     }
 
     /// The whole body as one flat dispatch loop.
     ///
+    /// Consumes `self` by value so a spent emitter can never be run twice.
     /// This is what [`Options::force_dispatch`] asks for and what a body the
     /// nested form fails on falls back to: no block is placed relative to any
     /// other, so nothing has to nest.
@@ -256,10 +269,9 @@ impl<'a, S, C> Emitter<'a, S, C> {
     /// predecessor's case, and a jump to the case emitted next falls through
     /// instead of assigning the selector, so only the blocks control can reach
     /// from several places pay for a case of their own.
-    pub(crate) fn run_dispatch(&mut self) -> Result<Skeleton, StructureError> {
-        self.stats.dispatch_fallbacks += 1;
-        self.stats.whole_body_dispatch = true;
-        let sel = self.fresh_tmp();
+    pub(crate) fn run_dispatch(mut self) -> Result<(Skeleton, StructureStats), StructureError> {
+        self.stats.dispatch = DispatchStats::WholeBody;
+        let sel = self.fresh_sel();
         let label = self.fresh_label();
 
         // The entry is never absorbed: case 0 is where the dispatch starts.
@@ -315,7 +327,9 @@ impl<'a, S, C> Emitter<'a, S, C> {
                         continue;
                     }
                 }
-                let tail = self.compile_branch_or_test(branch, &mut stack, ft, 0)?;
+                let tail = self
+                    .compile_branch_or_test(branch, &mut stack, ft, 0)
+                    .map_err(EmitAbort::into_structure_error)?;
                 body.append(tail);
                 break;
             }
@@ -333,15 +347,19 @@ impl<'a, S, C> Emitter<'a, S, C> {
             }
         }
         let skel = Region::Seq(vec![
-            Region::SetSel(sel, CaseId::ENTRY.raw()),
+            Region::SetSel {
+                sel,
+                case: CaseId::ENTRY,
+            },
             Region::Dispatch {
                 sel,
                 label: Some(label),
-                cases: cases.into_iter().map(|(c, r)| (c.raw(), r)).collect(),
+                cases,
                 trailing_break: last_flow.falls_through(),
             },
         ]);
-        Ok(self.drop_unused_labels(skel))
+        let skel = self.drop_unused_labels(skel);
+        Ok((skel, self.stats))
     }
 
     fn fresh_label(&mut self) -> Label {
@@ -367,8 +385,15 @@ impl<'a, S, C> Emitter<'a, S, C> {
     }
 
     fn fresh_tmp(&mut self) -> TmpId {
-        self.next_tmp += 1;
-        TmpId(self.next_tmp - 1)
+        let id = self.next_var;
+        self.next_var += 1;
+        TmpId(id)
+    }
+
+    fn fresh_sel(&mut self) -> SelId {
+        let id = self.next_var;
+        self.next_var += 1;
+        SelId(id)
     }
 
     fn used(&self, l: Label) -> Option<Label> {
@@ -426,7 +451,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         if !self.heads_a_loop(pc) {
             return self.compile_block_no_loop(pc, stack, ft, depth);
         }
@@ -468,7 +493,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         mut depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         let mut emitted = Emitted::fallthrough(Vec::new());
         loop {
             let (stmts, branch) = self.take_block(pc)?;
@@ -526,7 +551,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
             // (`[x_0, x_1, ..., x_{k-1}]`), outermost first.
             let inner_depth = depth.saturating_add(new_scopes.len() as u32);
             if inner_depth > MAX_DEPTH {
-                return Err(StructureError::TooDeep);
+                return Err(EmitAbort::TooDeep);
             }
             let labels: Vec<Label> = (0..new_scopes.len()).map(|_| self.fresh_label()).collect();
             let outer_block = {
@@ -589,10 +614,10 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         let next = next_depth(depth)?;
-        self.stats.dispatch_fallbacks += 1;
-        let sel = self.fresh_tmp();
+        self.stats.dispatch.record_scoped();
+        let sel = self.fresh_sel();
         let label = self.fresh_label();
         let exit = self.fresh_exit();
         let mut stack = ScopeGuard::new(stack);
@@ -645,14 +670,17 @@ impl<'a, S, C> Emitter<'a, S, C> {
         }
         let cases = cases
             .into_iter()
-            .map(|(case, code)| (case.raw(), Region::seq(code)))
+            .map(|(case, code)| (case, Region::seq(code)))
             .collect();
 
         let flow = self.exit_flow(exit).join(last_flow);
         Ok(Emitted::new(
             flow,
             vec![
-                Region::SetSel(sel, CaseId::ENTRY.raw()),
+                Region::SetSel {
+                    sel,
+                    case: CaseId::ENTRY,
+                },
                 Region::Dispatch {
                     sel,
                     label: Some(label),
@@ -671,7 +699,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         if ft == Ft::Block(target) {
             return Ok(Emitted::fallthrough(Vec::new()));
         }
@@ -695,7 +723,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
             }
             SKind::Dispatch { sel, case } => {
                 let l = self.label_for(Br::Continue, target, scope.label, stack);
-                vec![Region::SetSel(sel, case.raw()), Region::Continue(l)]
+                vec![Region::SetSel { sel, case }, Region::Continue(l)]
             }
         };
         Ok(Emitted::diverges(code))
@@ -745,7 +773,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         match branch {
             Branching::Goto(b) => self.compile_branch(b, stack, ft, depth),
             Branching::Return => Ok(Emitted::diverges(vec![Region::Return])),
@@ -784,7 +812,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
         stack: &mut Vec<Scope>,
         ft: Ft,
         depth: u32,
-    ) -> Result<Emitted, StructureError> {
+    ) -> Result<Emitted, EmitAbort> {
         match dtree {
             DTree::Branch(b) => self.compile_branch(*b, stack, ft, depth),
             DTree::If(test, a, b) => {
@@ -818,7 +846,7 @@ impl<'a, S, C> Emitter<'a, S, C> {
                 let default = self.compile_branch(*default, &mut stack, ft, next)?;
                 let mut all_flow = default.flow;
                 let default_region = Region::seq(default.code);
-                let mut cases: Vec<(Vec<u128>, Skeleton)> = Vec::with_capacity(arms.len());
+                let mut cases: Vec<SwitchArm<BlockId, BlockId>> = Vec::with_capacity(arms.len());
                 for (values, target) in arms.iter().rev() {
                     let mut arm = self.compile_branch(*target, &mut stack, ft, next)?;
                     if arm.flow.falls_through() {
@@ -826,7 +854,10 @@ impl<'a, S, C> Emitter<'a, S, C> {
                         arm.code.push(Region::Break(None));
                     }
                     all_flow = all_flow.join(arm.flow);
-                    cases.push((values.clone(), Region::seq(arm.code)));
+                    cases.push(SwitchArm {
+                        values: values.clone(),
+                        body: Region::seq(arm.code),
+                    });
                 }
                 cases.reverse();
                 let flow = self.exit_flow(exit).join(all_flow);
@@ -903,7 +934,10 @@ impl<'a, S, C> Emitter<'a, S, C> {
                 scrut,
                 arms: arms
                     .into_iter()
-                    .map(|(v, r)| (v, self.drop_unused_labels(r)))
+                    .map(|arm| SwitchArm {
+                        values: arm.values,
+                        body: self.drop_unused_labels(arm.body),
+                    })
                     .collect(),
                 default: Box::new(self.drop_unused_labels(*default)),
                 label: keep(label),

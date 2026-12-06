@@ -5,8 +5,9 @@ use std::error::Error;
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::SourceFactId;
-use rcgjs_object::jir::semantic::{Callee, ItemId, StandardOperation, Terminator, TypeId};
-use rcgjs_object::object::{self as wire, Object};
+use rcgjs_object::jir::semantic::{BlockId, Callee, ItemId, StandardOperation, Terminator, TypeId};
+use rcgjs_object::jir::summary::SummaryPayload;
+use rcgjs_object::object::{self as wire, RawObject};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -17,8 +18,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // StandardOperation is an append-only enum of unit variants. Decode its actual registry,
     // rather than conflating the number of registered variants with instantiated operations.
-    let registered: Vec<_> = (0..128u8)
-        .map_while(|tag| postcard::from_bytes::<StandardOperation>(&[tag]).ok())
+    let registered: Vec<_> = StandardOperation::iter_all()
         .map(|operation| format!("{operation:?}"))
         .collect();
     if registered.is_empty() {
@@ -82,7 +82,7 @@ fn type_info(interns: &Interns, id: TypeId) -> Result<Value, Box<dyn Error>> {
         "name": descriptor.name.and_then(|name| interns.str(name)),
         "kind": format!("{:?}", descriptor.kind),
         "layout": format!("{:?}", descriptor.layout),
-        "observations": format!("{:?}", descriptor.meta),
+        "observations": format!("{:?}", descriptor.adt_meta()),
         "jsFacts": format!("{:?}", descriptor.js),
         "encodedDescriptorSha256": format!("{:x}", Sha256::digest(postcard::to_allocvec(descriptor)?)),
     }))
@@ -92,7 +92,7 @@ fn emit(
     path: &str,
     member: &str,
     archive_hash: &str,
-    object: &Object,
+    object: &RawObject,
 ) -> Result<(), Box<dyn Error>> {
     let interns = &object.interns;
     let mut rows = Vec::new();
@@ -103,15 +103,25 @@ fn emit(
         let mut calls = Vec::new();
         let signature = if let Some(body) = &body {
             types.extend(body.function_locals().iter().map(|local| local.ty));
-            types.extend(body.signature.arguments.iter().copied());
-            types.insert(body.signature.result);
+            match body {
+                rcgjs_object::jir::Body::Function(fn_body) => {
+                    types.extend(fn_body.signature.arguments.iter().copied());
+                    types.insert(fn_body.signature.result);
+                }
+                rcgjs_object::jir::Body::Static(static_body) => {
+                    types.insert(static_body.ty);
+                }
+                rcgjs_object::jir::Body::Vtable(vtable) => {
+                    types.insert(vtable.concrete);
+                }
+            }
             for (index, block) in body.function_blocks().iter().enumerate() {
                 if let Terminator::Call(call) = &block.terminator {
                     types.extend(call.arguments.iter().map(|argument| argument.ty));
                     types.insert(call.destination.ty);
                     let callee = match &call.callee {
-                        Callee::Direct { item, link_name } => {
-                            json!({"kind": "direct", "item": identity(*item), "symbol": interns.str(*link_name)})
+                        Callee::Direct(target) => {
+                            json!({"kind": "direct", "item": identity(target.item), "symbol": interns.str(target.link_name)})
                         }
                         other => json!({"kind": "other", "descriptor": format!("{other:?}")}),
                     };
@@ -120,28 +130,37 @@ fn emit(
                         .and_then(|table| {
                             table
                                 .terminators
-                                .get(index)
+                                .get(BlockId(index as u32))
                                 .and_then(|id| table.origin(*id))
                         })
                         .and_then(|origin| origin.source);
-                    calls.push(json!({"block": block.id.0, "callee": callee,
-                        "semantic": format!("{:?}", call.semantic), "hostPayload": call.host.as_ref().map(|host| format!("{host:?}")),
+                    calls.push(json!({"block": index, "callee": callee,
+                        "semantic": format!("{:?}", call.semantic), "hostPayload": call.semantic.host_payload().map(|host| format!("{host:?}")),
                         "arguments": call.arguments.iter().map(|argument| format!("{:032x}", argument.ty.0)).collect::<Vec<_>>(),
                         "result": format!("{:032x}", call.destination.ty.0), "location": location(interns, source),
                         "unwind": format!("{:?}", call.unwind)}));
                 }
             }
-            json!({"arguments": body.signature.arguments.iter().map(|id| format!("{:032x}", id.0)).collect::<Vec<_>>(),
-                "result": format!("{:032x}", body.signature.result.0), "abi": format!("{:?}", body.signature.abi)})
+            body.as_fn().map_or(Value::Null, |fn_body| {
+                json!({"arguments": fn_body.signature.arguments.iter().map(|id| format!("{:032x}", id.0)).collect::<Vec<_>>(),
+                    "result": format!("{:032x}", fn_body.signature.result.0), "abi": format!("{:?}", fn_body.signature.abi)})
+            })
         } else {
             Value::Null
         };
+        let availability = match &item.payload {
+            SummaryPayload::Available { .. } => "Available".to_owned(),
+            SummaryPayload::Unavailable { decline } => format!("Unavailable({decline:?})"),
+        };
         rows.push(json!({
             "symbol": item.key.link_name, "item": item.key.item.map(identity),
-            "semanticHash": item.semantic_hash.map(|hash| format!("{hash:?}")),
-            "availability": format!("{:?}", item.availability), "class": item.class.names(),
+            "semanticHash": item.semantic_hash().map(|hash| format!("{hash:?}")),
+            "availability": availability, "class": item.class().names(),
             "kind": format!("{:?}", item.kind), "linkage": format!("{:?}", item.linkage),
-            "bodySemantic": body.as_ref().map(|body| format!("{:?}", body.semantic)),
+            "bodySemantic": body.as_ref().map(|body| match body.semantic() {
+                Some(sem) => format!("{sem:?}"),
+                None => body.kind_str().to_owned(),
+            }),
             "signature": signature, "typeIds": types.into_iter().map(|id| format!("{:032x}", id.0)).collect::<Vec<_>>(),
             "dependencySymbols": item.deps, "calls": calls, "baselineBytes": item.estimated_bytes,
             "itemPath": origins.as_ref().and_then(|table| interns.str(table.item_path)),

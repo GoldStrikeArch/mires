@@ -4,9 +4,74 @@
 //! `mires-jsast`, and `jsc-link` share one canonical definition of identifier validation,
 //! deterministic FNV-1a naming, source locations, and string literal escaping.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+
+use serde::{Deserialize, Serialize};
 
 use crate::opts::StrRepr;
+
+/// A JavaScript identifier the backend owns: the name of a top-level item.
+///
+/// Distinct from a plain `String` so that reachability, linkage, and summaries cannot confuse an
+/// item symbol with a local identifier or diagnostic path.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct JsName(String);
+
+impl JsName {
+    pub fn new(name: String) -> JsName {
+        JsName(name)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for JsName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for JsName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for JsName {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for JsName {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl From<String> for JsName {
+    fn from(name: String) -> Self {
+        Self(name)
+    }
+}
+
+impl From<&str> for JsName {
+    fn from(name: &str) -> Self {
+        Self(name.to_owned())
+    }
+}
+
+impl fmt::Display for JsName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// A position in a Rust source file: where a run of generated JavaScript came from.
 ///

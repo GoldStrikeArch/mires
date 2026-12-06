@@ -6,10 +6,11 @@ use crate::jir::hash::{Hash128, Hasher128};
 use crate::jir::interns::{BytesId, Interns, StrId};
 use crate::jir::origin::{SourceFact, SourceFactId};
 use crate::jir::semantic::{
-    AbiSignature, AssertMessage, BasicBlock, BlockId, Body, BodyKind, Call, CallSemantic, Callee,
-    ConstTree, Constant, DirectItemRef, DropGlue, GlobalReference, HostPayload, Local, LocalId,
+    AbiSignature, AssertMessage, BasicBlock, BlockId, Body, Call, CallSemantic, Callee, ConstTree,
+    Constant, DirectItemRef, DropGlue, FnBody, GlobalReference, HostPayload, Local, LocalId,
     LocalRole, Operand, OperandKind, Place, Projection, Rvalue, Signature, SpreadArgument,
-    Statement, StatementKind, StaticStep, Terminator, Unwind, VtableEntry,
+    Statement, StatementKind, StaticBody, StaticRef, StaticStep, Terminator, Unwind, VtableBody,
+    VtableMethod,
 };
 use crate::jir::JIR_SCHEMA;
 
@@ -146,28 +147,23 @@ impl<'a> Normalizer<'a> {
     }
 
     fn run(mut self, body: &Body) -> NormalizedBody {
-        let kind = match &body.kind {
-            BodyKind::Function {
-                locals: raw_locals,
-                blocks: raw_blocks,
-            } => {
+        let normalized_body = match body {
+            Body::Function(func) => {
                 let order = reverse_postorder(body);
                 for (position, &id) in order.iter().enumerate() {
                     self.blocks.insert(id, BlockId(position as u32));
                 }
                 // The return local and the arguments hold their positions: they are the JavaScript
                 // parameter shape, not an internal numbering.
-                for local in raw_locals {
+                for (id, local) in func.locals.iter_enumerated() {
                     if matches!(local.role, LocalRole::Return | LocalRole::Argument) {
-                        self.local(local.id);
+                        self.local(id);
                     }
                 }
 
-                let lookup: BTreeMap<BlockId, &BasicBlock> =
-                    raw_blocks.iter().map(|block| (block.id, block)).collect();
                 let mut blocks = crate::index_vec::IndexVec::with_capacity(order.len());
-                for (position, id) in order.iter().enumerate() {
-                    let Some(block) = lookup.get(id) else {
+                for id in order {
+                    let Some(block) = func.blocks.get(id) else {
                         continue;
                     };
                     let statements = block
@@ -187,69 +183,72 @@ impl<'a> Normalizer<'a> {
                         .collect();
                     let terminator = self.terminator(&block.terminator);
                     blocks.push(BasicBlock {
-                        id: BlockId(position as u32),
                         cleanup: block.cleanup,
                         statements,
                         terminator,
                     });
                 }
 
+                let signature = Signature {
+                    arguments: func.signature.arguments.clone(),
+                    result: func.signature.result,
+                    abi: AbiSignature {
+                        parameters: func.signature.abi.parameters,
+                        spread: func.signature.abi.spread.map(|spread| SpreadArgument {
+                            local: self.local(spread.local),
+                            arity: spread.arity,
+                        }),
+                        caller_location: func.signature.abi.caller_location,
+                        inline: func.signature.abi.inline,
+                    },
+                };
+
                 // Only the locals the surviving body mentions, in their new order.
-                let mut locals: Vec<Local> = raw_locals
-                    .iter()
-                    .filter_map(|local| {
-                        self.locals.get(&local.id).map(|id| Local {
-                            id: *id,
-                            role: local.role,
-                            ty: local.ty,
-                        })
+                let mut locals: Vec<(LocalId, Local)> = func
+                    .locals
+                    .iter_enumerated()
+                    .filter_map(|(old_id, local)| {
+                        self.locals.get(&old_id).map(|&new_id| (new_id, *local))
                     })
                     .collect();
-                locals.sort_by_key(|local| local.id);
-                BodyKind::Function {
-                    locals: crate::index_vec::IndexVec::from(locals),
+                locals.sort_by_key(|(new_id, _)| *new_id);
+                let locals = crate::index_vec::IndexVec::from(
+                    locals
+                        .into_iter()
+                        .map(|(_, local)| local)
+                        .collect::<Vec<_>>(),
+                );
+                Body::Function(FnBody {
+                    item: func.item,
+                    semantic: func.semantic,
+                    signature,
+                    locals,
                     blocks,
-                }
+                })
             }
-            BodyKind::Static { init, mutable } => BodyKind::Static {
-                init: self.const_tree(init),
-                mutable: *mutable,
-            },
-            BodyKind::Vtable {
-                concrete,
-                trait_ref,
-                entries,
-            } => BodyKind::Vtable {
-                concrete: *concrete,
-                trait_ref: *trait_ref,
-                entries: entries
+            Body::Static(static_body) => Body::Static(StaticBody {
+                item: static_body.item,
+                ty: static_body.ty,
+                init: self.const_tree(&static_body.init),
+                mutable: static_body.mutable,
+            }),
+            Body::Vtable(vtable) => Body::Vtable(VtableBody {
+                item: vtable.item,
+                concrete: vtable.concrete,
+                trait_ref: vtable.trait_ref,
+                drop_in_place: vtable.drop_in_place.map(|target| self.direct_item(target)),
+                size: vtable.size,
+                align: vtable.align,
+                methods: vtable
+                    .methods
                     .iter()
-                    .map(|entry| self.vtable_entry(entry))
+                    .map(|method| self.vtable_method(*method))
                     .collect(),
-            },
-        };
-
-        let signature = Signature {
-            arguments: body.signature.arguments.clone(),
-            result: body.signature.result,
-            abi: AbiSignature {
-                parameters: body.signature.abi.parameters,
-                spread: body.signature.abi.spread.map(|spread| SpreadArgument {
-                    local: self.local(spread.local),
-                    arity: spread.arity,
-                }),
-                caller_location: body.signature.abi.caller_location,
-                inline: body.signature.abi.inline,
-            },
+            }),
         };
 
         NormalizedBody {
-            body: Body {
-                item: body.item,
-                kind,
-                semantic: body.semantic,
-                signature,
-            },
+            body: normalized_body,
             strings: self.strings,
             bytes: self.bytes,
             source_facts: self.source_facts,
@@ -330,14 +329,11 @@ impl<'a> Normalizer<'a> {
 
     // -- the walk --
 
-    fn vtable_entry(&mut self, entry: &VtableEntry) -> VtableEntry {
-        match entry {
-            VtableEntry::Drop(target) => {
-                VtableEntry::Drop(target.map(|target| self.direct_item(target)))
-            }
-            VtableEntry::Method(target) => VtableEntry::Method(self.direct_item(*target)),
-            VtableEntry::TraitVPtr(name) => VtableEntry::TraitVPtr(self.string(*name)),
-            VtableEntry::Size(_) | VtableEntry::Align(_) | VtableEntry::Vacant => *entry,
+    fn vtable_method(&mut self, method: VtableMethod) -> VtableMethod {
+        match method {
+            VtableMethod::Method(target) => VtableMethod::Method(self.direct_item(target)),
+            VtableMethod::TraitVPtr(name) => VtableMethod::TraitVPtr(self.string(name)),
+            VtableMethod::Vacant => VtableMethod::Vacant,
         }
     }
 
@@ -348,12 +344,23 @@ impl<'a> Normalizer<'a> {
         }
     }
 
+    fn static_ref(&mut self, target: StaticRef) -> StaticRef {
+        StaticRef {
+            definition: target.definition,
+            link_name: self.string(target.link_name),
+        }
+    }
+
+    fn static_step(&mut self, step: StaticStep) -> StaticStep {
+        match step {
+            StaticStep::Field(name) => StaticStep::Field(self.string(name)),
+            StaticStep::Index(index) => StaticStep::Index(index),
+        }
+    }
+
     fn drop_glue(&mut self, glue: DropGlue) -> DropGlue {
         match glue {
-            DropGlue::Direct { item, link_name } => DropGlue::Direct {
-                item,
-                link_name: self.string(link_name),
-            },
+            DropGlue::Direct(item) => DropGlue::Direct(self.direct_item(item)),
             other => other,
         }
     }
@@ -454,19 +461,20 @@ impl<'a> Normalizer<'a> {
                     .map(|element| self.const_tree(element))
                     .collect(),
             ),
+            ConstTree::ConstSlot { index, elements } => ConstTree::ConstSlot {
+                index: *index,
+                elements: elements
+                    .iter()
+                    .map(|element| self.const_tree(element))
+                    .collect(),
+            },
             ConstTree::Global { target, offset } => ConstTree::Global {
                 target: self.global(*target),
                 offset: *offset,
             },
             ConstTree::StaticField { target, path } => ConstTree::StaticField {
-                target: self.global(*target),
-                path: path
-                    .iter()
-                    .map(|step| match step {
-                        StaticStep::Field(name) => StaticStep::Field(self.string(*name)),
-                        StaticStep::Index(index) => StaticStep::Index(*index),
-                    })
-                    .collect(),
+                target: self.static_ref(*target),
+                path: path.map_ref(|step| self.static_step(*step)),
             },
             ConstTree::StaticSlice {
                 target,
@@ -474,14 +482,8 @@ impl<'a> Normalizer<'a> {
                 start,
                 length,
             } => ConstTree::StaticSlice {
-                target: self.global(*target),
-                path: path
-                    .iter()
-                    .map(|step| match step {
-                        StaticStep::Field(name) => StaticStep::Field(self.string(*name)),
-                        StaticStep::Index(index) => StaticStep::Index(*index),
-                    })
-                    .collect(),
+                target: self.static_ref(*target),
+                path: path.iter().map(|step| self.static_step(*step)).collect(),
                 start: *start,
                 length: *length,
             },
@@ -500,17 +502,8 @@ impl<'a> Normalizer<'a> {
 
     fn global(&mut self, target: GlobalReference) -> GlobalReference {
         match target {
-            GlobalReference::Function { item, link_name } => GlobalReference::Function {
-                item,
-                link_name: self.string(link_name),
-            },
-            GlobalReference::Static {
-                definition,
-                link_name,
-            } => GlobalReference::Static {
-                definition,
-                link_name: self.string(link_name),
-            },
+            GlobalReference::Function(item) => GlobalReference::Function(self.direct_item(item)),
+            GlobalReference::Static(target) => GlobalReference::Static(self.static_ref(target)),
             GlobalReference::Type(ty) => GlobalReference::Type(ty),
         }
     }
@@ -638,40 +631,47 @@ impl<'a> Normalizer<'a> {
     }
 
     fn call(&mut self, call: &Call) -> Call {
+        let callee = self.callee(&call.callee);
+        let arguments = call
+            .arguments
+            .iter()
+            .map(|argument| self.operand(argument))
+            .collect();
+        let destination = self.place(&call.destination);
+        let target = call.target.map(|block| self.block(block));
+        let unwind = self.unwind(call.unwind);
+        let track_caller = call.track_caller.map_site(|fact| self.source_fact(fact));
+        // A `str` call-site identity (`StandardOperation::is_str`) is only a lowering hint
+        // for `js-str=bytes`; the link step forgets it in every other mode, so it is no part
+        // of what the body means and the hash is the same with or without it.
+        let semantic = match &call.semantic {
+            CallSemantic::Standard(operation) if operation.is_str() => CallSemantic::Ordinary,
+            CallSemantic::Host(host) => CallSemantic::Host(self.host(host)),
+            semantic => semantic.clone(),
+        };
         Call {
-            function: self.operand(&call.function),
-            callee: self.callee(&call.callee),
-            // A `str` call-site identity (`StandardOperation::is_str`) is only a lowering hint
-            // for `js-str=bytes`; the link step forgets it in every other mode, so it is no part
-            // of what the body means and the hash is the same with or without it.
-            semantic: match call.semantic {
-                CallSemantic::Standard(operation) if operation.is_str() => CallSemantic::Ordinary,
-                semantic => semantic,
-            },
-            arguments: call
-                .arguments
-                .iter()
-                .map(|argument| self.operand(argument))
-                .collect(),
-            destination: self.place(&call.destination),
-            target: call.target.map(|block| self.block(block)),
-            unwind: self.unwind(call.unwind),
-            track_caller: call.track_caller.map_site(|fact| self.source_fact(fact)),
-            host: call.host.as_ref().map(|host| self.host(host)),
+            callee,
+            semantic,
+            arguments,
+            destination,
+            target,
+            unwind,
+            track_caller,
         }
     }
 
     fn callee(&mut self, callee: &Callee) -> Callee {
         match callee {
-            Callee::Direct { item, link_name } => Callee::Direct {
-                item: *item,
-                link_name: self.string(*link_name),
-            },
+            Callee::Direct(item) => Callee::Direct(self.direct_item(*item)),
             Callee::Foreign { definition, symbol } => Callee::Foreign {
                 definition: *definition,
                 symbol: self.string(*symbol),
             },
-            Callee::Indirect { signature } => Callee::Indirect {
+            Callee::Indirect {
+                function,
+                signature,
+            } => Callee::Indirect {
+                function: Box::new(self.operand(function)),
                 signature: *signature,
             },
             Callee::Intrinsic {
@@ -783,19 +783,20 @@ pub fn successors(terminator: &Terminator) -> Vec<BlockId> {
 /// Reverse postorder rather than the order the blocks happen to be stored in: two passes that
 /// produce the same CFG may store it differently, and the walk order is a property of the graph.
 pub fn reverse_postorder(body: &Body) -> Vec<BlockId> {
-    let blocks = body.function_blocks();
-    let lookup: BTreeMap<BlockId, &BasicBlock> =
-        blocks.iter().map(|block| (block.id, block)).collect();
-    let Some(entry) = blocks.first().map(|block| block.id) else {
+    let Some(func) = body.as_fn() else {
         return Vec::new();
     };
+    if func.blocks.is_empty() {
+        return Vec::new();
+    }
+    let entry = BlockId(0);
     let children_of = |id: BlockId| {
-        lookup
-            .get(&id)
+        func.blocks
+            .get(id)
             .map(|block| successors(&block.terminator))
             .unwrap_or_default()
     };
-    let mut postorder = Vec::with_capacity(blocks.len());
+    let mut postorder = Vec::with_capacity(func.blocks.len());
     let mut seen: BTreeSet<BlockId> = BTreeSet::new();
     // (block, its successors, index of the next successor to visit); an explicit stack, because a
     // body can be deeper than the native one.

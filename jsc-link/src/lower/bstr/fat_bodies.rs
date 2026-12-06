@@ -1,10 +1,15 @@
 //! Fat-slice `{ $b, $o, $l }` JS AST body builders for `NativeString` bridges and fast
 //! zero-WeakMap `Uint8Array` `core::str` comparison/search operations (`is_fast_str_op`).
 
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::ptr;
+
 use crate::item::LinkItem;
 use crate::jir::semantic::StandardOperation;
 use crate::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use crate::plan::native_types::NativeBody;
+
+use super::{rt_call, ByteStrExpr, FatStrSliceExpr};
 
 /// `(Less, Equal, Greater)` JS expressions for `core::cmp::Ordering`.
 pub type OrderingExprs = (Expr, Expr, Expr);
@@ -29,36 +34,19 @@ pub fn is_fat_str_bridged_nstr_op(op: StandardOperation) -> bool {
 
 /// Helper expression: `s.$l === 0 ? "" : __rt.bstr_of(s.$b, s.$o, s.$l)`.
 pub fn fat_slice_to_bstr(s: Expr) -> Expr {
-    use mires_jsast::ptr;
-    jsast::cond(
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(s.clone(), ptr::LEN),
-            jsast::num(0),
-        ),
-        jsast::string(""),
-        jsast::rt_call(
-            "bstr_of",
-            vec![
-                jsast::member(s.clone(), ptr::BUF),
-                jsast::member(s.clone(), ptr::OFF),
-                jsast::member(s, ptr::LEN),
-            ],
-        ),
-    )
+    FatStrSliceExpr::from_slice(s).into_byte_str().into_expr()
 }
 
 /// Synthesizes the fat-slice bridge `NativeBody` for one `&str`-crossing `NativeString` operation.
 pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
-    use mires_jsast::ptr;
     match op {
         StandardOperation::NativeStrFromStr => {
-            let s = jsast::id("$p0");
+            let s = FatStrSliceExpr::from_slice(jsast::id("$p0"));
             let t = jsast::id("$t");
             NativeBody {
                 parameters: vec!["$p0".to_owned()],
                 statements: vec![
-                    jsast::const_("$t", fat_slice_to_bstr(s)),
+                    jsast::const_("$t", s.into_byte_str().into_expr()),
                     jsast::ret(jsast::object_of(vec![
                         ("s", t.clone()),
                         ("cap", jsast::member(t, "length")),
@@ -68,33 +56,24 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
         }
         StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr => NativeBody {
             parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "bstr_bytes",
-                vec![jsast::member(jsast::id("$p0"), "s")],
-            ))],
+            statements: vec![jsast::ret(
+                ByteStrExpr::from_nstr_field(jsast::id("$p0"))
+                    .into_fat_slice()
+                    .into_expr(),
+            )],
         },
         StandardOperation::NativeStrPushStr => {
             let dst = jsast::id("$p0");
-            let rhs = jsast::id("$p1");
+            let rhs = FatStrSliceExpr::from_slice(jsast::id("$p1"));
+            let rhs_bstr = ByteStrExpr::from_slice_parts(rhs.buf(), rhs.off(), rhs.len());
             NativeBody {
                 parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
                 statements: vec![jsast::if_(
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(rhs.clone(), ptr::LEN),
-                        jsast::num(0),
-                    ),
+                    jsast::binary(BinOp::StrictNe, rhs.len(), jsast::num(0)),
                     vec![jsast::expr_stmt(jsast::compound_assign(
                         CompoundOp::Add,
-                        jsast::member(dst, "s"),
-                        jsast::rt_call(
-                            "bstr_of",
-                            vec![
-                                jsast::member(rhs.clone(), ptr::BUF),
-                                jsast::member(rhs.clone(), ptr::OFF),
-                                jsast::member(rhs, ptr::LEN),
-                            ],
-                        ),
+                        jsast::AssignTarget::member(dst, "s"),
+                        rhs_bstr.into_expr(),
                     ))],
                 )],
             }
@@ -103,11 +82,11 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
             let s = jsast::id("$p0");
             let start = jsast::id("$p1");
             let end = jsast::id("$p2");
-            let rep = jsast::id("$p3");
-            let field = jsast::member(s, "s");
+            let rep = FatStrSliceExpr::from_slice(jsast::id("$p3"));
+            let field = ByteStrExpr::from_nstr_field(s.clone()).into_expr();
             let t = jsast::id("$t");
             let head = jsast::method_call(field.clone(), "slice", vec![jsast::num(0), start]);
-            let tail = jsast::method_call(field.clone(), "slice", vec![end]);
+            let tail = jsast::method_call(field, "slice", vec![end]);
             NativeBody {
                 parameters: vec![
                     "$p0".to_owned(),
@@ -116,49 +95,52 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
                     "$p3".to_owned(),
                 ],
                 statements: vec![
-                    jsast::const_("$t", fat_slice_to_bstr(rep)),
+                    jsast::const_("$t", rep.into_byte_str().into_expr()),
                     jsast::assign_stmt(
-                        field,
+                        jsast::AssignTarget::member(s, "s"),
                         jsast::binary(BinOp::Add, jsast::binary(BinOp::Add, head, t), tail),
                     ),
                 ],
             }
         }
-        StandardOperation::NativeStrToAsciiLowercase => NativeBody {
-            parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_ascii_lower",
-                vec![fat_slice_to_bstr(jsast::id("$p0"))],
-            ))],
-        },
-        StandardOperation::NativeStrToAsciiUppercase => NativeBody {
-            parameters: vec!["$p0".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_ascii_upper",
-                vec![fat_slice_to_bstr(jsast::id("$p0"))],
-            ))],
-        },
-        StandardOperation::NativeStrRepeat => NativeBody {
-            parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
-            statements: vec![jsast::ret(jsast::rt_call(
-                "nstr_repeat",
-                vec![fat_slice_to_bstr(jsast::id("$p0")), jsast::id("$p1")],
-            ))],
-        },
+        StandardOperation::NativeStrToAsciiLowercase => {
+            let arg = FatStrSliceExpr::from_slice(jsast::id("$p0")).into_byte_str();
+            NativeBody {
+                parameters: vec!["$p0".to_owned()],
+                statements: vec![jsast::ret(rt_call(
+                    ShimHelper::NstrAsciiLower,
+                    vec![arg.into_expr()],
+                ))],
+            }
+        }
+        StandardOperation::NativeStrToAsciiUppercase => {
+            let arg = FatStrSliceExpr::from_slice(jsast::id("$p0")).into_byte_str();
+            NativeBody {
+                parameters: vec!["$p0".to_owned()],
+                statements: vec![jsast::ret(rt_call(
+                    ShimHelper::NstrAsciiUpper,
+                    vec![arg.into_expr()],
+                ))],
+            }
+        }
+        StandardOperation::NativeStrRepeat => {
+            let arg = FatStrSliceExpr::from_slice(jsast::id("$p0")).into_byte_str();
+            NativeBody {
+                parameters: vec!["$p0".to_owned(), "$p1".to_owned()],
+                statements: vec![jsast::ret(rt_call(
+                    ShimHelper::NstrRepeat,
+                    vec![arg.into_expr(), jsast::id("$p1")],
+                ))],
+            }
+        }
         StandardOperation::StrToLowercase | StandardOperation::StrToUppercase => {
-            let helper = if op == StandardOperation::StrToLowercase {
-                "bstr_to_lowercase"
-            } else {
-                "bstr_to_uppercase"
-            };
+            let arg = FatStrSliceExpr::from_slice(jsast::id("$p0")).into_byte_str();
+            let mapped = arg.into_case(op == StandardOperation::StrToUppercase);
             let t = jsast::id("$t");
             NativeBody {
                 parameters: vec!["$p0".to_owned()],
                 statements: vec![
-                    jsast::const_(
-                        "$t",
-                        jsast::rt_call(helper, vec![fat_slice_to_bstr(jsast::id("$p0"))]),
-                    ),
+                    jsast::const_("$t", mapped.into_expr()),
                     jsast::ret(jsast::object_of(vec![
                         ("s", t.clone()),
                         ("cap", jsast::member(t, "length")),
@@ -174,7 +156,7 @@ pub fn build_fat_str_nstr_bridge_body(op: StandardOperation) -> NativeBody {
 fn ordering_variant_exprs(item: &LinkItem, body: &crate::jir::Body) -> Option<OrderingExprs> {
     let interns = item.jir.interns()?;
     let table = &interns.types;
-    let ordering_ty = body.signature.result;
+    let ordering_ty = body.as_fn()?.signature.result;
     let variant = |name: &str| -> Option<Expr> {
         let index = table
             .variants(table.peeled(ordering_ty))
@@ -203,36 +185,27 @@ pub fn build_fat_str_fast_op_body(
     item: &LinkItem,
     body: &crate::jir::Body,
 ) -> Option<(NativeBody, Option<OrderingExprs>)> {
-    use mires_jsast::ptr;
-
-    let a = jsast::id("$a");
-    let b = jsast::id("$b");
+    let a = FatStrSliceExpr::from_slice(jsast::id("$a"));
+    let b = FatStrSliceExpr::from_slice(jsast::id("$b"));
     let unscaled_ab = jsast::binary(
         BinOp::And,
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(a.clone(), ptr::SCALE),
-            jsast::undefined(),
-        ),
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(b.clone(), ptr::SCALE),
-            jsast::undefined(),
-        ),
+        jsast::binary(BinOp::StrictEq, a.scale(), jsast::undefined()),
+        jsast::binary(BinOp::StrictEq, b.scale(), jsast::undefined()),
     );
 
+    let sig = &body.as_fn()?.signature;
     match op {
         StandardOperation::BstrEq => {
-            (body.signature.arguments.len() == 2).then(|| (build_eq_body(a, b, unscaled_ab), None))
+            (sig.arguments.len() == 2).then(|| (build_eq_body(a, b, unscaled_ab), None))
         }
         StandardOperation::BstrCmp => {
-            if body.signature.arguments.len() != 2 {
+            if sig.arguments.len() != 2 {
                 return None;
             }
             build_cmp_body(item, body, a, b, unscaled_ab)
         }
         StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith => {
-            (body.signature.arguments.len() == 2).then(|| {
+            (sig.arguments.len() == 2).then(|| {
                 (
                     build_affix_body(op == StandardOperation::BstrEndsWith, a, b, unscaled_ab),
                     None,
@@ -240,10 +213,10 @@ pub fn build_fat_str_fast_op_body(
             })
         }
         StandardOperation::BstrContains => {
-            (body.signature.arguments.len() == 2).then(|| (build_contains_body(a, b), None))
+            (sig.arguments.len() == 2).then(|| (build_contains_body(a, b), None))
         }
         StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => {
-            (body.signature.arguments.len() == 4).then(|| {
+            (sig.arguments.len() == 4).then(|| {
                 (
                     build_find_char_body(op == StandardOperation::BstrRfindChar),
                     None,
@@ -251,7 +224,7 @@ pub fn build_fat_str_fast_op_body(
             })
         }
         StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
-            (body.signature.arguments.len() == 4).then(|| {
+            (sig.arguments.len() == 4).then(|| {
                 (
                     build_find_str_body(op == StandardOperation::BstrRfindStr),
                     None,
@@ -262,8 +235,7 @@ pub fn build_fat_str_fast_op_body(
     }
 }
 
-fn build_eq_body(a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
-    use mires_jsast::ptr;
+fn build_eq_body(a: FatStrSliceExpr, b: FatStrSliceExpr, unscaled_ab: Expr) -> NativeBody {
     let n = jsast::id("$n");
     let ab = jsast::id("$ab");
     let bb = jsast::id("$bb");
@@ -271,23 +243,19 @@ fn build_eq_body(a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
     let bo = jsast::id("$bo");
     let i = jsast::id("$i");
     let stmts = vec![
-        jsast::const_("$n", jsast::member(a.clone(), ptr::LEN)),
+        jsast::const_("$n", a.len()),
         jsast::if_(
-            jsast::binary(
-                BinOp::StrictNe,
-                n.clone(),
-                jsast::member(b.clone(), ptr::LEN),
-            ),
+            jsast::binary(BinOp::StrictNe, n.clone(), b.len()),
             vec![jsast::ret(jsast::boolean(false))],
         ),
         jsast::if_(
             jsast::binary(BinOp::StrictEq, n.clone(), jsast::num(0)),
             vec![jsast::ret(jsast::boolean(true))],
         ),
-        jsast::const_("$ab", jsast::member(a.clone(), ptr::BUF)),
-        jsast::const_("$bb", jsast::member(b.clone(), ptr::BUF)),
-        jsast::const_("$ao", jsast::member(a.clone(), ptr::OFF)),
-        jsast::const_("$bo", jsast::member(b.clone(), ptr::OFF)),
+        jsast::const_("$ab", a.buf()),
+        jsast::const_("$bb", b.buf()),
+        jsast::const_("$ao", a.off()),
+        jsast::const_("$bo", b.off()),
         jsast::if_(
             jsast::binary(
                 BinOp::And,
@@ -307,11 +275,15 @@ fn build_eq_body(a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
                             jsast::binary(
                                 BinOp::StrictNe,
                                 jsast::index(ab, jsast::binary(BinOp::Add, ao, i.clone())),
-                                jsast::index(bb, jsast::binary(BinOp::Add, bo, i.clone())),
+                                jsast::index(bb, jsast::binary(BinOp::Add, bo, i)),
                             ),
                             vec![jsast::ret(jsast::boolean(false))],
                         ),
-                        jsast::expr_stmt(jsast::compound_assign(CompoundOp::Add, i, jsast::num(1))),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            jsast::AssignTarget::ident("$i"),
+                            jsast::num(1),
+                        )),
                     ],
                 ),
                 jsast::ret(jsast::boolean(true)),
@@ -319,7 +291,10 @@ fn build_eq_body(a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
         ),
         jsast::ret(jsast::binary(
             BinOp::StrictEq,
-            jsast::rt_call("compare_bytes", vec![a, b, n]),
+            rt_call(
+                ShimHelper::CompareBytes,
+                vec![a.into_expr(), b.into_expr(), n],
+            ),
             jsast::num(0),
         )),
     ];
@@ -332,11 +307,10 @@ fn build_eq_body(a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
 fn build_cmp_body(
     item: &LinkItem,
     body: &crate::jir::Body,
-    a: Expr,
-    b: Expr,
+    a: FatStrSliceExpr,
+    b: FatStrSliceExpr,
     unscaled_ab: Expr,
 ) -> Option<(NativeBody, Option<OrderingExprs>)> {
-    use mires_jsast::ptr;
     let (less, equal, greater) = ordering_variant_exprs(item, body)?;
     let inline_variants = (!expr_has_free_idents(&less)
         && !expr_has_free_idents(&equal)
@@ -353,8 +327,8 @@ fn build_cmp_body(
     let d = jsast::id("$d");
     let c = jsast::id("$c");
     let stmts = vec![
-        jsast::const_("$al", jsast::member(a.clone(), ptr::LEN)),
-        jsast::const_("$bl", jsast::member(b.clone(), ptr::LEN)),
+        jsast::const_("$al", a.len()),
+        jsast::const_("$bl", b.len()),
         jsast::const_(
             "$n",
             jsast::cond(
@@ -366,10 +340,10 @@ fn build_cmp_body(
         jsast::if_(
             jsast::binary(BinOp::StrictNe, n.clone(), jsast::num(0)),
             vec![
-                jsast::const_("$ab", jsast::member(a.clone(), ptr::BUF)),
-                jsast::const_("$bb", jsast::member(b.clone(), ptr::BUF)),
-                jsast::const_("$ao", jsast::member(a.clone(), ptr::OFF)),
-                jsast::const_("$bo", jsast::member(b.clone(), ptr::OFF)),
+                jsast::const_("$ab", a.buf()),
+                jsast::const_("$bb", b.buf()),
+                jsast::const_("$ao", a.off()),
+                jsast::const_("$bo", b.off()),
                 jsast::if_(
                     jsast::binary(
                         BinOp::Or,
@@ -391,10 +365,7 @@ fn build_cmp_body(
                                                 ab,
                                                 jsast::binary(BinOp::Add, ao, i.clone()),
                                             ),
-                                            jsast::index(
-                                                bb,
-                                                jsast::binary(BinOp::Add, bo, i.clone()),
-                                            ),
+                                            jsast::index(bb, jsast::binary(BinOp::Add, bo, i)),
                                         ),
                                     ),
                                     jsast::if_(
@@ -407,14 +378,20 @@ fn build_cmp_body(
                                     ),
                                     jsast::expr_stmt(jsast::compound_assign(
                                         CompoundOp::Add,
-                                        i,
+                                        jsast::AssignTarget::ident("$i"),
                                         jsast::num(1),
                                     )),
                                 ],
                             ),
                         ],
                         vec![
-                            jsast::const_("$c", jsast::rt_call("compare_bytes", vec![a, b, n])),
+                            jsast::const_(
+                                "$c",
+                                rt_call(
+                                    ShimHelper::CompareBytes,
+                                    vec![a.into_expr(), b.into_expr(), n],
+                                ),
+                            ),
                             jsast::if_(
                                 jsast::binary(BinOp::StrictNe, c.clone(), jsast::num(0)),
                                 vec![jsast::ret(jsast::cond(
@@ -443,8 +420,12 @@ fn build_cmp_body(
     ))
 }
 
-fn build_affix_body(is_ends: bool, a: Expr, b: Expr, unscaled_ab: Expr) -> NativeBody {
-    use mires_jsast::ptr;
+fn build_affix_body(
+    is_ends: bool,
+    a: FatStrSliceExpr,
+    b: FatStrSliceExpr,
+    unscaled_ab: Expr,
+) -> NativeBody {
     let pl = jsast::id("$pl");
     let hl = jsast::id("$hl");
     let hb = jsast::id("$hb");
@@ -455,32 +436,32 @@ fn build_affix_body(is_ends: bool, a: Expr, b: Expr, unscaled_ab: Expr) -> Nativ
     let ho_init = if is_ends {
         jsast::binary(
             BinOp::Sub,
-            jsast::binary(BinOp::Add, jsast::member(a.clone(), ptr::OFF), hl.clone()),
+            jsast::binary(BinOp::Add, a.off(), hl.clone()),
             pl.clone(),
         )
     } else {
-        jsast::member(a.clone(), ptr::OFF)
+        a.off()
     };
     let fallback_a = if is_ends {
-        jsast::object_of(vec![(ptr::BUF, hb.clone()), (ptr::OFF, ho.clone())])
+        ptr::slot(hb.clone(), ho.clone())
     } else {
-        a.clone()
+        a.clone().into_expr()
     };
     let stmts = vec![
-        jsast::const_("$pl", jsast::member(b.clone(), ptr::LEN)),
+        jsast::const_("$pl", b.len()),
         jsast::if_(
             jsast::binary(BinOp::StrictEq, pl.clone(), jsast::num(0)),
             vec![jsast::ret(jsast::boolean(true))],
         ),
-        jsast::const_("$hl", jsast::member(a.clone(), ptr::LEN)),
+        jsast::const_("$hl", a.len()),
         jsast::if_(
             jsast::binary(BinOp::Lt, hl, pl.clone()),
             vec![jsast::ret(jsast::boolean(false))],
         ),
-        jsast::const_("$hb", jsast::member(a, ptr::BUF)),
-        jsast::const_("$pb", jsast::member(b.clone(), ptr::BUF)),
+        jsast::const_("$hb", a.buf()),
+        jsast::const_("$pb", b.buf()),
         jsast::const_("$ho", ho_init),
-        jsast::const_("$po", jsast::member(b.clone(), ptr::OFF)),
+        jsast::const_("$po", b.off()),
         jsast::if_(
             jsast::binary(
                 BinOp::And,
@@ -500,11 +481,15 @@ fn build_affix_body(is_ends: bool, a: Expr, b: Expr, unscaled_ab: Expr) -> Nativ
                             jsast::binary(
                                 BinOp::StrictNe,
                                 jsast::index(hb, jsast::binary(BinOp::Add, ho, i.clone())),
-                                jsast::index(pb, jsast::binary(BinOp::Add, po, i.clone())),
+                                jsast::index(pb, jsast::binary(BinOp::Add, po, i)),
                             ),
                             vec![jsast::ret(jsast::boolean(false))],
                         ),
-                        jsast::expr_stmt(jsast::compound_assign(CompoundOp::Add, i, jsast::num(1))),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            CompoundOp::Add,
+                            jsast::AssignTarget::ident("$i"),
+                            jsast::num(1),
+                        )),
                     ],
                 ),
                 jsast::ret(jsast::boolean(true)),
@@ -512,7 +497,10 @@ fn build_affix_body(is_ends: bool, a: Expr, b: Expr, unscaled_ab: Expr) -> Nativ
         ),
         jsast::ret(jsast::binary(
             BinOp::StrictEq,
-            jsast::rt_call("compare_bytes", vec![fallback_a, b, pl]),
+            rt_call(
+                ShimHelper::CompareBytes,
+                vec![fallback_a, b.into_expr(), pl],
+            ),
             jsast::num(0),
         )),
     ];
@@ -522,8 +510,7 @@ fn build_affix_body(is_ends: bool, a: Expr, b: Expr, unscaled_ab: Expr) -> Nativ
     }
 }
 
-fn build_contains_body(a: Expr, b: Expr) -> NativeBody {
-    use mires_jsast::ptr;
+fn build_contains_body(a: FatStrSliceExpr, b: FatStrSliceExpr) -> NativeBody {
     let pl = jsast::id("$pl");
     let hl = jsast::id("$hl");
     let hb = jsast::id("$hb");
@@ -536,20 +523,20 @@ fn build_contains_body(a: Expr, b: Expr) -> NativeBody {
     let j = jsast::id("$j");
     let ok = jsast::id("$ok");
     let stmts = vec![
-        jsast::const_("$pl", jsast::member(b.clone(), ptr::LEN)),
+        jsast::const_("$pl", b.len()),
         jsast::if_(
             jsast::binary(BinOp::StrictEq, pl.clone(), jsast::num(0)),
             vec![jsast::ret(jsast::boolean(true))],
         ),
-        jsast::const_("$hl", jsast::member(a.clone(), ptr::LEN)),
+        jsast::const_("$hl", a.len()),
         jsast::if_(
             jsast::binary(BinOp::Lt, hl.clone(), pl.clone()),
             vec![jsast::ret(jsast::boolean(false))],
         ),
-        jsast::const_("$hb", jsast::member(a.clone(), ptr::BUF)),
-        jsast::const_("$pb", jsast::member(b.clone(), ptr::BUF)),
-        jsast::const_("$ho", jsast::member(a, ptr::OFF)),
-        jsast::const_("$po", jsast::member(b, ptr::OFF)),
+        jsast::const_("$hb", a.buf()),
+        jsast::const_("$pb", b.buf()),
+        jsast::const_("$ho", a.off()),
+        jsast::const_("$po", b.off()),
         jsast::const_("$b0", jsast::index(pb.clone(), po.clone())),
         jsast::const_(
             "$lim",
@@ -574,20 +561,20 @@ fn build_contains_body(a: Expr, b: Expr) -> NativeBody {
                                 jsast::if_(
                                     jsast::binary(
                                         BinOp::StrictNe,
-                                        jsast::index(
-                                            hb,
-                                            jsast::binary(BinOp::Add, i.clone(), j.clone()),
-                                        ),
-                                        jsast::index(pb, jsast::binary(BinOp::Add, po, j.clone())),
+                                        jsast::index(hb, jsast::binary(BinOp::Add, i, j.clone())),
+                                        jsast::index(pb, jsast::binary(BinOp::Add, po, j)),
                                     ),
                                     vec![
-                                        jsast::assign_stmt(ok.clone(), jsast::boolean(false)),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("$ok"),
+                                            jsast::boolean(false),
+                                        ),
                                         Stmt::Break(None),
                                     ],
                                 ),
                                 jsast::expr_stmt(jsast::compound_assign(
                                     CompoundOp::Add,
-                                    j,
+                                    jsast::AssignTarget::ident("$j"),
                                     jsast::num(1),
                                 )),
                             ],
@@ -595,7 +582,11 @@ fn build_contains_body(a: Expr, b: Expr) -> NativeBody {
                         jsast::if_(ok, vec![jsast::ret(jsast::boolean(true))]),
                     ],
                 ),
-                jsast::expr_stmt(jsast::compound_assign(CompoundOp::Add, i, jsast::num(1))),
+                jsast::expr_stmt(jsast::compound_assign(
+                    CompoundOp::Add,
+                    jsast::AssignTarget::ident("$i"),
+                    jsast::num(1),
+                )),
             ],
         ),
         jsast::ret(jsast::boolean(false)),
@@ -607,8 +598,7 @@ fn build_contains_body(a: Expr, b: Expr) -> NativeBody {
 }
 
 fn build_find_char_body(reverse: bool) -> NativeBody {
-    use mires_jsast::ptr;
-    let h = jsast::id("$h");
+    let h = FatStrSliceExpr::from_slice(jsast::id("$h"));
     let start = jsast::id("$s");
     let end = jsast::id("$e");
     let ch = jsast::id("$c");
@@ -640,7 +630,7 @@ fn build_find_char_body(reverse: bool) -> NativeBody {
                     ),
                     jsast::expr_stmt(jsast::compound_assign(
                         CompoundOp::Sub,
-                        i.clone(),
+                        jsast::AssignTarget::ident("$i"),
                         jsast::num(1),
                     )),
                 ],
@@ -666,7 +656,7 @@ fn build_find_char_body(reverse: bool) -> NativeBody {
                     ),
                     jsast::expr_stmt(jsast::compound_assign(
                         CompoundOp::Add,
-                        i.clone(),
+                        jsast::AssignTarget::ident("$i"),
                         jsast::num(1),
                     )),
                 ],
@@ -698,17 +688,17 @@ fn build_find_char_body(reverse: bool) -> NativeBody {
             jsast::binary(
                 BinOp::Or,
                 jsast::binary(BinOp::Gt, start, end.clone()),
-                jsast::binary(BinOp::Gt, end, jsast::member(h.clone(), ptr::LEN)),
+                jsast::binary(BinOp::Gt, end, h.len()),
             ),
             vec![jsast::ret(not_found.clone())],
         ),
-        jsast::const_("$hb", jsast::member(h.clone(), ptr::BUF)),
-        jsast::const_("$ho", jsast::member(h, ptr::OFF)),
+        jsast::const_("$hb", h.buf()),
+        jsast::const_("$ho", h.off()),
         jsast::if_(
             jsast::binary(BinOp::Lt, ch.clone(), jsast::num(128)),
             ascii_loop,
         ),
-        jsast::const_("$p", jsast::rt_call("bstr_char", vec![ch])),
+        jsast::const_("$p", ByteStrExpr::from_char(ch).into_expr()),
         jsast::const_("$pl", jsast::member(p.clone(), "length")),
         jsast::const_(
             "$b0",
@@ -741,24 +731,31 @@ fn build_find_char_body(reverse: bool) -> NativeBody {
                                                 j.clone(),
                                             ),
                                         ),
-                                        jsast::method_call(p, "charCodeAt", vec![j.clone()]),
+                                        jsast::method_call(p, "charCodeAt", vec![j]),
                                     ),
                                     vec![
-                                        jsast::assign_stmt(ok.clone(), jsast::boolean(false)),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("$ok"),
+                                            jsast::boolean(false),
+                                        ),
                                         Stmt::Break(None),
                                     ],
                                 ),
                                 jsast::expr_stmt(jsast::compound_assign(
                                     CompoundOp::Add,
-                                    j,
+                                    jsast::AssignTarget::ident("$j"),
                                     jsast::num(1),
                                 )),
                             ],
                         ),
-                        jsast::if_(ok, vec![jsast::ret(i.clone())]),
+                        jsast::if_(ok, vec![jsast::ret(i)]),
                     ],
                 ),
-                jsast::expr_stmt(jsast::compound_assign(multi_step, i, jsast::num(1))),
+                jsast::expr_stmt(jsast::compound_assign(
+                    multi_step,
+                    jsast::AssignTarget::ident("$i"),
+                    jsast::num(1),
+                )),
             ],
         ),
         jsast::ret(not_found),
@@ -775,11 +772,10 @@ fn build_find_char_body(reverse: bool) -> NativeBody {
 }
 
 fn build_find_str_body(reverse: bool) -> NativeBody {
-    use mires_jsast::ptr;
-    let h = jsast::id("$h");
+    let h = FatStrSliceExpr::from_slice(jsast::id("$h"));
     let start = jsast::id("$s");
     let end = jsast::id("$e");
-    let needle = jsast::id("$p");
+    let needle = FatStrSliceExpr::from_slice(jsast::id("$p"));
     let pl = jsast::id("$pl");
     let hb = jsast::id("$hb");
     let ho = jsast::id("$ho");
@@ -811,7 +807,7 @@ fn build_find_str_body(reverse: bool) -> NativeBody {
         ),
         jsast::binary(
             BinOp::Or,
-            jsast::binary(BinOp::Gt, end.clone(), jsast::member(h.clone(), ptr::LEN)),
+            jsast::binary(BinOp::Gt, end.clone(), h.len()),
             jsast::binary(
                 BinOp::Lt,
                 jsast::binary(BinOp::Sub, end.clone(), start),
@@ -820,12 +816,12 @@ fn build_find_str_body(reverse: bool) -> NativeBody {
         ),
     );
     let stmts = vec![
-        jsast::const_("$pl", jsast::member(needle.clone(), ptr::LEN)),
+        jsast::const_("$pl", needle.len()),
         jsast::if_(invalid, vec![jsast::ret(not_found.clone())]),
-        jsast::const_("$hb", jsast::member(h.clone(), ptr::BUF)),
-        jsast::const_("$ho", jsast::member(h, ptr::OFF)),
-        jsast::const_("$pb", jsast::member(needle.clone(), ptr::BUF)),
-        jsast::const_("$po", jsast::member(needle, ptr::OFF)),
+        jsast::const_("$hb", h.buf()),
+        jsast::const_("$ho", h.off()),
+        jsast::const_("$pb", needle.buf()),
+        jsast::const_("$po", needle.off()),
         jsast::const_("$b0", jsast::index(pb.clone(), po.clone())),
         jsast::const_("$lim", jsast::binary(BinOp::Sub, end, pl.clone())),
         jsast::let_("$i", init_i),
@@ -855,24 +851,31 @@ fn build_find_str_body(reverse: bool) -> NativeBody {
                                                 j.clone(),
                                             ),
                                         ),
-                                        jsast::index(pb, jsast::binary(BinOp::Add, po, j.clone())),
+                                        jsast::index(pb, jsast::binary(BinOp::Add, po, j)),
                                     ),
                                     vec![
-                                        jsast::assign_stmt(ok.clone(), jsast::boolean(false)),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("$ok"),
+                                            jsast::boolean(false),
+                                        ),
                                         Stmt::Break(None),
                                     ],
                                 ),
                                 jsast::expr_stmt(jsast::compound_assign(
                                     CompoundOp::Add,
-                                    j,
+                                    jsast::AssignTarget::ident("$j"),
                                     jsast::num(1),
                                 )),
                             ],
                         ),
-                        jsast::if_(ok, vec![jsast::ret(i.clone())]),
+                        jsast::if_(ok, vec![jsast::ret(i)]),
                     ],
                 ),
-                jsast::expr_stmt(jsast::compound_assign(step_i, i, jsast::num(1))),
+                jsast::expr_stmt(jsast::compound_assign(
+                    step_i,
+                    jsast::AssignTarget::ident("$i"),
+                    jsast::num(1),
+                )),
             ],
         ),
         jsast::ret(not_found),

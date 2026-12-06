@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_marker_abi::descriptor::{Descriptor, ReturnKind, RootSpec, Shape};
+use mires_marker_abi::descriptor::{Descriptor, IndexedRoot, JsOp, MemberRoot, ReturnKind};
 use mires_marker_abi::export::{RenameRule, OPAQUE_TS_CONST_NAME};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -178,12 +178,18 @@ impl Parse for FieldJsEntry {
     }
 }
 
+/// Mutability declared for one `#[js_interface]` property.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FieldMutability {
+    Mutable,
+    Readonly,
+}
+
 /// Parsed field-level `#[js(..)]` options for one `#[js_interface]` field.
 #[derive(Default)]
 struct FieldJsOpts {
     rename: Option<(Span, String)>,
-    mutable: Option<Span>,
-    readonly: Option<Span>,
+    mutability: Option<FieldMutability>,
 }
 
 fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
@@ -208,20 +214,34 @@ fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
                     }
                     opts.rename = Some((span, value));
                 }
-                FieldJsEntry::Mutable(span) => {
-                    set_once(&mut opts.mutable, span, span, "mutable", "js")?;
-                }
-                FieldJsEntry::Readonly(span) => {
-                    set_once(&mut opts.readonly, span, span, "readonly", "js")?;
-                }
+                FieldJsEntry::Mutable(span) => match opts.mutability {
+                    None => opts.mutability = Some(FieldMutability::Mutable),
+                    Some(FieldMutability::Mutable) => {
+                        return Err(syn::Error::new(span, "duplicate `mutable` in `#[js(..)]`"));
+                    }
+                    Some(FieldMutability::Readonly) => {
+                        return Err(syn::Error::new(
+                            span,
+                            "`mutable` and `readonly` cannot be combined on the same \
+                             `#[js_interface]` field",
+                        ));
+                    }
+                },
+                FieldJsEntry::Readonly(span) => match opts.mutability {
+                    None => opts.mutability = Some(FieldMutability::Readonly),
+                    Some(FieldMutability::Readonly) => {
+                        return Err(syn::Error::new(span, "duplicate `readonly` in `#[js(..)]`"));
+                    }
+                    Some(FieldMutability::Mutable) => {
+                        return Err(syn::Error::new(
+                            span,
+                            "`mutable` and `readonly` cannot be combined on the same \
+                             `#[js_interface]` field",
+                        ));
+                    }
+                },
             }
         }
-    }
-    if let (Some(_), Some(readonly_span)) = (opts.mutable, opts.readonly) {
-        return Err(syn::Error::new(
-            readonly_span,
-            "`mutable` and `readonly` cannot be combined on the same `#[js_interface]` field",
-        ));
     }
     Ok(opts)
 }
@@ -300,22 +320,59 @@ enum FieldValueLowering {
     JsArray,
 }
 
+/// Whether a `#[js_interface]` field is required (`T`) or optional (`Option<Inner>`).
+enum FieldType {
+    Required(Box<Type>),
+    Optional { full: Box<Type>, inner: Box<Type> },
+}
+
+impl FieldType {
+    fn from_type(ty: Type) -> Self {
+        match extract_option_inner(&ty).cloned() {
+            Some(inner) => Self::Optional {
+                full: Box::new(ty),
+                inner: Box::new(inner),
+            },
+            None => Self::Required(Box::new(ty)),
+        }
+    }
+
+    fn full(&self) -> &Type {
+        match self {
+            Self::Required(ty) | Self::Optional { full: ty, .. } => ty,
+        }
+    }
+
+    fn core(&self) -> &Type {
+        match self {
+            Self::Required(ty) | Self::Optional { inner: ty, .. } => ty,
+        }
+    }
+
+    fn is_optional(&self) -> bool {
+        matches!(self, Self::Optional { .. })
+    }
+}
+
 /// Normalized field description for code generation and TypeScript synthesis.
 struct InterfaceField {
     vis: Visibility,
     ident: Ident,
     raw_name: String,
-    ty: Type,
-    option_inner: Option<Type>,
+    field_ty: FieldType,
     lowering: FieldValueLowering,
     js_key: String,
-    mutable: bool,
+    mutability: FieldMutability,
     docs: Vec<Attribute>,
 }
 
 impl InterfaceField {
     fn core_ty(&self) -> &Type {
-        self.option_inner.as_ref().unwrap_or(&self.ty)
+        self.field_ty.core()
+    }
+
+    fn is_mutable(&self) -> bool {
+        self.mutability == FieldMutability::Mutable
     }
 
     fn erase_expr(&self, expr: TokenStream, rt: &TokenStream) -> TokenStream {
@@ -487,10 +544,13 @@ fn parse_one_field(
         opts.rename.as_ref().map(|(_, s)| s.as_str()),
         args.rename_all,
     );
-    let mutable = opts.mutable.is_some() || (args.mutable && opts.readonly.is_none());
-    let option_inner = extract_option_inner(&field.ty).cloned();
-    let core_ty = option_inner.as_ref().unwrap_or(&field.ty);
-    let lowering = classify_field_lowering(core_ty, type_params);
+    let mutability = opts.mutability.unwrap_or(if args.mutable {
+        FieldMutability::Mutable
+    } else {
+        FieldMutability::Readonly
+    });
+    let field_ty = FieldType::from_type(field.ty.clone());
+    let lowering = classify_field_lowering(field_ty.core(), type_params);
     let docs = field
         .attrs
         .iter()
@@ -502,11 +562,10 @@ fn parse_one_field(
         vis: field.vis.clone(),
         ident,
         raw_name,
-        ty: field.ty.clone(),
-        option_inner,
+        field_ty,
         lowering,
         js_key,
-        mutable,
+        mutability,
         docs,
     })
 }
@@ -749,12 +808,18 @@ fn synthesize_ts_interface(
         let members: Vec<String> = fields
             .iter()
             .map(|field| {
-                let prefix = if field.mutable { "" } else { "readonly " };
+                let prefix = match field.mutability {
+                    FieldMutability::Mutable => "",
+                    FieldMutability::Readonly => "readonly ",
+                };
                 let key = format_ts_prop_key(&field.js_key);
-                if let Some(inner) = &field.option_inner {
-                    format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
-                } else {
-                    format!("{prefix}{key}: {}", rust_type_to_ts(&field.ty, type_params))
+                match &field.field_ty {
+                    FieldType::Optional { inner, .. } => {
+                        format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
+                    }
+                    FieldType::Required(ty) => {
+                        format!("{prefix}{key}: {}", rust_type_to_ts(ty, type_params))
+                    }
                 }
             })
             .collect();
@@ -776,12 +841,9 @@ fn synthesize_ts_interface(
 }
 
 /// Encodes a `#[js_extern]` / `js_bindings!` descriptor section string for one property op.
-fn encode_property_descriptor(shape: Shape, return_kind: ReturnKind, name: String) -> String {
+fn encode_property_descriptor(op: JsOp, name: String) -> String {
     Descriptor {
-        shape,
-        return_kind,
-        root_spec: RootSpec::Default,
-        variadic: false,
+        op,
         name,
         slots: BTreeMap::new(),
     }
@@ -797,10 +859,10 @@ fn emit_field_getter(
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let field_vis = &field.vis;
     let field_ident = &field.ident;
-    let field_ty = &field.ty;
+    let field_ty = field.field_ty.full();
     let field_docs = &field.docs;
     let js_key = &field.js_key;
-    let return_kind = if field.option_inner.is_some() {
+    let return_kind = if field.field_ty.is_optional() {
         ReturnKind::Nullable
     } else {
         ReturnKind::Plain
@@ -811,7 +873,13 @@ fn emit_field_getter(
     );
 
     if is_js_ident(js_key) {
-        let section = encode_property_descriptor(Shape::Get, return_kind, js_key.clone());
+        let section = encode_property_descriptor(
+            JsOp::Get {
+                root: MemberRoot::Argument,
+                return_kind,
+            },
+            js_key.clone(),
+        );
         quote! {
             #(#field_docs)*
             #[must_use]
@@ -830,7 +898,13 @@ fn emit_field_getter(
             }
         }
     } else {
-        let section = encode_property_descriptor(Shape::Index, return_kind, String::new());
+        let section = encode_property_descriptor(
+            JsOp::Index {
+                root: IndexedRoot::Argument,
+                return_kind,
+            },
+            String::new(),
+        );
         quote! {
             #(#field_docs)*
             #[must_use]
@@ -861,14 +935,14 @@ fn emit_field_setter(
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let field_vis = &field.vis;
     let setter_ident = format_ident!("set_{}", field.raw_name);
-    let field_ty = &field.ty;
+    let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
     let unreachable_msg = format!(
         "mires JS interface property setter '{struct_ident}.{js_key}' is only available on the \
          mires JS target"
     );
 
-    let (marker_val_ty, arg_prep, method_where) = if field.option_inner.is_some() {
+    let (marker_val_ty, arg_prep, method_where) = if field.field_ty.is_optional() {
         let some_expr = field.erase_expr(quote! { v }, rt);
         (
             quote! { #rt::JsValue },
@@ -899,7 +973,12 @@ fn emit_field_setter(
     };
 
     if is_js_ident(js_key) {
-        let section = encode_property_descriptor(Shape::Set, ReturnKind::Plain, js_key.clone());
+        let section = encode_property_descriptor(
+            JsOp::Set {
+                root: MemberRoot::Argument,
+            },
+            js_key.clone(),
+        );
         quote! {
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
             #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
@@ -917,7 +996,12 @@ fn emit_field_setter(
             }
         }
     } else {
-        let section = encode_property_descriptor(Shape::IndexSet, ReturnKind::Plain, String::new());
+        let section = encode_property_descriptor(
+            JsOp::IndexSet {
+                root: IndexedRoot::Argument,
+            },
+            String::new(),
+        );
         quote! {
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
             #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
@@ -942,11 +1026,11 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
     let field_vis = &field.vis;
     let field_ident = &field.ident;
     let getter_ident = format_ident!("{}_getter", field.raw_name);
-    let field_ty = &field.ty;
+    let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
     let method_where = field.host_value_where(rt);
 
-    if field.option_inner.is_some() {
+    if field.field_ty.is_optional() {
         let some_expr = field.erase_expr(quote! { v }, rt);
         quote! {
             #[must_use]
@@ -1291,7 +1375,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
     let mut accessors = Vec::with_capacity(fields.len() * 2);
     for field in &fields {
         accessors.push(emit_field_getter(ident, generics, field));
-        if field.mutable {
+        if field.is_mutable() {
             accessors.push(emit_field_setter(ident, generics, field, &rt));
         }
     }
@@ -1316,7 +1400,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
     let mut ts_dep_tys: Vec<TokenStream> =
         args.extends.iter().map(|base| quote! { #base }).collect();
     for field in &fields {
-        let ty = &field.ty;
+        let ty = field.field_ty.full();
         if !matches!(unwrap_type_parens(ty), Type::Reference(_) | Type::Slice(_)) {
             ts_dep_tys.push(quote! { #ty });
         }

@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, RTerm, ValueId};
-use crate::jir::semantic::{CallSemantic, Callee, CastKind, DropGlue, TypeId};
-use crate::jir::types::{NominalForm, PinnedBoundary, TypeKind};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, RTerm, ValueId};
+use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId};
+use crate::jir::types::{AdtKind, PinnedBoundary, TypeKind};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -62,37 +62,37 @@ impl RefTypeCache {
                     break;
                 }
                 TypeKind::RawPointer { pointee, .. } => stack.push(*pointee),
-                TypeKind::Adt { args, variants, .. } => {
-                    for variant in variants {
-                        for field in &variant.fields {
-                            stack.push(field.ty);
+                TypeKind::Adt { args, kind, .. } => {
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            for field in fields {
+                                stack.push(field.ty);
+                            }
                         }
+                        AdtKind::Enum { variants, .. } => {
+                            for variant in variants {
+                                for field in &variant.fields {
+                                    stack.push(field.ty);
+                                }
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
                     stack.extend(args.iter().copied());
                 }
                 TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                     stack.extend(upvars.iter().copied());
                 }
-                TypeKind::Coroutine {
-                    upvars,
-                    saved_locals,
-                    variants,
-                    ..
-                } => {
-                    for variant in variants {
-                        for field in &variant.fields {
-                            stack.push(field.ty);
-                        }
+                TypeKind::Coroutine(coro) => {
+                    for saved in &coro.saved_locals {
+                        stack.push(saved.ty);
                     }
-                    for &(_, saved) in saved_locals {
-                        stack.push(saved);
-                    }
-                    stack.extend(upvars.iter().copied());
+                    stack.extend(coro.upvars.iter().copied());
                 }
                 TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Integer { .. }
-                | TypeKind::Float { .. }
+                | TypeKind::Float(_)
                 | TypeKind::Str
                 | TypeKind::Never
                 | TypeKind::Opaque
@@ -155,7 +155,7 @@ pub(crate) fn is_disjoint_field_aggregate_ty(table: &TypeTable, ty: TypeId) -> b
         && !matches!(
             table.get(peeled).map(|d| &d.kind),
             Some(TypeKind::Adt {
-                form: NominalForm::Union,
+                kind: AdtKind::Union { .. },
                 ..
             })
         )
@@ -193,13 +193,13 @@ fn is_fresh_owned_call_result_ty_inner(
     let Some(desc) = table.get(ty) else {
         return false;
     };
-    if !desc.layout.sized
-        || desc.meta.boundary != PinnedBoundary::None
+    if !desc.layout.is_sized()
+        || desc.boundary() != PinnedBoundary::None
         || desc.js.crosses_transparent_union
     {
         return false;
     }
-    if desc.layout.zst {
+    if desc.layout.is_zst() {
         return true;
     }
     if let Some(inner) = desc.js.transparent {
@@ -217,7 +217,7 @@ fn is_fresh_owned_call_result_ty_inner(
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
-        | TypeKind::Float { .. }
+        | TypeKind::Float(_)
         | TypeKind::Never
         | TypeKind::FnDef { .. }
         | TypeKind::FnPtr { .. } => true,
@@ -231,8 +231,13 @@ fn is_fresh_owned_call_result_ty_inner(
             is_fresh_owned_call_result_ty_inner(table, *element, depth + 1, seen)
         }
         TypeKind::Adt {
-            form: NominalForm::Struct | NominalForm::Enum,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields
+            .iter()
+            .all(|f| is_fresh_owned_call_result_ty_inner(table, f.ty, depth + 1, seen)),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
             ..
         } => variants.iter().all(|v| {
             v.fields
@@ -242,11 +247,11 @@ fn is_fresh_owned_call_result_ty_inner(
         TypeKind::Reference { .. }
         | TypeKind::RawPointer { .. }
         | TypeKind::Adt {
-            form: NominalForm::Union | NominalForm::Opaque,
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
             ..
         }
         | TypeKind::Closure { .. }
-        | TypeKind::Coroutine { .. }
+        | TypeKind::Coroutine(_)
         | TypeKind::CoroutineClosure { .. }
         | TypeKind::Opaque
         | TypeKind::Foreign(_)
@@ -261,20 +266,15 @@ fn is_fresh_owned_call_result_ty_inner(
 /// Whether `kind` is an ordinary/stdlib Rust call whose result is freshly owned.
 pub(crate) fn is_fresh_owned_call_kind(kind: &OpKind, res_ty: TypeId, table: &TypeTable) -> bool {
     let OpKind::Call {
-        callee,
-        semantic,
-        host,
-        ..
+        callee, semantic, ..
     } = kind
     else {
         return false;
     };
-    host.is_none()
-        && matches!(
-            callee,
-            Callee::Direct { .. } | Callee::Indirect { .. } | Callee::Virtual { .. }
-        )
-        && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
+    matches!(
+        callee,
+        RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
+    ) && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
         && is_fresh_owned_call_result_ty(table, res_ty)
 }
 
@@ -597,23 +597,20 @@ pub(crate) fn elide_same_block_fresh_and_readonly_copies(
     // single-use `Copy(call_res)` in the immediate normal continuation behaves like a same-block
     // `Call`.
     for (b_id, block) in func.blocks.iter_enumerated() {
-        if let RTerm::Invoke {
-            op,
-            normal: (n_blk, _),
-            unwind: (u_blk, _),
-        } = &block.term
-        {
+        if let RTerm::Invoke { op, normal, unwind } = &block.term {
+            let n_blk = normal.block;
+            let u_blk = unwind.block;
             if n_blk.0 != 0
-                && *n_blk != b_id
+                && n_blk != b_id
                 && n_blk != u_blk
-                && cfg_ref.doms.preds.get(*n_blk).map(Vec::as_slice) == Some(&[b_id])
+                && cfg_ref.doms.preds.get(n_blk).map(Vec::as_slice) == Some(&[b_id])
             {
                 if let Some(res) = op.result {
                     let res_def = func.values[res];
                     if res_def.carrier == Carrier::Baseline
                         && is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
                     {
-                        origin_block[res.0 as usize] = Some(*n_blk);
+                        origin_block[res.0 as usize] = Some(n_blk);
                         fresh_owned[res.0 as usize] = true;
                     }
                 }
@@ -780,11 +777,11 @@ fn forward_readonly_copies(
     // `v`. Because Pass 2 only mutates `op.kind` in place, `(RBlockId, usize)` coordinates stay
     // stable across all rewrites.
     let mut plain_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_values];
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
             op.kind.for_each_use(|v| {
                 if let Some(list) = plain_uses.get_mut(v.0 as usize) {
-                    list.push((block.id, op_idx));
+                    list.push((block_id, op_idx));
                 }
             });
         }

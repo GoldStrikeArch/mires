@@ -2,13 +2,16 @@
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::ptr;
+
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::semantic::BodySemantic;
 use crate::jir::types::{
-    AllocatorIdentity, BoundaryKind, NominalAbi, NominalForm, PinnedBoundary,
-    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, NominalAbi, PinnedBoundary, RepresentationCandidate,
+    TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::jsast::{self, Stmt};
 
@@ -41,14 +44,14 @@ fn element_drop_is_trivially_nonthrowing_inner(
     let Some(desc) = table.get(ty) else {
         return false;
     };
-    if !desc.layout.needs_drop {
+    if !desc.layout.needs_drop() {
         return true;
     }
-    if desc.layout.has_own_drop {
+    if desc.layout.has_own_drop() {
         match &desc.kind {
             TypeKind::Adt { def, args, .. } => {
-                if desc.meta.allocator == AllocatorIdentity::Global {
-                    match desc.meta.candidate {
+                if desc.allocator() == AllocatorIdentity::Global {
+                    match desc.candidate() {
                         RepresentationCandidate::String => return true,
                         RepresentationCandidate::Vec | RepresentationCandidate::Box => {
                             return args.first().is_some_and(|inner| {
@@ -72,7 +75,7 @@ fn element_drop_is_trivially_nonthrowing_inner(
                         | RepresentationCandidate::StructuralEqEnum => {}
                     }
                 }
-                match desc.meta.boundary_kind {
+                match desc.boundary_kind() {
                     BoundaryKind::StdHashMap if args.len() == 3 => {
                         return super::map::is_default_random_state(
                             table,
@@ -124,8 +127,13 @@ fn element_drop_is_trivially_nonthrowing_inner(
             element_drop_is_trivially_nonthrowing_inner(table, interns, *element, visited)
         }
         TypeKind::Adt {
-            form: NominalForm::Struct | NominalForm::Enum,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields.iter().all(|field| {
+            element_drop_is_trivially_nonthrowing_inner(table, interns, field.ty, visited)
+        }),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
             ..
         } => variants.iter().all(|variant| {
             variant.fields.iter().all(|field| {
@@ -141,10 +149,10 @@ fn element_drop_is_trivially_nonthrowing_inner(
 /// compiler glue, whose exact monomorphization the linker can resolve.
 pub fn required_box_pointee_drop(cx: &LowerCx<'_>) -> Result<Option<TypeId>, SemanticDecline> {
     let pointee = box_pointee(cx)?;
-    if pointee.layout.has_own_drop {
+    if pointee.layout.has_own_drop() {
         return Err(SemanticDecline::ElementHasOwnDrop);
     }
-    if pointee.layout.needs_drop {
+    if pointee.layout.needs_drop() {
         // Boxed arrays (`Box<[T; N]>`) store their elements flat in the allocation buffer rather
         // than as a single wrapped array at `$b[$o]`, so structural pointee drops stay baseline.
         let peeled = cx.table.peeled(pointee.id);
@@ -155,7 +163,7 @@ pub fn required_box_pointee_drop(cx: &LowerCx<'_>) -> Result<Option<TypeId>, Sem
             return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
         }
     }
-    Ok(pointee.layout.needs_drop.then_some(pointee.id))
+    Ok(pointee.layout.needs_drop().then_some(pointee.id))
 }
 
 /// Proof gate for replacing compiler-generated `Box<T>` drop glue.
@@ -170,7 +178,7 @@ pub(super) fn legality_box_drop(cx: &LowerCx<'_>) -> Result<(), SemanticDecline>
 pub(super) fn box_drop(
     cx: &LowerCx<'_>,
     carrier: Option<Carrier>,
-    _helpers: &mut BTreeSet<&'static str>,
+    _helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     if carrier != Some(Carrier::NativeBox) {
@@ -186,20 +194,16 @@ pub(super) fn box_drop(
 
     let argument = slot_type(cx.sig, SignatureSlot::Argument(0))?;
     let boxed = match type_get(cx.table, argument)?.kind {
-        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => jsast::index(
-            jsast::member(jsast::id("$native0"), mires_jsast::ptr::BUF),
-            jsast::member(jsast::id("$native0"), mires_jsast::ptr::OFF),
-        ),
+        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => {
+            ptr::slot_element(jsast::id("$native0"))
+        }
         _ => jsast::id("$native0"),
     };
     // Indirect pointees receive their JS object (`$nativeBox.$b[$nativeBox.$o]`), whereas direct
     // pointees (including erased single-field newtypes wrapping a `Box`/`Rc` and niche-unboxed
     // `Option<T>`) receive the slot pointer `$nativeBox` itself as `&mut T`.
     let pointee_arg = if cx.table.is_indirect(pointee_ty) {
-        jsast::index(
-            jsast::member(jsast::id("$nativeBox"), mires_jsast::ptr::BUF),
-            jsast::member(jsast::id("$nativeBox"), mires_jsast::ptr::OFF),
-        )
+        ptr::slot_element(jsast::id("$nativeBox"))
     } else {
         jsast::id("$nativeBox")
     };
@@ -212,11 +216,12 @@ pub(super) fn box_drop(
 
 fn box_pointee<'a>(cx: &LowerCx<'a>) -> Result<&'a TypeDescriptor, SemanticDecline> {
     let dropped = match cx.semantic {
-        BodySemantic::DropGlue(dropped) => dropped,
+        BodySemantic::DropGlue { ty: dropped, .. } => dropped,
         BodySemantic::Standard(operation) => {
             return Err(SemanticDecline::UnsupportedOperation(operation));
         }
         BodySemantic::Ordinary
+        | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
@@ -228,12 +233,12 @@ fn box_pointee<'a>(cx: &LowerCx<'a>) -> Result<&'a TypeDescriptor, SemanticDecli
         }
     };
     let descriptor = type_get(cx.table, dropped)?;
-    if descriptor.meta.candidate != RepresentationCandidate::Box
-        || descriptor.meta.abi != NominalAbi::Rust
-        || descriptor.meta.allocator != AllocatorIdentity::Global
-        || descriptor.meta.boundary != PinnedBoundary::None
-        || !descriptor.layout.sized
-        || descriptor.layout.zst
+    if descriptor.candidate() != RepresentationCandidate::Box
+        || descriptor.abi() != NominalAbi::Rust
+        || descriptor.allocator() != AllocatorIdentity::Global
+        || descriptor.boundary() != PinnedBoundary::None
+        || !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
     {
         return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
     }
@@ -243,10 +248,10 @@ fn box_pointee<'a>(cx: &LowerCx<'a>) -> Result<&'a TypeDescriptor, SemanticDecli
     }
     .ok_or(SemanticDecline::UnknownElementLayout)?;
     let pointee = type_get(cx.table, pointee)?;
-    if !pointee.layout.sized
-        || pointee.layout.zst
-        || pointee.layout.size.is_none()
-        || pointee.layout.align.is_none()
+    if !pointee.layout.is_sized()
+        || pointee.layout.is_zst()
+        || pointee.layout.size().is_none()
+        || pointee.layout.align().is_none()
     {
         return Err(SemanticDecline::UnknownElementLayout);
     }

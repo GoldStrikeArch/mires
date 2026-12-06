@@ -31,22 +31,26 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+    CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
     StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::{IntRepr, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, Cfg};
-use super::witness::{ArenaIndexSource, LocalVecRoot, Witness};
+use super::witness::{ArenaIndexSource, CmpOp, LocalVecRoot, Witness};
+use gvn::LenOrigin;
+use iv::Iv;
 
 /// What the narrow range pass proved in one function.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -184,17 +188,16 @@ pub fn nonneg_i31_u32_values(
     let analysis = Analysis::intervals_for_smi(func, table, interns);
     let i31_max = u128::from(i32::MAX as u32);
     let mut out = BTreeSet::new();
-    for (idx, def) in func.values.iter().enumerate() {
+    for (v, def) in func.values.iter_enumerated() {
         if !is_u32_num(def.ty) {
             continue;
         }
-        let v = ValueId(idx as u32);
-        let Some(local_iv) = analysis.intervals[idx] else {
+        let Some(local_iv) = analysis.intervals[v] else {
             continue;
         };
         let hi = analysis
             .interval(v)
-            .map_or(local_iv.hi, |canon_iv| local_iv.hi.min(canon_iv.hi));
+            .map_or(local_iv.hi(), |canon_iv| local_iv.hi().min(canon_iv.hi()));
         if hi <= i31_max {
             out.insert(v);
         }
@@ -265,19 +268,19 @@ fn run_impl(
     // `Assert`, so fold just those comparisons here and let the trailing DCE remove their dead
     // panic blocks and formatting dependencies.
     let mut folded = Vec::new();
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for (index, op) in block.plain_ops.iter().enumerate() {
             let Some(result) = op.result else { continue };
-            let Some((left, right, binary, value)) =
+            let Some((left, right, cmp_op, value)) =
                 analysis.aligned_prefix_comparison(func, table, &op.kind)
             else {
                 continue;
             };
-            folded.push((block.id, index, result, value));
+            folded.push((block_id, index, result, value));
             witnesses.push(Witness::AlignedPrefix {
                 left,
                 right,
-                op: binary,
+                op: cmp_op,
                 result: value,
             });
         }
@@ -301,8 +304,8 @@ fn run_impl(
         arena_facts,
         effects,
     };
-    let mut deleted: BTreeSet<(u32, usize)> = BTreeSet::new();
-    let mut candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+    let mut deleted: BTreeSet<OpSite> = BTreeSet::new();
+    let mut candidates: Vec<(OpSite, ValueId)> = Vec::new();
     for &block in &analysis.doms.rpo {
         for (index, op) in func.blocks[block].all_ops().enumerate() {
             let OpKind::Assert {
@@ -314,9 +317,10 @@ fn run_impl(
             else {
                 continue;
             };
-            if analysis.prove(ctx, *cond, block, index, &deleted).is_some() {
-                deleted.insert((block.0, index));
-                candidates.push((block, index, *cond));
+            let site = OpSite { block, index };
+            if analysis.prove(ctx, *cond, site, &deleted).is_some() {
+                deleted.insert(site);
+                candidates.push((site, *cond));
             }
         }
     }
@@ -330,18 +334,16 @@ fn run_impl(
     let mut verified_witnesses: Vec<Witness> = Vec::new();
     loop {
         analysis.recompute_facts_without(ctx, &deleted);
-        let mut kept: BTreeSet<(u32, usize)> = BTreeSet::new();
+        let mut kept: BTreeSet<OpSite> = BTreeSet::new();
         verified_witnesses.clear();
-        for &(block, index, cond) in &candidates {
-            if !deleted.contains(&(block.0, index)) {
+        for &(site, cond) in &candidates {
+            if !deleted.contains(&site) {
                 continue;
             }
-            if let Some((cond_idx, cond_len, fact)) =
-                analysis.prove(ctx, cond, block, index, &deleted)
-            {
-                kept.insert((block.0, index));
+            if let Some((cond_idx, cond_len, fact)) = analysis.prove(ctx, cond, site, &deleted) {
+                kept.insert(site);
                 verified_witnesses.push(Witness::BoundsRemoved {
-                    block,
+                    block: site.block,
                     index: cond_idx,
                     length: cond_len,
                     fact,
@@ -358,23 +360,38 @@ fn run_impl(
     }
     witnesses.extend(verified_witnesses);
 
-    for block in &mut func.blocks {
-        let b = block.id.0;
-        if deleted.range((b, 0)..=(b, usize::MAX)).next().is_none() {
+    for (block_id, block) in func.blocks.iter_enumerated_mut() {
+        let lo_site = OpSite {
+            block: block_id,
+            index: 0,
+        };
+        let hi_site = OpSite {
+            block: block_id,
+            index: usize::MAX,
+        };
+        if deleted.range(lo_site..=hi_site).next().is_none() {
             continue;
         }
         let invoke_idx = block.plain_ops.len();
-        let invoke_removed = block.is_invoke_op(invoke_idx) && deleted.contains(&(b, invoke_idx));
+        let invoke_removed = block.is_invoke_op(invoke_idx)
+            && deleted.contains(&OpSite {
+                block: block_id,
+                index: invoke_idx,
+            });
         let mut index = 0usize;
         block.plain_ops.retain(|_| {
-            let keep = !deleted.contains(&(b, index));
+            let keep = !deleted.contains(&OpSite {
+                block: block_id,
+                index,
+            });
             index += 1;
             keep
         });
         if invoke_removed {
-            if let RTerm::Invoke { normal, .. } = &mut block.term {
-                let (target, args) = (normal.0, std::mem::take(&mut normal.1));
-                block.term = RTerm::Goto(target, args);
+            if let RTerm::Invoke { normal, .. } =
+                std::mem::replace(&mut block.term, RTerm::Unreachable)
+            {
+                block.term = RTerm::Goto(normal);
             }
         }
     }
@@ -382,30 +399,136 @@ fn run_impl(
     stats
 }
 
-/// An inclusive unsigned interval.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Iv {
-    lo: u128,
-    hi: u128,
+/// Private module enforcing the `lo <= hi` invariant on [`Iv`].
+mod iv {
+    /// An inclusive unsigned interval `[lo, hi]` with `lo <= hi` enforced by construction.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Iv {
+        lo: u128,
+        hi: u128,
+    }
+
+    impl Iv {
+        pub(super) const fn try_new(lo: u128, hi: u128) -> Option<Self> {
+            if lo <= hi {
+                Some(Self { lo, hi })
+            } else {
+                None
+            }
+        }
+
+        pub(super) const fn point(value: u128) -> Self {
+            Self {
+                lo: value,
+                hi: value,
+            }
+        }
+
+        pub(super) const fn full(max: u128) -> Self {
+            Self { lo: 0, hi: max }
+        }
+
+        pub(super) const fn lo(self) -> u128 {
+            self.lo
+        }
+
+        pub(super) const fn hi(self) -> u128 {
+            self.hi
+        }
+
+        pub(super) fn join(self, other: Self) -> Self {
+            Self {
+                lo: self.lo.min(other.lo),
+                hi: self.hi.max(other.hi),
+            }
+        }
+
+        pub(super) fn clamp_hi(self, cap: u128) -> Self {
+            let hi = self.hi.min(cap);
+            Self {
+                lo: self.lo.min(hi),
+                hi,
+            }
+        }
+
+        pub(super) fn raise_lo(self, floor: u128) -> Self {
+            if floor > self.lo && floor <= self.hi {
+                Self {
+                    lo: floor,
+                    hi: self.hi,
+                }
+            } else {
+                self
+            }
+        }
+
+        pub(super) fn intersect_upper_with_floor(self, sum_lo: u128, sum_hi: u128) -> Self {
+            let hi = self.hi.min(sum_hi);
+            let lo = self.lo.max(sum_lo).min(hi);
+            Self { lo, hi }
+        }
+
+        pub(super) fn widen_hi(self, new_hi: u128) -> Self {
+            Self {
+                lo: self.lo,
+                hi: self.hi.max(new_hi),
+            }
+        }
+
+        pub(super) const fn widen_lo_to_zero(self) -> Self {
+            Self { lo: 0, hi: self.hi }
+        }
+
+        pub(super) fn exclude_endpoint(self, c: u128) -> (Self, bool) {
+            let mut lo = self.lo;
+            let mut hi = self.hi;
+            let mut tightened = false;
+            if lo == c && lo < hi {
+                lo += 1;
+                tightened = true;
+            }
+            if hi == c && lo < hi {
+                hi -= 1;
+                tightened = true;
+            }
+            (Self { lo, hi }, tightened)
+        }
+
+        pub(super) fn saturating_sub(self, trim: u128) -> Self {
+            Self {
+                lo: self.lo.saturating_sub(trim),
+                hi: self.hi.saturating_sub(trim),
+            }
+        }
+
+        pub(super) const fn shr(self, shift: u32) -> Self {
+            Self {
+                lo: self.lo >> shift,
+                hi: self.hi >> shift,
+            }
+        }
+    }
 }
 
-impl Iv {
-    fn point(value: u128) -> Self {
-        Self {
-            lo: value,
-            hi: value,
-        }
-    }
+/// Location of one operation inside a [`Func`].
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct OpSite {
+    block: RBlockId,
+    index: usize,
+}
 
-    fn full(max: u128) -> Self {
-        Self { lo: 0, hi: max }
-    }
+/// Operating mode of [`Analysis`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RangeMode {
+    /// Soundness-critical bounds-check proof and witness mode.
+    BoundsProof,
+    /// Read-only Smi interval estimate mode for `nonneg_i31_u32_values`.
+    SmiEstimate,
+}
 
-    fn join(self, other: Self) -> Self {
-        Self {
-            lo: self.lo.min(other.lo),
-            hi: self.hi.max(other.hi),
-        }
+impl RangeMode {
+    const fn is_smi(self) -> bool {
+        matches!(self, Self::SmiEstimate)
     }
 }
 
@@ -469,17 +592,23 @@ struct NeFact {
     site: Site,
 }
 
-/// Downward-monotone loop parameter `param` bounded by `len_canon` (`strict`: `<`, else `<=`),
-/// certified by dominating `(fact_block, fact_cond)`.
+/// Evidence justifying a downward-monotone loop parameter bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DownwardOrigin {
+    /// Entry argument satisfied a dominating comparison `entry_arg rel len_canon` at `site`.
+    EntryFact { site: Site, rel: Rel },
+    /// Every entry edge passed `len_canon` directly (`param <= len_canon`), so prove-time attaches
+    /// a dominating `param >= 1` / `param != 0` guard when `k_index < 0`.
+    EntryEqualsLen,
+}
+
+/// Downward-monotone loop parameter `param` bounded by `len_canon` via [`DownwardOrigin`].
 #[derive(Clone, Copy, Debug)]
 struct DownwardBound {
     param: ValueId,
     header: RBlockId,
     len_canon: ValueId,
-    strict: bool,
-    /// `Some(site)` for Candidate 1 (dominating fact on entry argument), `None` for Candidate 2
-    /// (`entry_arg == len_canon`, where prove-time attaches a live `param > 0`/`param != 0` guard).
-    fact_site: Option<Site>,
+    origin: DownwardOrigin,
 }
 
 /// Element bound kind for a local non-escaping `Vec<u32|usize>` cell.
@@ -523,27 +652,24 @@ enum VecRootKey {
 struct Analysis {
     doms: Dominators,
     /// The value-numbering class representative per value.
-    canon: Vec<ValueId>,
-    /// The defining op per value, as (block index, op index).
-    defs: Vec<Option<(u32, usize)>>,
+    canon: IndexVec<ValueId, ValueId>,
+    /// The defining op per value.
+    defs: IndexVec<ValueId, Option<OpSite>>,
     /// The interval per value; `None` for non-unsigned-integer values and unreachable code.
-    intervals: Vec<Option<Iv>>,
+    intervals: IndexVec<ValueId, Option<Iv>>,
     /// The unsigned bit width per value.
-    widths: Vec<Option<u32>>,
+    widths: IndexVec<ValueId, Option<u32>>,
     facts: Vec<Fact>,
     /// Fact indices valid on entry to each block (dominating edges and asserts).
-    entry_facts: Vec<Vec<usize>>,
+    entry_facts: IndexVec<RBlockId, Vec<usize>>,
     /// Known-true `v != c` disequality facts.
     ne_facts: Vec<NeFact>,
     /// `ne_facts` indices valid on entry to each block.
-    entry_ne_facts: Vec<Vec<usize>>,
+    entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
     /// Predecessor blocks, deduplicated.
-    preds: Vec<Vec<u32>>,
-    /// Exact constant length for a canonical length/vec/slice term (e.g. `NativeVecFromArray`,
-    /// `VecNew`, `ReturnVecLen::Const`, `StaticSlice`).
-    vec_const_len: BTreeMap<ValueId, u128>,
-    /// Exact `1 << shift_canon` length for a canonical length/vec/slice term (e.g. `fflate::h_map`).
-    vec_one_shl_len: BTreeMap<ValueId, (ValueId, u32)>,
+    preds: IndexVec<RBlockId, Vec<RBlockId>>,
+    /// Exact length facts (`Const` / `OneShl` / `Dynamic`) attached during value numbering.
+    len_origins: BTreeMap<ValueId, LenOrigin>,
     /// Downward-monotone loop parameters bounded against a canonical length.
     downward_bounds: Vec<DownwardBound>,
     /// Local non-escaping bounded-element `Vec` facts and `Deref` loads referencing them.
@@ -555,10 +681,8 @@ struct Analysis {
     arena_val_origin: BTreeMap<ValueId, ArenaValOrigin>,
     /// Elements loaded from a `ReturnVecElemBound`-certified `Vec`: `load_canon -> (len_canon, callee)`.
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
-    /// Enables read-only Smi interval transfer extensions (bool casts, `Vec`/`str` lengths,
-    /// wrapping/unchecked intrinsics, relational non-underflowing `Sub`) without altering
-    /// `opt::range::run` bounds-check proofs or witnesses.
-    smi_mode: bool,
+    /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
+    mode: RangeMode,
 }
 
 impl Analysis {
@@ -568,31 +692,36 @@ impl Analysis {
         interns: Option<&Interns>,
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
-        smi_mode: bool,
+        mode: RangeMode,
     ) -> Self {
         let n = func.values.len();
+        let n_blocks = func.blocks.len();
         let doms = Dominators::of(func);
 
-        let mut defs: Vec<Option<(u32, usize)>> = vec![None; n];
-        for block in &func.blocks {
+        let mut defs: IndexVec<ValueId, Option<OpSite>> = IndexVec::from_elem(None, n);
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (index, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
-                    defs[result.0 as usize] = Some((block.id.0, index));
+                    defs[result] = Some(OpSite {
+                        block: block_id,
+                        index,
+                    });
                 }
             }
         }
 
-        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); func.blocks.len()];
-        for block in &func.blocks {
+        let mut preds: IndexVec<RBlockId, Vec<RBlockId>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for successor in block.term.successors() {
-                let list = &mut preds[successor.0 as usize];
-                if !list.contains(&block.id.0) {
-                    list.push(block.id.0);
+                let list = &mut preds[successor];
+                if !list.contains(&block_id) {
+                    list.push(block_id);
                 }
             }
         }
 
-        let widths: Vec<Option<u32>> = func
+        let widths: IndexVec<ValueId, Option<u32>> = func
             .values
             .iter()
             .map(|def| match table.int_info(def.ty) {
@@ -610,24 +739,23 @@ impl Analysis {
         };
         let mut analysis = Self {
             doms,
-            canon: (0..n as u32).map(ValueId).collect(),
+            canon: IndexVec::from_fn(n, |v| v),
             defs,
-            intervals: vec![None; n],
+            intervals: IndexVec::from_elem(None, n),
             widths,
             facts: Vec::new(),
-            entry_facts: vec![Vec::new(); func.blocks.len()],
+            entry_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             ne_facts: Vec::new(),
-            entry_ne_facts: vec![Vec::new(); func.blocks.len()],
+            entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             preds,
-            vec_const_len: BTreeMap::new(),
-            vec_one_shl_len: BTreeMap::new(),
+            len_origins: BTreeMap::new(),
             downward_bounds: Vec::new(),
             local_bounded_vecs: Vec::new(),
             load_to_local_vec: BTreeMap::new(),
             arena_len_handle: BTreeMap::new(),
             arena_val_origin: BTreeMap::new(),
             ret_vec_elem_len: BTreeMap::new(),
-            smi_mode,
+            mode,
         };
         let no_excluded = BTreeSet::new();
         analysis.number_values(ctx);
@@ -638,7 +766,14 @@ impl Analysis {
     }
 
     fn intervals_for_smi(func: &Func, table: &TypeTable, interns: &Interns) -> Self {
-        Self::init(func, table, Some(interns), None, None, true)
+        Self::init(
+            func,
+            table,
+            Some(interns),
+            None,
+            None,
+            RangeMode::SmiEstimate,
+        )
     }
 
     fn of(
@@ -648,7 +783,14 @@ impl Analysis {
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
     ) -> Self {
-        let mut analysis = Self::init(func, table, interns, arena_facts, effects, false);
+        let mut analysis = Self::init(
+            func,
+            table,
+            interns,
+            arena_facts,
+            effects,
+            RangeMode::BoundsProof,
+        );
         analysis.compute_downward_bounds(func, table);
         analysis.compute_local_bounded_vecs(func, table);
         if let Some(af) = arena_facts {
@@ -660,7 +802,7 @@ impl Analysis {
     /// Recomputes guard facts, intervals, and downward-loop bounds while excluding any scheduled
     /// `Assert` deletions in `excluded`, guaranteeing non-circular proofs grounded solely in
     /// surviving asserts and branch edges.
-    fn recompute_facts_without(&mut self, ctx: RangeInputs<'_>, excluded: &BTreeSet<(u32, usize)>) {
+    fn recompute_facts_without(&mut self, ctx: RangeInputs<'_>, excluded: &BTreeSet<OpSite>) {
         self.facts.clear();
         self.ne_facts.clear();
         for f in &mut self.entry_facts {
@@ -669,7 +811,7 @@ impl Analysis {
         for f in &mut self.entry_ne_facts {
             f.clear();
         }
-        self.intervals.fill(None);
+        self.intervals.as_mut_slice().fill(None);
         self.downward_bounds.clear();
         self.collect_facts(ctx.func, ctx.table, ctx.interns, excluded);
         self.scope_facts(ctx.func);
@@ -678,16 +820,23 @@ impl Analysis {
     }
 
     fn canon(&self, v: ValueId) -> ValueId {
-        self.canon[v.0 as usize]
+        self.canon[v]
     }
 
     fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
-        let (block, index) = self.defs[v.0 as usize]?;
-        func.blocks[RBlockId(block)].op(index).map(|op| &op.kind)
+        let site = self.defs[v]?;
+        func.blocks[site.block].op(site.index).map(|op| &op.kind)
     }
 
     fn interval(&self, v: ValueId) -> Option<Iv> {
-        self.intervals[self.canon(v).0 as usize]
+        self.intervals[self.canon(v)]
+    }
+
+    fn exact_len_origin(&self, v: ValueId) -> Option<LenOrigin> {
+        self.len_origins
+            .get(&v)
+            .or_else(|| self.len_origins.get(&self.canon(v)))
+            .copied()
     }
 
     /// A comparison implied by `prefix = length - (length % nonzero)`, if this is one.
@@ -696,10 +845,11 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
         kind: &OpKind,
-    ) -> Option<(ValueId, ValueId, BinaryOp, bool)> {
+    ) -> Option<(ValueId, ValueId, CmpOp, bool)> {
         let OpKind::Binary { op, l, r, ty } = kind else {
             return None;
         };
+        let cmp_op = CmpOp::from_binary(*op)?;
         if !matches!(table.int_info(*ty), Some((false, _))) {
             return None;
         }
@@ -711,15 +861,15 @@ impl Analysis {
         };
         let relation = if let Some(base) = self.aligned_prefix_base(func, table, *l) {
             if self.canon(*r) == base {
-                match op {
-                    BinaryOp::Le => Some(true),
-                    BinaryOp::Gt => Some(false),
+                match cmp_op {
+                    CmpOp::Le => Some(true),
+                    CmpOp::Gt => Some(false),
                     _ => None,
                 }
             } else if zero(*r) {
-                match op {
-                    BinaryOp::Lt => Some(false),
-                    BinaryOp::Ge => Some(true),
+                match cmp_op {
+                    CmpOp::Lt => Some(false),
+                    CmpOp::Ge => Some(true),
                     _ => None,
                 }
             } else {
@@ -727,15 +877,15 @@ impl Analysis {
             }
         } else if let Some(base) = self.aligned_prefix_base(func, table, *r) {
             if self.canon(*l) == base {
-                match op {
-                    BinaryOp::Ge => Some(true),
-                    BinaryOp::Lt => Some(false),
+                match cmp_op {
+                    CmpOp::Ge => Some(true),
+                    CmpOp::Lt => Some(false),
                     _ => None,
                 }
             } else if zero(*l) {
-                match op {
-                    BinaryOp::Gt => Some(false),
-                    BinaryOp::Le => Some(true),
+                match cmp_op {
+                    CmpOp::Gt => Some(false),
+                    CmpOp::Le => Some(true),
                     _ => None,
                 }
             } else {
@@ -744,7 +894,7 @@ impl Analysis {
         } else {
             None
         }?;
-        Some((*l, *r, *op, relation))
+        Some((*l, *r, cmp_op, relation))
     }
 
     /// The canonical length of `length - (length % nonzero)`.
@@ -793,13 +943,13 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
         _interns: Option<&Interns>,
-        excluded_asserts: &BTreeSet<(u32, usize)>,
+        excluded_asserts: &BTreeSet<OpSite>,
     ) {
         let mut facts = Vec::new();
         let mut ne_facts = Vec::new();
         let const_val = |v: ValueId| -> Option<u128> {
             let cv = self.canon(v);
-            let max = self.widths[cv.0 as usize].map_or(u128::MAX, width_max);
+            let max = self.widths[cv].map_or(u128::MAX, width_max);
             match self.def_kind(func, cv) {
                 Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
                     Some(mask(*bits, *bytes).min(max))
@@ -851,9 +1001,12 @@ impl Analysis {
             }
         };
 
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (index, op) in block.all_ops().enumerate() {
-                if excluded_asserts.contains(&(block.id.0, index)) {
+                if excluded_asserts.contains(&OpSite {
+                    block: block_id,
+                    index,
+                }) {
                     continue;
                 }
                 if let OpKind::Assert { cond, expected, .. } = &op.kind {
@@ -861,7 +1014,7 @@ impl Analysis {
                         *cond,
                         *expected,
                         Site::Assert {
-                            block: block.id,
+                            block: block_id,
                             index,
                             cond: *cond,
                         },
@@ -872,10 +1025,10 @@ impl Analysis {
             }
         }
 
-        for block in func.blocks.iter().skip(1) {
+        for (block_id, _block) in func.blocks.iter_enumerated().skip(1) {
             // The edge fact needs every entry into the block to decide the comparison the same
             // way: exactly one predecessor, reaching it over exactly one switch edge.
-            let [pred] = self.preds[block.id.0 as usize].as_slice() else {
+            let [pred] = self.preds[block_id].as_slice() else {
                 continue;
             };
             let RTerm::Switch {
@@ -883,20 +1036,20 @@ impl Analysis {
                 scrut_ty,
                 cases,
                 default,
-            } = &func.blocks[RBlockId(*pred)].term
+            } = &func.blocks[*pred].term
             else {
                 continue;
             };
             let mut entering: Vec<Option<u128>> = cases
                 .iter()
-                .filter(|(_, target, _)| *target == block.id)
-                .map(|(value, _, _)| Some(*value))
+                .filter(|case| case.target.block == block_id)
+                .map(|case| Some(case.value))
                 .collect();
-            if default.0 == block.id {
+            if default.block == block_id {
                 entering.push(None);
             }
             let site = Site::Edge {
-                target: block.id,
+                target: block_id,
                 cond: *scrut,
             };
             if let [Some(c)] = entering.as_slice() {
@@ -904,7 +1057,7 @@ impl Analysis {
                     self.def_kind(func, self.canon(*scrut)),
                     Some(OpKind::Binary { .. })
                 ) && matches!(table.int_info(*scrut_ty), Some((false, bits)) if *c <= width_max(bits))
-                    && (*c > 1 || cases.iter().any(|(value, _, _)| *value > 1))
+                    && (*c > 1 || cases.iter().any(|case| case.value > 1))
                 {
                     facts.push(Fact {
                         x: Bound::Const(*c),
@@ -928,11 +1081,11 @@ impl Analysis {
                 ) {
                     if let Some((false, bits)) = table.int_info(*scrut_ty) {
                         let max = width_max(bits);
-                        for &(cv, _, _) in cases {
-                            if cv <= max {
+                        for case in cases {
+                            if case.value <= max {
                                 ne_facts.push(NeFact {
                                     v: *scrut,
-                                    c: cv,
+                                    c: case.value,
                                     site,
                                 });
                             }
@@ -946,7 +1099,7 @@ impl Analysis {
                 // The one case edge with value 1: true.
                 [Some(1)] => true,
                 // The default edge, with 0 the only case value: not zero, so true.
-                [None] if cases.iter().all(|(value, _, _)| *value == 0) => true,
+                [None] if cases.iter().all(|case| case.value == 0) => true,
                 _ => continue,
             };
             normalize(*scrut, positive, site, &mut facts, &mut ne_facts);
@@ -960,80 +1113,79 @@ impl Analysis {
     /// its site is an edge into the block or a dominator, or an assert in a strict dominator
     /// (every op of a strict dominator has run by the time the block is entered).
     fn scope_facts(&mut self, func: &Func) {
-        let by_edge_target: BTreeMap<u32, Vec<usize>> = {
-            let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let by_edge_target: BTreeMap<RBlockId, Vec<usize>> = {
+            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
             for (index, fact) in self.facts.iter().enumerate() {
                 if let Site::Edge { target, .. } = fact.site {
-                    map.entry(target.0).or_default().push(index);
+                    map.entry(target).or_default().push(index);
                 }
             }
             map
         };
-        let by_assert_block: BTreeMap<u32, Vec<usize>> = {
-            let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let by_assert_block: BTreeMap<RBlockId, Vec<usize>> = {
+            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
             for (index, fact) in self.facts.iter().enumerate() {
                 if let Site::Assert { block, .. } = fact.site {
-                    map.entry(block.0).or_default().push(index);
+                    map.entry(block).or_default().push(index);
                 }
             }
             map
         };
-        let ne_by_edge_target: BTreeMap<u32, Vec<usize>> = {
-            let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let ne_by_edge_target: BTreeMap<RBlockId, Vec<usize>> = {
+            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
             for (index, fact) in self.ne_facts.iter().enumerate() {
                 if let Site::Edge { target, .. } = fact.site {
-                    map.entry(target.0).or_default().push(index);
+                    map.entry(target).or_default().push(index);
                 }
             }
             map
         };
-        let ne_by_assert_block: BTreeMap<u32, Vec<usize>> = {
-            let mut map: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let ne_by_assert_block: BTreeMap<RBlockId, Vec<usize>> = {
+            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
             for (index, fact) in self.ne_facts.iter().enumerate() {
                 if let Site::Assert { block, .. } = fact.site {
-                    map.entry(block.0).or_default().push(index);
+                    map.entry(block).or_default().push(index);
                 }
             }
             map
         };
         for &block in &self.doms.rpo.clone() {
-            let b = block.0 as usize;
             let mut list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_facts[idom.0 as usize].clone();
-                    if let Some(asserts) = by_assert_block.get(&idom.0) {
+                    let mut inherited = self.entry_facts[idom].clone();
+                    if let Some(asserts) = by_assert_block.get(&idom) {
                         inherited.extend_from_slice(asserts);
                     }
                     inherited
                 }
                 _ => Vec::new(),
             };
-            if let Some(edges) = by_edge_target.get(&block.0) {
+            if let Some(edges) = by_edge_target.get(&block) {
                 list.extend_from_slice(edges);
             }
-            self.entry_facts[b] = list;
+            self.entry_facts[block] = list;
 
             let mut ne_list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_ne_facts[idom.0 as usize].clone();
-                    if let Some(asserts) = ne_by_assert_block.get(&idom.0) {
+                    let mut inherited = self.entry_ne_facts[idom].clone();
+                    if let Some(asserts) = ne_by_assert_block.get(&idom) {
                         inherited.extend_from_slice(asserts);
                     }
                     inherited
                 }
                 _ => Vec::new(),
             };
-            if let Some(edges) = ne_by_edge_target.get(&block.0) {
+            if let Some(edges) = ne_by_edge_target.get(&block) {
                 ne_list.extend_from_slice(edges);
             }
-            self.entry_ne_facts[b] = ne_list;
+            self.entry_ne_facts[block] = ne_list;
         }
         let _ = func;
     }
 
     /// Fact indices that hold at `block`'s terminator: everything at entry plus its own asserts.
     fn term_facts(&self, block: RBlockId) -> Vec<usize> {
-        let mut list = self.entry_facts[block.0 as usize].clone();
+        let mut list = self.entry_facts[block].clone();
         for (index, fact) in self.facts.iter().enumerate() {
             if matches!(fact.site, Site::Assert { block: b, .. } if b == block) {
                 list.push(index);
@@ -1043,7 +1195,7 @@ impl Analysis {
     }
 
     fn term_ne_facts(&self, block: RBlockId) -> Vec<usize> {
-        let mut list = self.entry_ne_facts[block.0 as usize].clone();
+        let mut list = self.entry_ne_facts[block].clone();
         for (index, fact) in self.ne_facts.iter().enumerate() {
             if matches!(fact.site, Site::Assert { block: b, .. } if b == block) {
                 list.push(index);
@@ -1062,16 +1214,14 @@ impl Analysis {
         let func = ctx.func;
 
         for &param in &func.blocks[RBlockId(0)].params {
-            if let Some(bits) = self.widths[param.0 as usize] {
-                self.intervals[param.0 as usize] = Some(Iv::full(width_max(bits)));
+            if let Some(bits) = self.widths[param] {
+                self.intervals[param] = Some(Iv::full(width_max(bits)));
             }
         }
-        let term_facts: Vec<Vec<usize>> = (0..func.blocks.len())
-            .map(|b| self.term_facts(RBlockId(b as u32)))
-            .collect();
-        let term_ne_facts: Vec<Vec<usize>> = (0..func.blocks.len())
-            .map(|b| self.term_ne_facts(RBlockId(b as u32)))
-            .collect();
+        let term_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| self.term_facts(b));
+        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| self.term_ne_facts(b));
 
         let mut stable = false;
         for round in 0..CAP {
@@ -1089,15 +1239,12 @@ impl Analysis {
                         let Some(&param) = params.get(position) else {
                             continue;
                         };
-                        let Some(_bits) = self.widths[param.0 as usize] else {
+                        let Some(_bits) = self.widths[param] else {
                             continue;
                         };
-                        let Some((contribution, cap)) = self.refine(
-                            ctx,
-                            *arg,
-                            &term_facts[block.0 as usize],
-                            &term_ne_facts[block.0 as usize],
-                        ) else {
+                        let Some((contribution, cap)) =
+                            self.refine(ctx, *arg, &term_facts[block], &term_ne_facts[block])
+                        else {
                             continue;
                         };
                         pending
@@ -1111,7 +1258,7 @@ impl Analysis {
                 }
             }
             for (param, (joined, cap)) in pending {
-                let slot = &mut self.intervals[param.0 as usize];
+                let slot = &mut self.intervals[param];
                 let mut next = match *slot {
                     Some(old) => old.join(joined),
                     None => joined,
@@ -1122,12 +1269,12 @@ impl Analysis {
                 // loops (e.g. `16..64` or `size = 1; while size < n * 4 { size <<= 1; }`) so
                 // non-wrapping subtractions (`p - 16`, `size - 1`) remain provable.
                 if round >= WIDEN {
-                    let bits = self.widths[param.0 as usize].expect("joined params are unsigned");
-                    if slot.is_some_and(|old| old.hi < next.hi) {
-                        next.hi = cap.unwrap_or(width_max(bits)).max(next.hi);
+                    let bits = self.widths[param].expect("joined params are unsigned");
+                    if slot.is_some_and(|old| old.hi() < next.hi()) {
+                        next = next.widen_hi(cap.unwrap_or(width_max(bits)));
                     }
-                    if slot.is_some_and(|old| next.lo < old.lo) {
-                        next.lo = 0;
+                    if slot.is_some_and(|old| next.lo() < old.lo()) {
+                        next = next.widen_lo_to_zero();
                     }
                 }
                 if *slot != Some(next) {
@@ -1142,11 +1289,11 @@ impl Analysis {
                     let Some(result) = op.result else {
                         continue;
                     };
-                    let Some(bits) = self.widths[result.0 as usize] else {
+                    let Some(bits) = self.widths[result] else {
                         continue;
                     };
                     let next = self.transfer(ctx, block, result, &op.kind, bits);
-                    let slot = &mut self.intervals[result.0 as usize];
+                    let slot = &mut self.intervals[result];
                     if *slot != next {
                         *slot = next;
                         changed = true;
@@ -1165,8 +1312,8 @@ impl Analysis {
             // with one more pass, which is a fixpoint because parameters are the only cycles.
             for block in func.blocks.iter().skip(1) {
                 for &param in &block.params {
-                    if let Some(bits) = self.widths[param.0 as usize] {
-                        self.intervals[param.0 as usize] = Some(Iv::full(width_max(bits)));
+                    if let Some(bits) = self.widths[param] {
+                        self.intervals[param] = Some(Iv::full(width_max(bits)));
                     }
                 }
             }
@@ -1175,11 +1322,10 @@ impl Analysis {
                     let Some(result) = op.result else {
                         continue;
                     };
-                    let Some(bits) = self.widths[result.0 as usize] else {
+                    let Some(bits) = self.widths[result] else {
                         continue;
                     };
-                    self.intervals[result.0 as usize] =
-                        self.transfer(ctx, block, result, &op.kind, bits);
+                    self.intervals[result] = self.transfer(ctx, block, result, &op.kind, bits);
                 }
             }
         }
@@ -1193,7 +1339,7 @@ impl Analysis {
             let fact = &self.facts[index];
             if matches!(fact.x, Bound::Value(x) if self.canon(x) == canon) {
                 let bound_hi = match fact.y {
-                    Bound::Value(y) => self.interval(y).map(|b| b.hi),
+                    Bound::Value(y) => self.interval(y).map(Iv::hi),
                     Bound::Const(c) => Some(c),
                 };
                 if let Some(bound_hi) = bound_hi {
@@ -1204,15 +1350,12 @@ impl Analysis {
                         Rel::Le => bound_hi,
                         Rel::Lt => bound_hi - 1,
                     };
-                    if cap < iv.hi {
-                        iv.hi = cap;
-                        iv.lo = iv.lo.min(iv.hi);
-                    }
+                    iv = iv.clamp_hi(cap);
                 }
             }
             if matches!(fact.y, Bound::Value(y) if self.canon(y) == canon) {
                 let bound_lo = match fact.x {
-                    Bound::Value(x) => self.interval(x).map(|b| b.lo),
+                    Bound::Value(x) => self.interval(x).map(Iv::lo),
                     Bound::Const(c) => Some(c),
                 };
                 if let Some(bound_lo) = bound_lo {
@@ -1221,9 +1364,7 @@ impl Analysis {
                         Rel::Lt => bound_lo.checked_add(1),
                     };
                     if let Some(floor) = floor {
-                        if floor > iv.lo && floor <= iv.hi {
-                            iv.lo = floor;
-                        }
+                        iv = iv.raise_lo(floor);
                     }
                 }
             }
@@ -1237,14 +1378,9 @@ impl Analysis {
                 if self.canon(nf.v) != canon {
                     continue;
                 }
-                if iv.lo == nf.c && iv.lo < iv.hi {
-                    iv.lo += 1;
-                    tightened = true;
-                }
-                if iv.hi == nf.c && iv.lo < iv.hi {
-                    iv.hi -= 1;
-                    tightened = true;
-                }
+                let (next_iv, did_tighten) = iv.exclude_endpoint(nf.c);
+                iv = next_iv;
+                tightened |= did_tighten;
             }
             if !tightened {
                 break;
@@ -1255,11 +1391,7 @@ impl Analysis {
 
     /// Interval of `v` refined by the facts that hold on entry to `block`.
     fn interval_in(&self, v: ValueId, block: RBlockId) -> Option<Iv> {
-        self.interval_under(
-            v,
-            &self.entry_facts[block.0 as usize],
-            &self.entry_ne_facts[block.0 as usize],
-        )
+        self.interval_under(v, &self.entry_facts[block], &self.entry_ne_facts[block])
     }
 
     /// The contribution of `arg` over an edge whose source block's terminator sees `facts`:
@@ -1290,7 +1422,7 @@ impl Analysis {
                     let Some(bound) = self.interval(y) else {
                         continue;
                     };
-                    bound.hi
+                    bound.hi()
                 }
                 Bound::Const(c) => c,
             };
@@ -1312,7 +1444,7 @@ impl Analysis {
                 ty,
             }) => Some((*l, *r, *ty)),
             Some(OpKind::Intrinsic { name, args, .. })
-                if self.smi_mode
+                if self.mode.is_smi()
                     && args.len() == 2
                     && ctx
                         .interns
@@ -1346,7 +1478,7 @@ impl Analysis {
                             continue;
                         }
                         let bound_hi = match fact.y {
-                            Bound::Value(y) => self.interval(y).map(|b| b.hi),
+                            Bound::Value(y) => self.interval(y).map(Iv::hi),
                             Bound::Const(c) => Some(c),
                         };
                         let Some(bound_hi) = bound_hi else { continue };
@@ -1365,10 +1497,9 @@ impl Analysis {
                         }
                     }
                     if let Some(base_iv) = self.interval_under(base, facts, ne_facts) {
-                        if let Some(sum_hi) = base_iv.hi.checked_add(k).filter(|&s| s <= max) {
-                            let sum_lo = base_iv.lo + k;
-                            iv.hi = iv.hi.min(sum_hi);
-                            iv.lo = iv.lo.max(sum_lo).min(iv.hi);
+                        if let Some(sum_hi) = base_iv.hi().checked_add(k).filter(|&s| s <= max) {
+                            let sum_lo = base_iv.lo() + k;
+                            iv = iv.intersect_upper_with_floor(sum_lo, sum_hi);
                         }
                     }
                 }
@@ -1390,11 +1521,10 @@ impl Analysis {
                 );
                 if is_one {
                     if let Some(base_iv) = self.interval_under(*base, facts, ne_facts) {
-                        if base_iv.hi <= (max >> 1) {
-                            let doubled_hi = base_iv.hi << 1;
-                            let doubled_lo = base_iv.lo << 1;
-                            iv.hi = iv.hi.min(doubled_hi);
-                            iv.lo = iv.lo.max(doubled_lo).min(iv.hi);
+                        if base_iv.hi() <= (max >> 1) {
+                            let doubled_hi = base_iv.hi() << 1;
+                            let doubled_lo = base_iv.lo() << 1;
+                            iv = iv.intersect_upper_with_floor(doubled_lo, doubled_hi);
                             cap = Some(cap.map_or(doubled_hi, |c| c.min(doubled_hi)));
                         }
                     }
@@ -1402,8 +1532,7 @@ impl Analysis {
             }
         }
         if let Some(cap) = cap {
-            iv.hi = iv.hi.min(cap);
-            iv.lo = iv.lo.min(iv.hi);
+            iv = iv.clamp_hi(cap);
         }
         Some((iv, cap))
     }
@@ -1423,30 +1552,23 @@ impl Analysis {
         let max = width_max(bits);
         let top = Some(Iv::full(max));
         // Exact constant or `1 << k` length attached during value numbering.
-        if let Some(&c) = self
-            .vec_const_len
-            .get(&result)
-            .or_else(|| self.vec_const_len.get(&self.canon(result)))
-        {
-            return Some(Iv::point(c.min(max)));
-        }
-        if let Some(&(_, shl_bits)) = self
-            .vec_one_shl_len
-            .get(&result)
-            .or_else(|| self.vec_one_shl_len.get(&self.canon(result)))
-        {
-            let hi = if shl_bits >= 2 && shl_bits <= bits {
-                1u128 << (shl_bits - 1)
-            } else {
-                max
-            };
-            return Some(Iv { lo: 1, hi });
+        match self.exact_len_origin(result) {
+            Some(LenOrigin::Const(c)) => return Some(Iv::point(c.min(max))),
+            Some(LenOrigin::OneShl { bits: shl_bits, .. }) => {
+                let hi = if shl_bits >= 2 && shl_bits <= bits {
+                    1u128 << (shl_bits - 1)
+                } else {
+                    max
+                };
+                return Iv::try_new(1, hi).or(top);
+            }
+            Some(LenOrigin::Dynamic(_)) | None => {}
         }
         match kind {
             OpKind::Const(ConstTree::Scalar { bits: value, bytes }) => {
                 Some(Iv::point(mask(*value, *bytes).min(max)))
             }
-            OpKind::Copy(v) | OpKind::Move(v) => match self.widths[v.0 as usize] {
+            OpKind::Copy(v) | OpKind::Move(v) => match self.widths[*v] {
                 Some(w) if w == bits => self.interval_in(*v, block),
                 _ => top,
             },
@@ -1461,34 +1583,33 @@ impl Analysis {
                 }
                 self.transfer_unsigned_binary(func, table, block, *op, *l, *r, bits, max)
             }
-            OpKind::Intrinsic { name, args, .. } if self.smi_mode => {
+            OpKind::Intrinsic { name, args, .. } if self.mode.is_smi() => {
                 let Some(iname) = ctx.interns.and_then(|i| i.str(*name)) else {
                     return top;
                 };
                 match iname {
-                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => Some(Iv {
-                        lo: 0,
-                        hi: 128u128.min(max),
-                    }),
+                    "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => {
+                        Some(Iv::full(128u128.min(max)))
+                    }
                     "saturating_add" if args.len() == 2 => {
                         let (l_iv, r_iv) = (
                             self.interval_in(args[0], block)?,
                             self.interval_in(args[1], block)?,
                         );
-                        Some(Iv {
-                            lo: l_iv.lo.saturating_add(r_iv.lo).min(max),
-                            hi: l_iv.hi.saturating_add(r_iv.hi).min(max),
-                        })
+                        Iv::try_new(
+                            l_iv.lo().saturating_add(r_iv.lo()).min(max),
+                            l_iv.hi().saturating_add(r_iv.hi()).min(max),
+                        )
                     }
                     "saturating_sub" if args.len() == 2 => {
                         let (l_iv, r_iv) = (
                             self.interval_in(args[0], block)?,
                             self.interval_in(args[1], block)?,
                         );
-                        Some(Iv {
-                            lo: l_iv.lo.saturating_sub(r_iv.hi),
-                            hi: l_iv.hi.saturating_sub(r_iv.lo),
-                        })
+                        Iv::try_new(
+                            l_iv.lo().saturating_sub(r_iv.hi()),
+                            l_iv.hi().saturating_sub(r_iv.lo()),
+                        )
                     }
                     _ if args.len() == 2 => {
                         let mapped = match iname {
@@ -1503,7 +1624,7 @@ impl Analysis {
                             _ => None,
                         };
                         match mapped {
-                            Some(bin) if self.widths[args[0].0 as usize] == Some(bits) => self
+                            Some(bin) if self.widths[args[0]] == Some(bits) => self
                                 .transfer_unsigned_binary(
                                     func, table, block, bin, args[0], args[1], bits, max,
                                 ),
@@ -1513,28 +1634,27 @@ impl Analysis {
                     _ => top,
                 }
             }
-            OpKind::Call { semantic, args, .. } if self.smi_mode && bits >= 2 => match semantic {
-                CallSemantic::Standard(
-                    StandardOperation::StrLen
-                    | StandardOperation::StringLen
-                    | StandardOperation::NativeStrLen,
-                ) => Some(Iv {
-                    lo: 0,
-                    hi: width_max(bits - 1),
-                }),
-                CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
-                    let vec_ty = table
-                        .pointee(func.values[args[0]].ty)
-                        .unwrap_or(func.values[args[0]].ty);
-                    self.vec_len_bound(table, vec_ty, bits).or(top)
+            OpKind::Call { semantic, args, .. } if self.mode.is_smi() && bits >= 2 => {
+                match semantic {
+                    CallSemantic::Standard(
+                        StandardOperation::StrLen
+                        | StandardOperation::StringLen
+                        | StandardOperation::NativeStrLen,
+                    ) => Some(Iv::full(width_max(bits - 1))),
+                    CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
+                        let vec_ty = table
+                            .pointee(func.values[args[0]].ty)
+                            .unwrap_or(func.values[args[0]].ty);
+                        self.vec_len_bound(table, vec_ty, bits).or(top)
+                    }
+                    _ => top,
                 }
-                _ => top,
-            },
+            }
             OpKind::Field {
                 base,
                 variant: None,
                 field,
-            } if self.smi_mode && bits >= 2 => {
+            } if self.mode.is_smi() && bits >= 2 => {
                 let base_ty = func.values[*base].ty;
                 if ctx
                     .interns
@@ -1554,21 +1674,18 @@ impl Analysis {
                 from,
                 ..
             } => {
-                if self.smi_mode
+                if self.mode.is_smi()
                     && matches!(
                         table.get(table.peeled(*from)).map(|d| &d.kind),
                         Some(TypeKind::Bool)
                     )
                 {
-                    return Some(Iv {
-                        lo: 0,
-                        hi: 1u128.min(max),
-                    });
+                    return Some(Iv::full(1u128.min(max)));
                 }
                 match table.int_info(*from) {
                     Some((false, _)) => {
                         let iv = self.interval_in(*v, block)?;
-                        if iv.hi <= max {
+                        if iv.hi() <= max {
                             Some(iv)
                         } else {
                             top
@@ -1584,14 +1701,11 @@ impl Analysis {
     fn vec_len_bound(&self, table: &TypeTable, vec_ty: TypeId, bits: u32) -> Option<Iv> {
         let elem = global_vec_elem_ty(table, vec_ty)?;
         let desc = table.get(table.peeled(elem))?;
-        if desc.layout.zst {
+        if desc.layout.is_zst() {
             return None;
         }
-        let es = desc.layout.size.unwrap_or(1).max(1);
-        Some(Iv {
-            lo: 0,
-            hi: width_max(bits - 1) / u128::from(es),
-        })
+        let es = desc.layout.size().unwrap_or(1).max(1);
+        Some(Iv::full(width_max(bits - 1) / u128::from(es)))
     }
 
     #[allow(
@@ -1635,18 +1749,12 @@ impl Analysis {
             {
                 let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
                 let l_iv = self.interval_in(l, block)?;
-                if l_iv.hi <= (max >> shift) {
-                    return Some(Iv {
-                        lo: l_iv.lo << shift,
-                        hi: l_iv.hi << shift,
-                    });
+                if l_iv.hi() <= (max >> shift) {
+                    return Iv::try_new(l_iv.lo() << shift, l_iv.hi() << shift);
                 }
             }
             if l_is_one && bits >= 2 {
-                return Some(Iv {
-                    lo: 1,
-                    hi: 1u128 << (bits - 1),
-                });
+                return Iv::try_new(1, 1u128 << (bits - 1));
             }
             return top;
         }
@@ -1660,40 +1768,39 @@ impl Analysis {
             {
                 let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
                 let l_iv = self.interval_in(l, block).unwrap_or_else(|| Iv::full(max));
-                return Some(Iv {
-                    lo: l_iv.lo >> shift,
-                    hi: l_iv.hi >> shift,
-                });
+                return Some(l_iv.shr(shift));
             }
-            if self.smi_mode && self.widths[r.0 as usize].is_none() {
+            if self.mode.is_smi() && self.widths[r].is_none() {
                 let l_iv = self.interval_in(l, block)?;
-                return Some(Iv { lo: 0, hi: l_iv.hi });
+                return Some(Iv::full(l_iv.hi()));
             }
         }
         let (l_iv, r_iv) = (self.interval_in(l, block)?, self.interval_in(r, block)?);
         let mut out = binary_transfer(op, l_iv, r_iv, max);
         // Relational non-underflowing subtraction under a dominating `r <= l` / `r < l` guard.
-        if self.smi_mode
+        if self.mode.is_smi()
             && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked)
-            && l_iv.lo < r_iv.hi
-            && l_iv.hi >= r_iv.lo
+            && l_iv.lo() < r_iv.hi()
+            && l_iv.hi() >= r_iv.lo()
         {
             let lc = self.canon(l);
             let rc = self.canon(r);
-            for &fi in &self.entry_facts[block.0 as usize] {
+            for &fi in &self.entry_facts[block] {
                 let fact = &self.facts[fi];
                 if matches!(
                     (fact.x, fact.y),
                     (Bound::Value(vx), Bound::Value(vy))
                         if self.canon(vx) == rc && self.canon(vy) == lc
                 ) {
-                    let lo = if fact.rel == Rel::Lt && l_iv.hi > r_iv.lo {
+                    let lo = if fact.rel == Rel::Lt && l_iv.hi() > r_iv.lo() {
                         1
                     } else {
                         0
                     };
-                    let hi = l_iv.hi - r_iv.lo;
-                    out = Iv { lo, hi };
+                    let hi = l_iv.hi() - r_iv.lo();
+                    if let Some(refined) = Iv::try_new(lo, hi) {
+                        out = refined;
+                    }
                     break;
                 }
             }
@@ -1701,13 +1808,12 @@ impl Analysis {
         // Even dividend modulo even constant `m >= 2` is always even, so `<= m - 2`.
         // Wrapping arithmetic modulo `2^bits` preserves parity (since `2^bits` is even).
         if op == BinaryOp::Rem
-            && r_iv.lo == r_iv.hi
-            && r_iv.lo >= 2
-            && (r_iv.lo & 1) == 0
+            && r_iv.lo() == r_iv.hi()
+            && r_iv.lo() >= 2
+            && (r_iv.lo() & 1) == 0
             && self.is_even_unsigned(func, table, l, 0)
         {
-            out.hi = out.hi.min(r_iv.lo - 2);
-            out.lo = out.lo.min(out.hi);
+            out = out.clamp_hi(r_iv.lo() - 2);
         }
         Some(out)
     }
@@ -1797,29 +1903,20 @@ impl Analysis {
         }
         // Immutable static unsigned scalar arrays/slices (e.g. `fflate::tables::CLIM`).
         if let Some(af) = arena_facts {
-            match tree {
+            let static_def = match tree {
                 ConstTree::Global {
-                    target: GlobalReference::Static { definition, .. },
+                    target: GlobalReference::Static(stat),
                     offset: 0,
+                } => Some(&stat.definition),
+                ConstTree::StaticSlice { target, path, .. } if path.is_empty() => {
+                    Some(&target.definition)
                 }
-                | ConstTree::StaticSlice {
-                    target: GlobalReference::Static { definition, .. },
-                    ..
-                } => {
-                    let is_root_slice = match tree {
-                        ConstTree::StaticSlice { path, .. } => path.is_empty(),
-                        _ => true,
-                    };
-                    if is_root_slice {
-                        if let Some(&(lo, hi)) = af.static_array_bounds.get(definition) {
-                            return Some(Iv {
-                                lo: lo.min(max),
-                                hi: hi.min(max),
-                            });
-                        }
-                    }
+                _ => None,
+            };
+            if let Some(definition) = static_def {
+                if let Some(&(lo, hi)) = af.static_array_bounds.get(definition) {
+                    return Iv::try_new(lo.min(max), hi.min(max));
                 }
-                _ => {}
             }
         }
         let items = match tree {
@@ -1836,7 +1933,7 @@ impl Analysis {
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        Some(Iv { lo, hi })
+        Iv::try_new(lo, hi)
     }
 
     /// The length bound of a pointer's metadata: a slice of elements of size `elem_size >= 1`,
@@ -1851,10 +1948,10 @@ impl Analysis {
         let elem_size: Option<u64> = match table.get(pointee).map(|descriptor| &descriptor.kind) {
             Some(TypeKind::Slice(element)) => {
                 table.get(table.peeled(*element)).and_then(|descriptor| {
-                    if descriptor.layout.zst {
+                    if descriptor.layout.is_zst() {
                         None
                     } else {
-                        Some(descriptor.layout.size.unwrap_or(1).max(1))
+                        Some(descriptor.layout.size().unwrap_or(1).max(1))
                     }
                 })
             }
@@ -1863,10 +1960,7 @@ impl Analysis {
         };
         if let Some(es) = elem_size {
             if bits >= 2 {
-                return Iv {
-                    lo: 0,
-                    hi: width_max(bits - 1) / u128::from(es),
-                };
+                return Iv::full(width_max(bits - 1) / u128::from(es));
             }
         }
         full
@@ -1905,26 +1999,24 @@ impl Analysis {
             match self.def_kind(func, pointer) {
                 Some(OpKind::SliceView { len, .. })
                     if is_slice_pointer(table, ptr_ty)
-                        && expected_bits.is_none_or(|b| self.widths[len.0 as usize] == Some(b))
-                        && self.widths[len.0 as usize].is_some() =>
+                        && expected_bits.is_none_or(|b| self.widths[*len] == Some(b))
+                        && self.widths[*len].is_some() =>
                 {
                     return Ok(self.canon(*len));
                 }
                 Some(OpKind::Aggregate { ty, fields, .. })
                     if fields.len() == 2
                         && is_slice_pointer(table, *ty)
-                        && expected_bits
-                            .is_none_or(|b| self.widths[fields[1].0 as usize] == Some(b))
-                        && self.widths[fields[1].0 as usize].is_some() =>
+                        && expected_bits.is_none_or(|b| self.widths[fields[1]] == Some(b))
+                        && self.widths[fields[1]].is_some() =>
                 {
                     return Ok(self.canon(fields[1]));
                 }
                 Some(OpKind::Intrinsic { name, args, .. })
                     if args.len() == 2
                         && is_slice_pointer(table, ptr_ty)
-                        && expected_bits
-                            .is_none_or(|b| self.widths[args[1].0 as usize] == Some(b))
-                        && self.widths[args[1].0 as usize].is_some()
+                        && expected_bits.is_none_or(|b| self.widths[args[1]] == Some(b))
+                        && self.widths[args[1]].is_some()
                         && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
                 {
                     return Ok(self.canon(args[1]));
@@ -1940,7 +2032,7 @@ impl Analysis {
                 }
                 Some(OpKind::Call {
                     callee:
-                        Callee::Runtime {
+                        RCallee::Runtime {
                             member,
                             sysroot: true,
                         },
@@ -1949,15 +2041,15 @@ impl Analysis {
                     ..
                 }) if args.len() == 2
                     && is_slice_pointer(table, ptr_ty)
-                    && expected_bits.is_none_or(|b| self.widths[args[1].0 as usize] == Some(b))
-                    && self.widths[args[1].0 as usize].is_some()
+                    && expected_bits.is_none_or(|b| self.widths[args[1]] == Some(b))
+                    && self.widths[args[1]].is_some()
                     && interns.is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
                 {
                     return Ok(self.canon(args[1]));
                 }
                 Some(OpKind::Call {
                     callee:
-                        Callee::Runtime {
+                        RCallee::Runtime {
                             member,
                             sysroot: true,
                         },
@@ -2054,13 +2146,13 @@ impl Analysis {
         expected_bits: Option<u32>,
         depth: u8,
     ) -> Option<ValueId> {
-        let preds = &self.preds[blk_id.0 as usize];
+        let preds = &self.preds[blk_id];
         if preds.is_empty() {
             return None;
         }
         let mut common: Option<ValueId> = None;
         for &pred in preds {
-            for (target, args) in func.blocks[RBlockId(pred)].term.edges() {
+            for (target, args) in func.blocks[pred].term.edges() {
                 if target != blk_id {
                     continue;
                 }
@@ -2109,19 +2201,22 @@ impl Analysis {
         let mut pointer = self.canon(pointer);
         let mut trim = 0_u128;
         for _ in 0..8 {
-            if let Some(&c) = self.vec_const_len.get(&pointer) {
-                return Iv::point(c.saturating_sub(trim).min(max));
-            }
-            if let Some(&(_, shl_bits)) = self.vec_one_shl_len.get(&pointer) {
-                let hi = if shl_bits >= 2 && shl_bits <= bits {
-                    1u128 << (shl_bits - 1)
-                } else {
-                    max
-                };
-                return Iv {
-                    lo: 1u128.saturating_sub(trim),
-                    hi: hi.saturating_sub(trim),
-                };
+            match self.len_origins.get(&pointer).copied() {
+                Some(LenOrigin::Const(c)) => {
+                    return Iv::point(c.saturating_sub(trim).min(max));
+                }
+                Some(LenOrigin::OneShl { bits: shl_bits, .. }) => {
+                    let hi = if shl_bits >= 2 && shl_bits <= bits {
+                        1u128 << (shl_bits - 1)
+                    } else {
+                        max
+                    };
+                    if let Some(iv) = Iv::try_new(1, hi) {
+                        return iv.saturating_sub(trim);
+                    }
+                    return Iv::full(max).saturating_sub(trim);
+                }
+                Some(LenOrigin::Dynamic(_)) | None => {}
             }
             let ptr_ty = func.values[pointer].ty;
             match self.def_kind(func, pointer) {
@@ -2132,50 +2227,43 @@ impl Analysis {
                     return Iv::point((items.len() as u128).saturating_sub(trim).min(max));
                 }
                 Some(OpKind::Const(ConstTree::Global {
-                    target: GlobalReference::Static { definition, .. },
+                    target: GlobalReference::Static(stat),
                     offset: 0,
                 })) => {
                     if let Some(&len) =
-                        arena_facts.and_then(|af| af.static_array_lens.get(definition))
+                        arena_facts.and_then(|af| af.static_array_lens.get(&stat.definition))
                     {
                         return Iv::point(len.saturating_sub(trim).min(max));
                     }
                 }
                 Some(OpKind::SliceView { len, .. })
-                    if is_slice_pointer(table, ptr_ty)
-                        && self.widths[len.0 as usize] == Some(bits) =>
+                    if is_slice_pointer(table, ptr_ty) && self.widths[*len] == Some(bits) =>
                 {
-                    let Some(mut interval) = self.interval(*len) else {
+                    let Some(interval) = self.interval(*len) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
-                    interval.lo = interval.lo.saturating_sub(trim);
-                    interval.hi = interval.hi.saturating_sub(trim);
-                    return interval;
+                    return interval.saturating_sub(trim);
                 }
                 Some(OpKind::Aggregate { ty, fields, .. })
                     if fields.len() == 2
                         && is_slice_pointer(table, *ty)
-                        && self.widths[fields[1].0 as usize] == Some(bits) =>
+                        && self.widths[fields[1]] == Some(bits) =>
                 {
-                    let Some(mut interval) = self.interval(fields[1]) else {
+                    let Some(interval) = self.interval(fields[1]) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
-                    interval.lo = interval.lo.saturating_sub(trim);
-                    interval.hi = interval.hi.saturating_sub(trim);
-                    return interval;
+                    return interval.saturating_sub(trim);
                 }
                 Some(OpKind::Intrinsic { name, args, .. })
                     if args.len() == 2
                         && is_slice_pointer(table, ptr_ty)
-                        && self.widths[args[1].0 as usize] == Some(bits)
+                        && self.widths[args[1]] == Some(bits)
                         && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
                 {
-                    let Some(mut interval) = self.interval(args[1]) else {
+                    let Some(interval) = self.interval(args[1]) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
-                    interval.lo = interval.lo.saturating_sub(trim);
-                    interval.hi = interval.hi.saturating_sub(trim);
-                    return interval;
+                    return interval.saturating_sub(trim);
                 }
                 Some(OpKind::Intrinsic { name, args, .. })
                     if args.len() == 1
@@ -2188,7 +2276,7 @@ impl Analysis {
                 }
                 Some(OpKind::Call {
                     callee:
-                        Callee::Runtime {
+                        RCallee::Runtime {
                             member,
                             sysroot: true,
                         },
@@ -2197,19 +2285,17 @@ impl Analysis {
                     ..
                 }) if args.len() == 2
                     && is_slice_pointer(table, ptr_ty)
-                    && self.widths[args[1].0 as usize] == Some(bits)
+                    && self.widths[args[1]] == Some(bits)
                     && interns.is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
                 {
-                    let Some(mut interval) = self.interval(args[1]) else {
+                    let Some(interval) = self.interval(args[1]) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
-                    interval.lo = interval.lo.saturating_sub(trim);
-                    interval.hi = interval.hi.saturating_sub(trim);
-                    return interval;
+                    return interval.saturating_sub(trim);
                 }
                 Some(OpKind::Call {
                     callee:
-                        Callee::Runtime {
+                        RCallee::Runtime {
                             member,
                             sysroot: true,
                         },
@@ -2320,10 +2406,8 @@ impl Analysis {
                 _ => break,
             }
         }
-        let mut interval = self.metadata_bound(func, table, pointer, bits);
-        interval.lo = interval.lo.saturating_sub(trim);
-        interval.hi = interval.hi.saturating_sub(trim);
-        interval
+        self.metadata_bound(func, table, pointer, bits)
+            .saturating_sub(trim)
     }
 
     /// True if `base_canon` (an `Aggregate` SSA value) is mutated anywhere in `func` via
@@ -2364,17 +2448,13 @@ impl Analysis {
         depth: u8,
     ) -> Option<Iv> {
         let (blk_id, pos) = find_non_entry_param(ctx.func, pointer)?;
-        let preds = &self.preds[blk_id.0 as usize];
-        if preds.is_empty()
-            || preds
-                .iter()
-                .any(|&p| self.doms.dominates(blk_id, RBlockId(p)))
-        {
+        let preds = &self.preds[blk_id];
+        if preds.is_empty() || preds.iter().any(|&p| self.doms.dominates(blk_id, p)) {
             return None;
         }
         let mut joined: Option<Iv> = None;
         for &pred in preds {
-            for (target, args) in ctx.func.blocks[RBlockId(pred)].term.edges() {
+            for (target, args) in ctx.func.blocks[pred].term.edges() {
                 if target != blk_id {
                     continue;
                 }
@@ -2386,10 +2466,7 @@ impl Analysis {
                 });
             }
         }
-        let mut iv = joined?;
-        iv.lo = iv.lo.saturating_sub(trim);
-        iv.hi = iv.hi.saturating_sub(trim);
-        Some(iv)
+        Some(joined?.saturating_sub(trim))
     }
 
     /// Peels a chain of `+ constant` / `- constant` off `v` where the intervals at `block` certify
@@ -2422,7 +2499,7 @@ impl Analysis {
                     let Some(iv) = self.interval_in(self.canon(base), block) else {
                         break;
                     };
-                    let Some(sum) = iv.hi.checked_add(k) else {
+                    let Some(sum) = iv.hi().checked_add(k) else {
                         break;
                     };
                     if sum > max {
@@ -2443,7 +2520,7 @@ impl Analysis {
                     let Some(iv) = self.interval_in(self.canon(*l), block) else {
                         break;
                     };
-                    if iv.lo < k {
+                    if iv.lo() < k {
                         break;
                     }
                     let Ok(k_i) = i128::try_from(k) else { break };
@@ -2465,12 +2542,10 @@ impl Analysis {
     /// `p >= k` at the backedge) maintains `p < L` (or `p <= L`) inside the loop!
     fn compute_downward_bounds(&mut self, func: &Func, table: &TypeTable) {
         let incoming = Cfg::incoming_edges(func);
-        let term_facts: Vec<Vec<usize>> = (0..func.blocks.len())
-            .map(|b| self.term_facts(RBlockId(b as u32)))
-            .collect();
-        let term_ne_facts: Vec<Vec<usize>> = (0..func.blocks.len())
-            .map(|b| self.term_ne_facts(RBlockId(b as u32)))
-            .collect();
+        let term_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| self.term_facts(b));
+        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| self.term_ne_facts(b));
 
         for &header in &self.doms.rpo {
             if header.0 == 0 {
@@ -2481,7 +2556,7 @@ impl Analysis {
                 continue;
             }
             for (pos, &param) in func.blocks[header].params.iter().enumerate() {
-                let Some(bits) = self.widths[param.0 as usize] else {
+                let Some(bits) = self.widths[param] else {
                     continue;
                 };
                 let max = width_max(bits);
@@ -2522,10 +2597,10 @@ impl Analysis {
                                         && self
                                             .interval_under(
                                                 param,
-                                                &term_facts[pred.0 as usize],
-                                                &term_ne_facts[pred.0 as usize],
+                                                &term_facts[*pred],
+                                                &term_ne_facts[*pred],
                                             )
-                                            .is_some_and(|iv| iv.lo >= k)
+                                            .is_some_and(|iv| iv.lo() >= k)
                                 }
                                 _ => false,
                             }
@@ -2542,14 +2617,14 @@ impl Analysis {
                     continue;
                 }
 
-                // Check if every entry edge shares a dominating upper bound `(len_canon, strict)`
+                // Check if every entry edge shares a dominating upper bound `(len_canon, rel)`
                 // (either via a dominating `Fact` on `entry_arg`, or `entry_arg == len_canon`!).
                 let Some((first_pred, first_arg)) = entry_args.first().copied() else {
                     continue;
                 };
                 let first_c = self.canon(first_arg);
                 // Candidate 1: `first_arg` is bounded by a dominating `Fact` at `first_pred`.
-                for &fi in &term_facts[first_pred.0 as usize] {
+                for &fi in &term_facts[first_pred] {
                     let fact = &self.facts[fi];
                     let (Bound::Value(fx), Bound::Value(fy)) = (fact.x, fact.y) else {
                         continue;
@@ -2569,7 +2644,7 @@ impl Analysis {
                     let all_match = entry_args.iter().skip(1).all(|&(ep, ea)| {
                         let eac = self.canon(ea);
                         eac == first_c
-                            || term_facts[ep.0 as usize].iter().any(|&efi| {
+                            || term_facts[ep].iter().any(|&efi| {
                                 let ef = &self.facts[efi];
                                 matches!((ef.x, ef.y), (Bound::Value(x), Bound::Value(y))
                                     if self.canon(x) == eac
@@ -2582,8 +2657,10 @@ impl Analysis {
                             param: param_c,
                             header,
                             len_canon: len_c,
-                            strict,
-                            fact_site: Some(fact.site),
+                            origin: DownwardOrigin::EntryFact {
+                                site: fact.site,
+                                rel: fact.rel,
+                            },
                         });
                     }
                 }
@@ -2591,15 +2668,11 @@ impl Analysis {
                 // `let mut k = s; while k > 0 { k -= 1; a[k]; }`): then `param <= L` holds in
                 // `header`, so in any `param >= 1` branch `param - 1 < L`!
                 if entry_args.iter().all(|&(_, ea)| self.canon(ea) == first_c) {
-                    // Find a dominating `param > 0` / `param != 0` switch edge in a child of `header`
-                    // at prove-time; record `fact_site = None` as a sentinel marker and attach
-                    // the real `Switch` cond from the `param >= 1` guard at prove-time.
                     self.downward_bounds.push(DownwardBound {
                         param: param_c,
                         header,
                         len_canon: first_c,
-                        strict: false,
-                        fact_site: None,
+                        origin: DownwardOrigin::EntryEqualsLen,
                     });
                 }
             }
@@ -2608,7 +2681,7 @@ impl Analysis {
 }
 
 /// Whether a call semantic cannot change any `Vec` length.
-fn is_vec_len_preserving_call(semantic: CallSemantic) -> bool {
+fn is_vec_len_preserving_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
         CallSemantic::Standard(
@@ -2665,13 +2738,16 @@ fn array_pointer_length(table: &TypeTable, ty: TypeId) -> Option<u64> {
 }
 
 fn find_non_entry_param(func: &Func, value: ValueId) -> Option<(RBlockId, usize)> {
-    func.blocks.iter().skip(1).find_map(|block| {
-        block
-            .params
-            .iter()
-            .position(|&p| p == value)
-            .map(|pos| (block.id, pos))
-    })
+    func.blocks
+        .iter_enumerated()
+        .skip(1)
+        .find_map(|(block_id, block)| {
+            block
+                .params
+                .iter()
+                .position(|&p| p == value)
+                .map(|pos| (block_id, pos))
+        })
 }
 
 fn same_slice_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
@@ -2700,73 +2776,49 @@ fn same_slice_or_str_pointer(table: &TypeTable, a: TypeId, b: TypeId) -> bool {
 fn binary_transfer(op: BinaryOp, l: Iv, r: Iv, max: u128) -> Iv {
     let full = Iv::full(max);
     match op {
-        BinaryOp::Add | BinaryOp::AddUnchecked => match l.hi.checked_add(r.hi) {
-            Some(hi) if hi <= max => Iv {
-                lo: l.lo + r.lo,
-                hi,
-            },
+        BinaryOp::Add | BinaryOp::AddUnchecked => match l.hi().checked_add(r.hi()) {
+            Some(hi) if hi <= max => Iv::try_new(l.lo() + r.lo(), hi).unwrap_or(full),
             _ => full,
         },
         BinaryOp::Sub | BinaryOp::SubUnchecked => {
-            if l.lo >= r.hi {
-                Iv {
-                    lo: l.lo - r.hi,
-                    hi: l.hi - r.lo,
-                }
+            if l.lo() >= r.hi() {
+                Iv::try_new(l.lo() - r.hi(), l.hi() - r.lo()).unwrap_or(full)
             } else {
                 full
             }
         }
-        BinaryOp::Mul | BinaryOp::MulUnchecked => match l.hi.checked_mul(r.hi) {
-            Some(hi) if hi <= max => Iv {
-                lo: l.lo.saturating_mul(r.lo),
-                hi,
-            },
+        BinaryOp::Mul | BinaryOp::MulUnchecked => match l.hi().checked_mul(r.hi()) {
+            Some(hi) if hi <= max => Iv::try_new(l.lo().saturating_mul(r.lo()), hi).unwrap_or(full),
             _ => full,
         },
         BinaryOp::Div => {
-            if r.lo >= 1 {
-                Iv {
-                    lo: l.lo / r.hi,
-                    hi: l.hi / r.lo,
-                }
+            if r.lo() >= 1 {
+                Iv::try_new(l.lo() / r.hi(), l.hi() / r.lo()).unwrap_or(full)
             } else {
                 full
             }
         }
         BinaryOp::Rem => {
-            if r.lo >= 1 {
-                Iv {
-                    lo: 0,
-                    hi: (r.hi - 1).min(l.hi),
-                }
+            if r.lo() >= 1 {
+                Iv::full((r.hi() - 1).min(l.hi()))
             } else {
                 full
             }
         }
-        BinaryOp::BitAnd => Iv {
-            lo: 0,
-            hi: l.hi.min(r.hi),
-        },
+        BinaryOp::BitAnd => Iv::full(l.hi().min(r.hi())),
         BinaryOp::BitOr | BinaryOp::BitXor => {
-            let cover = l.hi.max(r.hi);
-            Iv {
-                lo: 0,
-                hi: if cover == 0 {
-                    0
-                } else {
-                    u128::MAX >> cover.leading_zeros()
-                },
-            }
+            let cover = l.hi().max(r.hi());
+            Iv::full(if cover == 0 {
+                0
+            } else {
+                u128::MAX >> cover.leading_zeros()
+            })
         }
         BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            if r.lo == r.hi && r.lo < 128 {
-                Iv {
-                    lo: l.lo >> r.lo,
-                    hi: l.hi >> r.lo,
-                }
+            if r.lo() == r.hi() && r.lo() < 128 {
+                l.shr(r.lo() as u32)
             } else {
-                Iv { lo: 0, hi: l.hi }
+                Iv::full(l.hi())
             }
         }
         _ => full,
@@ -2776,8 +2828,5 @@ fn binary_transfer(op: BinaryOp, l: Iv, r: Iv, max: u128) -> Iv {
 fn bitand_transfer(left: Option<Iv>, right: Option<Iv>, max: u128) -> Iv {
     let left = left.unwrap_or_else(|| Iv::full(max));
     let right = right.unwrap_or_else(|| Iv::full(max));
-    Iv {
-        lo: 0,
-        hi: left.hi.min(right.hi),
-    }
+    Iv::full(left.hi().min(right.hi()))
 }

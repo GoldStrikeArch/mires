@@ -5,23 +5,20 @@
 
 use std::collections::BTreeSet;
 
-use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId};
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId};
 use mires_jsast::jsast;
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
+use rcgjs_object::item::{ItemSummary, JsName};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::semantic::{
-    AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId,
-    ItemId, Signature, StandardOperation,
+    AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody, ItemId,
+    Signature, StandardOperation,
 };
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts,
-    LayoutFacts, NominalForm, PointerForm, RepresentationCandidate, TypeDescriptor, TypeId,
-    TypeKind, TypeMeta, VariantDescriptor,
+    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm,
+    RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
 };
-use rcgjs_object::jir::ItemClass;
-use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::HeapPlan;
@@ -32,28 +29,14 @@ use crate::opts::{Opts, Profile};
 fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let tid = TypeId(id);
     let int = match kind {
-        TypeKind::Integer { signed, bits } => Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        }),
+        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
         _ => None,
     };
     TypeDescriptor {
         id: tid,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            align: Some(size.max(1)),
-            sized: true,
-            zst: size == 0,
-            ..LayoutFacts::default()
-        },
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
         js: JsFacts {
             int,
             is_indirect,
@@ -62,57 +45,29 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
             transparent: None,
             crosses_transparent_union: false,
             enum_repr: None,
-            is_primitive_enum: false,
             unsized_tail: None,
             byte_element: false,
             pointer_form: None,
             fields: Vec::new(),
         },
-        meta: TypeMeta::default(),
     }
 }
 
 fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
-    let body = Body {
+    let body = Body::Function(FnBody {
         item: func.item,
-        kind: BodyKind::Function {
-            locals: IndexVec::new(),
-            blocks: IndexVec::new(),
-        },
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
         semantic: BodySemantic::Ordinary,
         signature: func.sig.clone(),
-    };
-    let summary = ItemSummary {
-        key: SemanticKey {
-            link_name: "test_fn".to_owned(),
-            item: None,
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: Availability::Available,
-        deps: Vec::new(),
-        abi: None,
-        physical: None,
-        kind: ItemKind::Fn,
-        linkage: Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: ItemClass::default(),
-    };
+    });
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let items = host::ItemIndex::new();
     let vtables = unsize::VtableIndex::new();
     let input = LowerInput {
@@ -126,18 +81,12 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         items: &items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        spills: &[],
-        abi: None,
-        final_lowering: false,
+        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        bigints: None,
-        byte_views: ByteViewPlan {
-            raw_byte_derefs: false,
-            elide_scale_scalar: true,
-        },
+        byte_views: ByteViewPlan::ProxyFreeElideScalar,
         heap: Some(heap),
         nested_clone: NestedClone::default(),
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
         track_panic_unwind: false,
     };
     let verified = func
@@ -176,7 +125,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
         false,
@@ -185,7 +134,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         3,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -197,21 +146,16 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 crate_id: 5,
                 local_hash: 1,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: x_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(x_key),
                     ty: usize_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -225,27 +169,22 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                     crate_id: 2,
                     local_hash: 1,
                 },
-                form: NominalForm::Struct,
                 args: vec![elem],
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: len_key,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(len_key),
                         ty: usize_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        vd.meta.candidate = RepresentationCandidate::Vec;
-        vd.meta.allocator = AllocatorIdentity::Global;
+        vd.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        vd.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.types.insert(vd);
         let mut rd = mk_desc(
             rid,
@@ -272,40 +211,43 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 crate_id: 1,
                 local_hash: 7,
             },
-            form: NominalForm::Enum,
             args: vec![obj_ty],
-            variants: vec![
-                VariantDescriptor {
-                    name: none_name,
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: some_name,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(f0_name),
-                        ty: obj_ty,
-                        offset: 0,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: obj_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         false,
     );
-    opt_desc.js.enum_repr = Some(EnumRepr::NullNiche {
-        none_variant: 0,
-        some_variant: 1,
-    });
+    opt_desc.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    let opt_id = opt_desc.id;
     interns.types.insert(opt_desc);
+    interns.types.set_specialized_enum_repr(
+        opt_id,
+        rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
 
     let mut heap = HeapPlan {
         typed_heap_enabled: true,
@@ -332,7 +274,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         result: res,
         origin: OriginId(0),
         kind: OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 2,
@@ -342,11 +284,9 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 },
                 link_name: name,
             },
-            function: None,
             args,
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(op),
-            host: None,
         },
     };
 
@@ -367,7 +307,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
         values: IndexVec::from(vec![
             ValueDef {
@@ -397,7 +336,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             },
         ]),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             plain_ops: vec![
                 std_call(
@@ -456,7 +394,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
         values: IndexVec::from(vec![
             ValueDef {
@@ -496,7 +433,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             },
         ]),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             plain_ops: vec![
                 Op {
@@ -591,7 +527,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0), ValueId(1), ValueId(2)],
         cells: IndexVec::new(),
         values: IndexVec::from(vec![
             ValueDef {
@@ -611,7 +546,6 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             },
         ]),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
             plain_ops: vec![std_call(
                 None,
@@ -641,47 +575,21 @@ fn lower_func_bstr(
     items: &host::ItemIndex,
     ascii: Option<&crate::analysis::ascii::AsciiFacts>,
 ) -> String {
-    let body = Body {
+    let body = Body::Function(FnBody {
         item: func.item,
-        kind: BodyKind::Function {
-            locals: IndexVec::new(),
-            blocks: IndexVec::new(),
-        },
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
         semantic: BodySemantic::Ordinary,
         signature: func.sig.clone(),
-    };
-    let summary = ItemSummary {
-        key: SemanticKey {
-            link_name: "test_fn".to_owned(),
-            item: None,
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: Availability::Available,
-        deps: Vec::new(),
-        abi: None,
-        physical: None,
-        kind: ItemKind::Fn,
-        linkage: Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: ItemClass::default(),
-    };
+    });
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let js_name = JsName::new("test_fn".to_owned());
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
         str_repr: crate::opts::StrRepr::Bytes,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let vtables = unsize::VtableIndex::new();
     let input = LowerInput {
         name: &js_name,
@@ -694,15 +602,12 @@ fn lower_func_bstr(
         items,
         drop_glue: host::EMPTY_DROP_GLUE,
         vtables: &vtables,
-        spills: &[],
-        abi: None,
-        final_lowering: false,
+        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        bigints: None,
         byte_views,
         heap: Some(heap),
         nested_clone: NestedClone::default(),
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
         track_panic_unwind: false,
     };
     let func_ascii = ascii.map(|a| a.for_item(&js_name));
@@ -751,16 +656,14 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
         3,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
     ));
     interns.types.insert(mk_desc(4, TypeKind::Char, 4, false));
     let mut str_desc = mk_desc(5, TypeKind::Str, 0, false);
-    str_desc.layout.sized = false;
-    str_desc.layout.size = None;
-    str_desc.layout.zst = false;
+    str_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
     interns.types.insert(str_desc);
     let mut ref_str_desc = mk_desc(
         6,
@@ -781,21 +684,16 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
                 crate_id: 1,
                 local_hash: 70,
             },
-            form: NominalForm::Struct,
             args: vec![usize_ty],
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: start_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(start_key),
                     ty: usize_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         4,
         false,
@@ -808,40 +706,43 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
                 crate_id: 1,
                 local_hash: 80,
             },
-            form: NominalForm::Enum,
             args: vec![ref_str_ty],
-            variants: vec![
-                VariantDescriptor {
-                    name: none_name,
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: some_name,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(f0_name),
-                        ty: ref_str_ty,
-                        offset: 0,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: ref_str_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         false,
     );
-    opt_desc.js.enum_repr = Some(EnumRepr::NullNiche {
-        none_variant: 0,
-        some_variant: 1,
-    });
+    opt_desc.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    let opt_id = opt_desc.id;
     interns.types.insert(opt_desc);
+    interns.types.set_specialized_enum_repr(
+        opt_id,
+        rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
 
     let mut string_desc = mk_desc(
         9,
@@ -850,15 +751,17 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
                 crate_id: 2,
                 local_hash: 90,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: Vec::new(),
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         12,
         true,
     );
-    string_desc.meta.candidate = RepresentationCandidate::String;
+    string_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
     interns.types.insert(string_desc);
 
     let mut ascii = crate::analysis::ascii::AsciiFacts::default();
@@ -878,7 +781,7 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
         result: res,
         origin: OriginId(0),
         kind: OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 1,
@@ -888,11 +791,9 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
                 },
                 link_name: sym,
             },
-            function: None,
             args,
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(op),
-            host: None,
         },
     };
 
@@ -1058,11 +959,9 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
         cells: IndexVec::new(),
         values: IndexVec::from(values),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
             plain_ops: ops,
             term: RTerm::Return(None),
@@ -1073,10 +972,7 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
         &interns,
         &func,
         &heap,
-        ByteViewPlan {
-            raw_byte_derefs: false,
-            elide_scale_scalar: true,
-        },
+        ByteViewPlan::ProxyFreeElideScalar,
         &items,
         Some(&ascii),
     );
@@ -1124,7 +1020,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         3,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
         false,
@@ -1133,15 +1029,13 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         4,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
     ));
     let mut str_desc = mk_desc(5, TypeKind::Str, 0, false);
-    str_desc.layout.sized = false;
-    str_desc.layout.size = None;
-    str_desc.layout.zst = false;
+    str_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
     interns.types.insert(str_desc);
     let mut ref_str_desc = mk_desc(
         6,
@@ -1157,9 +1051,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
 
     let mk_slice_ref = |interns: &mut Interns, sid: u128, rid: u128, elem: TypeId, mut_: bool| {
         let mut sd = mk_desc(sid, TypeKind::Slice(elem), 0, false);
-        sd.layout.sized = false;
-        sd.layout.size = None;
-        sd.layout.zst = false;
+        sd.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(sd);
         let mut rd = mk_desc(
             rid,
@@ -1182,21 +1074,16 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                 crate_id: 5,
                 local_hash: 11,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: x_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(x_key),
                     ty: u32_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         4,
         true,
@@ -1264,10 +1151,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         ..HeapPlan::default()
     };
     let items = host::ItemIndex::new();
-    let bv_clean = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: true,
-    };
+    let bv_clean = ByteViewPlan::ProxyFreeElideScalar;
 
     // 1. Primitive &mut [u32] reverse -> inline while loop, no call.
     let mk_rev_func = |slice_ty: TypeId, callee_item: ItemId, link_name| Func {
@@ -1286,7 +1170,6 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0)],
         cells: IndexVec::new(),
         values: IndexVec::from(vec![ValueDef {
             ty: slice_ty,
@@ -1294,21 +1177,18 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             origin: OriginId(0),
         }]),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0)],
             plain_ops: vec![Op {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: callee_item,
                         link_name,
                     },
-                    function: None,
                     args: vec![ValueId(0)],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             }],
             term: RTerm::Return(None),
@@ -1364,10 +1244,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         &interns,
         &mk_rev_func(mut_slice_u32_ty, rev_item, rev_sym),
         &heap,
-        ByteViewPlan {
-            raw_byte_derefs: true,
-            elide_scale_scalar: false,
-        },
+        ByteViewPlan::RawByteDerefs,
         &items,
         Some(&ascii),
     );
@@ -1417,7 +1294,6 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                 ..AbiSignature::default()
             },
         },
-        params: vec![ValueId(0), ValueId(1)],
         cells: IndexVec::new(),
         values: IndexVec::from(vec![
             ValueDef {
@@ -1447,7 +1323,6 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             },
         ]),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1)],
             plain_ops: vec![
                 Op {
@@ -1477,40 +1352,16 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             term: RTerm::Return(None),
         }]),
     };
-    let opts = Opts {
-        optimizer: crate::opts::OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
         str_repr: crate::opts::StrRepr::Bytes,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let mut plan = crate::lower::plan::Plan::default();
     plan.names.insert(ValueId(0), "h".to_owned());
     plan.names.insert(ValueId(1), "n".to_owned());
-    let summary = ItemSummary {
-        key: SemanticKey {
-            link_name: "test_fn".to_owned(),
-            item: None,
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: Availability::Available,
-        deps: Vec::new(),
-        abi: None,
-        physical: None,
-        kind: ItemKind::Fn,
-        linkage: Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: ItemClass::default(),
-    };
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
     let mut cx = super::super::JsCx::with_plans(
         &f_bstr_slice,
         &plan,
@@ -1526,18 +1377,8 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         },
     );
 
-    let full_bv = super::super::ByteView {
-        mode: super::super::ByteViewMode::FullSlice,
-        base_str: None,
-        base_is_string_obj: false,
-        borrow_slice: None,
-    };
-    let var_bv = super::super::ByteView {
-        mode: super::super::ByteViewMode::VarSlice,
-        base_str: None,
-        base_is_string_obj: false,
-        borrow_slice: None,
-    };
+    let full_bv = super::super::ByteView::full_slice(None);
+    let var_bv = super::super::ByteView::var_slice(None);
 
     let render_lowered = |l: super::Lowered| match l {
         super::Lowered::Value(mut stmts, expr) => {

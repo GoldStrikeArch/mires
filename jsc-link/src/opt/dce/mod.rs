@@ -34,9 +34,11 @@ mod tests;
 
 use std::collections::BTreeMap;
 
-use crate::jir::repr::{Carrier, Dominators, Func, OpKind, ValueId};
-use crate::jir::semantic::{Callee, ConstTree, TypeId};
-use crate::jir::types::{NominalForm, TypeKind};
+use rcgjs_object::index_vec::IndexVec;
+
+use crate::jir::repr::{Carrier, Dominators, Func, OpKind, RCallee, ValueId};
+use crate::jir::semantic::{ConstTree, TypeId};
+use crate::jir::types::{AdtKind, EnumTagLayout, TypeKind};
 use crate::jir::TypeTable;
 
 use super::cfg::Cfg;
@@ -61,14 +63,70 @@ pub struct Options<'a> {
     /// Whether an unused-result `Call` may be deleted: the oracle says its callee never writes
     /// or observes anything (`Const`/`Read` purity from the effects summaries). `None` deletes
     /// no call, which is the pre-summary behavior.
-    pub pure_call: Option<&'a dyn Fn(&Callee) -> bool>,
+    pub pure_call: Option<&'a dyn Fn(&RCallee) -> bool>,
+}
+
+/// Positive-polarity internal view of [`Options`], avoiding double negations across `opt::dce`.
+#[derive(Clone, Copy)]
+struct DcePolicy<'a> {
+    fold_constant_params: bool,
+    allow_deletions: bool,
+    pure_call: Option<&'a dyn Fn(&RCallee) -> bool>,
+}
+
+impl<'a> Options<'a> {
+    /// Constructs [`Options`] using positive-polarity flags.
+    pub fn with_policy(
+        fold_constant_params: bool,
+        allow_deletions: bool,
+        pure_call: Option<&'a dyn Fn(&RCallee) -> bool>,
+    ) -> Self {
+        Self {
+            no_constant_params: !fold_constant_params,
+            no_deletions: !allow_deletions,
+            pure_call,
+        }
+    }
+
+    fn policy(&self) -> DcePolicy<'a> {
+        DcePolicy {
+            fold_constant_params: !self.no_constant_params,
+            allow_deletions: !self.no_deletions,
+            pure_call: self.pure_call,
+        }
+    }
+}
+
+/// Classification of how a sub-pass modified the function, used to auto-invalidate [`CfgCache`]
+/// whenever CFG edges or blocks changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "pass CfgMutation to CfgCache::record so CFG invalidation cannot be skipped"]
+pub(crate) enum CfgMutation {
+    Unchanged,
+    OpsOnly,
+    CfgChanged,
+}
+
+impl CfgMutation {
+    pub(crate) const fn changed(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+
+    pub(crate) const fn cfg_if(changed: bool) -> Self {
+        if changed {
+            Self::CfgChanged
+        } else {
+            Self::Unchanged
+        }
+    }
 }
 
 /// Lazily computed, CFG-invalidated cache of [`Cfg`] (wrapping [`Dominators`]) shared across
 /// passes inside [`run_with`].
 ///
 /// Passes that only inspect or rewrite ops, value types, block parameters, or edge arguments keep
-/// the cache warm. Passes that modify CFG edges or block membership call [`CfgCache::invalidate`].
+/// the cache warm. Passes that may modify CFG edges or block membership return [`CfgMutation`] and
+/// route it through [`CfgCache::record`] so invalidation cannot be forgotten.
 pub(crate) struct CfgCache {
     cfg: Option<Cfg>,
 }
@@ -93,9 +151,13 @@ impl CfgCache {
         self.cfg.as_ref()
     }
 
-    /// Drops the cached [`Cfg`] after a pass mutates CFG edges or blocks.
-    pub(super) fn invalidate(&mut self) {
-        self.cfg = None;
+    /// Applies `mutation`, dropping the cached [`Cfg`] whenever edges or blocks changed, and
+    /// returns whether the sub-pass made any change.
+    pub(crate) fn record(&mut self, mutation: CfgMutation) -> bool {
+        if matches!(mutation, CfgMutation::CfgChanged) {
+            self.cfg = None;
+        }
+        mutation.changed()
     }
 }
 
@@ -109,14 +171,12 @@ pub(crate) fn prune_constant_cfg(func: &mut Func, table: &TypeTable) -> bool {
     for _ in 0..ROUNDS {
         let mut round = false;
         round |= const_fold::fold_constant_comparisons(func, table, &mut witnesses);
-        if const_fold::fold_constant_switches(func, table, &mut witnesses) {
-            cfg.invalidate();
-            round = true;
-        }
-        if jump_thread::remove_unreachable_blocks(func, &cfg) {
-            cfg.invalidate();
-            round = true;
-        }
+        round |= cfg.record(const_fold::fold_constant_switches(
+            func,
+            table,
+            &mut witnesses,
+        ));
+        round |= cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
         round |= cleanup::remove_trivial_params(func, table, true);
         changed |= round;
         if !round {
@@ -142,15 +202,16 @@ pub fn run_with(
     options: &Options<'_>,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
-    let mut changed = if options.no_deletions {
-        false
-    } else {
+    let policy = options.policy();
+    let mut changed = if policy.allow_deletions {
         checked_arith::split_unsigned_checked_adds(func, table)
+    } else {
+        false
     };
     let mut cfg = CfgCache::new();
     for _ in 0..ROUNDS {
         let mut round = false;
-        if !options.no_deletions {
+        if policy.allow_deletions {
             round |= const_fold::fold_const_ref_derefs(func, table);
             round |= const_fold::fold_constant_discriminants(func, table);
             round |= copy_elide::forward_single_store_cells(func, table, &mut cfg);
@@ -158,27 +219,21 @@ pub fn run_with(
             round |= const_fold::fold_bitand_and_aligned_ptrs(func, table);
         }
         round |= const_fold::fold_constant_comparisons(func, table, witnesses);
-        if !options.no_deletions {
+        if policy.allow_deletions {
             round |= checked_arith::fold_signed_lt_step_overflow(func, table, &mut cfg);
             round |= copy_elide::elide_redundant_copies(func, table, &mut cfg);
             round |= copy_elide::cse_ptr_metadata(func, table, &mut cfg);
         }
         round |= const_fold::remove_settled_asserts(func);
-        if const_fold::fold_constant_switches(func, table, witnesses) {
-            cfg.invalidate();
-            round = true;
-        }
-        if !options.no_deletions {
+        round |= cfg.record(const_fold::fold_constant_switches(func, table, witnesses));
+        if policy.allow_deletions {
             round |= jump_thread::thread_variant_switches(func, table, witnesses, &mut cfg);
             round |= jump_thread::split_payload_merges(func, table, &mut cfg);
         }
-        if jump_thread::remove_unreachable_blocks(func, &cfg) {
-            cfg.invalidate();
-            round = true;
-        }
-        if !options.no_deletions {
-            round |= cleanup::remove_dead_ops(func, options.pure_call);
-            round |= cleanup::remove_trivial_params(func, table, !options.no_constant_params);
+        round |= cfg.record(jump_thread::remove_unreachable_blocks(func, &cfg));
+        if policy.allow_deletions {
+            round |= cleanup::remove_dead_ops(func, policy.pure_call);
+            round |= cleanup::remove_trivial_params(func, table, policy.fold_constant_params);
         }
         changed |= round;
         if !round {
@@ -208,11 +263,11 @@ pub(super) fn signed_value(bits: u128, width: u32) -> i128 {
 /// and the escape analysis's parameter rule already reads both forms.
 ///
 /// Both the jump-threading and the constant-switch fold read a value's discriminant off this map.
-pub(super) fn pinned_values(func: &Func) -> Vec<bool> {
-    let mut pinned = vec![false; func.values.len()];
-    for (index, def) in func.values.iter().enumerate() {
+pub(super) fn pinned_values(func: &Func) -> IndexVec<ValueId, bool> {
+    let mut pinned: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    for (id, def) in func.values.iter_enumerated() {
         if def.carrier != Carrier::Baseline {
-            pinned[index] = true;
+            pinned[id] = true;
         }
     }
     for block in &func.blocks {
@@ -224,7 +279,7 @@ pub(super) fn pinned_values(func: &Func) -> Vec<bool> {
                 continue;
             }
             op.kind.for_each_use(|v| {
-                pinned[v.0 as usize] = true;
+                pinned[v] = true;
             });
         }
     }
@@ -239,7 +294,7 @@ pub(super) fn built_unpinned(func: &Func, table: &TypeTable) -> BTreeMap<ValueId
             let Some(result) = op.result else {
                 continue;
             };
-            if pinned[result.0 as usize] {
+            if pinned[result] {
                 continue;
             }
             let ty = func.values[result].ty;
@@ -275,29 +330,26 @@ pub(super) fn built_unpinned(func: &Func, table: &TypeTable) -> BTreeMap<ValueId
 fn scalar_variant(table: &TypeTable, ty: TypeId, bits: u128) -> Option<u32> {
     let peeled = table.peeled(ty);
     let Some(TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
-        niche,
+        kind: AdtKind::Enum {
+            variants,
+            tag_layout,
+            ..
+        },
         ..
     }) = table.get(peeled).map(|descriptor| &descriptor.kind)
     else {
         return None;
     };
-    if let Some(niche) = niche {
-        return Some(crate::lower::js::value::niche_variant(
+    match tag_layout {
+        EnumTagLayout::Niche(niche) => Some(crate::lower::js::value::niche_variant(
             table, variants, niche, bits,
-        ));
-    }
-    if variants
-        .iter()
-        .all(|variant| variant.physical_tag.is_some())
-    {
-        return variants
+        )),
+        EnumTagLayout::Direct(width) => variants
             .iter()
-            .position(|variant| variant.physical_tag.is_some_and(|tag| tag.bits == bits))
-            .map(|position| position as u32);
+            .position(|variant| width.truncate(variant.logical_discr as u128) == bits)
+            .map(|position| position as u32),
+        EnumTagLayout::None => None,
     }
-    None
 }
 
 /// Rewrites every use of a value in `map` to what it maps to.

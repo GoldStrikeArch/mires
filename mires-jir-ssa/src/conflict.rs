@@ -126,6 +126,28 @@ impl Verdict {
     ];
 }
 
+/// The paired encoded-blob and normal-form hashes of one body.
+///
+/// Stored as `Option<BodyHashes>` on [`ConflictEntry`] so a blob hash can never be recorded
+/// without its corresponding normalized hash (or vice versa).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BodyHashes {
+    /// The content hash of the encoded body (the S3 blob address).
+    pub blob: Hash128,
+    /// The hash of the body's normal form.
+    pub normalized: Hash128,
+}
+
+impl BodyHashes {
+    /// Pairs `blob` and `normalized` when both hashes are present.
+    pub const fn from_options(blob: Option<Hash128>, normalized: Option<Hash128>) -> Option<Self> {
+        match (blob, normalized) {
+            (Some(blob), Some(normalized)) => Some(Self { blob, normalized }),
+            _ => None,
+        }
+    }
+}
+
 /// One member of a conflicting group.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConflictEntry {
@@ -133,10 +155,8 @@ pub struct ConflictEntry {
     pub origin: String,
     /// The item's path as its origin table records it, when there is one.
     pub path: String,
-    /// The content hash of the encoded body (the S3 blob address).
-    pub blob: Option<Hash128>,
-    /// The hash of the body's normal form.
-    pub normalized: Option<Hash128>,
+    /// The encoded-blob and normalized hashes of this entry's body, when it carries one.
+    pub hashes: Option<BodyHashes>,
 }
 
 /// One group of items that claimed the same identity, and what came of it.
@@ -232,44 +252,47 @@ pub fn cause(
 pub fn first_difference(left: &NormalizedBody, right: &NormalizedBody) -> Option<String> {
     let a = &left.body;
     let b = &right.body;
-    if a.item != b.item {
+    if a.item() != b.item() {
         return Some(field(
             "item",
-            format!("{:?}", a.item),
-            format!("{:?}", b.item),
+            format!("{:?}", a.item()),
+            format!("{:?}", b.item()),
         ));
     }
-    if a.kind.as_str() != b.kind.as_str() {
+    if a.kind_str() != b.kind_str() {
         return Some(field(
             "kind",
-            a.kind.as_str().to_owned(),
-            b.kind.as_str().to_owned(),
+            a.kind_str().to_owned(),
+            b.kind_str().to_owned(),
         ));
     }
-    if a.semantic != b.semantic {
+    let (Some(a_fn), Some(b_fn)) = (a.as_fn(), b.as_fn()) else {
+        // A static's initializer or a vtable's slots: the whole body, for those two kinds.
+        if a != b {
+            return Some(field(
+                "kind payload",
+                render(left, &format!("{a:?}")),
+                render(right, &format!("{b:?}")),
+            ));
+        }
+        return None;
+    };
+    if a_fn.semantic != b_fn.semantic {
         return Some(field(
             "semantic",
-            format!("{:?}", a.semantic),
-            format!("{:?}", b.semantic),
+            format!("{:?}", a_fn.semantic),
+            format!("{:?}", b_fn.semantic),
         ));
     }
-    // A static's initializer or a vtable's slots: the whole body, for those two kinds.
-    if !a.kind.is_function() && a.kind != b.kind {
-        return Some(field(
-            "kind payload",
-            render(left, &format!("{:?}", a.kind)),
-            render(right, &format!("{:?}", b.kind)),
-        ));
-    }
-    if a.signature != b.signature {
+    if a_fn.signature != b_fn.signature {
         return Some(field(
             "signature",
-            format!("{:?}", a.signature),
-            format!("{:?}", b.signature),
+            format!("{:?}", a_fn.signature),
+            format!("{:?}", b_fn.signature),
         ));
     }
-    let (a_locals, a_blocks) = (a.function_locals(), a.function_blocks());
-    let (b_locals, b_blocks) = (b.function_locals(), b.function_blocks());
+    let (a_locals, a_blocks) = (a_fn.locals.as_slice(), a_fn.blocks.as_slice());
+    let (b_locals, b_blocks) = (b_fn.locals.as_slice(), b_fn.blocks.as_slice());
     if a_locals.len() != b_locals.len() {
         return Some(field(
             "locals",
@@ -468,9 +491,9 @@ pub fn render_report(records: &[ConflictRecord]) -> String {
             out.push_str(",\"path\":");
             push_string(&mut out, &entry.path);
             out.push_str(",\"blob\":");
-            push_hash(&mut out, entry.blob);
+            push_hash(&mut out, entry.hashes.map(|hashes| hashes.blob));
             out.push_str(",\"normalized\":");
-            push_hash(&mut out, entry.normalized);
+            push_hash(&mut out, entry.hashes.map(|hashes| hashes.normalized));
             out.push('}');
         }
         out.push_str("]}");
@@ -496,12 +519,21 @@ mod tests {
             name: name.to_owned(),
             relation: ConflictRelation::Alias,
             verdict,
-            entries: vec![ConflictEntry {
-                origin: "libcore".to_owned(),
-                path: "core::ptr::drop_glue".to_owned(),
-                blob: Some(Hash128 { lo: 1, hi: 0 }),
-                normalized: Some(Hash128 { lo: 2, hi: 0 }),
-            }],
+            entries: vec![
+                ConflictEntry {
+                    origin: "libcore".to_owned(),
+                    path: "core::ptr::drop_glue".to_owned(),
+                    hashes: Some(BodyHashes {
+                        blob: Hash128 { lo: 1, hi: 0 },
+                        normalized: Hash128 { lo: 2, hi: 0 },
+                    }),
+                },
+                ConflictEntry {
+                    origin: "app".to_owned(),
+                    path: "core::ptr::drop_glue".to_owned(),
+                    hashes: None,
+                },
+            ],
         };
         let different = || Verdict::Different {
             cause: DiffCause::Shape,
@@ -518,6 +550,7 @@ mod tests {
         assert!(forward
             .contains("\"relation\":\"alias\",\"verdict\":\"different\",\"cause\":\"shape\""));
         assert!(forward.contains("\"blob\":\"00000000000000000000000000000001\""));
+        assert!(forward.contains("\"blob\":null,\"normalized\":null"));
         assert!(forward.ends_with("]}\n"));
     }
 

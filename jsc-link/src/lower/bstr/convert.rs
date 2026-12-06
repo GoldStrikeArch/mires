@@ -7,11 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::types::{
-    EnumRepr, FieldDescriptor, FieldKey, NominalForm, PointerForm, RepresentationCandidate,
+    AdtKind, EnumRepr, FieldDescriptor, FieldKey, PointerForm, RepresentationCandidate,
     TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
 };
 use crate::jsast::{self, Expr, Stmt};
@@ -19,7 +21,10 @@ use crate::opts::Opts;
 use crate::sourcemap::item_map;
 
 use super::super::js::value;
-use super::{host_in_for, host_out_for, is_str_pointer, StrHostMode};
+use super::{
+    host_in_for, host_out_for, is_str_pointer, rt_call, rt_member_expr, ByteStrExpr,
+    FatStrSliceExpr, HostStrExpr, StrHostMode,
+};
 
 const MAX_DEPTH: usize = 64;
 
@@ -248,24 +253,26 @@ pub fn reaches_str(table: &TypeTable, ty: TypeId) -> bool {
             TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
                 walk(table, *element, seen)
             }
-            TypeKind::Adt { args, .. } => {
+            TypeKind::Adt { args, kind, .. } => {
                 args.iter().any(|a| walk(table, *a, seen))
-                    || table
-                        .variants(ty)
-                        .iter()
-                        .any(|variant| variant.fields.iter().any(|f| walk(table, f.ty, seen)))
+                    || match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|variant| variant.fields.iter().any(|f| walk(table, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                 upvars.iter().any(|u| walk(table, *u, seen))
             }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                ..
-            } => upvars
+            TypeKind::Coroutine(coro) => coro
+                .upvars
                 .iter()
                 .copied()
-                .chain(saved_locals.iter().map(|(_, ty)| *ty))
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
                 .any(|u| walk(table, u, seen)),
             _ => false,
         }
@@ -279,44 +286,36 @@ fn is_raw_vec(
     desc: &TypeDescriptor,
 ) -> Option<(TypeId, TypeId)> {
     let TypeKind::Adt {
-        form: NominalForm::Struct,
         args,
-        variants,
+        kind: AdtKind::Struct { name, fields },
         ..
     } = &desc.kind
     else {
         return None;
     };
     let elem_ty = *args.first()?;
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    if interns.str(variant.name) != Some("RawVec") {
+    if interns.str(*name) != Some("RawVec") {
         return None;
     }
-    let inner_ty = variant
-        .fields
+    let inner_ty = fields
         .iter()
         .find(|f| value::key_name(interns, f.key).as_deref() == Some("inner"))?
         .ty;
     let inner_desc = table.get(table.peeled(inner_ty))?;
     let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants: inner_variants,
+        kind: AdtKind::Struct {
+            fields: inner_fields,
+            ..
+        },
         ..
     } = &inner_desc.kind
     else {
         return None;
     };
-    let [inner_var] = inner_variants.as_slice() else {
-        return None;
-    };
-    let has_ptr = inner_var
-        .fields
+    let has_ptr = inner_fields
         .iter()
         .any(|f| value::key_name(interns, f.key).as_deref() == Some("ptr"));
-    let has_cap = inner_var
-        .fields
+    let has_cap = inner_fields
         .iter()
         .any(|f| value::key_name(interns, f.key).as_deref() == Some("cap"));
     (has_ptr && has_cap).then_some((inner_ty, elem_ty))
@@ -341,23 +340,20 @@ fn unwrap_layers(table: &TypeTable, interns: &Interns, ty: TypeId) -> Result<Pee
                 raw_vec_elem: args.first().copied(),
             });
         }
-        if desc.meta.candidate == RepresentationCandidate::Box {
+        if desc.candidate() == RepresentationCandidate::Box {
             via_safe_ptr = true;
         }
         if let TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { name, .. },
             ..
         } = &desc.kind
         {
-            if let [variant] = variants.as_slice() {
-                if matches!(interns.str(variant.name), Some("NonNull" | "Unique")) {
-                    via_safe_ptr = true;
-                }
+            if matches!(interns.str(*name), Some("NonNull" | "Unique")) {
+                via_safe_ptr = true;
             }
         }
         if let TypeKind::Adt {
-            form: NominalForm::Union,
+            kind: AdtKind::Union { .. },
             ..
         } = &desc.kind
         {
@@ -414,7 +410,7 @@ fn vec_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
                 _ => None,
             }
         }
-        TypeKind::Adt { args, .. } if desc.meta.candidate == RepresentationCandidate::Vec => {
+        TypeKind::Adt { args, .. } if desc.candidate() == RepresentationCandidate::Vec => {
             args.first().copied()
         }
         _ => None,
@@ -429,20 +425,16 @@ fn field_prop_name(interns: &Interns, key: FieldKey) -> Result<String, ConvError
     }
 }
 
-fn single_struct_variant(table: &TypeTable, ty: TypeId) -> Result<&VariantDescriptor, ConvError> {
+fn single_struct_fields(table: &TypeTable, ty: TypeId) -> Result<&[FieldDescriptor], ConvError> {
     let desc = table.get(ty).ok_or(ConvError::NoLayout)?;
     let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &desc.kind
     else {
         return Err(ConvError::StructNotSingleVariant);
     };
-    let [variant] = variants.as_slice() else {
-        return Err(ConvError::StructNotSingleVariant);
-    };
-    Ok(variant)
+    Ok(fields)
 }
 
 fn tuple_or_closure_fields(desc: &TypeDescriptor, elems: &[TypeId]) -> Vec<FieldDescriptor> {
@@ -467,18 +459,13 @@ fn header_convertible_fields<'a>(
     tail_field_idx: u32,
 ) -> Result<Vec<(usize, &'a FieldDescriptor)>, ConvError> {
     let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &desc.kind
     else {
         return Err(ConvError::UnsizedTailOnNonStruct);
     };
-    let [variant] = variants.as_slice() else {
-        return Err(ConvError::StructNotSingleVariant);
-    };
-    Ok(variant
-        .fields
+    Ok(fields
         .iter()
         .enumerate()
         .filter(|(idx, f)| {
@@ -587,7 +574,11 @@ fn classify_type<'a>(
     if let Some(elem_ty) = info.raw_vec_elem {
         let (inner_ty, _) =
             is_raw_vec(table, interns, desc).ok_or(ConvError::InvalidRawVecLayout)?;
-        let TypeKind::Adt { variants, .. } = &desc.kind else {
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        else {
             unreachable!()
         };
         return Ok(ClassifiedType {
@@ -595,7 +586,7 @@ fn classify_type<'a>(
             shape: TypeShape::RawVec {
                 inner_ty,
                 elem_ty,
-                fields: &variants[0].fields,
+                fields,
             },
         });
     }
@@ -613,21 +604,14 @@ fn classify_type<'a>(
         },
         TypeKind::Array { element, .. } => TypeShape::Array { element: *element },
         TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
             ..
-        } => {
-            let [variant] = variants.as_slice() else {
-                return Err(ConvError::StructNotSingleVariant);
-            };
-            TypeShape::Struct {
-                cur: info.cur,
-                fields: &variant.fields,
-            }
-        }
+        } => TypeShape::Struct {
+            cur: info.cur,
+            fields,
+        },
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         } => match table.enum_repr(info.cur) {
             Some(EnumRepr::Number { .. })
@@ -640,10 +624,10 @@ fn classify_type<'a>(
             _ => return Err(ConvError::EnumNotTaggedObject),
         },
         TypeKind::Adt {
-            form: NominalForm::Union,
+            kind: AdtKind::Union { .. },
             ..
         } => return Err(ConvError::UnionStr),
-        TypeKind::Coroutine { .. } | TypeKind::CoroutineClosure { .. } => {
+        TypeKind::Coroutine(_) | TypeKind::CoroutineClosure { .. } => {
             return Err(ConvError::CoroutineStr);
         }
         _ => return Err(ConvError::UnconvertibleShape),
@@ -671,8 +655,8 @@ fn target_is_identity(
             if !elem_noop {
                 return Ok(false);
             }
-            let variant = single_struct_variant(table, table.peeled(inner_ty))?;
-            for field in &variant.fields {
+            let fields = single_struct_fields(table, table.peeled(inner_ty))?;
+            for field in fields {
                 if value::key_name(interns, field.key).as_deref() == Some("ptr")
                     || table.is_zst(field.ty)
                     || !reaches_str(table, field.ty)
@@ -854,8 +838,8 @@ impl<'a> TargetHasher<'a> {
         depth: usize,
     ) -> Result<(), ConvError> {
         self.hasher.str("RawVecInner");
-        let variant = single_struct_variant(self.table, self.table.peeled(inner_ty))?;
-        for field in &variant.fields {
+        let fields = single_struct_fields(self.table, self.table.peeled(inner_ty))?;
+        for field in fields {
             let prop = field_prop_name(self.interns, field.key)?;
             if prop == "ptr" {
                 self.hasher.str("ptr");
@@ -1023,20 +1007,26 @@ fn is_ref_target(table: &TypeTable, interns: &Interns, target: ConvTarget) -> bo
     }
 }
 
+fn convert_leaf_str(value: Expr, dir: Crossing, mode: StrHostMode) -> Expr {
+    match (dir, mode) {
+        (Crossing::In, mode) => HostStrExpr::from_host(value).encode_for(mode),
+        (Crossing::Out, StrHostMode::Bytes) => {
+            ByteStrExpr::from_bytes(value).decode_to_host().into_expr()
+        }
+        (Crossing::Out, StrHostMode::FatSlice) => FatStrSliceExpr::from_slice(value)
+            .decode_to_host()
+            .into_expr(),
+    }
+}
+
 fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing, mode: StrHostMode) -> Expr {
-    let conv = match dir {
-        Crossing::Out => host_out_for(value.clone(), mode),
-        Crossing::In => host_in_for(value.clone(), mode),
-    };
+    let conv = convert_leaf_str(value.clone(), dir, mode);
     match leaf {
         LeafKind::Str => conv,
         LeafKind::MaybeUninitStr => {
             let param = "$u0".to_owned();
             let id = jsast::id(param.clone());
-            let body = match dir {
-                Crossing::Out => host_out_for(id.clone(), mode),
-                Crossing::In => host_in_for(id.clone(), mode),
-            };
+            let body = convert_leaf_str(id.clone(), dir, mode);
             jsast::call(
                 jsast::arrow(
                     vec![param],
@@ -1052,10 +1042,10 @@ fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing, mode: StrHostMode) -> E
     }
 }
 
-fn spec_ref_fn(dir: Crossing) -> &'static str {
+fn spec_ref_fn(dir: Crossing) -> ShimHelper {
     match dir {
-        Crossing::Out => "bstr_ref",
-        Crossing::In => "bstr_ref_in",
+        Crossing::Out => ShimHelper::BstrRef,
+        Crossing::In => ShimHelper::BstrRefIn,
     }
 }
 
@@ -1067,7 +1057,7 @@ fn obj_spec(entries: Vec<(String, Expr)>) -> Expr {
 }
 
 fn ref_ret(dir: Crossing, spec: Expr) -> Stmt {
-    jsast::ret(jsast::rt_call(spec_ref_fn(dir), vec![jsast::id("v"), spec]))
+    jsast::ret(rt_call(spec_ref_fn(dir), vec![jsast::id("v"), spec]))
 }
 
 pub(super) struct ConvCx<'a> {
@@ -1103,8 +1093,8 @@ impl<'a> ConvCx<'a> {
                 LeafKind::MaybeUninitStr => "u",
             }),
             StrHostMode::FatSlice => jsast::array(vec![
-                jsast::member(jsast::id("__rt"), "fstr_out"),
-                jsast::member(jsast::id("__rt"), "fstr_str_in"),
+                rt_member_expr(ShimHelper::FstrOut),
+                rt_member_expr(ShimHelper::FstrStrIn),
             ]),
         }
     }
@@ -1250,9 +1240,9 @@ impl<'a> ConvCx<'a> {
         elem_ty: TypeId,
         dir: Crossing,
     ) -> Result<Stmt, ConvError> {
-        let variant = single_struct_variant(self.table, self.table.peeled(inner_ty))?;
+        let fields = single_struct_fields(self.table, self.table.peeled(inner_ty))?;
         let mut entries = Vec::new();
-        for f in &variant.fields {
+        for f in fields {
             let prop = field_prop_name(self.interns, f.key)?;
             if prop == "ptr" {
                 if let Some(pair) = self.target_pair_expr(ConvTarget::RawVecPtr(elem_ty))? {
@@ -1662,14 +1652,14 @@ fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
     });
     let debug_path = name.as_str().to_owned();
     let mut names = Vec::new();
-    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.minify);
+    crate::minify::shorten_locals_decl(&mut decl, &mut names, opts.link.minify);
     let (js, mappings) = jsast::render_item_mapped(
         &decl,
         ItemKind::Fn,
         &debug_path,
         None,
         &names,
-        opts.comments,
+        opts.link.comments,
         opts,
     );
     LinkItem {
@@ -1742,7 +1732,7 @@ pub fn synthesize_converters_for(
             if needed.is_empty() {
                 break;
             }
-            if desc.layout.zst || !reaches_str(types, desc.id) {
+            if desc.layout.is_zst() || !reaches_str(types, desc.id) {
                 continue;
             }
             let candidates = [

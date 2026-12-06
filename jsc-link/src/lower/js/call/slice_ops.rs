@@ -1,10 +1,10 @@
 //! Phase 2C inline `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
 //! `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` (`Ord::cmp` / `SliceOrd::compare`).
 
-use mires_jir_ssa::repr::{Op, ValueId};
+use mires_jir_ssa::repr::{Op, RCallee, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
-use rcgjs_object::jir::semantic::{Callee, ItemId};
+use rcgjs_object::jir::semantic::ItemId;
 use rcgjs_object::jir::types::{IntRepr, TypeId, TypeKind};
 
 use super::super::{value, JsCx, Res};
@@ -17,10 +17,10 @@ impl JsCx<'_> {
     pub(super) fn lower_slice_reverse(
         &mut self,
         op: &Op,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        let Callee::Direct { item, link_name } = callee else {
+        let RCallee::Direct { item, link_name } = callee else {
             return Ok(None);
         };
         let core_ok = self.items.get(item).is_some_and(|e| e.is_core);
@@ -66,15 +66,14 @@ impl JsCx<'_> {
     fn slice_reverse_elem_is_zst(&self, elem_ty: TypeId) -> Option<bool> {
         let table = self.table;
         let desc = table.get(elem_ty)?;
-        if !desc.layout.sized {
+        if !desc.layout.is_sized() {
             return None;
         }
-        if desc.layout.zst {
+        if desc.layout.is_zst() {
             return Some(true);
         }
         let peeled = table.peeled(elem_ty);
-        if self.byte_views.raw_byte_derefs
-            || !self.byte_views.elide_scale_scalar
+        if !self.byte_views.proxy_free()
             || !value::is_slot_pointee(table, peeled)
             || matches!(value::kind(table, peeled), Some(TypeKind::Array { .. }))
         {
@@ -124,7 +123,8 @@ impl JsCx<'_> {
             id
         };
         let off_is_zero = matches!(off_raw, Expr::Num(v) if v == 0.0);
-        let (bl, l) = self.temp(off_raw);
+        let (bl, l_name) = self.temp_var(off_raw);
+        let l = jsast::id(l_name.clone());
         setup.push(bl);
         let r_init = if off_is_zero {
             jsast::binary(jsast::BinOp::Sub, len_raw, jsast::num(1))
@@ -135,26 +135,31 @@ impl JsCx<'_> {
                 jsast::num(1),
             )
         };
-        let (br, r) = self.temp(r_init);
+        let (br, r_name) = self.temp_var(r_init);
+        let r = jsast::id(r_name.clone());
         setup.push(br);
-        let (_, tmp) = self.temp(jsast::undefined());
+        let tmp_name = self.alloc_temp();
+        let tmp = jsast::id(tmp_name.clone());
         setup.push(jsast::while_(
             jsast::binary(jsast::BinOp::Lt, l.clone(), r.clone()),
             vec![
-                jsast::assign_stmt(tmp.clone(), jsast::index(b.clone(), l.clone())),
                 jsast::assign_stmt(
+                    jsast::AssignTarget::ident(tmp_name),
                     jsast::index(b.clone(), l.clone()),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(b.clone(), l),
                     jsast::index(b.clone(), r.clone()),
                 ),
-                jsast::assign_stmt(jsast::index(b, r.clone()), tmp),
+                jsast::assign_stmt(jsast::AssignTarget::index(b, r), tmp),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    l,
+                    jsast::AssignTarget::ident(l_name),
                     jsast::num(1),
                 )),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Sub,
-                    r,
+                    jsast::AssignTarget::ident(r_name),
                     jsast::num(1),
                 )),
             ],
@@ -217,34 +222,40 @@ impl JsCx<'_> {
             setup.push(bn);
             id
         };
-        let (bl, l) = self.temp(ao);
+        let (bl, l_name) = self.temp_var(ao);
+        let l = jsast::id(l_name.clone());
         setup.push(bl);
         let (bend, end) = self.temp(jsast::binary(jsast::BinOp::Add, l.clone(), n.clone()));
         setup.push(bend);
-        let (br, r) = self.temp(jsast::binary(
+        let (br, r_name) = self.temp_var(jsast::binary(
             jsast::BinOp::Sub,
             jsast::binary(jsast::BinOp::Add, bo, n),
             jsast::num(1),
         ));
+        let r = jsast::id(r_name.clone());
         setup.push(br);
-        let (_, tmp) = self.temp(jsast::undefined());
+        let tmp_name = self.alloc_temp();
+        let tmp = jsast::id(tmp_name.clone());
         setup.push(jsast::while_(
             jsast::binary(jsast::BinOp::Lt, l.clone(), end),
             vec![
-                jsast::assign_stmt(tmp.clone(), jsast::index(ab.clone(), l.clone())),
                 jsast::assign_stmt(
-                    jsast::index(ab, l.clone()),
+                    jsast::AssignTarget::ident(tmp_name),
+                    jsast::index(ab.clone(), l.clone()),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(ab, l),
                     jsast::index(bb.clone(), r.clone()),
                 ),
-                jsast::assign_stmt(jsast::index(bb, r.clone()), tmp),
+                jsast::assign_stmt(jsast::AssignTarget::index(bb, r), tmp),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    l,
+                    jsast::AssignTarget::ident(l_name),
                     jsast::num(1),
                 )),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Sub,
-                    r,
+                    jsast::AssignTarget::ident(r_name),
                     jsast::num(1),
                 )),
             ],
@@ -318,30 +329,36 @@ impl JsCx<'_> {
         let mut loop_body = Vec::new();
         let (xb, xo) = self.unpack_revswap_slot(x_id, &mut loop_body);
         let (yb, yo) = self.unpack_revswap_slot(y_id, &mut loop_body);
-        let (bl, l) = self.temp(xo);
+        let (bl, l_name) = self.temp_var(xo);
+        let l = jsast::id(l_name.clone());
         loop_body.push(bl);
         let (bend, end) = self.temp(jsast::binary(jsast::BinOp::Add, l.clone(), n.clone()));
         loop_body.push(bend);
-        let (br, r) = self.temp(yo);
+        let (br, r_name) = self.temp_var(yo);
+        let r = jsast::id(r_name.clone());
         loop_body.push(br);
-        let (_, tmp) = self.temp(jsast::undefined());
+        let tmp_name = self.alloc_temp();
+        let tmp = jsast::id(tmp_name.clone());
         loop_body.push(jsast::while_(
             jsast::binary(jsast::BinOp::Lt, l.clone(), end),
             vec![
-                jsast::assign_stmt(tmp.clone(), jsast::index(xb.clone(), l.clone())),
                 jsast::assign_stmt(
-                    jsast::index(xb, l.clone()),
+                    jsast::AssignTarget::ident(tmp_name),
+                    jsast::index(xb.clone(), l.clone()),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(xb, l),
                     jsast::index(yb.clone(), r.clone()),
                 ),
-                jsast::assign_stmt(jsast::index(yb, r.clone()), tmp),
+                jsast::assign_stmt(jsast::AssignTarget::index(yb, r), tmp),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    l,
+                    jsast::AssignTarget::ident(l_name),
                     jsast::num(1),
                 )),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    r,
+                    jsast::AssignTarget::ident(r_name),
                     jsast::num(1),
                 )),
             ],
@@ -368,7 +385,7 @@ impl JsCx<'_> {
         item: ItemId,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        if self.abi.is_some_and(|abi| {
+        if self.abi_plan().is_some_and(|abi| {
             abi.call_signature(item)
                 .is_some_and(|sig| sig.result.is_some())
         }) {
@@ -408,18 +425,23 @@ impl JsCx<'_> {
         let Some(desc) = table.get(elem_a) else {
             return Ok(None);
         };
-        let is_plain_num_scalar = desc.layout.sized
-            && !desc.layout.zst
+        let is_plain_num_scalar = desc.layout.is_sized()
+            && !desc.layout.is_zst()
             && !desc.js.is_indirect
             && matches!(
                 desc.kind,
-                TypeKind::Char | TypeKind::Integer { bits: ..=32, .. }
+                TypeKind::Char
+                    | TypeKind::Integer {
+                        width: rcgjs_object::jir::types::IntWidth::W8
+                            | rcgjs_object::jir::types::IntWidth::W16
+                            | rcgjs_object::jir::types::IntWidth::W32,
+                        ..
+                    }
             )
             && (!matches!(desc.kind, TypeKind::Integer { .. })
-                || desc.js.int.is_some_and(|i| i.repr == IntRepr::Number));
+                || desc.js.int.is_some_and(|i| i.repr() == IntRepr::Number));
         if !is_plain_num_scalar
-            || self.byte_views.raw_byte_derefs
-            || !self.byte_views.elide_scale_scalar
+            || !self.byte_views.proxy_free()
             || !value::is_slot_pointee(table, elem_a)
         {
             return Ok(None);
@@ -461,11 +483,15 @@ impl JsCx<'_> {
             bl.clone(),
         ));
         setup.push(bn);
-        let (bi, i) = self.temp(jsast::num(0));
+        let (bi, i_name) = self.temp_var(jsast::num(0));
+        let i = jsast::id(i_name.clone());
         setup.push(bi);
-        let (_, r) = self.temp(jsast::undefined());
-        let (_, x) = self.temp(jsast::undefined());
-        let (_, y) = self.temp(jsast::undefined());
+        let r_name = self.alloc_temp();
+        let r = jsast::id(r_name.clone());
+        let x_name = self.alloc_temp();
+        let x = jsast::id(x_name.clone());
+        let y_name = self.alloc_temp();
+        let y = jsast::id(y_name.clone());
         let a_idx = if matches!(ao, Expr::Num(v) if v == 0.0) {
             i.clone()
         } else {
@@ -479,13 +505,13 @@ impl JsCx<'_> {
         setup.push(jsast::while_(
             jsast::binary(jsast::BinOp::Lt, i.clone(), n.clone()),
             vec![
-                jsast::assign_stmt(x.clone(), jsast::index(ab, a_idx)),
-                jsast::assign_stmt(y.clone(), jsast::index(bb, b_idx)),
+                jsast::assign_stmt(jsast::AssignTarget::ident(x_name), jsast::index(ab, a_idx)),
+                jsast::assign_stmt(jsast::AssignTarget::ident(y_name), jsast::index(bb, b_idx)),
                 jsast::if_(
                     jsast::binary(jsast::BinOp::StrictNe, x.clone(), y.clone()),
                     vec![
                         jsast::assign_stmt(
-                            r.clone(),
+                            jsast::AssignTarget::ident(r_name.clone()),
                             jsast::cond(
                                 jsast::binary(jsast::BinOp::Lt, x, y),
                                 less.clone(),
@@ -497,7 +523,7 @@ impl JsCx<'_> {
                 ),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    i.clone(),
+                    jsast::AssignTarget::ident(i_name),
                     jsast::num(1),
                 )),
             ],
@@ -505,7 +531,7 @@ impl JsCx<'_> {
         setup.push(jsast::if_(
             jsast::binary(jsast::BinOp::StrictEq, i, n),
             vec![jsast::assign_stmt(
-                r.clone(),
+                jsast::AssignTarget::ident(r_name),
                 jsast::cond(
                     jsast::binary(jsast::BinOp::Lt, al.clone(), bl.clone()),
                     less,
@@ -696,45 +722,38 @@ mod tests {
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
     use crate::opts::{Opts, Profile};
-    use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef};
+    use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
-    use rcgjs_object::item::{Availability, ItemKind, ItemSummary, JsName, Linkage, SemanticKey};
+    use rcgjs_object::item::{ItemSummary, JsName};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, ItemId,
-        Signature,
+        AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId, Signature,
     };
     use rcgjs_object::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeMeta,
+        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId,
     };
-    use rcgjs_object::jir::ItemClass;
-    use rcgjs_object::object::BlobRef;
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64) -> TypeDescriptor {
         let tid = TypeId(id);
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: IntRepr::Number,
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         let is_indirect = matches!(kind, TypeKind::Array { .. });
-        let byte_element = matches!(kind, TypeKind::Integer { bits: 8, .. });
+        let byte_element = matches!(
+            kind,
+            TypeKind::Integer {
+                width: rcgjs_object::jir::types::IntWidth::W8,
+                ..
+            }
+        );
         let pointer_form = matches!(kind, TypeKind::RawPointer { .. }).then_some(PointerForm::Slot);
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect,
@@ -743,13 +762,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element,
                 pointer_form,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -837,7 +854,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         ));
@@ -845,7 +862,7 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         ));
@@ -853,7 +870,7 @@ mod tests {
             4,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
         ));
@@ -900,7 +917,6 @@ mod tests {
                         ..AbiSignature::default()
                     },
                 },
-                params: vec![ValueId(0), ValueId(1), ValueId(2)],
                 cells: IndexVec::new(),
                 values: IndexVec::from(vec![
                     ValueDef {
@@ -920,67 +936,37 @@ mod tests {
                     },
                 ]),
                 blocks: IndexVec::from(vec![RBlock {
-                    id: RBlockId(0),
                     params: vec![ValueId(0), ValueId(1), ValueId(2)],
                     plain_ops: vec![Op {
                         result: None,
                         origin: OriginId(0),
                         kind: OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: callee_item,
                                 link_name: swap_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0), ValueId(1), ValueId(2)],
                             track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     }],
                     term: RTerm::Return(None),
                 }]),
             };
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: func.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: name.to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let mut items = host::ItemIndex::new();
             items.insert(
                 callee_item,
                 host::ItemEntry {
                     name: swap_link.to_owned(),
-                    params: 3,
-                    abi_known: true,
+                    params: Some(3),
                     result: Some(t_unit),
                     arguments: vec![ptr_ty, ptr_ty, t_usize],
                     caller_location: false,
@@ -991,11 +977,11 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts {
-                optimizer: crate::opts::OptimizerMode::On,
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
                 name: &js_name,
@@ -1008,15 +994,12 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
                 byte_views: bv,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let carriers = crate::opt::observed_carriers(&func);
@@ -1030,10 +1013,7 @@ mod tests {
             )
         };
 
-        let clean_bv = ByteViewPlan {
-            raw_byte_derefs: false,
-            elide_scale_scalar: true,
-        };
+        let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
         // 1. Authenticated `core::ptr::swap_nonoverlapping::<i32>` lowers inline with `!== 0` guard.
         let js_i32 = lower_case("swap_i32", t_ptr_i32, true, clean_bv);
         assert!(
@@ -1050,25 +1030,9 @@ mod tests {
         let js_non_core = lower_case("swap_user", t_ptr_i32, false, clean_bv);
         assert!(js_non_core.contains(swap_link), "{js_non_core}");
         // 4. Fail-closed: `raw_byte_derefs = true` or `!elide_scale_scalar` MUST NOT inline.
-        let js_raw_bv = lower_case(
-            "swap_raw_bv",
-            t_ptr_i32,
-            true,
-            ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: true,
-            },
-        );
+        let js_raw_bv = lower_case("swap_raw_bv", t_ptr_i32, true, ByteViewPlan::RawByteDerefs);
         assert!(js_raw_bv.contains(swap_link), "{js_raw_bv}");
-        let js_no_elide = lower_case(
-            "swap_no_elide",
-            t_ptr_i32,
-            true,
-            ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: false,
-            },
-        );
+        let js_no_elide = lower_case("swap_no_elide", t_ptr_i32, true, ByteViewPlan::DirectInline);
         assert!(js_no_elide.contains(swap_link), "{js_no_elide}");
         // 5. Fail-closed: array pointee `[u8; 4]` (window slot risk) MUST NOT inline.
         let js_arr = lower_case("swap_arr", t_ptr_arr4, true, clean_bv);
@@ -1100,9 +1064,7 @@ mod tests {
         reason = "end-to-end MIR fixture verifying mut-slice revswap and primitive slice::cmp"
     )]
     fn mut_slice_revswap_and_primitive_slice_cmp_inline_and_fail_closed() {
-        use rcgjs_object::jir::types::{
-            EnumRepr, FieldDescriptor, FieldKey, NominalForm, VariantDescriptor,
-        };
+        use rcgjs_object::jir::types::{FieldDescriptor, FieldKey, VariantDescriptor};
 
         let mut interns = Interns::new();
         let revswap_link = "core$slice$impl_0_reverse$revswap$h0123456789abcdef";
@@ -1135,7 +1097,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 16,
+                width: rcgjs_object::jir::types::IntWidth::W16,
             },
             2,
         ));
@@ -1143,7 +1105,7 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         ));
@@ -1151,7 +1113,7 @@ mod tests {
             4,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         ));
@@ -1163,21 +1125,16 @@ mod tests {
                     crate_id: 9,
                     local_hash: 77,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: wrap_sym,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: t_u16,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             2,
         );
@@ -1190,9 +1147,7 @@ mod tests {
 
         for (id, elem) in [(6, t_u16), (7, t_i32), (8, t_rev_u16)] {
             let mut sd = mk_desc(id, TypeKind::Slice(elem), 0);
-            sd.layout.sized = false;
-            sd.layout.size = None;
-            sd.layout.zst = false;
+            sd.layout = LayoutFacts::unknown(false);
             interns.types.insert(sd);
         }
         for (id, pointee, mutable) in [
@@ -1212,49 +1167,40 @@ mod tests {
                     crate_id: 1,
                     local_hash: 88,
                 },
-                form: NominalForm::Enum,
                 args: Vec::new(),
-                variants: vec![
-                    VariantDescriptor {
-                        name: less_sym,
-                        fields: Vec::new(),
-                        logical_discr: -1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: eq_sym,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: greater_sym,
-                        fields: Vec::new(),
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: less_sym,
+                            fields: Vec::new(),
+                            logical_discr: -1,
+                        },
+                        VariantDescriptor {
+                            name: eq_sym,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: greater_sym,
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             1,
         );
-        ord_desc.js.enum_repr = Some(EnumRepr::Number {
-            bits: 8,
+        ord_desc.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Number {
+            width: rcgjs_object::jir::types::IntWidth::W8,
             signed: true,
         });
-        ord_desc.js.is_primitive_enum = true;
         interns.types.insert(ord_desc);
 
-        let clean_bv = ByteViewPlan {
-            raw_byte_derefs: false,
-            elide_scale_scalar: true,
-        };
+        let clean_bv = ByteViewPlan::ProxyFreeElideScalar;
         let lower_fn = |name: &str,
                         callee_item: ItemId,
                         callee_name: &str,
@@ -1262,47 +1208,20 @@ mod tests {
                         func: &Func,
                         bv: ByteViewPlan|
          -> String {
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: func.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: name.to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
             let mut items = host::ItemIndex::new();
             items.insert(
                 callee_item,
                 host::ItemEntry {
                     name: callee_name.to_owned(),
-                    params: func.sig.arguments.len(),
-                    abi_known: true,
+                    params: Some(func.sig.arguments.len()),
                     result: Some(func.sig.result),
                     arguments: func.sig.arguments.clone(),
                     caller_location: false,
@@ -1313,11 +1232,11 @@ mod tests {
                 },
             );
             let js_name = JsName::new(name.to_owned());
-            let opts = Opts {
-                optimizer: crate::opts::OptimizerMode::On,
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
                 name: &js_name,
@@ -1330,15 +1249,12 @@ mod tests {
                 items: &items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
                 byte_views: bv,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let verified = func
@@ -1379,7 +1295,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -1399,21 +1314,18 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1), ValueId(2)],
                 plain_ops: vec![Op {
                     result: None,
                     origin: OriginId(0),
                     kind: OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: revswap_item,
                             link_name: revswap_sym,
                         },
-                        function: None,
                         args: vec![ValueId(0), ValueId(1), ValueId(2)],
                         track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 }],
                 term: RTerm::Return(None),
@@ -1457,7 +1369,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0), ValueId(1)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -1477,21 +1388,18 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![Op {
                     result: Some(ValueId(2)),
                     origin: OriginId(0),
                     kind: OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: cmp_item,
                             link_name: cmp_sym,
                         },
-                        function: None,
                         args: vec![ValueId(0), ValueId(1)],
                         track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 }],
                 term: RTerm::Return(Some(ValueId(2))),
@@ -1549,10 +1457,7 @@ mod tests {
             cmp_link,
             true,
             &mk_cmp_func(t_ref_u16),
-            ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: true,
-            },
+            ByteViewPlan::RawByteDerefs,
         );
         assert!(js_cmp_raw_bv.contains(cmp_link), "{js_cmp_raw_bv}");
 

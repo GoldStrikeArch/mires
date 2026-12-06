@@ -5,7 +5,7 @@ use std::fs;
 
 use mires_bindgen::{generate_from_file, resolve_entry_point, BindgenOptions};
 
-use crate::cli::BindgenCliOptions;
+use crate::cli::{BindgenCliOptions, BindgenTarget};
 use crate::error::{io_err, MiresError, Result};
 
 /// Execute `cargo mires bindgen <INPUT> [OPTIONS]`.
@@ -13,12 +13,10 @@ pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
     let entry = resolve_entry_point(&opts.input)
         .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
 
-    let module = if opts.global {
-        None
-    } else if opts.module.is_some() {
-        opts.module.clone()
-    } else {
-        entry.inferred_module.clone()
+    let module = match &opts.target {
+        BindgenTarget::Global => None,
+        BindgenTarget::Module(spec) => Some(spec.clone()),
+        BindgenTarget::Auto => entry.inferred_module.clone(),
     };
 
     let source_name = entry

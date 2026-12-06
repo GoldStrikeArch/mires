@@ -93,21 +93,16 @@ pub(crate) fn link(
             }
 
             let out = out_filename(sess, crate_type, outputs, crate_info.local_crate_name);
-            let mode = match out {
-                OutFileName::Real(path) => Mode::Program { output: Some(path) },
-                OutFileName::Stdout => Mode::Program { output: None },
+            let output = match out {
+                OutFileName::Real(path) => Some(path),
+                OutFileName::Stdout => None,
             };
-            run(
-                sess,
-                outputs,
-                manifest(
-                    sess,
-                    Some(format!("{crate_type}")),
-                    mode,
-                    objects.clone(),
-                    rlibs,
-                ),
-            );
+            let mode = Mode::Program {
+                crate_type: format!("{crate_type}"),
+                output,
+                rlibs,
+            };
+            run(sess, outputs, manifest(sess, mode, objects.clone()));
         }
     }
 
@@ -201,11 +196,7 @@ pub(crate) fn prune_objects(sess: &Session, outputs: &OutputFilenames, modules: 
         first: first.clone(),
         rest: rest.to_vec(),
     };
-    run(
-        sess,
-        outputs,
-        manifest(sess, None, mode, candidates.clone(), Vec::new()),
-    );
+    run(sess, outputs, manifest(sess, mode, candidates.clone()));
 }
 
 /// Whether this compilation writes a standalone object that nothing will link afterwards.
@@ -219,15 +210,9 @@ pub(crate) fn is_standalone_object(sess: &Session) -> bool {
 }
 
 /// Everything the consumer needs and cannot work out for itself.
-fn manifest(
-    sess: &Session,
-    crate_type: Option<String>,
-    mode: Mode,
-    objects: Vec<PathBuf>,
-    rlibs: Vec<PathBuf>,
-) -> Manifest {
+fn manifest(sess: &Session, mode: Mode, objects: Vec<PathBuf>) -> Manifest {
     let opts = crate::opts::get().clone();
-    let sources = if opts.source_map {
+    let sources = if opts.link.source_map {
         source_texts(sess).into_iter().collect()
     } else {
         Vec::new()
@@ -236,10 +221,8 @@ fn manifest(
         version: MANIFEST_VERSION,
         opts,
         crate_name: sess.opts.crate_name.clone().unwrap_or_default(),
-        crate_type: crate_type.unwrap_or_default(),
         mode,
         objects,
-        rlibs,
         sources,
     }
 }

@@ -6,14 +6,15 @@
 use super::cleanup::compact_values;
 use super::*;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{FuncBuilder, Proj, RBlockId, RTerm, Root};
+use crate::jir::repr::{
+    BlockTarget, FuncBuilder, InvokeOp, Proj, RBlockId, RCallee, RTerm, Root, SwitchCase,
+    ThrowingOpKind,
+};
 use crate::jir::semantic::{
-    AbiSignature, BinaryOp, CallSemantic, Callee, CastKind, DefinitionId, InlineHint, ItemId,
-    Signature, TypeId,
+    AbiSignature, BinaryOp, CallSemantic, CastKind, DefinitionId, InlineHint, ItemId, Signature,
+    TypeId,
 };
-use crate::jir::types::{
-    IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
-};
+use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 use crate::jir::{OriginId, StrId};
 
 fn split_payload_merges(func: &mut Func, table: &TypeTable) -> bool {
@@ -39,18 +40,13 @@ fn table() -> TypeTable {
         name: None,
         kind: TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: true,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -59,7 +55,6 @@ fn table() -> TypeTable {
             peeled: I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -110,11 +105,7 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int,
             is_indirect: false,
@@ -124,7 +115,6 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -135,12 +125,11 @@ fn unsigned_checked_add_pair_is_split_before_lowering() {
         U32,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         Some(IntFacts {
             signed: false,
-            bits: 32,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         }),
     ));
     types.insert(scalar(BOOL, TypeKind::Bool, None));
@@ -252,8 +241,8 @@ fn a_constant_switch_folds_and_its_dead_arm_goes() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(1, taken, Vec::new())],
-            default: (dead, Vec::new()),
+            cases: vec![SwitchCase::bare(1, taken)],
+            default: BlockTarget::bare(dead),
         },
     );
     let one = b.op(taken, constant(7), I32, NO_ORIGIN);
@@ -265,12 +254,8 @@ fn a_constant_switch_folds_and_its_dead_arm_goes() {
     assert_eq!(func.blocks.len(), 2, "the default arm is unreachable");
     assert!(matches!(
         func.blocks[RBlockId(0)].term,
-        RTerm::Goto(RBlockId(1), _)
+        RTerm::Goto(ref t) if t.block == RBlockId(1)
     ));
-    // Block ids stay dense and equal to their index, which the verifier requires.
-    for (index, block) in func.blocks.iter().enumerate() {
-        assert_eq!(block.id.0 as usize, index);
-    }
 }
 
 /// An assert whose constant condition equals `expected` can never fire and goes; one whose
@@ -344,7 +329,7 @@ fn dead_pure_ops_go_and_effects_stay() {
     let _call = b.op(
         entry,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 0,
@@ -354,11 +339,9 @@ fn dead_pure_ops_go_and_effects_stay() {
                 },
                 link_name: StrId(0),
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         NO_ORIGIN,
@@ -389,15 +372,15 @@ fn a_loop_invariant_parameter_is_replaced_by_its_one_value() {
     let header = b.block();
     let param = b.block_param(header, I32, NO_ORIGIN);
     let exit = b.block();
-    b.terminate(entry, RTerm::Goto(header, vec![seed]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![seed])));
     // `header` loops back to itself passing the parameter, or leaves with it.
     b.terminate(
         header,
         RTerm::Switch {
             scrut: param,
             scrut_ty: I32,
-            cases: vec![(0, header, vec![param])],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(header, vec![param]))],
+            default: BlockTarget::bare(exit),
         },
     );
     b.terminate(exit, RTerm::Return(Some(param)));
@@ -410,7 +393,7 @@ fn a_loop_invariant_parameter_is_replaced_by_its_one_value() {
     );
     assert!(matches!(
         func.blocks[RBlockId(0)].term,
-        RTerm::Goto(_, ref args) if args.is_empty()
+        RTerm::Goto(ref t) if t.args.is_empty()
     ));
     assert!(matches!(
         func.blocks[RBlockId(2)].term,
@@ -432,14 +415,14 @@ fn a_moved_trivial_param_or_incoming_value_is_not_substituted() {
     let mover = b.block();
     let exit = b.block();
     let exit_moved = b.block();
-    b.terminate(entry, RTerm::Goto(join, vec![seed]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(join, vec![seed])));
     b.terminate(
         join,
         RTerm::Switch {
             scrut: flag,
             scrut_ty: I32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (mover, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(mover),
         },
     );
     // Moving `seed` in `mover` is live (observed via `exit_moved`) and valid because `exit` uses
@@ -450,14 +433,14 @@ fn a_moved_trivial_param_or_incoming_value_is_not_substituted() {
         RTerm::Switch {
             scrut: moved,
             scrut_ty: I32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (exit_moved, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(exit_moved),
         },
     );
     b.terminate(exit, RTerm::Return(Some(param)));
     b.terminate(exit_moved, RTerm::Return(Some(moved)));
     let mut func = b.finish();
-    func.sig.abi.parameters = func.params.len() as u16;
+    func.sig.abi.parameters = func.params().len() as u16;
     func.verify(&table()).expect("initial IR must verify");
 
     run(&mut func, &table());
@@ -480,7 +463,10 @@ fn a_dead_parameter_and_a_trivial_neighbor_drop_together() {
     let join = b.block();
     let kept_param = b.block_param(join, I32, NO_ORIGIN);
     let _dead_param = b.block_param(join, I32, NO_ORIGIN);
-    b.terminate(entry, RTerm::Goto(join, vec![kept, unused]));
+    b.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(join, vec![kept, unused])),
+    );
     b.terminate(join, RTerm::Return(Some(kept_param)));
     let mut func = b.finish();
 
@@ -488,7 +474,7 @@ fn a_dead_parameter_and_a_trivial_neighbor_drop_together() {
     assert!(func.blocks[RBlockId(1)].params.is_empty());
     assert!(matches!(
         func.blocks[RBlockId(0)].term,
-        RTerm::Goto(_, ref args) if args.is_empty()
+        RTerm::Goto(ref t) if t.args.is_empty()
     ));
     assert!(matches!(
         func.blocks[RBlockId(1)].term,
@@ -525,8 +511,8 @@ fn a_literal_comparison_folds_and_takes_the_panic_arm_with_it() {
             scrut: less,
             scrut_ty: I32,
             // `0` is the false arm; a `bool` switch's default is the true one.
-            cases: vec![(0, panics, Vec::new())],
-            default: (ok, Vec::new()),
+            cases: vec![SwitchCase::bare(0, panics)],
+            default: BlockTarget::bare(ok),
         },
     );
     let result = b.op(ok, constant(7), I32, NO_ORIGIN);
@@ -544,7 +530,7 @@ fn a_literal_comparison_folds_and_takes_the_panic_arm_with_it() {
 /// test actually added, which `Func::verify` checks.
 fn finished(b: FuncBuilder) -> Func {
     let mut func = b.finish();
-    func.sig.abi.parameters = func.params.len() as u16;
+    func.sig.abi.parameters = func.params().len() as u16;
     func
 }
 
@@ -553,9 +539,8 @@ const OPTION: TypeId = TypeId(2);
 /// The [`table`] plus an `Option`-shaped tagged enum: variant 0 carries nothing at
 /// discriminant 0, variant 1 carries one `i32` at discriminant 1.
 fn option_table() -> TypeTable {
-    use crate::jir::types::{FieldDescriptor, FieldKey, NominalDiscriminant, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey, VariantDescriptor};
     let mut table = table();
-    let tag = |bits| Some(NominalDiscriminant { bits, bytes: 1 });
     table.insert(TypeDescriptor {
         id: OPTION,
         name: None,
@@ -565,36 +550,32 @@ fn option_table() -> TypeTable {
                 local_hash: 7,
             },
             args: Vec::new(),
-            form: crate::jir::types::NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: StrId(0),
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: tag(0),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(0),
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: I32,
-                        offset: 0,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: tag(1),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: I32,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -603,8 +584,7 @@ fn option_table() -> TypeTable {
             transparent: None,
             peeled: OPTION,
             unsized_tail: None,
-            enum_repr: Some(crate::jir::types::EnumRepr::Tag { fieldless: false }),
-            is_primitive_enum: false,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -631,8 +611,8 @@ fn merge_shape(b: &mut FuncBuilder) -> (RBlockId, RBlockId, ValueId, ValueId, RB
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(0, none_bb, Vec::new())],
-            default: (some_bb, Vec::new()),
+            cases: vec![SwitchCase::bare(0, none_bb)],
+            default: BlockTarget::bare(some_bb),
         },
     );
     let payload = b.op(some_bb, constant(7), I32, NO_ORIGIN);
@@ -647,7 +627,10 @@ fn merge_shape(b: &mut FuncBuilder) -> (RBlockId, RBlockId, ValueId, ValueId, RB
         OPTION,
         NO_ORIGIN,
     );
-    b.terminate(some_bb, RTerm::Goto(merge, vec![some_value]));
+    b.terminate(
+        some_bb,
+        RTerm::Goto(BlockTarget::new(merge, vec![some_value])),
+    );
     let none_value = b.op(
         none_bb,
         OpKind::Aggregate {
@@ -659,15 +642,18 @@ fn merge_shape(b: &mut FuncBuilder) -> (RBlockId, RBlockId, ValueId, ValueId, RB
         OPTION,
         NO_ORIGIN,
     );
-    b.terminate(none_bb, RTerm::Goto(merge, vec![none_value]));
+    b.terminate(
+        none_bb,
+        RTerm::Goto(BlockTarget::new(merge, vec![none_value])),
+    );
     let discr = b.op(merge, OpKind::Discriminant(param), I32, NO_ORIGIN);
     b.terminate(
         merge,
         RTerm::Switch {
             scrut: discr,
             scrut_ty: I32,
-            cases: vec![(0, none_arm, Vec::new())],
-            default: (some_arm, vec![param]),
+            cases: vec![SwitchCase::bare(0, none_arm)],
+            default: BlockTarget::new(some_arm, vec![param]),
         },
     );
     let field = b.op(
@@ -728,8 +714,8 @@ fn threading_preserves_the_private_normal_successor() {
     let payload = b.op(other, constant(9), I32, NO_ORIGIN);
     b.invoke_effect(
         some,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 0,
@@ -739,20 +725,18 @@ fn threading_preserves_the_private_normal_successor() {
                 },
                 link_name: StrId(0),
             },
-            function: None,
             args: vec![],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         NO_ORIGIN,
-        (normal, vec![some_value]),
-        (cleanup, vec![]),
+        BlockTarget::new(normal, vec![some_value]),
+        BlockTarget::bare(cleanup),
     );
     b.terminate(cleanup, RTerm::Throw(None));
     let mut func = finished(b);
     let RTerm::Switch {
-        default: (shared, _),
+        default: BlockTarget { block: shared, .. },
         ..
     } = func.blocks[normal].term
     else {
@@ -768,7 +752,7 @@ fn threading_preserves_the_private_normal_successor() {
     };
     *variant = 1;
     *fields = vec![payload];
-    other.term = RTerm::Goto(shared, vec![other_value]);
+    other.term = RTerm::Goto(BlockTarget::new(shared, vec![other_value]));
     let table = option_table();
     func.verify(&table).unwrap();
     assert!(!thread_one_merge(&mut func, &table, &mut vec![]));
@@ -843,8 +827,8 @@ fn an_arm_wanting_the_discriminant_is_not_threaded() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(0, some_bb, Vec::new())],
-            default: (some_bb, Vec::new()),
+            cases: vec![SwitchCase::bare(0, some_bb)],
+            default: BlockTarget::bare(some_bb),
         },
     );
     let some_value = b.op(
@@ -858,7 +842,10 @@ fn an_arm_wanting_the_discriminant_is_not_threaded() {
         OPTION,
         NO_ORIGIN,
     );
-    b.terminate(some_bb, RTerm::Goto(merge, vec![some_value]));
+    b.terminate(
+        some_bb,
+        RTerm::Goto(BlockTarget::new(merge, vec![some_value])),
+    );
     let discr = b.op(merge, OpKind::Discriminant(param), I32, NO_ORIGIN);
     b.terminate(
         merge,
@@ -866,7 +853,7 @@ fn an_arm_wanting_the_discriminant_is_not_threaded() {
             scrut: discr,
             scrut_ty: I32,
             cases: Vec::new(),
-            default: (arm, vec![discr]),
+            default: BlockTarget::new(arm, vec![discr]),
         },
     );
     b.terminate(arm, RTerm::Return(Some(arm_param)));
@@ -894,14 +881,14 @@ fn a_parameter_fed_one_constant_value_twice_folds() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(0, left, Vec::new())],
-            default: (right, Vec::new()),
+            cases: vec![SwitchCase::bare(0, left)],
+            default: BlockTarget::bare(right),
         },
     );
     let a = b.op(left, constant(7), I32, NO_ORIGIN);
-    b.terminate(left, RTerm::Goto(join, vec![a]));
+    b.terminate(left, RTerm::Goto(BlockTarget::new(join, vec![a])));
     let c = b.op(right, constant(7), I32, NO_ORIGIN);
-    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(right, RTerm::Goto(BlockTarget::new(join, vec![c])));
     b.terminate(join, RTerm::Return(Some(param)));
     let mut func = finished(b);
 
@@ -934,14 +921,14 @@ fn different_constant_values_do_not_fold() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(0, left, Vec::new())],
-            default: (right, Vec::new()),
+            cases: vec![SwitchCase::bare(0, left)],
+            default: BlockTarget::bare(right),
         },
     );
     let a = b.op(left, constant(7), I32, NO_ORIGIN);
-    b.terminate(left, RTerm::Goto(join, vec![a]));
+    b.terminate(left, RTerm::Goto(BlockTarget::new(join, vec![a])));
     let c = b.op(right, constant(8), I32, NO_ORIGIN);
-    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(right, RTerm::Goto(BlockTarget::new(join, vec![c])));
     b.terminate(join, RTerm::Return(Some(param)));
     let mut func = finished(b);
 
@@ -953,7 +940,7 @@ fn different_constant_values_do_not_fold() {
 #[test]
 fn a_dead_call_needs_the_purity_oracle() {
     let call = || OpKind::Call {
-        callee: Callee::Direct {
+        callee: RCallee::Direct {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 0,
@@ -963,11 +950,9 @@ fn a_dead_call_needs_the_purity_oracle() {
             },
             link_name: StrId(0),
         },
-        function: None,
         args: Vec::new(),
         track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
-        host: None,
     };
     let build = || {
         let mut b = builder();
@@ -987,7 +972,7 @@ fn a_dead_call_needs_the_purity_oracle() {
     );
 
     let mut with = build();
-    let oracle = |_: &Callee| true;
+    let oracle = |_: &RCallee| true;
     let options = Options {
         pure_call: Some(&oracle),
         ..Options::default()
@@ -1014,8 +999,8 @@ fn a_dead_protected_call_keeps_its_exception_boundary() {
     b.op(entry, constant(9), I32, NO_ORIGIN);
     b.invoke_op(
         entry,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 0,
@@ -1025,22 +1010,20 @@ fn a_dead_protected_call_keeps_its_exception_boundary() {
                 },
                 link_name: StrId(0),
             },
-            function: None,
             args: vec![],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         NO_ORIGIN,
-        (normal, vec![]),
-        (cleanup, vec![]),
+        BlockTarget::bare(normal),
+        BlockTarget::bare(cleanup),
     );
     b.terminate(normal, RTerm::Return(Some(kept)));
     b.terminate(cleanup, RTerm::Throw(None));
     let mut func = b.finish();
     func.verify(&table()).unwrap();
-    let oracle = |_: &Callee| true;
+    let oracle = |_: &RCallee| true;
     let options = Options {
         pure_call: Some(&oracle),
         ..Options::default()
@@ -1064,7 +1047,7 @@ fn a_dead_protected_call_keeps_its_exception_boundary() {
 #[test]
 fn the_pure_call_oracle_never_vouches_an_intercepted_call() {
     let call = || OpKind::Call {
-        callee: Callee::Direct {
+        callee: RCallee::Direct {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 0,
@@ -1074,11 +1057,11 @@ fn the_pure_call_oracle_never_vouches_an_intercepted_call() {
             },
             link_name: StrId(0),
         },
-        function: None,
         args: Vec::new(),
         track_caller: CallerLocation::None,
-        semantic: CallSemantic::Host,
-        host: None,
+        semantic: CallSemantic::Host(crate::jir::semantic::HostPayload::Block(
+            rcgjs_object::jir::interns::BytesId(0),
+        )),
     };
     let mut b = builder();
     let entry = FuncBuilder::ENTRY;
@@ -1087,7 +1070,7 @@ fn the_pure_call_oracle_never_vouches_an_intercepted_call() {
     b.terminate(entry, RTerm::Return(Some(kept)));
     let mut func = b.finish();
 
-    let oracle = |_: &Callee| true;
+    let oracle = |_: &RCallee| true;
     let options = Options {
         pure_call: Some(&oracle),
         ..Options::default()
@@ -1126,8 +1109,8 @@ fn folds_record_checkable_witnesses() {
         RTerm::Switch {
             scrut: less,
             scrut_ty: I32,
-            cases: vec![(0, panics, Vec::new())],
-            default: (ok, Vec::new()),
+            cases: vec![SwitchCase::bare(0, panics)],
+            default: BlockTarget::bare(ok),
         },
     );
     let result = b.op(ok, constant(7), I32, NO_ORIGIN);
@@ -1182,14 +1165,14 @@ fn a_real_merge_parameter_stays() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(0, left, Vec::new())],
-            default: (right, Vec::new()),
+            cases: vec![SwitchCase::bare(0, left)],
+            default: BlockTarget::bare(right),
         },
     );
     let a = b.op(left, constant(1), I32, NO_ORIGIN);
-    b.terminate(left, RTerm::Goto(join, vec![a]));
+    b.terminate(left, RTerm::Goto(BlockTarget::new(join, vec![a])));
     let c = b.op(right, constant(2), I32, NO_ORIGIN);
-    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(right, RTerm::Goto(BlockTarget::new(join, vec![c])));
     b.terminate(join, RTerm::Return(Some(param)));
     let mut func = b.finish();
 
@@ -1223,8 +1206,8 @@ fn a_payload_only_merge_is_split_per_edge() {
         RTerm::Switch {
             scrut: selector,
             scrut_ty: I32,
-            cases: vec![(0, agg_bb, Vec::new())],
-            default: (switch_bb, Vec::new()),
+            cases: vec![SwitchCase::bare(0, agg_bb)],
+            default: BlockTarget::bare(switch_bb),
         },
     );
     let payload = b.op(agg_bb, constant(7), I32, NO_ORIGIN);
@@ -1239,15 +1222,18 @@ fn a_payload_only_merge_is_split_per_edge() {
         OPTION,
         NO_ORIGIN,
     );
-    b.terminate(agg_bb, RTerm::Goto(merge, vec![some_value]));
+    b.terminate(
+        agg_bb,
+        RTerm::Goto(BlockTarget::new(merge, vec![some_value])),
+    );
     let discr = b.op(switch_bb, OpKind::Discriminant(opaque), I32, NO_ORIGIN);
     b.terminate(
         switch_bb,
         RTerm::Switch {
             scrut: discr,
             scrut_ty: I32,
-            cases: vec![(1, merge, vec![opaque])],
-            default: (none_arm, Vec::new()),
+            cases: vec![SwitchCase::new(1, BlockTarget::new(merge, vec![opaque]))],
+            default: BlockTarget::bare(none_arm),
         },
     );
     let field = b.op(
@@ -1270,15 +1256,15 @@ fn a_payload_only_merge_is_split_per_edge() {
     // The merge takes the payload now: its parameter is the old projection result, and no
     // edge passes an option-typed value into it any more. (The ids are read before
     // `compact_values` renumbers them, exactly like the pipeline's witness checks.)
-    let merge = func
+    let (merge_id, merge) = func
         .blocks
-        .iter()
-        .find(|block| block.params.contains(&field))
+        .iter_enumerated()
+        .find(|(_, block)| block.params.contains(&field))
         .expect("the projection result became a parameter");
     assert!(matches!(merge.term, RTerm::Return(Some(v)) if v == field));
     for block in &func.blocks {
         for (target, args) in block.term.edges() {
-            if target == merge.id {
+            if target == merge_id {
                 assert!(
                     !args.contains(&some_value) && !args.contains(&opaque),
                     "no option crosses the merge"
@@ -1292,7 +1278,7 @@ fn a_payload_only_merge_is_split_per_edge() {
             block
                 .all_ops()
                 .any(|op| matches!(op.kind, OpKind::Field { base, .. } if base == opaque))
-                && matches!(block.term, RTerm::Goto(target, _) if target == merge.id)
+                && matches!(block.term, RTerm::Goto(ref t) if t.block == merge_id)
         }),
         "the switch-proven edge reads the payload in a split block"
     );
@@ -1318,8 +1304,8 @@ fn a_pinned_switch_value_is_not_split() {
         RTerm::Switch {
             scrut: selector,
             scrut_ty: I32,
-            cases: vec![(0, agg_bb, Vec::new())],
-            default: (switch_bb, Vec::new()),
+            cases: vec![SwitchCase::bare(0, agg_bb)],
+            default: BlockTarget::bare(switch_bb),
         },
     );
     let payload = b.op(agg_bb, constant(7), I32, NO_ORIGIN);
@@ -1334,16 +1320,17 @@ fn a_pinned_switch_value_is_not_split() {
         OPTION,
         NO_ORIGIN,
     );
-    b.terminate(agg_bb, RTerm::Goto(merge, vec![some_value]));
+    b.terminate(
+        agg_bb,
+        RTerm::Goto(BlockTarget::new(merge, vec![some_value])),
+    );
     b.effect(
         switch_bb,
         OpKind::Call {
-            callee: Callee::Nop,
-            function: None,
+            callee: RCallee::Nop,
             args: vec![opaque],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         NO_ORIGIN,
     );
@@ -1353,8 +1340,8 @@ fn a_pinned_switch_value_is_not_split() {
         RTerm::Switch {
             scrut: discr,
             scrut_ty: I32,
-            cases: vec![(1, merge, vec![opaque])],
-            default: (none_arm, Vec::new()),
+            cases: vec![SwitchCase::new(1, BlockTarget::new(merge, vec![opaque]))],
+            default: BlockTarget::bare(none_arm),
         },
     );
     let field = b.op(
@@ -1423,7 +1410,7 @@ fn orphaned_value_defs_compact_even_when_no_deletions_is_set() {
 #[test]
 fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
     use crate::jir::repr::{OpKind, Root};
-    use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey};
 
     const PAIR: TypeId = TypeId(3);
     const MUT_REF_PAIR: TypeId = TypeId(4);
@@ -1449,22 +1436,13 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
                 local_hash: 99,
             },
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
                 fields: fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -1474,7 +1452,6 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
             peeled: PAIR,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields,
@@ -1487,11 +1464,7 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
             pointee: PAIR,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1501,7 +1474,6 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
             peeled: MUT_REF_PAIR,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1536,7 +1508,10 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
         MUT_REF_PAIR,
         NO_ORIGIN,
     );
-    b.terminate(entry, RTerm::Goto(callee_entry, vec![view]));
+    b.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(callee_entry, vec![view])),
+    );
 
     let self_param = b.block_param(callee_entry, MUT_REF_PAIR, NO_ORIGIN);
     let deref_val = b.op(callee_entry, OpKind::Deref(self_param), PAIR, NO_ORIGIN);
@@ -1550,7 +1525,7 @@ fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
         I32,
         NO_ORIGIN,
     );
-    b.terminate(callee_entry, RTerm::Goto(exit, vec![]));
+    b.terminate(callee_entry, RTerm::Goto(BlockTarget::bare(exit)));
     let _ = (read0, exit);
     b.terminate(exit, RTerm::Return(Some(read0)));
 
@@ -1585,11 +1560,7 @@ fn unused_cell_alloc_is_eliminated() {
             pointee: I32,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1599,7 +1570,6 @@ fn unused_cell_alloc_is_eliminated() {
             peeled: REF_I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1653,11 +1623,7 @@ fn signed_and_checked_table() -> TypeTable {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int,
             is_indirect: false,
@@ -1667,7 +1633,6 @@ fn signed_and_checked_table() -> TypeTable {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1678,24 +1643,22 @@ fn signed_and_checked_table() -> TypeTable {
         U32,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         Some(IntFacts {
             signed: false,
-            bits: 32,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         }),
     ));
     tbl.insert(make(
         I64,
         TypeKind::Integer {
             signed: true,
-            bits: 64,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         },
         Some(IntFacts {
             signed: true,
-            bits: 64,
-            repr: IntRepr::BigInt,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         }),
     ));
     for (pair_id, elem_ty, elem_bytes) in [
@@ -1805,8 +1768,8 @@ fn signed_lt_step_overflow_folds_i32_and_i64_and_rejects_unsafe_shapes() {
             RTerm::Switch {
                 scrut: cmp,
                 scrut_ty: BOOL,
-                cases: vec![(0, fallback, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(0, fallback)],
+                default: BlockTarget::bare(body),
             },
         );
         let bytes = if val_ty == I64 { 8 } else { 4 };
@@ -2026,7 +1989,7 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
             STRUCT,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(next, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(next)));
         let cross_copy = b.op(next, OpKind::Copy(cross_agg), STRUCT, NO_ORIGIN);
         let out = b.op(
             next,
@@ -2061,8 +2024,8 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
 fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
     use crate::jir::interns::BytesId;
     use crate::jir::repr::Op;
-    use crate::jir::semantic::{CallSemantic, Callee, HostPayload};
-    use crate::jir::types::{FieldDescriptor, FieldKey, TransparentField, VariantDescriptor};
+    use crate::jir::semantic::{CallSemantic, HostPayload};
+    use crate::jir::types::{FieldDescriptor, FieldKey, TransparentField};
     use crate::jir::CallerLocation;
 
     const STRUCT: TypeId = TypeId(7);
@@ -2078,11 +2041,7 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: needs_clone,
@@ -2092,7 +2051,6 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
             peeled: transparent.map_or(id, |t: TransparentField| t.ty),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields,
@@ -2155,16 +2113,11 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
                 local_hash: 240,
             },
             args: vec![STRUCT],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
-                logical_discr: 0,
-                physical_tag: None,
                 fields: vec![f_inner.clone()],
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         true,
         Some(TransparentField {
@@ -2181,23 +2134,18 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
                 local_hash: 241,
             },
             args: Vec::new(),
-            form: NominalForm::Union,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Union {
                 name: StrId(0),
-                logical_discr: 0,
-                physical_tag: None,
                 fields: vec![f_inner.clone()],
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         true,
         None,
         vec![f_inner],
     ));
 
-    let direct_callee = Callee::Direct {
+    let direct_callee = RCallee::Direct {
         item: ItemId {
             definition: DefinitionId {
                 crate_id: 0,
@@ -2209,7 +2157,7 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
     };
 
     let run_call_copy =
-        |ty: TypeId, callee: Callee, host: Option<HostPayload>, via_invoke: bool| {
+        |ty: TypeId, callee: RCallee, host: Option<HostPayload>, via_invoke: bool| {
             let mut b = FuncBuilder::new(
                 ItemId {
                     definition: DefinitionId {
@@ -2227,11 +2175,12 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
             let entry = FuncBuilder::ENTRY;
             let kind = OpKind::Call {
                 callee,
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
-                host,
+                semantic: match host {
+                    Some(payload) => CallSemantic::Host(payload),
+                    None => CallSemantic::Ordinary,
+                },
             };
             if via_invoke {
                 let normal = b.block();
@@ -2240,13 +2189,16 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
                 b.terminate(
                     entry,
                     RTerm::Invoke {
-                        op: Box::new(Op {
-                            result: Some(res),
-                            origin: NO_ORIGIN,
-                            kind,
-                        }),
-                        normal: (normal, Vec::new()),
-                        unwind: (unwind, Vec::new()),
+                        op: Box::new(
+                            InvokeOp::try_from_op(Op {
+                                result: Some(res),
+                                origin: NO_ORIGIN,
+                                kind,
+                            })
+                            .expect("throwing op"),
+                        ),
+                        normal: BlockTarget::bare(normal),
+                        unwind: BlockTarget::bare(unwind),
                     },
                 );
                 let c = b.op(normal, OpKind::Copy(res), ty, NO_ORIGIN);
@@ -2271,9 +2223,9 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
         };
 
     // Positive: direct owned value Call (plain op and Invoke normal continuation) -> Move.
-    let (changed, copies) = run_call_copy(STRUCT, direct_callee.clone(), None, false);
+    let (changed, copies) = run_call_copy(STRUCT, direct_callee, None, false);
     assert!(changed && copies == 0, "owned Call result must elide Copy");
-    let (changed, copies) = run_call_copy(STRUCT, direct_callee.clone(), None, true);
+    let (changed, copies) = run_call_copy(STRUCT, direct_callee, None, true);
     assert!(
         changed && copies == 0,
         "owned Invoke Call result in private normal block must elide Copy"
@@ -2282,24 +2234,19 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
     // Negative: types containing references, raw pointers, UnsafeCell-shaped transparent clone
     // wrappers, unions, Runtime callees, and Host calls MUST keep Copy.
     for (label, ty, callee, host) in [
-        ("ref field", STRUCT_WITH_REF, direct_callee.clone(), None),
-        (
-            "raw ptr field",
-            STRUCT_WITH_PTR,
-            direct_callee.clone(),
-            None,
-        ),
+        ("ref field", STRUCT_WITH_REF, direct_callee, None),
+        ("raw ptr field", STRUCT_WITH_PTR, direct_callee, None),
         (
             "transparent needs_clone",
             UNSAFE_CELL_STRUCT,
-            direct_callee.clone(),
+            direct_callee,
             None,
         ),
-        ("union", UNION_STRUCT, direct_callee.clone(), None),
+        ("union", UNION_STRUCT, direct_callee, None),
         (
             "runtime callee",
             STRUCT,
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: StrId(2),
                 sysroot: true,
             },
@@ -2319,8 +2266,8 @@ fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
 
 #[test]
 fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
-    use crate::jir::semantic::{CallSemantic, Callee};
-    use crate::jir::types::{EnumRepr, FieldDescriptor, FieldKey, VariantDescriptor};
+    use crate::jir::semantic::CallSemantic;
+    use crate::jir::types::{FieldDescriptor, FieldKey, VariantDescriptor};
     use crate::jir::CallerLocation;
 
     const STRUCT: TypeId = TypeId(7);
@@ -2337,11 +2284,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
         id: OUTER,
         name: None,
         kind: TypeKind::Tuple(vec![STRUCT]),
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -2351,7 +2294,6 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             peeled: OUTER,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: vec![f_inner],
@@ -2366,36 +2308,30 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
                 local_hash: 250,
             },
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: StrId(1),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    fields: Vec::new(),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(2),
-                    logical_discr: 1,
-                    physical_tag: None,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: I32,
-                        offset: 0,
-                    }],
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(2),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: I32,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -2404,8 +2340,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             transparent: None,
             peeled: ENUM_TY,
             unsized_tail: None,
-            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-            is_primitive_enum: false,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2413,7 +2348,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
     });
 
     let effect_call = OpKind::Call {
-        callee: Callee::Direct {
+        callee: RCallee::Direct {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 0,
@@ -2423,11 +2358,9 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             },
             link_name: StrId(9),
         },
-        function: None,
         args: Vec::new(),
         track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
-        host: None,
     };
 
     // Positive A: Cross-block Switch inspection (`Discriminant` in entry, scalar `Field` in b1,
@@ -2461,8 +2394,8 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             RTerm::Switch {
                 scrut: d,
                 scrut_ty: I32,
-                cases: vec![(1, b1, Vec::new())],
-                default: (b2, Vec::new()),
+                cases: vec![SwitchCase::bare(1, b1)],
+                default: BlockTarget::bare(b2),
             },
         );
         let f = b.op(
@@ -2542,8 +2475,8 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: I32,
-                cases: vec![(0, b1, Vec::new())],
-                default: (b2, Vec::new()),
+                cases: vec![SwitchCase::bare(0, b1)],
+                default: BlockTarget::bare(b2),
             },
         );
         let inner = b.op(
@@ -2623,8 +2556,8 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: I32,
-                cases: vec![(1, b1, Vec::new())],
-                default: (b2, Vec::new()),
+                cases: vec![SwitchCase::bare(1, b1)],
+                default: BlockTarget::bare(b2),
             },
         );
         let m = b.op(b1, OpKind::Move(c), STRUCT, NO_ORIGIN);
@@ -2688,7 +2621,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
         let src = b.param(STRUCT, NO_ORIGIN);
         let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
         b.effect(entry, effect_call.clone(), NO_ORIGIN);
-        b.terminate(entry, RTerm::Goto(b1, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(b1)));
         let f = b.op(
             b1,
             OpKind::Field {
@@ -2751,7 +2684,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             I32,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(b1, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(b1)));
         let f = b.op(
             b1,
             OpKind::Field {
@@ -2819,7 +2752,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
         let src = b.param(STRUCT, NO_ORIGIN);
         let n = b.param(I32, NO_ORIGIN);
         let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
-        b.terminate(entry, RTerm::Goto(header, vec![n]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![n])));
 
         let count = b.block_param(header, I32, NO_ORIGIN);
         let read_c = b.op(
@@ -2837,8 +2770,8 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             RTerm::Switch {
                 scrut: count,
                 scrut_ty: I32,
-                cases: vec![(0, exit, vec![read_c])],
-                default: (latch, Vec::new()),
+                cases: vec![SwitchCase::new(0, BlockTarget::new(exit, vec![read_c]))],
+                default: BlockTarget::bare(latch),
             },
         );
 
@@ -2855,7 +2788,10 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
             I32,
             NO_ORIGIN,
         );
-        b.terminate(latch, RTerm::Goto(header, vec![next_count]));
+        b.terminate(
+            latch,
+            RTerm::Goto(BlockTarget::new(header, vec![next_count])),
+        );
 
         let exit_val = b.block_param(exit, I32, NO_ORIGIN);
         b.terminate(exit, RTerm::Return(Some(exit_val)));
@@ -2879,7 +2815,7 @@ fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
 
 #[test]
 fn const_ref_null_niche_deref_and_discriminant_fold() {
-    use crate::jir::types::{EnumRepr, FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
 
     const I8: TypeId = TypeId(10);
     const BOOL: TypeId = TypeId(11);
@@ -2902,7 +2838,6 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         peeled: id,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -2912,20 +2847,13 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         name: None,
         kind: TypeKind::Integer {
             signed: true,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(1),
-            align: Some(1),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: true,
-                bits: 8,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             }),
             ..base_js(I8)
         },
@@ -2934,13 +2862,7 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         id: BOOL,
         name: None,
         kind: TypeKind::Bool,
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(1),
-            align: Some(1),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: base_js(BOOL),
     });
     tbl.insert(TypeDescriptor {
@@ -2948,49 +2870,37 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         name: None,
         kind: TypeKind::Adt {
             def: def_id(410),
-            form: NominalForm::Enum,
             args: Vec::new(),
-            variants: vec![
-                VariantDescriptor {
-                    name: StrId(1),
-                    logical_discr: -1,
-                    physical_tag: None,
-                    fields: Vec::new(),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(2),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    fields: Vec::new(),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(3),
-                    logical_discr: 1,
-                    physical_tag: None,
-                    fields: Vec::new(),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: Vec::new(),
+                        logical_discr: -1,
+                    },
+                    VariantDescriptor {
+                        name: StrId(2),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(3),
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(1),
-            align: Some(1),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            enum_repr: Some(EnumRepr::Number {
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Number {
+                width: rcgjs_object::jir::types::IntWidth::W8,
                 signed: true,
-                bits: 8,
             }),
-            is_primitive_enum: true,
             ..base_js(ORDERING)
         },
     });
@@ -2999,47 +2909,43 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         name: None,
         kind: TypeKind::Adt {
             def: def_id(411),
-            form: NominalForm::Enum,
             args: Vec::new(),
-            variants: vec![
-                VariantDescriptor {
-                    name: StrId(4),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    fields: Vec::new(),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(5),
-                    logical_discr: 1,
-                    physical_tag: None,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: ORDERING,
-                        offset: 0,
-                    }],
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(4),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(5),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: ORDERING,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(1),
-            align: Some(1),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
-            enum_repr: Some(EnumRepr::NullNiche {
-                none_variant: 0,
-                some_variant: 1,
-            }),
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             ..base_js(OPT_ORDERING)
         },
     });
+    tbl.set_specialized_enum_repr(
+        OPT_ORDERING,
+        rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
     tbl.insert(TypeDescriptor {
         id: REF_OPT_ORDERING,
         name: None,
@@ -3047,13 +2953,7 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
             pointee: OPT_ORDERING,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Slot),
             ..base_js(REF_OPT_ORDERING)
@@ -3066,13 +2966,7 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
             pointee: ORDERING,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Slot),
             ..base_js(REF_ORDERING)
@@ -3118,8 +3012,8 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
         RTerm::Switch {
             scrut: rhs_opt_discr,
             scrut_ty: I8,
-            cases: vec![(0, none_blk, Vec::new())],
-            default: (some_blk, Vec::new()),
+            cases: vec![SwitchCase::bare(0, none_blk)],
+            default: BlockTarget::bare(some_blk),
         },
     );
     let f_val = b.op(
@@ -3195,7 +3089,7 @@ fn const_ref_null_niche_deref_and_discriminant_fold() {
 
 #[test]
 fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
-    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm};
 
     const CONTEXT: TypeId = TypeId(20);
     const MUT_CONTEXT: TypeId = TypeId(21);
@@ -3217,7 +3111,6 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         peeled: id,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -3232,25 +3125,14 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         name: None,
         kind: TypeKind::Adt {
             def: def_id(420),
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(1),
-                logical_discr: 0,
-                physical_tag: None,
                 fields: ctx_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
@@ -3265,13 +3147,7 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
             pointee: CONTEXT,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Thin),
             ..base_js(MUT_CONTEXT)
@@ -3284,13 +3160,7 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
             pointee: CONTEXT,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             pointer_form: Some(PointerForm::Slot),
             ..base_js(RAW_CONTEXT)
@@ -3306,25 +3176,14 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         name: None,
         kind: TypeKind::Adt {
             def: def_id(421),
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(2),
-                logical_discr: 0,
-                physical_tag: None,
                 fields: nn_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             peeled: RAW_CONTEXT,
             pointer_form: Some(PointerForm::Slot),
@@ -3342,25 +3201,14 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         name: None,
         kind: TypeKind::Adt {
             def: def_id(422),
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(3),
-                logical_discr: 0,
-                physical_tag: None,
                 fields: rt_fields.clone(),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             is_indirect: true,
             needs_clone: true,
@@ -3421,13 +3269,16 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         RTerm::Switch {
             scrut: tag,
             scrut_ty: I32,
-            cases: vec![(0, arm0, Vec::new())],
-            default: (arm1, Vec::new()),
+            cases: vec![SwitchCase::bare(0, arm0)],
+            default: BlockTarget::bare(arm1),
         },
     );
-    b.terminate(arm0, RTerm::Goto(poll_blk, vec![resume]));
+    b.terminate(arm0, RTerm::Goto(BlockTarget::new(poll_blk, vec![resume])));
     let moved_resume = b.op(arm1, OpKind::Move(resume), RESUME_TY, NO_ORIGIN);
-    b.terminate(arm1, RTerm::Goto(poll_blk, vec![moved_resume]));
+    b.terminate(
+        arm1,
+        RTerm::Goto(BlockTarget::new(poll_blk, vec![moved_resume])),
+    );
 
     let rt_param = b.block_param(poll_blk, RESUME_TY, NO_ORIGIN);
     let extracted_nn = b.op(
@@ -3453,24 +3304,22 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
     );
     let poll_res = b.invoke_op(
         poll_blk,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: def_id(402),
                     instantiation: 0,
                 },
                 link_name: StrId(10),
             },
-            function: None,
             args: vec![recovered_cx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         NO_ORIGIN,
-        (done_blk, Vec::new()),
-        (unwind_blk, Vec::new()),
+        BlockTarget::bare(done_blk),
+        BlockTarget::bare(unwind_blk),
     );
     b.terminate(done_blk, RTerm::Return(Some(poll_res)));
     b.terminate(unwind_blk, RTerm::Throw(None));
@@ -3550,12 +3399,12 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
         RTerm::Switch {
             scrut: l_tag,
             scrut_ty: I32,
-            cases: vec![(0, l_hdr, vec![l_resume])],
-            default: (l_poll, vec![l_resume]),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(l_hdr, vec![l_resume]))],
+            default: BlockTarget::new(l_poll, vec![l_resume]),
         },
     );
     let hdr_rt = b_loop.block_param(l_hdr, RESUME_TY, NO_ORIGIN);
-    b_loop.terminate(l_hdr, RTerm::Goto(l_poll, vec![hdr_rt]));
+    b_loop.terminate(l_hdr, RTerm::Goto(BlockTarget::new(l_poll, vec![hdr_rt])));
     let poll_rt = b_loop.block_param(l_poll, RESUME_TY, NO_ORIGIN);
     let poll_nn = b_loop.op(
         l_poll,
@@ -3580,32 +3429,30 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
     );
     let poll_out = b_loop.invoke_op(
         l_poll,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: def_id(407),
                     instantiation: 0,
                 },
                 link_name: StrId(12),
             },
-            function: None,
             args: vec![poll_cx],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         NO_ORIGIN,
-        (l_done, Vec::new()),
-        (l_unwind, Vec::new()),
+        BlockTarget::bare(l_done),
+        BlockTarget::bare(l_unwind),
     );
     b_loop.terminate(
         l_done,
         RTerm::Switch {
             scrut: poll_out,
             scrut_ty: I32,
-            cases: vec![(0, l_hdr, vec![poll_rt])],
-            default: (l_unwind, Vec::new()),
+            cases: vec![SwitchCase::new(0, BlockTarget::new(l_hdr, vec![poll_rt]))],
+            default: BlockTarget::bare(l_unwind),
         },
     );
     b_loop.terminate(l_unwind, RTerm::Return(Some(l_tag)));
@@ -3676,18 +3523,16 @@ fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
     let res2 = b2.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: def_id(404),
                     instantiation: 0,
                 },
                 link_name: StrId(11),
             },
-            function: None,
             args: vec![nn2, back_ref],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         I32,
         NO_ORIGIN,
@@ -3728,13 +3573,7 @@ fn dead_nop_call_and_single_store_cell_are_eliminated() {
             pointee: I32,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            size: Some(4),
-            align: Some(4),
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -3744,7 +3583,6 @@ fn dead_nop_call_and_single_store_cell_are_eliminated() {
             peeled: RAW_I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: Some(PointerForm::Slot),
             byte_element: false,
             fields: Vec::new(),
@@ -3788,12 +3626,10 @@ fn dead_nop_call_and_single_store_cell_are_eliminated() {
     b.effect(
         entry,
         OpKind::Call {
-            callee: Callee::Nop,
-            function: None,
+            callee: RCallee::Nop,
             args: vec![raw],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         NO_ORIGIN,
     );
@@ -3809,7 +3645,7 @@ fn dead_nop_call_and_single_store_cell_are_eliminated() {
             !matches!(
                 op.kind,
                 OpKind::Call {
-                    callee: Callee::Nop,
+                    callee: RCallee::Nop,
                     ..
                 } | OpKind::RawView { .. }
                     | OpKind::CellAlloc(_)
@@ -3834,8 +3670,8 @@ fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
         RTerm::Switch {
             scrut,
             scrut_ty: I32,
-            cases: vec![(1, live, Vec::new())],
-            default: (dead, Vec::new()),
+            cases: vec![SwitchCase::bare(1, live)],
+            default: BlockTarget::bare(dead),
         },
     );
     let ret = b.op(live, constant(7), I32, NO_ORIGIN);
@@ -3849,26 +3685,25 @@ fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
     assert_eq!(cfg.doms(&func).rpo.len(), 3);
     assert!(cfg.get_cached().is_some());
 
-    // Folding the constant switch mutates the CFG; invalidating drops the stale dominators.
+    // Folding the constant switch mutates the CFG; recording its CfgMutation drops stale dominators.
     let mut witnesses = Vec::new();
-    assert!(super::const_fold::fold_constant_switches(
+    assert!(cfg.record(super::const_fold::fold_constant_switches(
         &mut func,
         &tbl,
         &mut witnesses,
-    ));
-    cfg.invalidate();
+    )));
     assert!(cfg.get_cached().is_none());
     assert_eq!(cfg.doms(&func).rpo.len(), 2);
 
-    assert!(super::jump_thread::remove_unreachable_blocks(
+    assert!(cfg.record(super::jump_thread::remove_unreachable_blocks(
         &mut func, &cfg
-    ));
-    cfg.invalidate();
+    )));
+    assert!(cfg.get_cached().is_none());
     assert_eq!(cfg.doms(&func).rpo.len(), 2);
     assert_eq!(func.blocks.len(), 2);
-    assert!(!super::jump_thread::remove_unreachable_blocks(
+    assert!(!cfg.record(super::jump_thread::remove_unreachable_blocks(
         &mut func, &cfg
-    ));
+    )));
 }
 
 /// The corpus property test: every fixture function the pass changes still verifies and still
@@ -3988,11 +3823,11 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !body.kind.is_function() {
+            let Some(fn_body) = body.as_fn() else {
                 continue;
-            }
-            if let Some(id) = interns.str_id(&item.key.link_name) {
-                results.insert(id, body.signature.result);
+            };
+            if let Some(id) = interns.str_id(item.key.link_name.as_str()) {
+                results.insert(id, fn_body.signature.result);
             }
             decoded.push((item.key.link_name.clone(), body, origins));
         }
@@ -4014,7 +3849,7 @@ mod corpus {
             }
             let Some(sets) = ssa::check::argument_sets(
                 &before
-                    .params
+                    .params()
                     .iter()
                     .map(|param| before.values[*param].ty)
                     .collect::<Vec<_>>(),
@@ -4066,20 +3901,13 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -4088,7 +3916,6 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
             peeled: U32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -4101,13 +3928,7 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
             pointee: U32,
             mutable: false,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -4117,7 +3938,6 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
             peeled: PTR_U32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: Some(PointerForm::Thin),
             byte_element: false,
             fields: Vec::new(),
@@ -4217,8 +4037,7 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
 #[test]
 fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
     use crate::jir::types::{
-        EnumRepr, FieldDescriptor, FieldKey, NominalDiscriminant, NominalForm, PointerForm,
-        TransparentField, VariantDescriptor,
+        FieldDescriptor, FieldKey, PointerForm, TransparentField, VariantDescriptor,
     };
 
     const UNIT: TypeId = TypeId(20);
@@ -4238,7 +4057,6 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
@@ -4247,14 +4065,7 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
         id: UNIT,
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
-        layout: LayoutFacts {
-            size: Some(0),
-            align: Some(1),
-            sized: true,
-            zst: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::zst(),
         js: base_js(UNIT),
     });
     types.insert(TypeDescriptor {
@@ -4262,20 +4073,13 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
-        layout: LayoutFacts {
-            size: Some(1),
-            align: Some(1),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 8,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             }),
             ..base_js(U8)
         },
@@ -4289,42 +4093,38 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
                 local_hash: 21,
             },
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: StrId(0),
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: I32,
-                        offset: 0,
-                    }],
-                    logical_discr: 5,
-                    physical_tag: Some(NominalDiscriminant { bits: 5, bytes: 1 }),
-                    result_ok: true,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: StrId(0),
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Index(0),
-                        ty: UNIT,
-                        offset: 0,
-                    }],
-                    logical_discr: 9,
-                    physical_tag: Some(NominalDiscriminant { bits: 9, bytes: 1 }),
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: I32,
+                            offset: 0,
+                        }],
+                        logical_discr: 5,
+                    },
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: UNIT,
+                            offset: 0,
+                        }],
+                        logical_discr: 9,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
-            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             ..base_js(RESULT)
         },
     });
@@ -4337,26 +4137,17 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
                 local_hash: 22,
             },
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Index(0),
                     ty: RESULT,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             transparent: Some(TransparentField {
                 field: 0,
@@ -4379,13 +4170,7 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
                 pointee,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 pointer_form: Some(PointerForm::Thin),
                 ..base_js(ref_id)
@@ -4489,13 +4274,7 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
             pointee: OPTION,
             mutable: true,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -4505,7 +4284,6 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
             peeled: MUT_REF_OPTION,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: Some(PointerForm::Thin),
             byte_element: false,
             fields: Vec::new(),
@@ -4515,7 +4293,7 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
         variant: 0,
         fields: Vec::new(),
     };
-    let mutate_callee = Callee::Direct {
+    let mutate_callee = RCallee::Direct {
         item: ItemId {
             definition: DefinitionId {
                 crate_id: 9,
@@ -4546,16 +4324,14 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
         b.effect(
             entry,
             OpKind::Call {
-                callee: mutate_callee.clone(),
-                function: None,
+                callee: mutate_callee,
                 args: vec![mut_ref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(join, vec![init]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(join, vec![init])));
         let moved = b.op(join, OpKind::Move(param), OPTION, NO_ORIGIN);
         b.terminate(join, RTerm::Return(Some(moved)));
         let mut func = b.finish();
@@ -4588,8 +4364,8 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: I32,
-                cases: vec![(0, lhs, Vec::new())],
-                default: (rhs, Vec::new()),
+                cases: vec![SwitchCase::bare(0, lhs)],
+                default: BlockTarget::bare(rhs),
             },
         );
         for bb in [lhs, rhs] {
@@ -4607,16 +4383,14 @@ fn mutated_indirect_const_param_is_never_rematerialized() {
             b.effect(
                 bb,
                 OpKind::Call {
-                    callee: mutate_callee.clone(),
-                    function: None,
+                    callee: mutate_callee,
                     args: vec![mut_ref],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 NO_ORIGIN,
             );
-            b.terminate(bb, RTerm::Goto(join, vec![init]));
+            b.terminate(bb, RTerm::Goto(BlockTarget::new(join, vec![init])));
         }
         b.terminate(join, RTerm::Return(Some(param)));
         let mut func = finished(b);
@@ -4660,13 +4434,7 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(8),
-            align: Some(8),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
         js: JsFacts {
             int,
             is_indirect,
@@ -4676,7 +4444,6 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form,
             byte_element: false,
             fields: Vec::new(),
@@ -4686,12 +4453,11 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
         U64,
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         },
         Some(IntFacts {
             signed: false,
-            bits: 64,
-            repr: IntRepr::BigInt,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         }),
         None,
         false,
@@ -4700,12 +4466,11 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
         USIZE,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         Some(IntFacts {
             signed: false,
-            bits: 32,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         }),
         None,
         false,
@@ -4964,7 +4729,7 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
         b.effect(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 9,
@@ -4974,11 +4739,9 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
                     },
                     link_name: StrId(0),
                 },
-                function: None,
                 args: vec![mut_ref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             NO_ORIGIN,
         );

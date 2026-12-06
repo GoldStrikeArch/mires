@@ -30,7 +30,7 @@ use std::io;
 use std::path::Path;
 
 use rcgjs_object::jir::decline::Decline;
-use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary};
+use rcgjs_object::jir::summary::{ItemClass, ItemSummary, SummaryPayload};
 
 pub use rcgjs_object::ident::push_json_string as push_string;
 
@@ -91,6 +91,59 @@ impl ItemLane {
     }
 }
 
+/// What the JIR lane owns and which lowering printed one item.
+///
+/// Encodes the four legal combinations of `(availability, decline, lane)` so contradictory rows
+/// (such as `"available"` paired with `"baseline"` or carrying a decline reason, or
+/// `"unavailable"` without a reason) are unrepresentable:
+///
+/// - [`Self::Lowered`]: `availability = "available"`, `decline = null`, `lane = "jir"`
+/// - [`Self::Semantic`]: `availability = "semantic"`, `decline = null`, `lane = "baseline"`
+/// - [`Self::Fallback`]: `availability = "semantic"`, `decline = Some(reason)`, `lane = "fallback"`
+/// - [`Self::Unavailable`]: `availability = "unavailable"`, `decline = Some(reason)`, `lane = "baseline"`
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LaneOutcome {
+    /// The JIR lane lowered the item and produced its printed JavaScript.
+    Lowered,
+    /// The item has a decoded semantic body, but the lane driver did not run or did not offer it
+    /// to the lowerer, so baseline JavaScript shipped instead.
+    Semantic,
+    /// The item has a semantic body and was offered to the lowerer, which declined and fell back
+    /// to baseline JavaScript.
+    Fallback(Decline),
+    /// The lane has no JIR body for this item, and baseline JavaScript shipped.
+    Unavailable(Decline),
+}
+
+impl LaneOutcome {
+    /// How much of the item the JIR lane owns.
+    pub const fn availability(&self) -> LaneAvailability {
+        match self {
+            Self::Lowered => LaneAvailability::Available,
+            Self::Semantic | Self::Fallback(_) => LaneAvailability::Semantic,
+            Self::Unavailable(_) => LaneAvailability::Unavailable,
+        }
+    }
+
+    /// Which lowering printed the item.
+    pub const fn lane(&self) -> ItemLane {
+        match self {
+            Self::Lowered => ItemLane::Jir,
+            Self::Semantic | Self::Unavailable(_) => ItemLane::Baseline,
+            Self::Fallback(_) => ItemLane::Fallback,
+        }
+    }
+
+    /// Why the lane does not own the item, or `None` when it is [`Self::Lowered`] or unoffered
+    /// [`Self::Semantic`].
+    pub const fn decline(&self) -> Option<&Decline> {
+        match self {
+            Self::Lowered | Self::Semantic => None,
+            Self::Fallback(decline) | Self::Unavailable(decline) => Some(decline),
+        }
+    }
+}
+
 /// One item's row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaneItem {
@@ -98,34 +151,28 @@ pub struct LaneItem {
     pub name: String,
     /// The bytes the program spends on the item.
     pub bytes: u64,
-    pub availability: LaneAvailability,
-    /// Why the lane does not own the item. `None` when it does.
-    pub decline: Option<Decline>,
+    /// Ownership, decline reason (if any), and printing lane for this item.
+    pub outcome: LaneOutcome,
     pub class: ItemClass,
-    /// Which lowering printed the item. See [`ItemLane`].
-    pub lane: ItemLane,
 }
 
 impl LaneItem {
     /// The row for an item the link step has not decided anything further about: what the object's
     /// summary index already says.
     ///
-    /// A summary that carries a body is `Semantic` rather than `Available`: having a body is not
-    /// having produced JavaScript from it. A lane that lowered the item overwrites the field.
+    /// A summary that carries a body is [`LaneOutcome::Semantic`] rather than
+    /// [`LaneOutcome::Lowered`]: having a body is not having produced JavaScript from it. A lane
+    /// that lowered the item overwrites `outcome`.
     pub fn of(summary: &ItemSummary) -> LaneItem {
-        let (availability, decline) = match &summary.availability {
-            Availability::Available => (LaneAvailability::Semantic, None),
-            Availability::Unavailable(decline) => {
-                (LaneAvailability::Unavailable, Some(decline.clone()))
-            }
+        let outcome = match &summary.payload {
+            SummaryPayload::Available { .. } => LaneOutcome::Semantic,
+            SummaryPayload::Unavailable { decline } => LaneOutcome::Unavailable(decline.clone()),
         };
         LaneItem {
-            name: summary.key.link_name.clone(),
+            name: summary.key.link_name.as_str().to_owned(),
             bytes: u64::from(summary.estimated_bytes),
-            availability,
-            decline,
-            class: summary.class,
-            lane: ItemLane::Baseline,
+            outcome,
+            class: summary.class(),
         }
     }
 }
@@ -149,15 +196,20 @@ pub fn render(items: &[LaneItem]) -> String {
         a.name
             .cmp(&b.name)
             .then_with(|| a.bytes.cmp(&b.bytes))
-            .then_with(|| a.availability.as_str().cmp(b.availability.as_str()))
             .then_with(|| {
-                a.decline
-                    .as_ref()
+                a.outcome
+                    .availability()
+                    .as_str()
+                    .cmp(b.outcome.availability().as_str())
+            })
+            .then_with(|| {
+                a.outcome
+                    .decline()
                     .map(Decline::code)
-                    .cmp(&b.decline.as_ref().map(Decline::code))
+                    .cmp(&b.outcome.decline().map(Decline::code))
             })
             .then_with(|| a.class.0.cmp(&b.class.0))
-            .then_with(|| a.lane.as_str().cmp(b.lane.as_str()))
+            .then_with(|| a.outcome.lane().as_str().cmp(b.outcome.lane().as_str()))
     });
 
     let mut out = String::with_capacity(64 * sorted.len() + 32);
@@ -170,9 +222,9 @@ pub fn render(items: &[LaneItem]) -> String {
         push_string(&mut out, &item.name);
         let _ = write!(out, ",\"bytes\":{}", item.bytes);
         out.push_str(",\"availability\":");
-        push_string(&mut out, item.availability.as_str());
+        push_string(&mut out, item.outcome.availability().as_str());
         out.push_str(",\"decline\":");
-        match &item.decline {
+        match item.outcome.decline() {
             Some(decline) => push_string(&mut out, decline.code()),
             None => out.push_str("null"),
         }
@@ -184,7 +236,7 @@ pub fn render(items: &[LaneItem]) -> String {
             push_string(&mut out, name);
         }
         out.push_str("],\"lane\":");
-        push_string(&mut out, item.lane.as_str());
+        push_string(&mut out, item.outcome.lane().as_str());
         out.push('}');
     }
     out.push_str("]}\n");
@@ -194,52 +246,64 @@ pub fn render(items: &[LaneItem]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::jir::decline::{EncodeDecline, MergeDecline};
+    use rcgjs_object::jir::decline::{EncodeDecline, LowerDecline, MergeDecline, OpClass};
 
-    fn item(name: &str, bytes: u64, availability: LaneAvailability) -> LaneItem {
+    fn item(name: &str, bytes: u64, outcome: LaneOutcome) -> LaneItem {
         LaneItem {
             name: name.to_owned(),
             bytes,
-            availability,
-            decline: None,
+            outcome,
             class: ItemClass::empty(),
-            lane: ItemLane::Baseline,
         }
     }
 
     #[test]
     fn renders_the_shape_jir_coverage_reads() {
-        let mut declined = item("b_item", 20, LaneAvailability::Unavailable);
-        declined.decline = Some(Decline::Encode(EncodeDecline::Disabled));
-        declined.class = ItemClass::REFS.union(ItemClass::UNWIND);
-        declined.lane = ItemLane::Fallback;
-        let mut available = item("a_item", 10, LaneAvailability::Available);
-        available.lane = ItemLane::Jir;
+        let mut fallback = item(
+            "b_item",
+            20,
+            LaneOutcome::Fallback(Decline::Lower(LowerDecline::Other {
+                op: OpClass::Other,
+                detail: "test".to_owned(),
+            })),
+        );
+        fallback.class = ItemClass::REFS.union(ItemClass::UNWIND);
+        let unavailable = item(
+            "d_item",
+            40,
+            LaneOutcome::Unavailable(Decline::Encode(EncodeDecline::Disabled)),
+        );
+        let available = item("a_item", 10, LaneOutcome::Lowered);
         let items = vec![
-            declined,
+            unavailable,
+            fallback,
             available,
-            item("c_item", 30, LaneAvailability::Semantic),
+            item("c_item", 30, LaneOutcome::Semantic),
         ];
         let rendered = render(&items);
         assert_eq!(
             rendered,
             "{\"schema\":1,\"items\":[\
              {\"name\":\"a_item\",\"bytes\":10,\"availability\":\"available\",\"decline\":null,\"class\":[],\"lane\":\"jir\"},\
-             {\"name\":\"b_item\",\"bytes\":20,\"availability\":\"unavailable\",\"decline\":\"encode.disabled\",\"class\":[\"refs\",\"unwind\"],\"lane\":\"fallback\"},\
-             {\"name\":\"c_item\",\"bytes\":30,\"availability\":\"semantic\",\"decline\":null,\"class\":[],\"lane\":\"baseline\"}\
+             {\"name\":\"b_item\",\"bytes\":20,\"availability\":\"semantic\",\"decline\":\"lower.other\",\"class\":[\"refs\",\"unwind\"],\"lane\":\"fallback\"},\
+             {\"name\":\"c_item\",\"bytes\":30,\"availability\":\"semantic\",\"decline\":null,\"class\":[],\"lane\":\"baseline\"},\
+             {\"name\":\"d_item\",\"bytes\":40,\"availability\":\"unavailable\",\"decline\":\"encode.disabled\",\"class\":[],\"lane\":\"baseline\"}\
              ]}\n"
         );
     }
 
     #[test]
     fn is_deterministic_under_input_order() {
-        let mut first = item("z", 1, LaneAvailability::Unavailable);
-        first.decline = Some(Decline::Merge(MergeDecline::BodyChoice {
-            chosen: 1,
-            rejected: 2,
-        }));
-        let second = item("a", 2, LaneAvailability::Available);
-        let third = item("m", 3, LaneAvailability::Semantic);
+        let first = item(
+            "z",
+            1,
+            LaneOutcome::Unavailable(Decline::Merge(MergeDecline::BodyChoice {
+                chosen: 1,
+                rejected: 2,
+            })),
+        );
+        let second = item("a", 2, LaneOutcome::Lowered);
+        let third = item("m", 3, LaneOutcome::Semantic);
         let forward = render(&[first.clone(), second.clone(), third.clone()]);
         let backward = render(&[third, second, first]);
         assert_eq!(forward, backward);
@@ -248,7 +312,7 @@ mod tests {
     #[test]
     fn escapes_a_name_that_is_not_json_safe() {
         let name = "a\"b\\c\nd\u{1}e";
-        let rendered = render(&[item(name, 0, LaneAvailability::Available)]);
+        let rendered = render(&[item(name, 0, LaneOutcome::Lowered)]);
         assert!(
             rendered.contains("\"name\":\"a\\\"b\\\\c\\nd\\u0001e\""),
             "{rendered}"
@@ -276,7 +340,7 @@ mod tests {
         ));
         let path = base.join("nested").join("lane.json");
         let _ = fs::remove_dir_all(&base);
-        write(&path, &[item("only", 7, LaneAvailability::Available)]).expect("write");
+        write(&path, &[item("only", 7, LaneOutcome::Lowered)]).expect("write");
         let text = fs::read_to_string(&path).expect("read");
         assert!(
             text.starts_with("{\"schema\":1,\"items\":[{\"name\":\"only\""),

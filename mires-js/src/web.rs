@@ -332,6 +332,50 @@ compression_stream_type! {
     }
 }
 
+/// Proof that the current realm provides `CompressionStream` and `DecompressionStream`.
+///
+/// Obtain this zero-sized token through [`compression_stream_capability`]. Requiring it at
+/// construction keeps browser-capability checks explicit instead of failing lazily with a missing
+/// constructor exception.
+///
+/// ```compile_fail
+/// // Capability tokens cannot be constructed directly without querying runtime support.
+/// let _forged = mires_js::web::CompressionStreams { private: () };
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct CompressionStreams {
+    #[allow(
+        dead_code,
+        reason = "private zero-sized field prevents external struct construction"
+    )]
+    private: (),
+}
+
+impl CompressionStreams {
+    /// Constructs a native `CompressionStream` transform for `format`.
+    ///
+    /// Unsupported formats still return their original JavaScript exception.
+    pub fn compress(self, format: CompressionFormat) -> Result<JsCompressionStream, JsValue> {
+        let _ = self;
+        JsCompressionStream::new(format)
+    }
+
+    /// Constructs a native `DecompressionStream` transform for `format`.
+    ///
+    /// Unsupported formats still return their original JavaScript exception.
+    pub fn decompress(self, format: CompressionFormat) -> Result<JsDecompressionStream, JsValue> {
+        let _ = self;
+        JsDecompressionStream::new(format)
+    }
+}
+
+/// Returns the native compression-stream capability when the current realm provides both
+/// `CompressionStream` and `DecompressionStream`.
+#[must_use]
+pub fn compression_stream_capability() -> Option<CompressionStreams> {
+    compression_stream_supported().then_some(CompressionStreams { private: () })
+}
+
 /// Whether the current realm provides both compression transform constructors.
 #[must_use]
 pub fn compression_stream_supported() -> bool {

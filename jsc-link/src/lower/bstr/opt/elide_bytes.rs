@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::ptr;
 
 use crate::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, BinOp, Expr, Stmt, Visit, VisitMut,
+    self, walk_assign_target, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, AssignTarget,
+    BinOp, Expr, Stmt, Visit, VisitMut,
 };
 
 use super::super::super::js::ast_util::ident_member;
@@ -57,8 +59,15 @@ impl BytesScan<'_> {
         self.in_closure = prev;
     }
 
+    fn mark_bad_target(&mut self, target: &AssignTarget) {
+        let prev = self.in_closure;
+        self.in_closure = true;
+        self.visit_assign_target(target);
+        self.in_closure = prev;
+    }
+
     fn record_write(&mut self, n: &str, init: &Expr) {
-        if let Some(arg) = unwrap_rt_unary(init, "bstr_bytes") {
+        if let Some(arg) = unwrap_rt_unary(init, ShimHelper::BstrBytes) {
             let u = self.usage.entry(n.to_owned()).or_default();
             u.bstr_writes += 1;
             u.buf_bad = true;
@@ -103,13 +112,13 @@ impl BytesScan<'_> {
         if !self.in_closure {
             match expr {
                 Expr::Assign(lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
+                    if let AssignTarget::Ident(n) = lhs {
                         if self.locals.contains(n) {
                             self.record_write(n, rhs);
                             return;
                         }
                     }
-                    self.mark_bad_expr(lhs);
+                    self.mark_bad_target(lhs);
                     self.visit_expr(rhs);
                     return;
                 }
@@ -161,6 +170,17 @@ impl Visit for BytesScan<'_> {
         }
     }
 
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Ident(n) = target {
+            if self.locals.contains(n) {
+                let u = self.usage.entry(n.clone()).or_default();
+                u.slice_bad = true;
+                u.buf_bad = true;
+            }
+        }
+        walk_assign_target(self, target);
+    }
+
     fn visit_expr(&mut self, expr: &Expr) {
         if !self.in_closure {
             if let Some((name, idx_opt)) = match_slice_buf_read(expr) {
@@ -210,11 +230,11 @@ impl Visit for BytesScan<'_> {
             }
             Expr::Assign(lhs, rhs) if !self.in_closure => {
                 // Value-producing assignment (e.g. `foo(b = v.$b)`): result escapes.
-                self.mark_bad_expr(lhs);
+                self.mark_bad_target(lhs);
                 self.mark_bad_expr(rhs);
             }
             Expr::CompoundAssign(_, lhs, rhs) if !self.in_closure => {
-                self.mark_bad_expr(lhs);
+                self.mark_bad_target(lhs);
                 self.visit_expr(rhs);
             }
             Expr::Arrow(_, _) => {
@@ -296,7 +316,7 @@ struct BytesRewriter<'a> {
 impl BytesRewriter<'_> {
     fn rewrite_init(&mut self, name: &str, init: &mut Expr) {
         if self.slices.contains(name) {
-            if let Some(mut arg) = unwrap_rt_unary(init, "bstr_bytes").cloned() {
+            if let Some(mut arg) = unwrap_rt_unary(init, ShimHelper::BstrBytes).cloned() {
                 self.visit_expr_mut(&mut arg);
                 *init = arg;
                 return;
@@ -364,13 +384,13 @@ impl VisitMut for BytesRewriter<'_> {
         }
         match expr {
             Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if self.slices.contains(n) || self.bufs.contains(n) {
                         self.rewrite_init(n, rhs);
                         return;
                     }
                 }
-                self.visit_expr_mut(lhs);
+                self.visit_assign_target_mut(lhs);
                 self.visit_expr_mut(rhs);
             }
             Expr::Arrow(_, _) => {}

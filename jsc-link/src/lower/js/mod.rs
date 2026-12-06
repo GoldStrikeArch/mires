@@ -43,7 +43,7 @@ pub mod value;
 pub mod verify_ast;
 
 pub(crate) use byte_view as byte_view_analysis;
-pub use byte_view::{ByteView, ByteViewMode};
+pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 
 #[cfg(test)]
 mod tests;
@@ -52,48 +52,132 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::OnceLock;
 
 /// The ten link-time JS-AST / representation optimization groups toggleable via
-/// `JSC_DISABLE_PASSES` (comma-separated).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "documents canonical JSC_DISABLE_PASSES pass names"
-    )
-)]
-pub const DISABLEABLE_PASSES: &[&str] = &[
-    "loop_opt",
-    "post_opt",
-    "sroa",
-    "fn_opt",
-    "enum_repr",
-    "soa_vec",
-    "i64_pair",
-    "bstr_opt",
-    "hoist_consts",
-    "abi_flat",
-];
-
-/// Parses a comma/whitespace-separated `JSC_DISABLE_PASSES` string into canonical pass names.
-pub fn parse_disabled_passes(raw: &str) -> BTreeSet<String> {
-    raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .map(|tok| tok.trim().to_ascii_lowercase().replace('-', "_"))
-        .filter(|tok| !tok.is_empty())
-        .collect()
+/// `JSC_DISABLE_PASSES` (comma/whitespace-separated).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum PassGroup {
+    LoopOpt,
+    PostOpt,
+    Sroa,
+    FnOpt,
+    EnumRepr,
+    SoaVec,
+    I64Pair,
+    BstrOpt,
+    HoistConsts,
+    AbiFlat,
 }
 
-/// Returns `true` when `pass` is disabled via the `JSC_DISABLE_PASSES` environment variable.
-pub(crate) fn pass_disabled(pass: &str) -> bool {
-    static DISABLED: OnceLock<BTreeSet<String>> = OnceLock::new();
-    let set = DISABLED.get_or_init(|| {
+impl PassGroup {
+    /// Every canonical [`PassGroup`] in declaration order.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "canonical registry of all toggleable optimization pass groups"
+        )
+    )]
+    pub const ALL: &'static [Self] = &[
+        Self::LoopOpt,
+        Self::PostOpt,
+        Self::Sroa,
+        Self::FnOpt,
+        Self::EnumRepr,
+        Self::SoaVec,
+        Self::I64Pair,
+        Self::BstrOpt,
+        Self::HoistConsts,
+        Self::AbiFlat,
+    ];
+
+    /// Canonical snake_case identifier accepted by `JSC_DISABLE_PASSES`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "canonical snake_case spelling exercised by PassGroup parser tests"
+        )
+    )]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopOpt => "loop_opt",
+            Self::PostOpt => "post_opt",
+            Self::Sroa => "sroa",
+            Self::FnOpt => "fn_opt",
+            Self::EnumRepr => "enum_repr",
+            Self::SoaVec => "soa_vec",
+            Self::I64Pair => "i64_pair",
+            Self::BstrOpt => "bstr_opt",
+            Self::HoistConsts => "hoist_consts",
+            Self::AbiFlat => "abi_flat",
+        }
+    }
+
+    /// Parses one raw or normalized `JSC_DISABLE_PASSES` token (case-insensitive, `-` or `_`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        Some(match norm.as_str() {
+            "loop_opt" => Self::LoopOpt,
+            "post_opt" => Self::PostOpt,
+            "sroa" => Self::Sroa,
+            "fn_opt" => Self::FnOpt,
+            "enum_repr" => Self::EnumRepr,
+            "soa_vec" => Self::SoaVec,
+            "i64_pair" => Self::I64Pair,
+            "bstr_opt" => Self::BstrOpt,
+            "hoist_consts" => Self::HoistConsts,
+            "abi_flat" => Self::AbiFlat,
+            _ => return None,
+        })
+    }
+
+    /// Parses a comma/whitespace-separated `JSC_DISABLE_PASSES` string into typed [`PassGroup`]s.
+    #[must_use]
+    pub fn parse_disabled_set(raw: &str) -> BTreeSet<Self> {
+        raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter_map(Self::parse)
+            .collect()
+    }
+
+    /// Returns `true` when this pass group is disabled via `JSC_DISABLE_PASSES`.
+    #[must_use]
+    pub fn is_disabled(self) -> bool {
+        disabled_pass_groups().contains(&self)
+    }
+}
+
+fn disabled_pass_groups() -> &'static BTreeSet<PassGroup> {
+    static DISABLED: OnceLock<BTreeSet<PassGroup>> = OnceLock::new();
+    DISABLED.get_or_init(|| {
         std::env::var("JSC_DISABLE_PASSES")
-            .map(|raw| parse_disabled_passes(&raw))
+            .map(|raw| PassGroup::parse_disabled_set(&raw))
             .unwrap_or_default()
-    });
-    set.contains(pass)
+    })
 }
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Loc, Stmt};
+
+/// Builds `__rt.<helper>(args...)` from the canonical single-source [`ShimHelper`] registry.
+pub(super) fn shim_call(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    debug_assert!(
+        helper
+            .arity()
+            .is_some_and(|range| u8::try_from(args.len()).is_ok_and(|n| range.contains(&n))),
+        "ShimHelper::{helper:?} (`{}`) called with {} args outside declared arity {:?}",
+        helper.name(),
+        args.len(),
+        helper.arity(),
+    );
+    jsast::rt_call(helper.name(), args)
+}
+
+/// Matches `__rt.<member>` against the canonical [`ShimHelper`] registry.
+pub(super) fn match_shim_member(expr: &Expr) -> Option<ShimHelper> {
+    ast_util::rt_member(expr).and_then(ShimHelper::from_name)
+}
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
 use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
@@ -305,7 +389,7 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
     }
 
     fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
-        env.target_abi
+        env.target_abi()
             .and_then(|sig| sig.result.as_ref())
             .and_then(|result| result.sentinel())
     }
@@ -375,7 +459,7 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
     }
 
     fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
-        env.target_abi
+        env.target_abi()
             .and_then(|sig| sig.result.as_ref())
             .and_then(|result| result.niche_product())
             .cloned()
@@ -442,9 +526,7 @@ pub struct ProgramPlans<'a> {
     pub items: &'a host::ItemIndex,
     pub drop_glue: &'a host::DropGlueIndex,
     pub vtables: &'a unsize::VtableIndex,
-    pub spills: &'a [JsName],
-    pub abi: Option<&'a crate::plan::abi_flat::AbiPlan>,
-    pub target_abi: Option<&'a crate::plan::abi_flat::FlatSig>,
+    pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
     pub call_retargets: &'a crate::lower::CallRetargets,
     pub hoists_bigints: bool,
     pub byte_views: crate::analysis::byte_views::ByteViewPlan,
@@ -452,9 +534,21 @@ pub struct ProgramPlans<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    pub fat_str: bool,
+    pub str_repr: crate::lower::StrWireRepr,
     pub track_alloc_origins: bool,
     pub track_panic_unwind: bool,
+}
+
+impl ProgramPlans<'_> {
+    /// Default plans whose `str_repr` matches `opts.str_repr` (with `fat_str` inactive).
+    #[cfg(test)]
+    #[must_use]
+    pub fn for_opts(opts: &Opts) -> Self {
+        Self {
+            str_repr: crate::lower::StrWireRepr::from_opts(opts),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for ProgramPlans<'_> {
@@ -464,9 +558,7 @@ impl Default for ProgramPlans<'_> {
             items: host::EMPTY_ITEMS,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &unsize::EMPTY_VTABLES,
-            spills: &[],
-            abi: None,
-            target_abi: None,
+            active_abi: None,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
             hoists_bigints: false,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
@@ -474,7 +566,7 @@ impl Default for ProgramPlans<'_> {
             soa: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::default(),
             track_alloc_origins: false,
             track_panic_unwind: false,
         }
@@ -504,19 +596,13 @@ pub struct LowerEnv<'a> {
     /// which is what an unsizing coercion to `dyn` names (`unsize.rs`). Empty unless the driver
     /// supplied one.
     pub vtables: &'a unsize::VtableIndex,
-    /// The name of each spill register the flat direct-call ABI allocated, register 1 first
-    /// (`crate::plan::abi_flat::AbiPlan::spill_names`). Empty unless the driver supplied one, in
-    /// which case `emit::spill_name` names a register the way the plan would have preferred to.
-    pub spills: &'a [JsName],
-    /// The selected whole-program call ABI, when phase C applies one.
-    pub abi: Option<&'a crate::plan::abi_flat::AbiPlan>,
-    /// This declaration's selected physical signature. Unlike `abi.call_signature(item)`, this
-    /// is absent on the canonical source when only its private `$n` body is physical.
-    pub target_abi: Option<&'a crate::plan::abi_flat::FlatSig>,
+    /// Active whole-program flat direct-call ABI, coupled with its spill register names and this
+    /// body's optional physical target signature.
+    pub active_abi: Option<crate::lower::ActiveAbi<'a>>,
     /// Private native-version targets selected for direct calls in this body.
     pub call_retargets: &'a crate::lower::CallRetargets,
-    /// Whether this lowering hoists BigInt constants (`crate::lower::LowerInput::bigints`), and
-    /// so widens an integer literal at compile time ([`LowerEnv::to_bigint`]).
+    /// Whether this lowering hoists BigInt constants (`LoweringPhase::Final`), and so widens an
+    /// integer literal at compile time ([`LowerEnv::to_bigint`]).
     hoists_bigints: bool,
     /// Whether whole-program analysis determined that wide (`size > 1`) storage may be observed
     /// through 1-byte pointers/slices (`MIRES-008` lazy-proxy path).
@@ -529,9 +615,9 @@ pub struct LowerEnv<'a> {
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
-    /// slices (`analysis::str_provenance`).
-    pub fat_str: bool,
+    /// Effective runtime wire representation of shared `&str` values (`Utf16`, `Bytes`, or
+    /// `FatSlice`).
+    pub str_repr: crate::lower::StrWireRepr,
     /// Whether emitted cleanup landing pads bracket `Drop` execution with `__rt.unwind_enter` /
     /// `__rt.unwind_exit` (`mires-std` unwinding panic tracking).
     pub track_panic_unwind: bool,
@@ -741,13 +827,16 @@ fn compute_byte_string_views(
         false,
         &|op, arg_idx| {
             let OpKind::Call {
-                callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
-                host: None,
+                callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
+                semantic,
                 ..
             } = &op.kind
             else {
                 return None;
             };
+            if semantic.is_host() {
+                return None;
+            }
             let sig = abi?.call_signature(*item)?;
             sig.byte_str_jir_positions()
                 .into_iter()
@@ -763,8 +852,8 @@ fn compute_unboxed_map_keys(
     interns: &Interns,
     opts: &Opts,
 ) -> (BTreeSet<CellId>, BTreeMap<ValueId, CellId>) {
-    use mires_jir_ssa::repr::{Carrier, Proj, Root};
-    use rcgjs_object::jir::semantic::{Callee, DropGlue, HostPayload};
+    use mires_jir_ssa::repr::{Carrier, Proj, RCallee, Root};
+    use rcgjs_object::jir::semantic::{DropGlue, HostPayload};
     let mut cells_out = BTreeSet::new();
     let mut views_out = BTreeMap::new();
     if !opts.is_optimized() || func.cells.is_empty() {
@@ -833,13 +922,16 @@ fn compute_unboxed_map_keys(
     }
 
     let map_key_idx = |op: &Op| -> Option<usize> {
-        let OpKind::Call { callee, host, .. } = &op.kind else {
+        let OpKind::Call {
+            callee, semantic, ..
+        } = &op.kind
+        else {
             return None;
         };
-        let marker = match host {
+        let marker = match semantic.host_payload() {
             Some(HostPayload::Map { marker }) => interns.str(*marker),
             None => match callee {
-                Callee::Direct { link_name, .. } => interns
+                RCallee::Direct { link_name, .. } => interns
                     .str(*link_name)
                     .and_then(|s| s.strip_prefix("rcgjs.map.")),
                 _ => None,
@@ -961,30 +1053,54 @@ fn compute_unboxed_map_keys(
 }
 
 impl<'a> LowerEnv<'a> {
-    /// Whether this lowering holds a `str` as a byte string (`js-str=bytes`).
-    /// Forced `false` when selective `&str` provenance promotes `&str` to `{ $b, $o, $l }`.
-    pub(super) fn bstr_enabled(&self) -> bool {
-        !self.fat_str && crate::lower::bstr::enabled_for(self.opts)
+    /// Returns the active whole-program flat ABI plan, if present.
+    #[inline]
+    pub(super) const fn abi_plan(&self) -> Option<&'a crate::plan::abi_flat::AbiPlan> {
+        match self.active_abi {
+            Some(active) => Some(active.plan()),
+            None => None,
+        }
+    }
+
+    /// Returns this body's selected physical signature, if present.
+    #[inline]
+    pub(super) const fn target_abi(&self) -> Option<&'a crate::plan::abi_flat::FlatSig> {
+        match self.active_abi {
+            Some(active) => active.target(),
+            None => None,
+        }
+    }
+
+    /// Returns the allocated spill register names from the active ABI (empty when absent).
+    #[inline]
+    pub(super) fn spills(&self) -> &'a [JsName] {
+        self.active_abi.map_or(&[], crate::lower::ActiveAbi::spills)
+    }
+
+    /// Whether this lowering holds a `str` as a byte string (`StrWireRepr::Bytes`).
+    #[inline]
+    pub(super) const fn bstr_enabled(&self) -> bool {
+        self.str_repr.is_bytes()
+    }
+
+    /// Whether selective `&str` provenance promoted `&str` to `{ $b, $o, $l }` fat slices.
+    #[inline]
+    pub(super) const fn is_fat_str(&self) -> bool {
+        self.str_repr.is_fat()
     }
 
     /// Whether a pointer to `str` (`ty`) is held as a `{ $b, $o, $l }` UTF-8 fat slice: always
     /// true for `&mut str` / `*const str` / `*mut str` / `NonNull<str>` / `Unique<str>` /
-    /// `Box<str>`, and also true for shared `&str` when `self.fat_str` is active.
+    /// `Box<str>`, and also true for shared `&str` when `self.str_repr` is `FatSlice`.
     pub(super) fn is_fat_str_ptr(&self, ty: TypeId) -> bool {
         value::is_mut_str_ptr(self.table, ty)
-            || (self.fat_str && value::is_const_str_ptr(self.table, ty))
+            || (self.is_fat_str() && value::is_const_str_ptr(self.table, ty))
     }
 
     /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript, or
     /// `None` when `&str` is already a plain UTF-16 JavaScript string.
-    pub(super) fn str_host_mode(&self) -> Option<crate::lower::bstr::StrHostMode> {
-        if self.fat_str {
-            Some(crate::lower::bstr::StrHostMode::FatSlice)
-        } else if self.bstr_enabled() {
-            Some(crate::lower::bstr::StrHostMode::Bytes)
-        } else {
-            None
-        }
+    pub(super) const fn str_host_mode(&self) -> Option<crate::lower::bstr::StrHostMode> {
+        self.str_repr.host_mode()
     }
 
     pub fn is_smi_u32_field(&self, struct_ty: TypeId, field: u32) -> bool {
@@ -1049,6 +1165,11 @@ impl<'a> LowerEnv<'a> {
         self.smi_i31_u32.contains(&value)
     }
 
+    /// Algebraic 32-bit unsigned normalization mode for `value` in binary operations.
+    pub(super) fn u32_norm(&self, value: ValueId) -> rvalue::U32Norm {
+        rvalue::U32Norm::from_flags(self.is_int32_only(value), self.is_smi_i31_u32(value))
+    }
+
     /// Per-function typed SSA `PtrToInt` lowering plan (`ptr_align_mask`, `addr_zero_eq`,
     /// `addr_diff`).
     fn ptr_to_int(&self) -> &ptr::PtrToIntAnalysis {
@@ -1069,7 +1190,7 @@ impl<'a> LowerEnv<'a> {
         let heap = self.heap();
         !(heap.typed_heap_enabled
             && !heap.non_rc_raw_alloc_reachable
-            && !self.byte_views.raw_byte_derefs)
+            && !self.byte_views.raw_byte_derefs())
     }
 
     /// Whether every value in this function uses the baseline carrier (no `NativeVec`,
@@ -1231,13 +1352,23 @@ impl<'a> LowerEnv<'a> {
             })
     }
 
-    /// How a cell is read and written: `x`, or `x[0]` when it is boxed (`place.rs::local_expr`).
+    /// How a cell is read: `x`, or `x[0]` when it is boxed (`place.rs::local_expr`).
     pub fn cell_expr(&self, cell: CellId) -> Res<Expr> {
         let name = jsast::id(self.cell_name(cell)?);
         Ok(if self.cell_boxed(cell) {
             jsast::index(name, jsast::num(0))
         } else {
             name
+        })
+    }
+
+    /// How a cell is written: `x`, or `x[0]` when it is boxed.
+    pub fn cell_target(&self, cell: CellId) -> Res<jsast::AssignTarget> {
+        let name = self.cell_name(cell)?;
+        Ok(if self.cell_boxed(cell) {
+            jsast::AssignTarget::index(jsast::id(name), jsast::num(0))
+        } else {
+            jsast::AssignTarget::ident(name)
         })
     }
 
@@ -1252,8 +1383,8 @@ impl<'a> LowerEnv<'a> {
 
     /// The private module-scope sentinel expression (`$se`) for `SentinelResult` flat returns.
     pub fn sentinel_err_expr(&self) -> Option<Expr> {
-        self.abi
-            .and_then(|abi| abi.sentinel_err_name())
+        self.active_abi
+            .and_then(crate::lower::ActiveAbi::sentinel_err_name)
             .map(|name| jsast::id(name.as_str()))
     }
 
@@ -1263,14 +1394,21 @@ impl<'a> LowerEnv<'a> {
         op: &Op,
     ) -> Option<crate::plan::abi_flat::SentinelResultShape> {
         let OpKind::Call {
-            callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
-            host: None,
+            callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
+            semantic,
             ..
         } = &op.kind
         else {
             return None;
         };
-        self.abi?.call_signature(*item)?.result.as_ref()?.sentinel()
+        if semantic.is_host() {
+            return None;
+        }
+        self.abi_plan()?
+            .call_signature(*item)?
+            .result
+            .as_ref()?
+            .sentinel()
     }
 
     /// Returns the `NicheProductResultShape` if `op` is a direct call to a `NicheProduct` callee.
@@ -1279,14 +1417,17 @@ impl<'a> LowerEnv<'a> {
         op: &Op,
     ) -> Option<crate::plan::abi_flat::NicheProductResultShape> {
         let OpKind::Call {
-            callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
-            host: None,
+            callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
+            semantic,
             ..
         } = &op.kind
         else {
             return None;
         };
-        self.abi?
+        if semantic.is_host() {
+            return None;
+        }
+        self.abi_plan()?
             .call_signature(*item)?
             .result
             .as_ref()?
@@ -1298,8 +1439,8 @@ impl<'a> LowerEnv<'a> {
     /// escaping in this function (so it may stay virtual via `Lowered::Virtual` instead of
     /// materializing once via `Lowered::Value`).
     pub(super) fn is_flat_result_unboxed_at_site(&self, value: ValueId, is_slice: bool) -> bool {
-        use mires_jir_ssa::repr::{Proj, RTerm};
-        use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
+        use mires_jir_ssa::repr::{Proj, RCallee, RTerm};
+        use rcgjs_object::jir::semantic::{CastKind, DropGlue, UnaryOp};
 
         let Some(def) = self.func.values.get(value) else {
             return false;
@@ -1327,7 +1468,7 @@ impl<'a> LowerEnv<'a> {
             }
         }
         let target_matches_return = self
-            .target_abi
+            .target_abi()
             .and_then(|sig| sig.result.as_ref())
             .is_some_and(|res| {
                 res.ty == root_ty
@@ -1384,12 +1525,13 @@ impl<'a> LowerEnv<'a> {
                         true
                     }
                     OpKind::Call {
-                        callee: Callee::Direct { item, .. },
+                        callee: RCallee::Direct { item, .. },
                         args,
-                        host: None,
+                        semantic,
                         ..
-                    } => {
-                        let Some(sig) = self.abi.and_then(|abi| abi.call_signature(*item)) else {
+                    } if !semantic.is_host() => {
+                        let Some(sig) = self.abi_plan().and_then(|abi| abi.call_signature(*item))
+                        else {
                             return false;
                         };
                         let positions: Vec<(usize, &crate::plan::abi_flat::FlatParam)> =
@@ -1437,21 +1579,21 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// The source fact of an origin, when it has one.
-    pub fn fact_of(&self, origin: OriginId) -> Option<&'a SourceFact> {
-        let origin = self.origins?.origin(origin)?;
+    pub fn fact_of(&self, origin: Option<OriginId>) -> Option<&'a SourceFact> {
+        let origin = self.origins?.origin(origin?)?;
         self.interns.source_fact(origin.source?)
     }
 
     /// The `Loc` of an origin, spelled as `names.rs::location_of` does; `None` without a fact or
     /// with source maps off.
-    pub fn loc_of(&self, origin: OriginId) -> Option<Loc> {
-        let origin = self.origins?.origin(origin)?;
+    pub fn loc_of(&self, origin: Option<OriginId>) -> Option<Loc> {
+        let origin = self.origins?.origin(origin?)?;
         self.loc_of_fact(origin.source?)
     }
 
     /// The `Loc` of an explicit source fact carried by a semantic payload.
     pub fn loc_of_fact(&self, source: SourceFactId) -> Option<Loc> {
-        if !self.opts.source_map {
+        if !self.opts.link.source_map {
             return None;
         }
         let fact = self.interns.source_fact(source)?;
@@ -1521,8 +1663,8 @@ impl<'a> LowerEnv<'a> {
                 cands.insert(res, (shape, VirtualCandKind::Call));
             }
         }
-        for block in &self.func.blocks {
-            if block.id == RBlockId(0) {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
+            if block_id == RBlockId(0) {
                 continue;
             }
             for &param in &block.params {
@@ -1663,12 +1805,8 @@ impl<'a> LowerEnv<'a> {
     ) {
         use mires_jir_ssa::repr::{RBlockId, RTerm};
 
-        let block_index: BTreeMap<RBlockId, RBlockId> = self
-            .func
-            .blocks
-            .iter_enumerated()
-            .map(|(i, b)| (b.id, i))
-            .collect();
+        let block_index: BTreeMap<RBlockId, RBlockId> =
+            self.func.blocks.indices().map(|i| (i, i)).collect();
         let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
         for block in &self.func.blocks {
             for (target_block, args) in block.term.edges() {
@@ -1680,11 +1818,11 @@ impl<'a> LowerEnv<'a> {
             let mut remove: BTreeSet<ValueId> = BTreeSet::new();
 
             // 1. Prune Phis whose incoming edges do not all supply matching candidates.
-            for block in &self.func.blocks {
-                if block.id == RBlockId(0) {
+            for (block_id, block) in self.func.blocks.iter_enumerated() {
+                if block_id == RBlockId(0) {
                     continue;
                 }
-                let edges = incoming.get(&block.id);
+                let edges = incoming.get(&block_id);
                 for (pos, &param) in block.params.iter().enumerate() {
                     let Some((shape, VirtualCandKind::Phi)) = cands.get(&param) else {
                         continue;
@@ -1826,8 +1964,8 @@ impl<'a> LowerEnv<'a> {
         virtuals: &BTreeMap<ValueId, VirtualNicheProduct>,
     ) -> BTreeSet<ValueId> {
         use crate::plan::abi_flat::{LaneComponent, NichePayloadShape, ProductNode};
-        use mires_jir_ssa::repr::{Proj, RTerm};
-        use rcgjs_object::jir::semantic::{Callee, CastKind, DropGlue, UnaryOp};
+        use mires_jir_ssa::repr::{Proj, RCallee, RTerm};
+        use rcgjs_object::jir::semantic::{CastKind, DropGlue, UnaryOp};
 
         let mut out = BTreeSet::new();
         if virtuals.is_empty() {
@@ -1914,7 +2052,7 @@ impl<'a> LowerEnv<'a> {
                     continue;
                 }
                 let target_matches_return = self
-                    .target_abi
+                    .target_abi()
                     .and_then(|sig| sig.result.as_ref())
                     .is_some_and(|res| {
                         res.ty == x_ty
@@ -1980,12 +2118,13 @@ impl<'a> LowerEnv<'a> {
                                 true
                             }
                             OpKind::Call {
-                                callee: Callee::Direct { item, .. },
+                                callee: RCallee::Direct { item, .. },
                                 args,
-                                host: None,
+                                semantic,
                                 ..
-                            } => {
-                                let Some(sig) = self.abi.and_then(|abi| abi.call_signature(*item))
+                            } if !semantic.is_host() => {
+                                let Some(sig) =
+                                    self.abi_plan().and_then(|abi| abi.call_signature(*item))
                                 else {
                                     ok = false;
                                     break;
@@ -2095,11 +2234,17 @@ impl<'a> JsCx<'a> {
             &carried_pairs,
             &effective_heap.smi_u32_fields,
         );
-        let byte_string_views = if !plans.fat_str
-            && crate::lower::bstr::enabled_for(opts)
-            && !pass_disabled("bstr_opt")
-        {
-            compute_byte_string_views(func, plan, table, interns, plans.target_abi, plans.abi)
+        debug_assert!(
+            plans.str_repr == crate::lower::StrWireRepr::FatSlice
+                || plans.str_repr == crate::lower::StrWireRepr::from_opts(opts),
+            "ProgramPlans::str_repr ({:?}) disagrees with opts.link.str_repr ({:?})",
+            plans.str_repr,
+            opts.link.str_repr,
+        );
+        let abi_plan = plans.active_abi.map(crate::lower::ActiveAbi::plan);
+        let target_abi = plans.active_abi.and_then(crate::lower::ActiveAbi::target);
+        let byte_string_views = if plans.str_repr.is_bytes() && !PassGroup::BstrOpt.is_disabled() {
+            compute_byte_string_views(func, plan, table, interns, target_abi, abi_plan)
         } else {
             BTreeMap::new()
         };
@@ -2119,8 +2264,8 @@ impl<'a> JsCx<'a> {
             table,
             &defs,
             &carried_pairs,
-            plans.abi,
-            plans.target_abi,
+            abi_plan,
+            target_abi,
         );
         JsCx {
             env: LowerEnv {
@@ -2134,9 +2279,7 @@ impl<'a> JsCx<'a> {
                 items: plans.items,
                 drop_glue: plans.drop_glue,
                 vtables: plans.vtables,
-                spills: plans.spills,
-                abi: plans.abi,
-                target_abi: plans.target_abi,
+                active_abi: plans.active_abi,
                 call_retargets: plans.call_retargets,
                 hoists_bigints: plans.hoists_bigints,
                 byte_views: plans.byte_views,
@@ -2144,7 +2287,7 @@ impl<'a> JsCx<'a> {
                 soa: plans.soa,
                 nested_clone,
                 ascii: plans.ascii,
-                fat_str: plans.fat_str,
+                str_repr: plans.str_repr,
                 track_alloc_origins: plans.track_alloc_origins,
                 track_panic_unwind: plans.track_panic_unwind,
                 defs,
@@ -2180,7 +2323,7 @@ impl<'a> JsCx<'a> {
             summary,
             ProgramPlans {
                 origins,
-                ..ProgramPlans::default()
+                ..ProgramPlans::for_opts(opts)
             },
         )
     }
@@ -2231,8 +2374,7 @@ impl<'a> JsCx<'a> {
         let heap = self.env.heap();
         if !heap.typed_heap_enabled
             || heap.non_rc_raw_alloc_reachable
-            || self.env.byte_views.raw_byte_derefs
-            || !self.env.byte_views.elide_scale_scalar
+            || !self.env.byte_views.proxy_free()
         {
             return false;
         }
@@ -2357,7 +2499,8 @@ impl<'a> JsCx<'a> {
                 }
                 _ => {}
             }
-            let saved = self.state.origin.replace(def.origin);
+            let saved =
+                std::mem::replace(&mut self.state.origin, super::plan::origin_opt(def.origin));
             let expr = self.op_expr(def, v);
             self.state.origin = saved;
             let expr = expr?;
@@ -2425,7 +2568,8 @@ impl<'a> JsCx<'a> {
                     format!("inline value {} has no defining op", v.0),
                 ));
             };
-            let saved = self.state.origin.replace(def.origin);
+            let saved =
+                std::mem::replace(&mut self.state.origin, super::plan::origin_opt(def.origin));
             let expr = self.op_expr(def, v);
             self.state.origin = saved;
             let expr = expr?;
@@ -2485,10 +2629,17 @@ impl<'a> JsCx<'a> {
     /// Allocates a hoisted temporary holding `value` (`base.rs::temp`): the statement that fills
     /// it and the expression that reads it. Declared in the prelude.
     pub fn temp(&mut self, value: Expr) -> (Stmt, Expr) {
+        let (stmt, name) = self.temp_var(value);
+        (stmt, jsast::id(name))
+    }
+
+    /// Allocates a hoisted temporary holding `value` and returns its initializing statement and
+    /// identifier name, for callers that also assign to the temporary via [`jsast::AssignTarget`].
+    pub fn temp_var(&mut self, value: Expr) -> (Stmt, String) {
         let name = self.alloc_temp();
         (
-            jsast::assign_stmt(jsast::id(name.clone()), value),
-            jsast::id(name),
+            jsast::assign_stmt(jsast::AssignTarget::ident(name.clone()), value),
+            name,
         )
     }
 
@@ -2638,24 +2789,23 @@ impl<'a> JsCx<'a> {
     }
 
     /// Sets the origin lowering is at.
-    pub fn at(&mut self, origin: OriginId) {
-        self.state.origin = Some(origin);
+    pub fn at(&mut self, origin: Option<OriginId>) {
+        self.state.origin = origin;
     }
 
     /// The source fact of the origin lowering is at, when it has one. What
     /// `intrinsics.rs::caller_location` spells `Location::caller()` from outside a
     /// `#[track_caller]` body.
     pub fn current_fact(&self) -> Option<&'a SourceFact> {
-        self.env.fact_of(self.state.origin?)
+        self.env.fact_of(self.state.origin)
     }
 
     /// Records something the lowering cannot translate and stands in for it with a runtime abort
     /// (`base.rs::zombie`, `ZombieLog::record`).
     pub fn zombie(&mut self, message: String) -> Expr {
         let loc = self
-            .state
-            .origin
-            .and_then(|origin| self.env.fact_of(origin))
+            .env
+            .fact_of(self.state.origin)
             .and_then(|fact| {
                 let file = self.env.interns.str(fact.file)?;
                 Some(format!("{file}:{}:{}", fact.line, fact.col + 1))
@@ -2666,7 +2816,7 @@ impl<'a> JsCx<'a> {
             message: message.clone(),
             kind: ZombieKind::Unsupported,
         });
-        jsast::rt_call("js_abort", vec![jsast::string(message)])
+        shim_call(ShimHelper::JsAbort, vec![jsast::string(message)])
     }
 
     /// The zombies recorded so far.

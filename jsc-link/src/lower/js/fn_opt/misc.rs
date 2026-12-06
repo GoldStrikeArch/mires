@@ -7,21 +7,36 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, Expr, Stmt, Visit, VisitMut,
+    self, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArgOrElem,
+    AssignTarget, Expr, Stmt, Visit, VisitMut,
 };
 use mires_jsast::ptr;
 
-use super::super::ast_util::{self, ClosureShadowMode, LocalUseMatch, LocalUsePolicy, LocalWrite};
+use super::super::ast_util::{
+    self, call_rt, rt_shim_call, rt_shim_member, ClosureShadowMode, LocalUseMatch, LocalUsePolicy,
+    LocalWrite, TypedArrayKind,
+};
 
 // ---------------------------------------------------------------------------
 // Local `bytes_str` + `str_bytes` / `str_len` round-trip fusion
 // ---------------------------------------------------------------------------
 
-fn str_view_call_target(expr: &Expr) -> Option<(&'static str, &str)> {
-    match ast_util::rt_call(expr) {
-        Some(("str_bytes", [Expr::Ident(arg)])) => Some(("str_bytes", arg.as_str())),
-        Some(("str_len", [Expr::Ident(arg)])) => Some(("str_len", arg.as_str())),
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StrViewCall {
+    StrBytes,
+    StrLen,
+}
+
+fn str_view_call_target(expr: &Expr) -> Option<(StrViewCall, &str)> {
+    match rt_shim_call(expr) {
+        Some((ShimHelper::StrBytes, [ArgOrElem::Value(Expr::Ident(arg))])) => {
+            Some((StrViewCall::StrBytes, arg.as_str()))
+        }
+        Some((ShimHelper::StrLen, [ArgOrElem::Value(Expr::Ident(arg))])) => {
+            Some((StrViewCall::StrLen, arg.as_str()))
+        }
         _ => None,
     }
 }
@@ -31,7 +46,19 @@ fn is_bytes_str_rhs(expr: &Expr) -> bool {
         Expr::Seq(items) => items.last(),
         other => Some(other),
     };
-    tail.is_some_and(|t| matches!(ast_util::rt_call(t), Some(("bytes_str", [_, _, _]))))
+    tail.is_some_and(|t| {
+        matches!(
+            rt_shim_call(t),
+            Some((
+                ShimHelper::BytesStr,
+                [
+                    ArgOrElem::Value(_),
+                    ArgOrElem::Value(_),
+                    ArgOrElem::Value(_)
+                ]
+            ))
+        )
+    })
 }
 
 fn count_str_view_reads(stmts: &[Stmt], target: &str) -> usize {
@@ -61,7 +88,7 @@ fn expr_pure_until(expr: &Expr, target: &str, rem: &mut usize) -> bool {
     }
     if let Some((m, arg)) = str_view_call_target(expr) {
         if arg == target {
-            if m == "str_bytes" {
+            if m == StrViewCall::StrBytes {
                 *rem -= 1;
             }
             return true;
@@ -94,26 +121,32 @@ fn expr_pure_until(expr: &Expr, target: &str, rem: &mut usize) -> bool {
             ok && *rem == 0
         }
         Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-            let lhs_ok = match lhs.as_ref() {
-                Expr::Ident(_) => true,
-                Expr::Member(o, _) => expr_pure_until(o, target, rem),
-                Expr::Index(o, i) => {
+            let lhs_ok = match lhs {
+                AssignTarget::Ident(_) => true,
+                AssignTarget::Member(o, _) => expr_pure_until(o, target, rem),
+                AssignTarget::Index(o, i) => {
                     expr_pure_until(o, target, rem) && expr_pure_until(i, target, rem)
                 }
-                _ => false,
             };
             lhs_ok
                 && expr_pure_until(rhs, target, rem)
-                && (!matches!(lhs.as_ref(), Expr::Member(..) | Expr::Index(..)) || *rem == 0)
+                && (!matches!(lhs, AssignTarget::Member(..) | AssignTarget::Index(..)) || *rem == 0)
         }
         Expr::Call(c, args) | Expr::New(c, args) => {
             expr_pure_until(c, target, rem)
-                && args.iter().all(|a| expr_pure_until(a, target, rem))
+                && args.iter().all(|a| {
+                    a.as_value()
+                        .is_some_and(|e| expr_pure_until(e, target, rem))
+                })
                 && *rem == 0
         }
         Expr::Object(es) => es.iter().all(|(_, v)| expr_pure_until(v, target, rem)),
-        Expr::Array(xs) | Expr::Seq(xs) => xs.iter().all(|x| expr_pure_until(x, target, rem)),
-        Expr::Spread(_) | Expr::Raw(_) => false,
+        Expr::Array(xs) => xs.iter().all(|x| {
+            x.as_value()
+                .is_some_and(|e| expr_pure_until(e, target, rem))
+        }),
+        Expr::Seq(xs) => xs.iter().all(|x| expr_pure_until(x, target, rem)),
+        Expr::Raw(_) => false,
     }
 }
 
@@ -158,8 +191,8 @@ fn bytes_str_write_dominates(
 ) -> Option<bool> {
     for (idx, stmt) in stmts.iter().enumerate() {
         let writes = match stmt {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                matches!(lhs.as_ref(), Expr::Ident(n) if n == target) && is_bytes_str_rhs(rhs)
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                n == target && is_bytes_str_rhs(rhs)
             }
             Stmt::Let(n, Some(init)) => n == target && is_bytes_str_rhs(init),
             Stmt::Lets(ds) => ds
@@ -186,7 +219,7 @@ fn bytes_str_write_dominates(
                     })
                 }),
             Stmt::Switch(_, cs) => cs.iter().find_map(|c| {
-                bytes_str_write_dominates(&c.body, target, total_reads, str_bytes_reads)
+                bytes_str_write_dominates(c.body(), target, total_reads, str_bytes_reads)
             }),
             Stmt::Labeled(_, i) => bytes_str_write_dominates(
                 std::slice::from_ref(i),
@@ -194,7 +227,7 @@ fn bytes_str_write_dominates(
                 total_reads,
                 str_bytes_reads,
             ),
-            Stmt::LoopForever(_, b) | Stmt::Block(b) | Stmt::While(_, b) => {
+            Stmt::LoopForever(b) | Stmt::Block(b) | Stmt::While(_, b) => {
                 bytes_str_write_dominates(b, target, total_reads, str_bytes_reads)
             }
             Stmt::TryCatch { body, handler, .. } => {
@@ -278,7 +311,7 @@ pub(in super::super) fn fuse_local_bytes_str_with(
                 if locals.contains(arg) {
                     let u = self.usage.entry(arg.to_owned()).or_default();
                     u.1 += 1;
-                    u.2 += usize::from(m == "str_bytes");
+                    u.2 += usize::from(m == StrViewCall::StrBytes);
                     return LocalUseMatch::Consumed;
                 }
             }
@@ -316,8 +349,7 @@ pub(in super::super) fn fuse_local_bytes_str_with(
     impl VisitMut for Rewriter<'_> {
         fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
             match stmt {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(n) if self.0.contains(n)) =>
-                {
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if self.0.contains(n) => {
                     self.visit_expr_mut(rhs);
                     rewrite_bytes_str_rhs(rhs);
                 }
@@ -343,14 +375,15 @@ pub(in super::super) fn fuse_local_bytes_str_with(
             if let Some((m, arg)) = str_view_call_target(expr) {
                 if self.0.contains(arg) {
                     let arg = arg.to_owned();
-                    *expr = if m == "str_bytes" {
-                        if self.1 {
-                            jsast::rt_call("byte_slice_ref", vec![Expr::Ident(arg)])
-                        } else {
-                            Expr::Ident(arg)
+                    *expr = match m {
+                        StrViewCall::StrBytes => {
+                            if self.1 {
+                                call_rt(ShimHelper::ByteSliceRef, vec![Expr::Ident(arg)])
+                            } else {
+                                Expr::Ident(arg)
+                            }
                         }
-                    } else {
-                        ptr::slot_len(Expr::Ident(arg))
+                        StrViewCall::StrLen => ptr::slot_len(Expr::Ident(arg)),
                     };
                     return;
                 }
@@ -382,34 +415,46 @@ pub(crate) fn fold_bstr_in_bytes_stmts(stmts: &mut [Stmt]) {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             walk_expr_mut(self, expr);
             if !matches!(
-                ast_util::rt_call(expr),
-                Some(("str_bytes" | "bstr_bytes", [_]))
+                rt_shim_call(expr),
+                Some((
+                    ShimHelper::StrBytes | ShimHelper::BstrBytes,
+                    [ArgOrElem::Value(_)]
+                ))
             ) {
                 return;
             }
             let Expr::Call(_, args) = expr else { return };
-            let inner = std::mem::replace(&mut args[0], Expr::Undefined);
+            let ArgOrElem::Value(slot) = &mut args[0] else {
+                return;
+            };
+            let inner = std::mem::replace(slot, Expr::Undefined);
             match inner {
                 Expr::Call(ref c, ref inner_args)
-                    if inner_args.len() == 1 && ast_util::rt_member(c) == Some("bstr_in") =>
+                    if matches!(inner_args.as_slice(), [ArgOrElem::Value(_)])
+                        && rt_shim_member(c) == Some(ShimHelper::BstrIn) =>
                 {
                     let Expr::Call(_, mut a) = inner else {
                         unreachable!()
                     };
-                    *expr = jsast::rt_call("bstr_utf8_bytes", vec![a.swap_remove(0)]);
+                    let ArgOrElem::Value(arg) = a.swap_remove(0) else {
+                        unreachable!()
+                    };
+                    *expr = call_rt(ShimHelper::BstrUtf8Bytes, vec![arg]);
                 }
                 Expr::Seq(mut items) => {
                     if let Some(last) = items.pop() {
-                        if let Some(("bstr_in", [arg])) = ast_util::rt_call(&last) {
-                            items.push(jsast::rt_call("bstr_utf8_bytes", vec![arg.clone()]));
+                        if let Some((ShimHelper::BstrIn, [ArgOrElem::Value(arg)])) =
+                            rt_shim_call(&last)
+                        {
+                            items.push(call_rt(ShimHelper::BstrUtf8Bytes, vec![arg.clone()]));
                             *expr = jsast::seq(items);
                             return;
                         }
                         items.push(last);
                     }
-                    args[0] = Expr::Seq(items);
+                    *slot = Expr::Seq(items);
                 }
-                other => args[0] = other,
+                other => *slot = other,
             }
         }
     }
@@ -438,7 +483,10 @@ fn is_strictly_pure_expr(expr: &Expr) -> bool {
         Expr::Cond(c, t, e) => {
             is_strictly_pure_expr(c) && is_strictly_pure_expr(t) && is_strictly_pure_expr(e)
         }
-        Expr::Array(xs) | Expr::Seq(xs) => xs.iter().all(is_strictly_pure_expr),
+        Expr::Array(xs) => xs
+            .iter()
+            .all(|x| x.as_value().is_some_and(is_strictly_pure_expr)),
+        Expr::Seq(xs) => xs.iter().all(is_strictly_pure_expr),
         Expr::Object(es) => es.iter().all(|(_, v)| is_strictly_pure_expr(v)),
         _ => false,
     }
@@ -446,21 +494,35 @@ fn is_strictly_pure_expr(expr: &Expr) -> bool {
 
 fn match_droppable_array_alloc(expr: &Expr, locals: &HashSet<String>) -> Option<bool> {
     match expr {
-        Expr::Array(xs) if xs.iter().all(is_strictly_pure_expr) => Some(false),
-        Expr::New(ctor, args) if args.len() == 1 => {
+        Expr::Array(xs)
+            if xs
+                .iter()
+                .all(|x| x.as_value().is_some_and(is_strictly_pure_expr)) =>
+        {
+            Some(false)
+        }
+        Expr::New(ctor, args) => {
+            let [ArgOrElem::Value(arg)] = args.as_slice() else {
+                return None;
+            };
             let Expr::Ident(name) = ctor.as_ref() else {
                 return None;
             };
             if locals.contains(name)
-                || ast_util::exact_u32(&args[0]).is_none_or(|n| n > MAX_DROPPABLE_ARRAY_LEN)
+                || ast_util::exact_u32(arg).is_none_or(|n| n > MAX_DROPPABLE_ARRAY_LEN)
             {
                 return None;
             }
-            (name == "Array")
-                .then_some(false)
-                .or_else(|| ast_util::TA_CTORS.contains(&name.as_str()).then_some(true))
+            (name == "Array").then_some(false).or_else(|| {
+                TypedArrayKind::from_ctor_name(name)
+                    .is_some()
+                    .then_some(true)
+            })
         }
-        Expr::Call(callee, fill_args) if fill_args.len() == 1 => {
+        Expr::Call(callee, fill_args) => {
+            let [ArgOrElem::Value(fill_arg)] = fill_args.as_slice() else {
+                return None;
+            };
             let Expr::Member(obj, m) = callee.as_ref() else {
                 return None;
             };
@@ -468,9 +530,9 @@ fn match_droppable_array_alloc(expr: &Expr, locals: &HashSet<String>) -> Option<
                 .then(|| match_droppable_array_alloc(obj, locals))
                 .flatten()?;
             let ok = if is_ta {
-                ast_util::exact_f64_lit(&fill_args[0]).is_some()
+                ast_util::exact_f64_lit(fill_arg).is_some()
             } else {
-                is_strictly_pure_expr(&fill_args[0])
+                is_strictly_pure_expr(fill_arg)
             };
             ok.then_some(is_ta)
         }
@@ -482,7 +544,11 @@ fn is_droppable_for_dce(expr: &Expr, locals: &HashSet<String>) -> bool {
     is_strictly_pure_expr(expr)
         || match_droppable_array_alloc(expr, locals).is_some()
         || match expr {
-            Expr::Array(xs) | Expr::Seq(xs) => xs.iter().all(|x| is_droppable_for_dce(x, locals)),
+            Expr::Array(xs) => xs.iter().all(|x| {
+                x.as_value()
+                    .is_some_and(|e| is_droppable_for_dce(e, locals))
+            }),
+            Expr::Seq(xs) => xs.iter().all(|x| is_droppable_for_dce(x, locals)),
             Expr::Object(es) => es.iter().all(|(_, v)| is_droppable_for_dce(v, locals)),
             _ => false,
         }
@@ -491,10 +557,8 @@ fn is_droppable_for_dce(expr: &Expr, locals: &HashSet<String>) -> bool {
 fn count_simple_writes(body: &[Stmt], writes: &mut HashMap<String, usize>) {
     fn count_expr(expr: &Expr, writes: &mut HashMap<String, usize>) {
         match expr {
-            Expr::Assign(t, _) => {
-                if let Expr::Ident(n) = t.as_ref() {
-                    *writes.entry(n.clone()).or_default() += 1;
-                }
+            Expr::Assign(AssignTarget::Ident(n), _) => {
+                *writes.entry(n.clone()).or_default() += 1;
             }
             Expr::Seq(xs) => xs.iter().for_each(|x| count_expr(x, writes)),
             _ => {}
@@ -509,9 +573,11 @@ fn count_simple_writes(body: &[Stmt], writes: &mut HashMap<String, usize>) {
                     count_simple_writes(b, writes);
                 }
             }
-            Stmt::Switch(_, cs) => cs.iter().for_each(|c| count_simple_writes(&c.body, writes)),
+            Stmt::Switch(_, cs) => cs
+                .iter()
+                .for_each(|c| count_simple_writes(c.body(), writes)),
             Stmt::Labeled(_, i) => count_simple_writes(std::slice::from_ref(i), writes),
-            Stmt::LoopForever(_, b) | Stmt::While(_, b) | Stmt::Block(b) => {
+            Stmt::LoopForever(b) | Stmt::While(_, b) | Stmt::Block(b) => {
                 count_simple_writes(b, writes);
             }
             _ => {}
@@ -526,7 +592,7 @@ fn strip_unread_expr(
     changed: &mut bool,
 ) -> Option<Expr> {
     match expr {
-        Expr::Assign(t, v) if matches!(t.as_ref(), Expr::Ident(n) if unread.contains(n)) => {
+        Expr::Assign(AssignTarget::Ident(n), v) if unread.contains(&n) => {
             *changed = true;
             (!(jsast::is_droppable(&v) || is_droppable_for_dce(&v, locals))).then_some(*v)
         }
@@ -566,15 +632,16 @@ fn remove_unread_writes(
             }
             Stmt::Switch(_, cs) => {
                 for c in cs {
-                    changed |= remove_unread_writes(&mut c.body, unread, locals);
+                    changed |= remove_unread_writes(c.body_mut(), unread, locals);
                 }
             }
-            Stmt::Labeled(_, i) => {
-                if let Stmt::Block(b) = i.as_mut() {
+            Stmt::Labeled(_, i) => match i.as_mut() {
+                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                     changed |= remove_unread_writes(b, unread, locals);
                 }
-            }
-            Stmt::LoopForever(_, b) | Stmt::While(_, b) | Stmt::Block(b) => {
+                _ => {}
+            },
+            Stmt::LoopForever(b) | Stmt::While(_, b) | Stmt::Block(b) => {
                 changed |= remove_unread_writes(b, unread, locals);
             }
             Stmt::TryCatch { body, handler, .. } => {
@@ -637,22 +704,23 @@ pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSe
             let n = items.len();
             let ok = matches!(
                 (&items[n - 2], &items[n - 1]),
-                (Expr::Assign(lhs, rhs), Expr::Index(buf, off))
-                    if matches!(
-                        lhs.as_ref(),
-                        Expr::Ident(tmp)
-                            if self.0.contains(tmp)
-                                && self.1.get(tmp).copied() == Some(3)
-                                && matches!(ast_util::rt_call(rhs), Some(("box", [_])))
-                                && ast_util::ident_member(buf, ptr::BUF) == Some(tmp.as_str())
-                                && ast_util::ident_member(off, ptr::OFF) == Some(tmp.as_str())
-                    )
+                (Expr::Assign(AssignTarget::Ident(tmp), rhs), Expr::Index(buf, off))
+                    if self.0.contains(tmp)
+                        && self.1.get(tmp).copied() == Some(3)
+                        && matches!(
+                            rt_shim_call(rhs),
+                            Some((ShimHelper::Box, [ArgOrElem::Value(_)]))
+                        )
+                        && ast_util::ident_member(buf, ptr::BUF) == Some(tmp.as_str())
+                        && ast_util::ident_member(off, ptr::OFF) == Some(tmp.as_str())
             );
             if ok {
                 items.pop();
                 if let Some(Expr::Assign(_, rhs)) = items.pop() {
                     if let Expr::Call(_, mut args) = *rhs {
-                        items.push(args.pop().expect("1 arg"));
+                        if let Some(ArgOrElem::Value(arg)) = args.pop() {
+                            items.push(arg);
+                        }
                     }
                 }
                 if items.len() == 1 {
@@ -671,13 +739,16 @@ pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSe
 fn is_single_slot_array_init(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::Array(xs) if xs.is_empty() || (xs.len() == 1 && !matches!(xs[0], Expr::Spread(_)))
+        Expr::Array(xs) if matches!(xs.as_slice(), [] | [ArgOrElem::Value(_)])
     )
 }
 
 fn unwrap_single_slot_decl_init(init: &mut Option<Expr>) {
     if let Some(Expr::Array(items)) = init {
-        *init = if items.len() == 1 { items.pop() } else { None };
+        *init = match items.pop() {
+            Some(ArgOrElem::Value(e)) if items.is_empty() => Some(e),
+            _ => None,
+        };
     }
 }
 
@@ -729,10 +800,18 @@ fn unbox_eligible_single_slot_cells(
         }
         fn match_assign_lhs<'a>(
             &mut self,
-            lhs: &'a Expr,
+            lhs: &'a AssignTarget,
             locals: &HashSet<String>,
         ) -> LocalUseMatch<'a> {
-            self.match_expr(lhs, locals)
+            if let AssignTarget::Index(obj, idx) = lhs {
+                if let Expr::Ident(n) = obj.as_ref() {
+                    if locals.contains(n) && ast_util::is_zero_num(idx) {
+                        self.uses.insert(n.clone());
+                        return LocalUseMatch::Consumed;
+                    }
+                }
+            }
+            LocalUseMatch::NoMatch
         }
         fn on_other_use(&mut self, name: &str, _in_closure: bool) {
             self.disq.insert(name.to_owned());
@@ -775,6 +854,17 @@ fn unbox_eligible_single_slot_cells(
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 walk_stmt_mut(self, stmt);
             }
+        }
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            if let AssignTarget::Index(obj, idx) = target {
+                if let Expr::Ident(n) = obj.as_ref() {
+                    if self.0.contains(n) && ast_util::is_zero_num(idx) {
+                        *target = AssignTarget::Ident(n.clone());
+                        return;
+                    }
+                }
+            }
+            walk_assign_target_mut(self, target);
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if let Expr::Index(obj, idx) = expr {
@@ -894,14 +984,17 @@ mod tests {
     #[test]
     fn dead_writes_box_collapse_unbox_and_bstr_fold() {
         let mut dead_body = vec![
-            jsast::assign_stmt(jsast::id("dead"), jsast::object(Vec::new())),
             jsast::assign_stmt(
-                jsast::id("effect"),
+                jsast::AssignTarget::ident("dead"),
+                jsast::object(Vec::new()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("effect"),
                 jsast::call(jsast::id("host"), Vec::new()),
             ),
             Stmt::ExprStmt(Expr::Seq(vec![
-                Expr::Assign(Box::new(jsast::id("dead")), Box::new(jsast::num(1.0))),
-                Expr::Assign(Box::new(jsast::id("live")), Box::new(jsast::num(2.0))),
+                Expr::Assign(AssignTarget::ident("dead"), Box::new(jsast::num(1.0))),
+                Expr::Assign(AssignTarget::ident("live"), Box::new(jsast::num(2.0))),
             ])),
             Stmt::Return(Some(jsast::id("live"))),
         ];
@@ -915,19 +1008,16 @@ mod tests {
 
         let mut box_body = vec![
             jsast::assign_stmt(
-                jsast::id("g"),
+                jsast::AssignTarget::ident("g"),
                 Expr::Seq(vec![
                     Expr::Assign(
-                        Box::new(jsast::id("f")),
-                        Box::new(jsast::rt_call(
-                            "box",
+                        AssignTarget::ident("f"),
+                        Box::new(call_rt(
+                            ShimHelper::Box,
                             vec![jsast::member(jsast::id("obj"), "v")],
                         )),
                     ),
-                    jsast::index(
-                        jsast::member(jsast::id("f"), "$b"),
-                        jsast::member(jsast::id("f"), "$o"),
-                    ),
+                    ptr::slot_element(jsast::id("f")),
                 ]),
             ),
             Stmt::Return(Some(jsast::id("g"))),
@@ -941,7 +1031,7 @@ mod tests {
                 ("esc".to_owned(), Some(jsast::array(Vec::new()))),
             ]),
             jsast::assign_stmt(
-                jsast::index(jsast::id("m"), jsast::num(0.0)),
+                jsast::AssignTarget::index(jsast::id("m"), jsast::num(0.0)),
                 jsast::id("a1"),
             ),
             Stmt::Return(Some(jsast::array(vec![
@@ -956,9 +1046,9 @@ mod tests {
         let mut decl = Stmt::FunctionDecl {
             name: "f".to_owned(),
             params: vec!["x".to_owned()],
-            body: vec![Stmt::Return(Some(jsast::rt_call(
-                "str_bytes",
-                vec![jsast::rt_call("bstr_in", vec![jsast::id("x")])],
+            body: vec![Stmt::Return(Some(call_rt(
+                ShimHelper::StrBytes,
+                vec![call_rt(ShimHelper::BstrIn, vec![jsast::id("x")])],
             )))],
         };
         fold_bstr_in_bytes_decl(&mut decl);

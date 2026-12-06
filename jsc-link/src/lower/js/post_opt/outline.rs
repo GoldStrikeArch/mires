@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArrowBody, Expr, Stmt, Visit};
+use mires_jsast::jsast::{self, ArrowBody, AssignTarget, Expr, Stmt, Visit};
 use rcgjs_object::item::JsName;
 
 use super::super::ast_util::{
@@ -123,7 +123,7 @@ fn visit_blocks_for_switches(
                     visit_blocks_for_switches(inner_stmts, Some(&lbl_name), in_loop, ctx);
                 } else if let Stmt::Switch(_, cases) = inner.as_mut() {
                     outline_switch_cases(cases, Some(&lbl_name), None, in_loop, ctx);
-                } else if let Stmt::While(_, b) | Stmt::LoopForever(_, b) = inner.as_mut() {
+                } else if let Stmt::While(_, b) | Stmt::LoopForever(b) = inner.as_mut() {
                     visit_blocks_for_switches(b, None, true, ctx);
                 }
             }
@@ -134,7 +134,7 @@ fn visit_blocks_for_switches(
                     visit_blocks_for_switches(e, None, in_loop, ctx);
                 }
             }
-            Stmt::While(_, b) | Stmt::LoopForever(_, b) => {
+            Stmt::While(_, b) | Stmt::LoopForever(b) => {
                 visit_blocks_for_switches(b, None, true, ctx);
             }
             Stmt::TryCatch { body, handler, .. } => {
@@ -228,7 +228,7 @@ fn scan_arm_flow(stmts: &[Stmt], exit_label: Option<&str>) -> ArmFlowScan {
                     self.scan_stmts(b);
                     self.loop_depth -= 1;
                 }
-                Stmt::LoopForever(_, b) => {
+                Stmt::LoopForever(b) => {
                     self.loop_depth += 1;
                     self.scan_stmts(b);
                     self.loop_depth -= 1;
@@ -237,10 +237,10 @@ fn scan_arm_flow(stmts: &[Stmt], exit_label: Option<&str>) -> ArmFlowScan {
                     self.scan_expr(disc);
                     self.switch_depth += 1;
                     for c in cases {
-                        for t in &c.tests {
+                        for t in c.tests() {
                             self.scan_expr(t);
                         }
-                        self.scan_stmts(&c.body);
+                        self.scan_stmts(c.body());
                     }
                     self.switch_depth -= 1;
                 }
@@ -272,6 +272,18 @@ fn scan_arm_flow(stmts: &[Stmt], exit_label: Option<&str>) -> ArmFlowScan {
         fn scan_expr(&mut self, expr: &Expr) {
             struct ExprCheck(bool);
             impl Visit for ExprCheck {
+                fn visit_assign_target(&mut self, target: &AssignTarget) {
+                    if self.0 {
+                        return;
+                    }
+                    if let AssignTarget::Ident(id) = target {
+                        if id == "arguments" || id == "this" {
+                            self.0 = true;
+                            return;
+                        }
+                    }
+                    jsast::walk_assign_target(self, target);
+                }
                 fn visit_expr(&mut self, expr: &Expr) {
                     if self.0 {
                         return;
@@ -305,134 +317,82 @@ fn scan_arm_flow(stmts: &[Stmt], exit_label: Option<&str>) -> ArmFlowScan {
     s.out
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ArmExitMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArmExitMode<'a> {
     /// Exits normally via `break exit_label;` (returning optional `ret_var`), and optionally
     /// unwinds via top-level `break;` -> `throw throw_var;`.
-    LabeledExit,
+    LabeledExit {
+        exit_label: &'a str,
+        ret_var: Option<&'a str>,
+        throw_var: Option<&'a str>,
+    },
     /// Exits normally via top-level switch `break;` (returning optional `ret_var`).
-    SwitchBreak,
+    SwitchBreak { ret_var: Option<&'a str> },
     /// Exits exclusively via `return expr;` / `throw expr;`.
     DirectReturn,
 }
 
 fn rewrite_arm_exits(
     stmts: &mut [Stmt],
-    mode: ArmExitMode,
-    exit_label: Option<&str>,
-    ret_var: Option<&str>,
-    throw_var: Option<&str>,
+    mode: ArmExitMode<'_>,
     loop_depth: usize,
     switch_depth: usize,
 ) {
-    let ret_stmt = || Stmt::Return(ret_var.map(jsast::id));
+    let ret_stmt = |ret_var: Option<&str>| Stmt::Return(ret_var.map(jsast::id));
     for stmt in stmts.iter_mut() {
         match stmt {
-            Stmt::Break(Some(lbl))
-                if mode == ArmExitMode::LabeledExit && exit_label == Some(lbl.as_str()) =>
-            {
-                *stmt = ret_stmt();
-            }
-            Stmt::Break(None) if loop_depth == 0 && switch_depth == 0 => match mode {
-                ArmExitMode::LabeledExit => {
-                    if let Some(tv) = throw_var {
-                        *stmt = Stmt::Throw(jsast::id(tv));
-                    }
-                }
-                ArmExitMode::SwitchBreak => {
-                    *stmt = ret_stmt();
-                }
-                ArmExitMode::DirectReturn => {}
-            },
-            Stmt::If(_, tb, eb) => {
-                rewrite_arm_exits(
-                    tb,
-                    mode,
+            Stmt::Break(Some(lbl)) => {
+                if let ArmExitMode::LabeledExit {
                     exit_label,
                     ret_var,
-                    throw_var,
-                    loop_depth,
-                    switch_depth,
-                );
+                    ..
+                } = mode
+                {
+                    if lbl == exit_label {
+                        *stmt = ret_stmt(ret_var);
+                    }
+                }
+            }
+            Stmt::Break(None) if loop_depth == 0 && switch_depth == 0 => match mode {
+                ArmExitMode::LabeledExit {
+                    throw_var: Some(tv),
+                    ..
+                } => {
+                    *stmt = Stmt::Throw(jsast::id(tv));
+                }
+                ArmExitMode::SwitchBreak { ret_var } => {
+                    *stmt = ret_stmt(ret_var);
+                }
+                ArmExitMode::LabeledExit {
+                    throw_var: None, ..
+                }
+                | ArmExitMode::DirectReturn => {}
+            },
+            Stmt::If(_, tb, eb) => {
+                rewrite_arm_exits(tb, mode, loop_depth, switch_depth);
                 if let Some(e) = eb {
-                    rewrite_arm_exits(
-                        e,
-                        mode,
-                        exit_label,
-                        ret_var,
-                        throw_var,
-                        loop_depth,
-                        switch_depth,
-                    );
+                    rewrite_arm_exits(e, mode, loop_depth, switch_depth);
                 }
             }
             Stmt::Block(b) => {
-                rewrite_arm_exits(
-                    b,
-                    mode,
-                    exit_label,
-                    ret_var,
-                    throw_var,
-                    loop_depth,
-                    switch_depth,
-                );
+                rewrite_arm_exits(b, mode, loop_depth, switch_depth);
             }
             Stmt::Labeled(_, inner) => {
                 let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
-                rewrite_arm_exits(
-                    &mut tmp,
-                    mode,
-                    exit_label,
-                    ret_var,
-                    throw_var,
-                    loop_depth,
-                    switch_depth,
-                );
+                rewrite_arm_exits(&mut tmp, mode, loop_depth, switch_depth);
                 **inner = tmp.pop().expect("labeled inner");
             }
-            Stmt::While(_, b) | Stmt::LoopForever(_, b) => {
-                rewrite_arm_exits(
-                    b,
-                    mode,
-                    exit_label,
-                    ret_var,
-                    throw_var,
-                    loop_depth + 1,
-                    switch_depth,
-                );
+            Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                rewrite_arm_exits(b, mode, loop_depth + 1, switch_depth);
             }
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    rewrite_arm_exits(
-                        &mut c.body,
-                        mode,
-                        exit_label,
-                        ret_var,
-                        throw_var,
-                        loop_depth,
-                        switch_depth + 1,
-                    );
+                    rewrite_arm_exits(c.body_mut(), mode, loop_depth, switch_depth + 1);
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
-                rewrite_arm_exits(
-                    body,
-                    mode,
-                    exit_label,
-                    ret_var,
-                    throw_var,
-                    loop_depth,
-                    switch_depth,
-                );
-                rewrite_arm_exits(
-                    handler,
-                    mode,
-                    exit_label,
-                    ret_var,
-                    throw_var,
-                    loop_depth,
-                    switch_depth,
-                );
+                rewrite_arm_exits(body, mode, loop_depth, switch_depth);
+                rewrite_arm_exits(handler, mode, loop_depth, switch_depth);
             }
             _ => {}
         }
@@ -451,39 +411,59 @@ fn outline_switch_cases(
         return;
     }
     for case in cases.iter_mut() {
-        if case.tests.is_empty() || case.body.is_empty() {
+        if case.is_default() || case.body().is_empty() {
             continue;
         }
         // Reject any arm that can fall through to the next case.
         let terminates = matches!(
-            case.body.last(),
+            case.body().last(),
             Some(Stmt::Break(_) | Stmt::Return(_) | Stmt::Throw(_))
         );
         if !terminates {
             continue;
         }
-        let flow = scan_arm_flow(&case.body, enclosing_label);
+        let flow = scan_arm_flow(case.body(), enclosing_label);
         if flow.disqualified {
             continue;
         }
 
-        let mode = if !flow.has_return && flow.exit_label_breaks > 0 {
-            if flow.top_switch_breaks > 0 && trailing_throw_var.is_none() {
+        enum ArmExitShape<'a> {
+            LabeledExit {
+                exit_label: &'a str,
+                throw_var: Option<&'a str>,
+            },
+            SwitchBreak,
+            DirectReturn,
+        }
+
+        let exit_shape = if !flow.has_return && flow.exit_label_breaks > 0 {
+            let Some(exit_label) = enclosing_label else {
                 continue;
+            };
+            let throw_var = if flow.top_switch_breaks > 0 {
+                let Some(tv) = trailing_throw_var else {
+                    continue;
+                };
+                Some(tv)
+            } else {
+                None
+            };
+            ArmExitShape::LabeledExit {
+                exit_label,
+                throw_var,
             }
-            ArmExitMode::LabeledExit
         } else if !flow.has_return && flow.exit_label_breaks == 0 && flow.top_switch_breaks > 0 {
             if trailing_throw_var.is_some() {
                 continue;
             }
-            ArmExitMode::SwitchBreak
+            ArmExitShape::SwitchBreak
         } else if flow.has_return && flow.exit_label_breaks == 0 && flow.top_switch_breaks == 0 {
-            ArmExitMode::DirectReturn
+            ArmExitShape::DirectReturn
         } else {
             continue;
         };
 
-        let arm_mentions = tally_ident_mentions(&case.body);
+        let arm_mentions = tally_ident_mentions(case.body());
         let mut exclusive_locals: BTreeSet<String> = BTreeSet::new();
         for (name, &arm_count) in &arm_mentions {
             if arm_count > 0
@@ -511,7 +491,7 @@ fn outline_switch_cases(
         // Collect all variables written inside this arm (excluding catch bindings).
         let mut arm_written: BTreeSet<String> = BTreeSet::new();
         let mut catch_bindings: HashSet<String> = HashSet::new();
-        let scan_res = visit_local_writes_stmts(&case.body, |name, kind, _| match kind {
+        let scan_res = visit_local_writes_stmts(case.body(), |name, kind, _| match kind {
             LocalWrite::LetUninit => {}
             LocalWrite::CatchBinding => {
                 catch_bindings.insert(name.to_owned());
@@ -539,30 +519,45 @@ fn outline_switch_cases(
 
         // Allow writing the trailing unwind throw variable `k` inside Mode A arms: `k` becomes a
         // helper-local variable thrown directly on `break;`.
-        let uses_throw_var = mode == ArmExitMode::LabeledExit
-            && flow.top_switch_breaks > 0
-            && trailing_throw_var.is_some();
-        let helper_throw_var: Option<String> = if uses_throw_var {
-            let tv = trailing_throw_var.unwrap().to_owned();
-            non_excl_writes.retain(|n| n != &tv);
-            Some(tv)
-        } else {
-            None
+        let helper_throw_var: Option<&str> = match exit_shape {
+            ArmExitShape::LabeledExit {
+                throw_var: Some(tv),
+                ..
+            } => {
+                non_excl_writes.retain(|n| n != tv);
+                Some(tv)
+            }
+            _ => None,
         };
 
-        let ret_var: Option<String> = match mode {
-            ArmExitMode::DirectReturn => {
+        let ret_var: Option<String> = match exit_shape {
+            ArmExitShape::DirectReturn => {
                 if !non_excl_writes.is_empty() {
                     continue;
                 }
                 None
             }
-            ArmExitMode::LabeledExit | ArmExitMode::SwitchBreak => {
+            ArmExitShape::LabeledExit { .. } | ArmExitShape::SwitchBreak => {
                 if non_excl_writes.len() > 1 {
                     continue;
                 }
                 non_excl_writes.pop()
             }
+        };
+
+        let mode = match exit_shape {
+            ArmExitShape::LabeledExit {
+                exit_label,
+                throw_var,
+            } => ArmExitMode::LabeledExit {
+                exit_label,
+                ret_var: ret_var.as_deref(),
+                throw_var,
+            },
+            ArmExitShape::SwitchBreak => ArmExitMode::SwitchBreak {
+                ret_var: ret_var.as_deref(),
+            },
+            ArmExitShape::DirectReturn => ArmExitMode::DirectReturn,
         };
 
         // Collect live-in parent locals/params read inside the arm. If `ret_var` exists, also
@@ -573,7 +568,7 @@ fn outline_switch_cases(
             if ctx.local_names.contains(name)
                 && !exclusive_locals.contains(name)
                 && !catch_bindings.contains(name)
-                && helper_throw_var.as_deref() != Some(name.as_str())
+                && helper_throw_var != Some(name.as_str())
             {
                 live_in.insert(name.clone());
             }
@@ -586,21 +581,13 @@ fn outline_switch_cases(
         }
 
         // Build the outlined helper body.
-        let mut helper_body = std::mem::take(&mut case.body);
-        rewrite_arm_exits(
-            &mut helper_body,
-            mode,
-            enclosing_label,
-            ret_var.as_deref(),
-            helper_throw_var.as_deref(),
-            0,
-            0,
-        );
+        let mut helper_body = std::mem::take(case.body_mut());
+        rewrite_arm_exits(&mut helper_body, mode, 0, 0);
         let mut helper_lets: Vec<(String, Option<Expr>)> =
             exclusive_locals.iter().map(|n| (n.clone(), None)).collect();
-        if let Some(tv) = &helper_throw_var {
+        if let Some(tv) = helper_throw_var {
             if !exclusive_locals.contains(tv) && !live_in.contains(tv) {
-                helper_lets.push((tv.clone(), None));
+                helper_lets.push((tv.to_owned(), None));
             }
         }
         if !helper_lets.is_empty() {
@@ -618,22 +605,32 @@ fn outline_switch_cases(
         ctx.removed_from_parent.extend(exclusive_locals);
 
         let call_expr = jsast::call(jsast::id(&helper_name), arg_exprs);
-        case.body = match mode {
+        *case.body_mut() = match mode {
             ArmExitMode::DirectReturn => vec![Stmt::Return(Some(call_expr))],
-            ArmExitMode::LabeledExit => {
+            ArmExitMode::LabeledExit {
+                exit_label,
+                ret_var,
+                ..
+            } => {
                 let mut stmts = Vec::with_capacity(2);
                 if let Some(rv) = ret_var {
-                    stmts.push(jsast::assign_stmt(jsast::id(rv), call_expr));
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(rv),
+                        call_expr,
+                    ));
                 } else {
                     stmts.push(Stmt::ExprStmt(call_expr));
                 }
-                stmts.push(Stmt::Break(enclosing_label.map(str::to_owned)));
+                stmts.push(Stmt::Break(Some(exit_label.to_owned())));
                 stmts
             }
-            ArmExitMode::SwitchBreak => {
+            ArmExitMode::SwitchBreak { ret_var } => {
                 let mut stmts = Vec::with_capacity(2);
                 if let Some(rv) = ret_var {
-                    stmts.push(jsast::assign_stmt(jsast::id(rv), call_expr));
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(rv),
+                        call_expr,
+                    ));
                 } else {
                     stmts.push(Stmt::ExprStmt(call_expr));
                 }
@@ -653,7 +650,7 @@ mod tests {
         let mut try_body: Vec<Stmt> = (0..excl_count)
             .map(|i| {
                 jsast::assign_stmt(
-                    jsast::id(format!("v{}", start_idx + i)),
+                    jsast::AssignTarget::ident(format!("v{}", start_idx + i)),
                     jsast::binary(BinOp::Add, jsast::id("x"), jsast::num(i as f64)),
                 )
             })
@@ -661,7 +658,7 @@ mod tests {
         let sum = (0..excl_count).fold(jsast::num(0.0), |acc, i| {
             jsast::binary(BinOp::Add, acc, jsast::id(format!("v{}", start_idx + i)))
         });
-        try_body.push(jsast::assign_stmt(jsast::id("ret"), sum));
+        try_body.push(jsast::assign_stmt(jsast::AssignTarget::ident("ret"), sum));
         vec![
             Stmt::TryCatch {
                 body: try_body,
@@ -677,23 +674,17 @@ mod tests {
             (0..90).map(|i| (format!("v{i}"), None)).collect();
         decls.push(("ret".to_owned(), None));
         let mut cases = vec![
-            jsast::SwitchCase {
-                tests: vec![jsast::num(0.0)],
-                body: mk_try_arm(case0_excl, 0),
-            },
-            jsast::SwitchCase {
-                tests: vec![jsast::num(1.0)],
-                body: mk_try_arm(case1_excl, 30),
-            },
+            jsast::SwitchCase::single(jsast::num(0.0), mk_try_arm(case0_excl, 0)),
+            jsast::SwitchCase::single(jsast::num(1.0), mk_try_arm(case1_excl, 30)),
         ];
         for c in 2..6 {
-            cases.push(jsast::SwitchCase {
-                tests: vec![jsast::num(c as f64)],
-                body: vec![
-                    jsast::assign_stmt(jsast::id("ret"), jsast::num(c as f64)),
+            cases.push(jsast::SwitchCase::single(
+                jsast::num(c as f64),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("ret"), jsast::num(c as f64)),
                     Stmt::Break(None),
                 ],
-            });
+            ));
         }
         let sw = Stmt::Switch(jsast::id("tag"), cases);
         let core = if wrap_in_loop {

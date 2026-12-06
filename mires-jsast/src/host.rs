@@ -31,35 +31,95 @@ impl JsTypeof {
     }
 }
 
-/// Failure when lowering a [`HostOperation`] into a JavaScript expression.
+/// Failure when binding a dynamic argument slice to a [`HostOperation`] via
+/// [`HostOperation::bind`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostLowerError {
-    /// [`HostOperation::lower_array`] was called on an operation that does not accept an argument array.
-    ArrayUnsupported(HostOperation),
-    /// The caller provided a different number of arguments than [`HostOperation::arity`].
-    ArityMismatch {
-        operation: HostOperation,
-        expected: usize,
-        found: usize,
-    },
+pub struct HostArityError {
+    pub operation: HostOperation,
+    pub expected: usize,
+    pub found: usize,
 }
 
-impl fmt::Display for HostLowerError {
+impl fmt::Display for HostArityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "host operation {:?} takes {} arguments",
+            self.operation, self.expected
+        )
+    }
+}
+
+impl std::error::Error for HostArityError {}
+
+/// How [`HostCall::Invoke`] or [`HostCall::Construct`] supplies its argument list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostArgList {
+    /// A Rust slice fat-pointer record (`{ $b, $o, $l }`) sliced at the call boundary.
+    Slice(Expr),
+    /// A proven-private JavaScript array passed directly to `Reflect.{apply,construct}` without
+    /// Rust slice conversion. The array allocation remains charged to the caller.
+    Array(Expr),
+}
+
+impl HostArgList {
+    fn into_expr_and_lower(self) -> (Expr, fn(Expr) -> Expr) {
         match self {
-            Self::ArrayUnsupported(_) => {
-                f.write_str("only invocation and construction accept an argument array")
-            }
-            Self::ArityMismatch {
-                operation,
-                expected,
-                ..
-            } => write!(f, "host operation {operation:?} takes {expected} arguments"),
+            Self::Slice(expr) => (expr, slice_to_arg_array),
+            Self::Array(expr) => (expr, std::convert::identity),
         }
     }
 }
 
-impl std::error::Error for HostLowerError {}
+/// An arity-verified dynamic host operation ready for infallible JavaScript lowering.
+///
+/// Every variant carries the exact operand expressions required by its operation, and
+/// [`HostArgList::Array`] is only representable on [`HostCall::Invoke`] and
+/// [`HostCall::Construct`], eliminating runtime arity and array-support errors from lowering.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostCall {
+    Undefined,
+    Null,
+    IsUndefined(Expr),
+    IsNull(Expr),
+    Truthy(Expr),
+    StrictEq {
+        lhs: Expr,
+        rhs: Expr,
+    },
+    Add {
+        lhs: Expr,
+        rhs: Expr,
+    },
+    TypeIs {
+        kind: JsTypeof,
+        value: Expr,
+    },
+    IsObject(Expr),
+    IsInteger(Expr),
+    BigIntRange {
+        value: Expr,
+        min: Expr,
+        max: Expr,
+    },
+    Erase(Expr),
+    Invoke {
+        callee: Expr,
+        receiver: Expr,
+        args: HostArgList,
+    },
+    Construct {
+        ctor: Expr,
+        args: HostArgList,
+    },
+    Uint8ArrayFromBytes(Expr),
+    Uint8ArrayLength(Expr),
+    Uint8ArrayIntoBytes {
+        source: Expr,
+        dest: Expr,
+    },
+    Abort(Expr),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostOperation {
@@ -175,78 +235,190 @@ impl HostOperation {
         )
     }
 
-    pub fn lower(self, arguments: Vec<Expr>) -> Result<Expr, HostLowerError> {
-        self.lower_with(arguments, false)
+    /// Binds a dynamic argument slice to this operation, validating its arity once and returning a
+    /// typed [`HostCall`] whose lowering is infallible.
+    ///
+    /// [`Self::Invoke`] and [`Self::Construct`] receive [`HostArgList::Slice`]; callers with a
+    /// proven-private JS argument array construct [`HostCall::Invoke`] or [`HostCall::Construct`]
+    /// directly with [`HostArgList::Array`].
+    pub fn bind(self, arguments: Vec<Expr>) -> Result<HostCall, HostArityError> {
+        let found = arguments.len();
+        let expected = self.arity();
+        let mismatch = || HostArityError {
+            operation: self,
+            expected,
+            found,
+        };
+        let mut iter = arguments.into_iter();
+        if found != expected {
+            return Err(mismatch());
+        }
+        let mut next = || iter.next().expect("length checked against arity");
+        Ok(match self {
+            Self::Undefined => HostCall::Undefined,
+            Self::Null => HostCall::Null,
+            Self::IsUndefined => HostCall::IsUndefined(next()),
+            Self::IsNull => HostCall::IsNull(next()),
+            Self::Truthy => HostCall::Truthy(next()),
+            Self::StrictEq => HostCall::StrictEq {
+                lhs: next(),
+                rhs: next(),
+            },
+            Self::Add => HostCall::Add {
+                lhs: next(),
+                rhs: next(),
+            },
+            Self::TypeIs(kind) => HostCall::TypeIs {
+                kind,
+                value: next(),
+            },
+            Self::IsObject => HostCall::IsObject(next()),
+            Self::IsInteger => HostCall::IsInteger(next()),
+            Self::BigIntRange => HostCall::BigIntRange {
+                value: next(),
+                min: next(),
+                max: next(),
+            },
+            Self::Erase => HostCall::Erase(next()),
+            Self::Invoke => HostCall::Invoke {
+                callee: next(),
+                receiver: next(),
+                args: HostArgList::Slice(next()),
+            },
+            Self::Construct => HostCall::Construct {
+                ctor: next(),
+                args: HostArgList::Slice(next()),
+            },
+            Self::Uint8ArrayFromBytes => HostCall::Uint8ArrayFromBytes(next()),
+            Self::Uint8ArrayLength => HostCall::Uint8ArrayLength(next()),
+            Self::Uint8ArrayIntoBytes => HostCall::Uint8ArrayIntoBytes {
+                source: next(),
+                dest: next(),
+            },
+            Self::Abort => HostCall::Abort(next()),
+        })
+    }
+}
+
+impl HostCall {
+    /// Returns the marker-level [`HostOperation`] corresponding to this call.
+    pub const fn operation(&self) -> HostOperation {
+        match self {
+            Self::Undefined => HostOperation::Undefined,
+            Self::Null => HostOperation::Null,
+            Self::IsUndefined(_) => HostOperation::IsUndefined,
+            Self::IsNull(_) => HostOperation::IsNull,
+            Self::Truthy(_) => HostOperation::Truthy,
+            Self::StrictEq { .. } => HostOperation::StrictEq,
+            Self::Add { .. } => HostOperation::Add,
+            Self::TypeIs { kind, .. } => HostOperation::TypeIs(*kind),
+            Self::IsObject(_) => HostOperation::IsObject,
+            Self::IsInteger(_) => HostOperation::IsInteger,
+            Self::BigIntRange { .. } => HostOperation::BigIntRange,
+            Self::Erase(_) => HostOperation::Erase,
+            Self::Invoke { .. } => HostOperation::Invoke,
+            Self::Construct { .. } => HostOperation::Construct,
+            Self::Uint8ArrayFromBytes(_) => HostOperation::Uint8ArrayFromBytes,
+            Self::Uint8ArrayLength(_) => HostOperation::Uint8ArrayLength,
+            Self::Uint8ArrayIntoBytes { .. } => HostOperation::Uint8ArrayIntoBytes,
+            Self::Abort(_) => HostOperation::Abort,
+        }
     }
 
-    /// Calls with a proven private argument array need no Rust slice conversion.
-    /// The JavaScript array remains an allocation charged to the caller.
-    pub fn lower_array(self, arguments: Vec<Expr>) -> Result<Expr, HostLowerError> {
-        if !matches!(self, Self::Invoke | Self::Construct) {
-            return Err(HostLowerError::ArrayUnsupported(self));
-        }
-        self.lower_with(arguments, true)
+    /// Operand evaluation policy for this call.
+    pub fn evaluation(&self) -> OperandEvaluation {
+        self.operation().evaluation()
     }
 
-    fn lower_with(self, arguments: Vec<Expr>, array: bool) -> Result<Expr, HostLowerError> {
-        if arguments.len() != self.arity() {
-            return Err(HostLowerError::ArityMismatch {
-                operation: self,
-                expected: self.arity(),
-                found: arguments.len(),
-            });
-        }
-        if self.evaluation() == OperandEvaluation::Materialize
-            && arguments.iter().any(|value| !captured(value))
-        {
-            let params = (0..arguments.len())
-                .map(|index| format!("$host{index}"))
-                .collect::<Vec<_>>();
-            let values = params.iter().cloned().map(jsast::id).collect::<Vec<_>>();
-            return Ok(jsast::call(
-                jsast::arrow(params, self.emit(&values, array)),
-                arguments,
-            ));
-        }
-        Ok(self.emit(&arguments, array))
+    /// Whether this call can raise a catchable JavaScript exception.
+    pub fn may_throw(&self) -> bool {
+        self.operation().may_throw()
     }
 
-    fn emit(self, values: &[Expr], array: bool) -> Expr {
-        let one = || values[0].clone();
+    /// Lowers this arity-verified host call into a JavaScript expression.
+    ///
+    /// Materializes uncaptured operands once before operations that repeat operands or inspect
+    /// host properties, preserving left-to-right Rust argument evaluation order.
+    pub fn lower(self) -> Expr {
         match self {
             Self::Undefined => jsast::undefined(),
             Self::Null => jsast::null(),
-            Self::IsUndefined => jsast::binary(BinOp::StrictEq, one(), jsast::undefined()),
-            Self::IsNull => jsast::binary(BinOp::StrictEq, one(), jsast::null()),
-            Self::Truthy => jsast::not(jsast::not(one())),
-            Self::StrictEq => jsast::binary(BinOp::StrictEq, one(), values[1].clone()),
-            Self::Add => jsast::rt_call("host_add", values.to_vec()),
-            Self::TypeIs(kind) => jsast::binary(
+            Self::IsUndefined(value) => jsast::binary(BinOp::StrictEq, value, jsast::undefined()),
+            Self::IsNull(value) => jsast::binary(BinOp::StrictEq, value, jsast::null()),
+            Self::Truthy(value) => jsast::not(jsast::not(value)),
+            Self::StrictEq { lhs, rhs } => jsast::binary(BinOp::StrictEq, lhs, rhs),
+            Self::Add { lhs, rhs } => materialize([lhs, rhs], |[lhs, rhs]| {
+                jsast::rt_call("host_add", vec![lhs, rhs])
+            }),
+            Self::TypeIs { kind, value } => jsast::binary(
                 BinOp::StrictEq,
-                jsast::unary(UnOp::TypeOf, one()),
+                jsast::unary(UnOp::TypeOf, value),
                 jsast::string(kind.as_str()),
             ),
-            Self::IsObject => jsast::binary(
-                BinOp::And,
-                jsast::binary(BinOp::StrictNe, one(), jsast::null()),
+            Self::IsObject(value) => materialize([value], |[value]| {
                 jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::unary(UnOp::TypeOf, one()),
-                    jsast::string("object"),
-                ),
-            ),
-            Self::IsInteger => jsast::method_call(jsast::id("Number"), "isInteger", vec![one()]),
-            Self::BigIntRange => jsast::binary(
-                BinOp::And,
-                jsast::binary(BinOp::Ge, one(), values[1].clone()),
-                jsast::binary(BinOp::Le, one(), values[2].clone()),
-            ),
-            Self::Erase => one(),
-            Self::Uint8ArrayFromBytes => jsast::rt_call("u8array_from_bytes", vec![one()]),
-            Self::Uint8ArrayLength => jsast::rt_call("u8array_length", vec![one()]),
-            Self::Uint8ArrayIntoBytes => jsast::rt_call("u8array_into_bytes", values.to_vec()),
-            Self::Abort => {
-                let message = match one() {
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, value.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, value),
+                        jsast::string("object"),
+                    ),
+                )
+            }),
+            Self::IsInteger(value) => materialize([value], |[value]| {
+                jsast::method_call(jsast::id("Number"), "isInteger", vec![value])
+            }),
+            Self::BigIntRange { value, min, max } => {
+                materialize([value, min, max], |[value, min, max]| {
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Ge, value.clone(), min),
+                        jsast::binary(BinOp::Le, value, max),
+                    )
+                })
+            }
+            Self::Erase(value) => value,
+            Self::Invoke {
+                callee,
+                receiver,
+                args,
+            } => {
+                let (arg_expr, lower_args) = args.into_expr_and_lower();
+                materialize(
+                    [callee, receiver, arg_expr],
+                    |[callee, receiver, arg_expr]| {
+                        jsast::method_call(
+                            jsast::id("Reflect"),
+                            "apply",
+                            vec![callee, receiver, lower_args(arg_expr)],
+                        )
+                    },
+                )
+            }
+            Self::Construct { ctor, args } => {
+                let (arg_expr, lower_args) = args.into_expr_and_lower();
+                materialize([ctor, arg_expr], |[ctor, arg_expr]| {
+                    jsast::method_call(
+                        jsast::id("Reflect"),
+                        "construct",
+                        vec![ctor, lower_args(arg_expr)],
+                    )
+                })
+            }
+            Self::Uint8ArrayFromBytes(bytes) => materialize([bytes], |[bytes]| {
+                jsast::rt_call("u8array_from_bytes", vec![bytes])
+            }),
+            Self::Uint8ArrayLength(arr) => {
+                materialize([arr], |[arr]| jsast::rt_call("u8array_length", vec![arr]))
+            }
+            Self::Uint8ArrayIntoBytes { source, dest } => {
+                materialize([source, dest], |[source, dest]| {
+                    jsast::rt_call("u8array_into_bytes", vec![source, dest])
+                })
+            }
+            Self::Abort(message) => materialize([message], |[message]| {
+                let message = match message {
                     literal @ Expr::Str(_) => literal,
                     value => jsast::cond(
                         jsast::binary(
@@ -259,39 +431,33 @@ impl HostOperation {
                     ),
                 };
                 jsast::rt_call("js_abort", vec![message])
-            }
-            Self::Invoke | Self::Construct => {
-                let arguments = values.last().unwrap();
-                let array = if array {
-                    arguments.clone()
-                } else {
-                    jsast::method_call(
-                        ptr::slot_buf(arguments.clone()),
-                        "slice",
-                        vec![
-                            ptr::slot_off(arguments.clone()),
-                            jsast::binary(
-                                BinOp::Add,
-                                ptr::slot_off(arguments.clone()),
-                                ptr::slot_len(arguments.clone()),
-                            ),
-                        ],
-                    )
-                };
-                let mut args = values[..values.len() - 1].to_vec();
-                args.push(array);
-                jsast::method_call(
-                    jsast::id("Reflect"),
-                    if self == Self::Invoke {
-                        "apply"
-                    } else {
-                        "construct"
-                    },
-                    args,
-                )
-            }
+            }),
         }
     }
+}
+
+fn materialize<const N: usize>(args: [Expr; N], build: impl FnOnce([Expr; N]) -> Expr) -> Expr {
+    if args.iter().all(captured) {
+        return build(args);
+    }
+    let params: [String; N] = std::array::from_fn(|index| format!("$host{index}"));
+    let bound: [Expr; N] = std::array::from_fn(|index| jsast::id(params[index].clone()));
+    jsast::call(jsast::arrow(params.into(), build(bound)), args.into())
+}
+
+fn slice_to_arg_array(arguments: Expr) -> Expr {
+    jsast::method_call(
+        ptr::slot_buf(arguments.clone()),
+        "slice",
+        vec![
+            ptr::slot_off(arguments.clone()),
+            jsast::binary(
+                BinOp::Add,
+                ptr::slot_off(arguments.clone()),
+                ptr::slot_len(arguments),
+            ),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -302,7 +468,7 @@ mod tests {
         let arguments = (0..operation.arity())
             .map(|index| jsast::call(jsast::id("read"), vec![jsast::num(index as f64)]))
             .collect();
-        jsast::expr_to_string(&operation.lower(arguments).unwrap())
+        jsast::expr_to_string(&operation.bind(arguments).unwrap().lower())
     }
 
     #[test]
@@ -422,11 +588,13 @@ assert.deepEqual(trace, [0, 1, 'construct']);
             "abort",
         ] {
             let operation = HostOperation::from_marker(marker).unwrap();
+            let bound = operation
+                .bind(vec![jsast::null(); operation.arity()])
+                .unwrap();
+            assert_eq!(bound.operation(), operation);
+            let _ = bound.lower();
             assert!(operation
-                .lower(vec![jsast::null(); operation.arity()])
-                .is_ok());
-            assert!(operation
-                .lower(vec![jsast::null(); operation.arity() + 1])
+                .bind(vec![jsast::null(); operation.arity() + 1])
                 .is_err());
         }
         assert_eq!(HostOperation::from_marker("unknown"), None);
@@ -438,7 +606,7 @@ assert.deepEqual(trace, [0, 1, 'construct']);
             let arguments = (0..operation.arity())
                 .map(|index| jsast::id(format!("a{index}")))
                 .collect();
-            jsast::expr_to_string(&operation.lower(arguments).unwrap())
+            jsast::expr_to_string(&operation.bind(arguments).unwrap().lower())
         };
         assert_eq!(
             spelled(HostOperation::Uint8ArrayFromBytes),
@@ -472,11 +640,7 @@ assert.deepEqual(trace, [0, 1, 'construct']);
             assert!(!HostOperation::from_marker(marker).unwrap().may_throw());
         }
         assert_eq!(
-            jsast::expr_to_string(
-                &HostOperation::Abort
-                    .lower(vec![jsast::string("boom")])
-                    .unwrap()
-            ),
+            jsast::expr_to_string(&HostCall::Abort(jsast::string("boom")).lower()),
             "__rt.js_abort(\"boom\")"
         );
         assert_eq!(
@@ -488,16 +652,44 @@ assert.deepEqual(trace, [0, 1, 'construct']);
             Some(HostOperation::TypeIs(JsTypeof::String))
         );
         assert_eq!(
-            HostOperation::Add.lower(vec![]),
-            Err(HostLowerError::ArityMismatch {
+            HostOperation::Add.bind(vec![]),
+            Err(HostArityError {
                 operation: HostOperation::Add,
                 expected: 2,
                 found: 0,
             })
         );
         assert_eq!(
-            HostOperation::Add.lower_array(vec![jsast::null(), jsast::null()]),
-            Err(HostLowerError::ArrayUnsupported(HostOperation::Add))
+            jsast::expr_to_string(
+                &HostCall::Invoke {
+                    callee: jsast::id("f"),
+                    receiver: jsast::id("r"),
+                    args: HostArgList::Array(jsast::id("xs")),
+                }
+                .lower()
+            ),
+            "Reflect.apply(f, r, xs)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &HostCall::Construct {
+                    ctor: jsast::id("C"),
+                    args: HostArgList::Array(jsast::id("xs")),
+                }
+                .lower()
+            ),
+            "Reflect.construct(C, xs)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &HostCall::Invoke {
+                    callee: jsast::id("f"),
+                    receiver: jsast::id("r"),
+                    args: HostArgList::Slice(jsast::id("s")),
+                }
+                .lower()
+            ),
+            "Reflect.apply(f, r, s.$b.slice(s.$o, s.$o + s.$l))"
         );
     }
 

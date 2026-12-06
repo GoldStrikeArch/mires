@@ -30,8 +30,11 @@ mod opt;
 #[cfg(test)]
 mod tests;
 
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::ptr;
+
 use crate::jir::types::{TypeId, TypeTable};
-use crate::jsast::{self, Expr};
+use crate::jsast::{self, BinOp, Expr};
 use crate::opts::StrRepr;
 
 use super::js::value;
@@ -47,14 +50,255 @@ pub use fat_bodies::{
 };
 #[allow(
     unused_imports,
-    reason = "re-exported for driver.rs integration with hoisted ASCII statics"
+    reason = "re-exported for driver.rs integration with hoisted ASCII statics and fat-str roles"
 )]
 pub use opt::fat_str::{
     rewrite_bytes_str_to_bstr_of, rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes,
-    FatStrOptCtx,
+    FatStrFnRole, FatStrOptCtx,
 };
 pub use opt::rewrite_with_ascii_statics;
 pub use opt::{leftover_helper, rewrite};
+
+/// Calls a canonical `__rt.<helper>(args...)` shim function from [`ShimHelper`].
+#[inline]
+pub(super) fn rt_call(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    jsast::rt_call(helper.name(), args)
+}
+
+/// References a canonical `__rt.<helper>` member from [`ShimHelper`].
+#[inline]
+pub(super) fn rt_member_expr(helper: ShimHelper) -> Expr {
+    jsast::member(jsast::id("__rt"), helper.name())
+}
+
+/// Zero-cost carrier for a JavaScript expression holding a UTF-16 host string (`String`).
+///
+/// Distinct from [`ByteStrExpr`] (Latin-1 UTF-8 byte string) and [`FatStrSliceExpr`]
+/// (`{ $b, $o, $l }` UTF-8 byte slice) so string representations cannot be silently mixed.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HostStrExpr(Expr);
+
+impl HostStrExpr {
+    /// Wraps an expression known to evaluate to a UTF-16 JavaScript host string.
+    #[inline]
+    pub(crate) fn from_host(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Builds a UTF-16 host string literal.
+    #[inline]
+    pub(crate) fn literal(text: &str) -> Self {
+        Self(jsast::string(text))
+    }
+
+    /// Builds `String.fromCodePoint(point)` for one Unicode scalar value.
+    #[inline]
+    pub(crate) fn from_code_point(point: Expr) -> Self {
+        Self(jsast::method_call(
+            jsast::id("String"),
+            "fromCodePoint",
+            vec![point],
+        ))
+    }
+
+    /// Encodes this host string into a `js-str=bytes` Latin-1 byte string (`__rt.bstr_in`).
+    ///
+    /// A string literal constructed by the compiler itself is already encoded as a byte string.
+    #[inline]
+    pub(crate) fn encode_to_bytes(self) -> ByteStrExpr {
+        match self.0 {
+            Expr::Str(_) => ByteStrExpr(self.0),
+            value => ByteStrExpr(rt_call(ShimHelper::BstrIn, vec![value])),
+        }
+    }
+
+    /// Encodes this host string into a `{ $b, $o, $l }` fat UTF-8 byte slice (`__rt.str_bytes`).
+    #[inline]
+    pub(crate) fn encode_to_fat_slice(self) -> FatStrSliceExpr {
+        FatStrSliceExpr(rt_call(ShimHelper::StrBytes, vec![self.0]))
+    }
+
+    /// Encodes this host string into the active non-UTF-16 Rust `&str` representation.
+    #[inline]
+    pub(crate) fn encode_for(self, mode: StrHostMode) -> Expr {
+        match mode {
+            StrHostMode::Bytes => self.encode_to_bytes().into_expr(),
+            StrHostMode::FatSlice => self.encode_to_fat_slice().into_expr(),
+        }
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    pub(crate) fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a JavaScript expression holding a `js-str=bytes` Latin-1 UTF-8 byte
+/// string (code units `0..256`, `.length` = Rust UTF-8 byte length).
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ByteStrExpr(Expr);
+
+impl ByteStrExpr {
+    /// Wraps an expression known to evaluate to a Latin-1 UTF-8 byte string.
+    #[inline]
+    pub(crate) fn from_bytes(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Encodes a Rust `&str` literal into a Latin-1 byte-string literal.
+    #[inline]
+    pub(crate) fn literal(text: &str) -> Self {
+        Self(jsast::string(byte_string(text)))
+    }
+
+    /// Wraps an already byte-encoded Latin-1 string literal (`byte_string(...)` output).
+    #[inline]
+    pub(crate) fn from_encoded_literal(encoded: impl Into<String>) -> Self {
+        Self(jsast::string(encoded))
+    }
+
+    /// Builds the empty byte-string literal `""`.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self(jsast::string(""))
+    }
+
+    /// Builds `__rt.bstr_char(point)` for one Unicode scalar value.
+    #[inline]
+    pub(crate) fn from_char(point: Expr) -> Self {
+        Self(rt_call(ShimHelper::BstrChar, vec![point]))
+    }
+
+    /// Builds `__rt.bstr_of(buf, off, len)` from raw byte-slice components.
+    #[inline]
+    pub(crate) fn from_slice_parts(buf: Expr, off: Expr, len: Expr) -> Self {
+        Self(rt_call(ShimHelper::BstrOf, vec![buf, off, len]))
+    }
+
+    /// Extracts the Latin-1 byte-string `.s` field of a universal `NativeString` (`{ s, cap }`).
+    #[inline]
+    pub(crate) fn from_nstr_field(nstr: Expr) -> Self {
+        Self(jsast::member(nstr, "s"))
+    }
+
+    /// Decodes this byte string back into a UTF-16 JavaScript host string (`__rt.bstr_out`),
+    /// eliding the call for pure-ASCII string literals.
+    #[inline]
+    pub(crate) fn decode_to_host(self) -> HostStrExpr {
+        match self.0 {
+            Expr::Str(text) if text.is_ascii() => HostStrExpr(Expr::Str(text)),
+            value => HostStrExpr(rt_call(ShimHelper::BstrOut, vec![value])),
+        }
+    }
+
+    /// Converts this byte string into a `{ $b, $o, $l }` fat UTF-8 byte slice (`__rt.bstr_bytes`).
+    #[inline]
+    pub(crate) fn into_fat_slice(self) -> FatStrSliceExpr {
+        FatStrSliceExpr(rt_call(ShimHelper::BstrBytes, vec![self.0]))
+    }
+
+    /// Lowers UTF-8 case folding (`__rt.bstr_to_lowercase` / `__rt.bstr_to_uppercase`).
+    #[inline]
+    pub(crate) fn into_case(self, uppercase: bool) -> Self {
+        let helper = if uppercase {
+            ShimHelper::BstrToUppercase
+        } else {
+            ShimHelper::BstrToLowercase
+        };
+        Self(rt_call(helper, vec![self.0]))
+    }
+
+    /// Borrows the underlying JS AST expression.
+    #[inline]
+    #[allow(dead_code, reason = "symmetry accessor for representation carriers")]
+    pub(crate) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    pub(crate) fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a JavaScript expression holding a fat `{ $b, $o, $l }` UTF-8 byte slice
+/// (`StrHostMode::FatSlice`).
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FatStrSliceExpr(Expr);
+
+impl FatStrSliceExpr {
+    /// Wraps an expression known to evaluate to a `{ $b, $o, $l }` fat UTF-8 byte slice.
+    #[inline]
+    pub(crate) fn from_slice(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Constructs a `{ $b, $o, $l }` fat slice literal from its components.
+    #[inline]
+    pub(crate) fn from_parts(buf: Expr, off: Expr, len: Expr) -> Self {
+        Self(ptr::fat_slice(buf, off, len))
+    }
+
+    /// Reads `self.$b`.
+    #[inline]
+    pub(crate) fn buf(&self) -> Expr {
+        ptr::slot_buf(self.0.clone())
+    }
+
+    /// Reads `self.$o`.
+    #[inline]
+    pub(crate) fn off(&self) -> Expr {
+        ptr::slot_off(self.0.clone())
+    }
+
+    /// Reads `self.$l`.
+    #[inline]
+    pub(crate) fn len(&self) -> Expr {
+        ptr::slot_len(self.0.clone())
+    }
+
+    /// Reads `self.$s`.
+    #[inline]
+    pub(crate) fn scale(&self) -> Expr {
+        ptr::slot_scale(self.0.clone())
+    }
+
+    /// Decodes this fat UTF-8 slice into a UTF-16 JavaScript host string (`__rt.fstr_out`).
+    #[inline]
+    pub(crate) fn decode_to_host(self) -> HostStrExpr {
+        HostStrExpr(rt_call(ShimHelper::FstrOut, vec![self.0]))
+    }
+
+    /// Converts this fat UTF-8 slice into a `js-str=bytes` Latin-1 byte string:
+    /// `s.$l === 0 ? "" : __rt.bstr_of(s.$b, s.$o, s.$l)`.
+    #[inline]
+    pub(crate) fn into_byte_str(self) -> ByteStrExpr {
+        let bstr = ByteStrExpr::from_slice_parts(self.buf(), self.off(), self.len());
+        ByteStrExpr(jsast::cond(
+            jsast::binary(BinOp::StrictEq, self.len(), jsast::num(0)),
+            ByteStrExpr::empty().into_expr(),
+            bstr.into_expr(),
+        ))
+    }
+
+    /// Borrows the underlying JS AST expression.
+    #[inline]
+    #[allow(dead_code, reason = "symmetry accessor for representation carriers")]
+    pub(crate) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    pub(crate) fn into_expr(self) -> Expr {
+        self.0
+    }
+}
 
 /// How Rust `&str` values cross between Rust and the JavaScript host when `&str` is NOT a plain
 /// UTF-16 JavaScript string.
@@ -69,40 +313,22 @@ pub enum StrHostMode {
 
 /// Host text becoming a Rust `&str` under `mode`.
 pub fn host_in_for(value: Expr, mode: StrHostMode) -> Expr {
-    match mode {
-        StrHostMode::Bytes => host_in(value),
-        StrHostMode::FatSlice => jsast::rt_call("str_bytes", vec![value]),
-    }
+    HostStrExpr::from_host(value).encode_for(mode)
 }
 
 /// Rust `&str` becoming host UTF-16 text under `mode`.
 pub fn host_out_for(value: Expr, mode: StrHostMode) -> Expr {
     match mode {
-        StrHostMode::Bytes => host_out(value),
-        StrHostMode::FatSlice => jsast::rt_call("fstr_out", vec![value]),
-    }
-}
-
-/// `__rt.bstr_in(value)`: host text as the Rust `str` it becomes.
-pub fn host_in(value: Expr) -> Expr {
-    match value {
-        // A literal the lowering spelled itself is already a byte string.
-        Expr::Str(_) => value,
-        value => jsast::rt_call("bstr_in", vec![value]),
-    }
-}
-
-/// `__rt.bstr_out(value)`: a Rust `str` as the host text it encodes.
-pub fn host_out(value: Expr) -> Expr {
-    match value {
-        Expr::Str(text) if text.is_ascii() => Expr::Str(text),
-        value => jsast::rt_call("bstr_out", vec![value]),
+        StrHostMode::Bytes => ByteStrExpr::from_bytes(value).decode_to_host().into_expr(),
+        StrHostMode::FatSlice => FatStrSliceExpr::from_slice(value)
+            .decode_to_host()
+            .into_expr(),
     }
 }
 
 /// Whether `opts` holds a `str` as a byte string.
 pub fn enabled_for(opts: &crate::opts::Opts) -> bool {
-    opts.str_repr == StrRepr::Bytes
+    opts.link.str_repr == StrRepr::Bytes
 }
 
 /// The byte string of `text`: one `char` per UTF-8 byte, each below U+0100.
@@ -122,18 +348,18 @@ pub fn literal_len_for(literal: &str, bytes: bool) -> usize {
 /// A Rust `str` literal under `bytes` mode: the text itself, or its byte string.
 pub fn literal_for(text: &str, bytes: bool) -> Expr {
     if bytes {
-        jsast::string(byte_string(text))
+        ByteStrExpr::literal(text).into_expr()
     } else {
-        jsast::string(text)
+        HostStrExpr::literal(text).into_expr()
     }
 }
 
 /// The Rust text of one `char` code point under `bytes` mode: UTF-16 or UTF-8 byte string.
 pub fn char_text_for(point: Expr, bytes: bool) -> Expr {
     if bytes {
-        jsast::rt_call("bstr_char", vec![point])
+        ByteStrExpr::from_char(point).into_expr()
     } else {
-        jsast::method_call(jsast::id("String"), "fromCodePoint", vec![point])
+        HostStrExpr::from_code_point(point).into_expr()
     }
 }
 

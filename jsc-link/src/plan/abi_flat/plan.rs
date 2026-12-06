@@ -5,16 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::analysis::effects::{Purity, Summaries};
-use crate::analysis::param_use::{self, ParamKind, ParamUse};
+use crate::analysis::param_use::{self, ParamKind, ParamUse, WrittenFields};
 use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline, LowerDecline, OpClass};
 use crate::jir::repr::{
-    AbiRewritten, Carrier, Func, OpKind, PreAbi, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+    AbiRewritten, Carrier, Func, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root,
+    ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, CastKind, DropGlue, ItemId, TypeId, UnaryOp,
+    BodySemantic, CallSemantic, CastKind, DropGlue, ItemId, TypeId, UnaryOp,
 };
 use crate::jir::summary::{self, ItemClass};
 use crate::jir::types::TypeTable;
@@ -31,18 +32,129 @@ use super::shapes::{
     niche_product_result_shape_with_opaque, recursive_shape_with_opaque, scalar_leaf_op,
     scalar_leaf_result, sentinel_result_shape, shape_agrees_with_opaque, signature_shape,
     slice_param, slice_result_shape, tagged_shape_with_opaque, FlatParam, FlatParamKind,
-    FlatResult, FlatResultKind, FlatSig, LaneComponent, NicheProductResultShape, ParamAccess,
-    ProductNode, SentinelResultShape,
+    FlatResult, FlatResultKind, FlatReturnMode, FlatSig, LaneComponent, NicheProductResultShape,
+    ParamAccess, ProductNode, SentinelResultShape,
 };
 use super::zero_offset::{specialize_zero_offset_slices, ZeroOffsetContext};
 
-/// One aggregate-bearing item the physical ABI planner selected or left canonical.
+/// Canonical terminal reason why an item was left on the baseline calling convention.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AbiDecision {
+pub enum AbiReason {
+    NoPhysicalShape,
+    NoDirectCaller,
+    ResultUnused,
+    ResultCarrier,
+    ResultUse,
+    HotnessEvidenceMissing,
+    SpeedGrowthBudget,
+    PlanRetry,
+    PhysicalMeasurement,
+    SummaryItem,
+    SummaryMissing,
+    SummaryBodyUnavailable,
+    SummaryInternsUnavailable,
+    /// Compiler-wide [`Decline`] or summary-validation code mapped onto the physical report's
+    /// terminal-state contract.
+    Terminal(String),
+}
+
+impl AbiReason {
+    /// Maps a compiler-wide [`Decline`] or summary-validation code onto its terminal [`AbiReason`].
+    pub(crate) fn from_code(code: &str) -> Self {
+        match code {
+            "not-considered.no-physical-shape" => Self::NoPhysicalShape,
+            "not-considered.no-direct-caller" => Self::NoDirectCaller,
+            "not-considered.result-unused" => Self::ResultUnused,
+            "legality.result-carrier" => Self::ResultCarrier,
+            "boundary.result-use" => Self::ResultUse,
+            "cost.hotness-evidence-missing" => Self::HotnessEvidenceMissing,
+            "cost.speed-growth-budget" => Self::SpeedGrowthBudget,
+            "validation.plan-retry" => Self::PlanRetry,
+            "validation.physical-measurement" => Self::PhysicalMeasurement,
+            "validation.summary-item" => Self::SummaryItem,
+            "validation.summary-missing" => Self::SummaryMissing,
+            "validation.summary-body-unavailable" => Self::SummaryBodyUnavailable,
+            "validation.summary-interns-unavailable" => Self::SummaryInternsUnavailable,
+            other => Self::Terminal(terminal_reason(other)),
+        }
+    }
+
+    /// Returns the exact sidecar/report string for this reason.
+    #[cfg(test)]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::NoPhysicalShape => "not-considered.no-physical-shape",
+            Self::NoDirectCaller => "not-considered.no-direct-caller",
+            Self::ResultUnused => "not-considered.result-unused",
+            Self::ResultCarrier => "legality.result-carrier",
+            Self::ResultUse => "boundary.result-use",
+            Self::HotnessEvidenceMissing => "cost.hotness-evidence-missing",
+            Self::SpeedGrowthBudget => "cost.speed-growth-budget",
+            Self::PlanRetry => "validation.plan-retry",
+            Self::PhysicalMeasurement => "validation.physical-measurement",
+            Self::SummaryItem => "validation.summary-item",
+            Self::SummaryMissing => "validation.summary-missing",
+            Self::SummaryBodyUnavailable => "validation.summary-body-unavailable",
+            Self::SummaryInternsUnavailable => "validation.summary-interns-unavailable",
+            Self::Terminal(s) => s.as_str(),
+        }
+    }
+}
+
+/// Exclusive physical ABI planner outcome for one item: selected with a concrete shape, or
+/// rejected with an optional candidate shape and typed [`AbiReason`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AbiDecision {
+    Selected {
+        shape: String,
+    },
+    Rejected {
+        shape: Option<String>,
+        reason: AbiReason,
+    },
+}
+
+impl AbiDecision {
+    /// Whether this item was selected for a flattened calling convention.
+    #[inline]
+    pub const fn is_selected(&self) -> bool {
+        matches!(self, Self::Selected { .. })
+    }
+
+    /// The selected or candidate physical signature shape, if any.
+    #[cfg(test)]
+    #[inline]
+    pub fn shape(&self) -> Option<&str> {
+        match self {
+            Self::Selected { shape } => Some(shape.as_str()),
+            Self::Rejected { shape, .. } => shape.as_deref(),
+        }
+    }
+
+    /// The typed rejection reason when [`Self::Rejected`], or `None` when [`Self::Selected`].
+    #[cfg(test)]
+    #[inline]
+    pub const fn reason(&self) -> Option<&AbiReason> {
+        match self {
+            Self::Selected { .. } => None,
+            Self::Rejected { reason, .. } => Some(reason),
+        }
+    }
+
+    fn reject_preserving_shape(self, reason: AbiReason) -> Self {
+        let shape = match self {
+            Self::Selected { shape } => Some(shape),
+            Self::Rejected { shape, .. } => shape,
+        };
+        Self::Rejected { shape, reason }
+    }
+}
+
+/// One aggregate-bearing item's recorded [`AbiDecision`] and [`CrossCrateEvidence`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AbiDecisionRecord {
     pub item: JsName,
-    pub shape: Option<String>,
-    pub selected: bool,
-    pub reason: Option<String>,
+    pub decision: AbiDecision,
     pub cross_crate: CrossCrateEvidence,
 }
 
@@ -50,7 +162,7 @@ pub struct AbiDecision {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CrossCrateEvidence {
     pub summary_available: bool,
-    pub summary_validated: bool,
+    summary_validated: bool,
     pub body_decoded: bool,
     pub caller_count: u32,
     pub crosses_crate: bool,
@@ -58,23 +170,426 @@ pub struct CrossCrateEvidence {
     pub caller_crates: Vec<String>,
 }
 
-/// The whole plan: the callees whose ABI changed, the ones considered and refused, and how many
-/// spill registers the program needs.
+impl CrossCrateEvidence {
+    /// Whether this item's physical summary passed [`summary::PhysicalSummary::validate`].
+    pub const fn is_summary_validated(&self) -> bool {
+        self.summary_validated
+    }
+
+    /// Marks this evidence as backed by a validated physical summary, requiring the unforgeable
+    /// [`summary::ValidatedPhysicalSummary`] proof token.
+    pub(crate) fn mark_validated(&mut self, _proof: summary::ValidatedPhysicalSummary<'_>) {
+        self.summary_validated = true;
+    }
+}
+
+/// Pre-finalization flat ABI plan builder (phase typestate before spill-register and sentinel name
+/// allocation).
+///
+/// Consumed by value in [`PlannedAbi::finalize_generated_names`] to produce a finalized
+/// [`AbiPlan`] whose `spill_names` and `sentinel_err` are guaranteed to match `flat`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PlannedAbi {
+    flat: BTreeMap<ItemId, FlatSig>,
+    names: BTreeMap<ItemId, JsName>,
+    declined: BTreeMap<JsName, Decline>,
+    decisions: BTreeMap<JsName, AbiDecisionRecord>,
+    touched: BTreeSet<JsName>,
+    clones: BTreeMap<JsName, JsName>,
+    pub(super) synthetic_items: BTreeMap<JsName, ItemId>,
+    site_retargets: BTreeMap<JsName, BTreeMap<(RBlockId, usize), ItemId>>,
+    call_retargets: BTreeMap<JsName, crate::lower::CallRetargets>,
+    callers: BTreeMap<ItemId, BTreeSet<JsName>>,
+}
+
+impl PlannedAbi {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.flat.is_empty()
+    }
+
+    pub(crate) fn flat_map(&self) -> &BTreeMap<ItemId, FlatSig> {
+        &self.flat
+    }
+
+    pub(crate) fn clones(&self) -> &BTreeMap<JsName, JsName> {
+        &self.clones
+    }
+
+    pub(crate) fn target_name(&self, item: ItemId) -> Option<&JsName> {
+        self.names.get(&item)
+    }
+
+    pub(crate) fn caller_site_retargets(
+        &self,
+        caller: &JsName,
+    ) -> Option<&BTreeMap<(RBlockId, usize), ItemId>> {
+        self.site_retargets.get(caller)
+    }
+
+    pub(crate) fn has_slice_result(&self) -> bool {
+        self.flat
+            .values()
+            .any(|sig| sig.result.as_ref().is_some_and(FlatResult::is_slice))
+    }
+
+    fn needs_sentinel_err(&self) -> bool {
+        self.flat.values().any(|sig| {
+            sig.result
+                .as_ref()
+                .is_some_and(|r| r.sentinel().is_some() || r.niche_product().is_some())
+        })
+    }
+
+    /// Transactionally registers an in-place (or pre-existing ABI-clone) ByteStr specialization
+    /// for `callee`, updating `decisions`, `names`, `flat`, and `touched`. Returns the target body
+    /// name receiving the specialized signature.
+    pub(crate) fn register_in_place_bstr(
+        &mut self,
+        callee: ItemId,
+        source_name: &JsName,
+        mut sig: FlatSig,
+    ) -> JsName {
+        sig.recompute_spill();
+        self.select(source_name, &sig);
+        let target_name = self
+            .names
+            .entry(callee)
+            .or_insert_with(|| source_name.clone())
+            .clone();
+        self.flat.insert(callee, sig);
+        self.touched.insert(target_name.clone());
+        target_name
+    }
+
+    /// Transactionally registers a newly cloned ByteStr specialization for `source_item`, updating
+    /// `decisions` (if `source_item` wasn't already flat), `clones`, `synthetic_items`, `names`,
+    /// `flat`, and `touched`.
+    pub(crate) fn register_clone_bstr(
+        &mut self,
+        source_item: ItemId,
+        source_name: &JsName,
+        clone_name: JsName,
+        synth_id: ItemId,
+        mut sig: FlatSig,
+    ) {
+        sig.recompute_spill();
+        if !self.flat.contains_key(&source_item) {
+            self.select(source_name, &sig);
+        }
+        self.clones.insert(clone_name.clone(), source_name.clone());
+        self.synthetic_items.insert(clone_name.clone(), synth_id);
+        self.names.insert(synth_id, clone_name.clone());
+        self.flat.insert(synth_id, sig);
+        self.touched.insert(clone_name);
+    }
+
+    /// Records `caller` as a direct caller of an in-place flattened `callee`.
+    pub(crate) fn add_in_place_caller(&mut self, callee: ItemId, caller: JsName) {
+        self.callers
+            .entry(callee)
+            .or_default()
+            .insert(caller.clone());
+        self.touched.insert(caller);
+    }
+
+    /// Transactionally registers a per-call-site retarget from `caller` at `(block, op_idx)` to
+    /// synthetic clone `(synth_id, clone_name)`.
+    pub(crate) fn add_site_retarget(
+        &mut self,
+        caller: JsName,
+        block: RBlockId,
+        op_idx: usize,
+        synth_id: ItemId,
+        clone_name: JsName,
+    ) {
+        self.site_retargets
+            .entry(caller.clone())
+            .or_default()
+            .insert((block, op_idx), synth_id);
+        self.call_retargets
+            .entry(caller.clone())
+            .or_default()
+            .insert(synth_id, clone_name);
+        self.callers
+            .entry(synth_id)
+            .or_default()
+            .insert(caller.clone());
+        self.touched.insert(caller);
+    }
+
+    /// Marks top-level slice parameter `param_pos` of `item` as zero-offset (`off === 0`).
+    pub(super) fn mark_zero_offset_slice(&mut self, item: ItemId, param_pos: usize) -> bool {
+        self.flat
+            .get_mut(&item)
+            .and_then(|sig| sig.params.get_mut(param_pos))
+            .and_then(Option::as_mut)
+            .is_some_and(FlatParam::set_off_zero_slice)
+    }
+
+    /// Marks top-level slice return of `item` as zero-offset (`off === 0`) and updates its derived
+    /// spill count from 2 (`$r1=off, $r2=len`) to 1 (`$r1=len`).
+    pub(super) fn mark_zero_offset_slice_result(&mut self, item: ItemId) -> bool {
+        let Some(sig) = self.flat.get_mut(&item) else {
+            return false;
+        };
+        let changed = sig
+            .result
+            .as_mut()
+            .is_some_and(FlatResult::set_off_zero_slice);
+        if changed {
+            sig.recompute_spill();
+        }
+        changed
+    }
+
+    /// Narrows a direct slice leaf `field_idx` inside recursive parameter `param_pos` of `item`
+    /// from `[Buffer, Offset, Length]` to `[Buffer, Length]`.
+    pub(super) fn mark_zero_offset_recursive_field(
+        &mut self,
+        item: ItemId,
+        param_pos: usize,
+        field_idx: usize,
+    ) -> bool {
+        let Some(rec) = self
+            .flat
+            .get_mut(&item)
+            .and_then(|sig| sig.params.get_mut(param_pos))
+            .and_then(Option::as_mut)
+            .and_then(FlatParam::recursive_mut)
+        else {
+            return false;
+        };
+        let ProductNode::Product { fields, .. } = &mut rec.root else {
+            return false;
+        };
+        let Some(ProductNode::Leaf { components, .. }) = fields.get_mut(field_idx) else {
+            return false;
+        };
+        if components.as_slice()
+            == [
+                LaneComponent::Buffer,
+                LaneComponent::Offset,
+                LaneComponent::Length,
+            ]
+        {
+            *components = vec![LaneComponent::Buffer, LaneComponent::Length];
+            return true;
+        }
+        false
+    }
+
+    /// Refreshes the sidecar decision shape for `item` after a post-pass signature update (e.g.
+    /// zero-offset slice narrowing).
+    pub(super) fn refresh_decision_for_item<F: Borrow<Func>>(
+        &mut self,
+        item: ItemId,
+        funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    ) {
+        let Some(target) = self.names.get(&item) else {
+            return;
+        };
+        let source = self.clones.get(target).unwrap_or(target).clone();
+        let is_synth = self.synthetic_items.values().any(|&id| id == item);
+        let skip_decision = is_synth
+            && funcs
+                .get(&source)
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|f| self.flat.contains_key(&f.borrow().item));
+        if skip_decision {
+            return;
+        }
+        if let Some(sig) = self.flat.get(&item).cloned() {
+            self.select(&source, &sig);
+        }
+    }
+
+    fn consider_mut(&mut self, name: &JsName, default_reason: AbiReason) -> &mut AbiDecisionRecord {
+        self.decisions
+            .entry(name.clone())
+            .or_insert_with(|| AbiDecisionRecord {
+                item: name.clone(),
+                decision: AbiDecision::Rejected {
+                    shape: None,
+                    reason: default_reason,
+                },
+                cross_crate: CrossCrateEvidence::default(),
+            })
+    }
+
+    fn record_evidence(&mut self, name: &JsName, evidence: CrossCrateEvidence) {
+        self.consider_mut(name, AbiReason::NoPhysicalShape)
+            .cross_crate = evidence;
+    }
+
+    fn record_callers(
+        &mut self,
+        table: &BTreeMap<JsName, LinkItem>,
+        name: &JsName,
+        callers: &BTreeSet<JsName>,
+    ) {
+        let Some(record) = self.decisions.get_mut(name) else {
+            return;
+        };
+        let producer = table.get(name).map(|item| item.crate_name.as_str());
+        let caller_crates: BTreeSet<String> = callers
+            .iter()
+            .filter_map(|caller| table.get(caller))
+            .map(|item| item.crate_name.clone())
+            .collect();
+        record.cross_crate.caller_count = callers.len().min(u32::MAX as usize) as u32;
+        record.cross_crate.crosses_crate =
+            producer.is_some_and(|producer| caller_crates.iter().any(|caller| caller != producer));
+        record.cross_crate.caller_crates = caller_crates.into_iter().collect();
+    }
+
+    fn summary_validated(&self, name: &JsName) -> bool {
+        self.decisions
+            .get(name)
+            .is_some_and(|record| record.cross_crate.is_summary_validated())
+    }
+
+    fn record_reason(&mut self, name: &JsName, reason: AbiReason) {
+        let record = self.consider_mut(name, reason.clone());
+        let prev = std::mem::replace(
+            &mut record.decision,
+            AbiDecision::Rejected {
+                shape: None,
+                reason: AbiReason::NoPhysicalShape,
+            },
+        );
+        record.decision = prev.reject_preserving_shape(reason);
+    }
+
+    fn decline(&mut self, name: JsName, decline: Decline) {
+        self.record_reason(&name, AbiReason::from_code(decline.code()));
+        self.declined.insert(name, decline);
+    }
+
+    fn select(&mut self, name: &JsName, sig: &FlatSig) {
+        let record = self.consider_mut(name, AbiReason::NoPhysicalShape);
+        record.decision = AbiDecision::Selected {
+            shape: signature_shape(sig),
+        };
+    }
+
+    /// Copies a canonical source's already selected direct-call targets to its private body.
+    pub(super) fn inherit_clone_retargets(&mut self) {
+        for (clone, source) in self.clones.clone() {
+            let Some(retargets) = self.call_retargets.get(&source).cloned() else {
+                continue;
+            };
+            let entry = self.call_retargets.entry(clone).or_default();
+            for (item, target) in retargets {
+                entry.entry(item).or_insert(target);
+            }
+        }
+    }
+
+    /// Finalizes this pre-allocation plan into an immutable [`AbiPlan`], guaranteeing by
+    /// construction that `spill_names.len() == max(sig.derived_spill())` and `sentinel_err` is
+    /// allocated iff `needs_sentinel_err()`.
+    pub(crate) fn finalize_generated_names(mut self, pool: &mut NamePool) -> AbiPlan {
+        self.inherit_clone_retargets();
+        let registers = self
+            .flat
+            .values()
+            .map(FlatSig::derived_spill)
+            .max()
+            .unwrap_or(0);
+        let mut name_collision = false;
+        let spill_names = match allocate_spill_names_from_pool(registers, pool) {
+            Some(names) => names,
+            None => {
+                name_collision = true;
+                Vec::new()
+            }
+        };
+        let sentinel_err = if !name_collision && self.needs_sentinel_err() {
+            match pool.alloc_suffixed("$se") {
+                Some(name) => Some(name),
+                None => {
+                    name_collision = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if !name_collision {
+            debug_assert_eq!(spill_names.len(), registers as usize);
+            debug_assert_eq!(sentinel_err.is_some(), self.needs_sentinel_err());
+            return AbiPlan {
+                flat: self.flat,
+                names: self.names,
+                declined: self.declined,
+                decisions: self.decisions,
+                touched: self.touched,
+                spill_names,
+                sentinel_err,
+                clones: self.clones,
+                synthetic_items: self.synthetic_items,
+                site_retargets: self.site_retargets,
+                call_retargets: self.call_retargets,
+                callers: self.callers,
+            };
+        }
+        let mut declined = self.declined;
+        let mut decisions = self.decisions;
+        let collision_decline = Decline::Boundary(BoundaryDecline::GeneratedNameCollision);
+        let collision_reason = AbiReason::from_code(collision_decline.code());
+        for name in self.names.into_values() {
+            if let Some(record) = decisions.get_mut(&name) {
+                let prev = std::mem::replace(
+                    &mut record.decision,
+                    AbiDecision::Rejected {
+                        shape: None,
+                        reason: collision_reason.clone(),
+                    },
+                );
+                record.decision = prev.reject_preserving_shape(collision_reason.clone());
+            }
+            declined.insert(name, collision_decline.clone());
+        }
+        for record in decisions.values_mut() {
+            if record.decision.is_selected() {
+                let prev = std::mem::replace(
+                    &mut record.decision,
+                    AbiDecision::Rejected {
+                        shape: None,
+                        reason: collision_reason.clone(),
+                    },
+                );
+                record.decision = prev.reject_preserving_shape(collision_reason.clone());
+            }
+        }
+        AbiPlan {
+            declined,
+            decisions,
+            ..AbiPlan::default()
+        }
+    }
+}
+
+/// The finalized whole-program flat ABI plan: every selected signature, recorded decision,
+/// collision-free spill register binding, and optional sentinel error token.
+///
+/// Finalized plans maintain `self.registers() == self.spill_names().len() as u32` and
+/// `self.sentinel_err.is_some() == self.needs_sentinel_err()`.
 #[derive(Clone, Debug, Default)]
 pub struct AbiPlan {
     pub(super) flat: BTreeMap<ItemId, FlatSig>,
     /// The JavaScript name of every item in `flat`, for the sidecar.
     pub(super) names: BTreeMap<ItemId, JsName>,
     pub(super) declined: BTreeMap<JsName, Decline>,
-    pub(super) decisions: BTreeMap<JsName, AbiDecision>,
+    pub(super) decisions: BTreeMap<JsName, AbiDecisionRecord>,
     /// Every item whose `Func` the plan rewrites: the flat callees and all of their callers.
     pub(super) touched: BTreeSet<JsName>,
-    pub(super) registers: u32,
     /// The name of each register, register 1 first. Allocated against the program's own names
-    /// (see [`allocate_spill_names`]), so it is `$rN` only when nothing else is called that.
+    /// (see [`PlannedAbi::finalize_generated_names`]), so it is `$rN` only when nothing else is
+    /// called that. Its length is the exact peak spill register count (`registers()`).
     pub(super) spill_names: Vec<JsName>,
-    /// Collision-free module-scope sentinel object (`const $se = {};`) allocated when at least
-    /// one selected signature uses [`SentinelResultShape`].
+    /// Collision-free module-scope sentinel object (`const $se = {};`) allocated iff at least
+    /// one selected signature uses [`SentinelResultShape`] or [`NicheProductResultShape`].
     pub(super) sentinel_err: Option<JsName>,
     /// Private flat bodies that retain a canonical exported or indirect entry point.
     pub(super) clones: BTreeMap<JsName, JsName>,
@@ -166,199 +681,21 @@ impl AbiPlan {
             .any(|sig| sig.result.as_ref().is_some_and(|r| r.recursive().is_some()))
     }
 
-    /// Whether this plan requires the module-scope sentinel token (`const $se = {};`).
-    pub(crate) fn needs_sentinel_err(&self) -> bool {
-        self.has_sentinel_result() || self.has_niche_product_result()
-    }
-
     /// The allocated module-scope sentinel binding (`$se`) for [`SentinelResultShape`], if active.
     pub fn sentinel_err_name(&self) -> Option<&JsName> {
         self.sentinel_err.as_ref()
     }
 
+    /// Number of allocated spill registers (`self.spill_names.len() as u32`).
+    #[inline]
+    pub fn registers(&self) -> u32 {
+        self.spill_names.len() as u32
+    }
+
     /// Read-only access to the flat signature map.
+    #[cfg(test)]
     pub(crate) fn flat_map(&self) -> &BTreeMap<ItemId, FlatSig> {
         &self.flat
-    }
-
-    /// Target body JS name currently assigned to `item`, if flattened.
-    pub(crate) fn target_name(&self, item: ItemId) -> Option<&JsName> {
-        self.names.get(&item)
-    }
-
-    /// Per-call-site retargets for `caller`, if any.
-    pub(crate) fn caller_site_retargets(
-        &self,
-        caller: &JsName,
-    ) -> Option<&BTreeMap<(RBlockId, usize), ItemId>> {
-        self.site_retargets.get(caller)
-    }
-
-    /// Transactionally registers an in-place (or pre-existing ABI-clone) ByteStr specialization
-    /// for `callee`, updating `decisions`, `names`, `flat`, and `touched`. Returns the target body
-    /// name receiving the specialized signature.
-    pub(crate) fn register_in_place_bstr(
-        &mut self,
-        callee: ItemId,
-        source_name: &JsName,
-        sig: FlatSig,
-    ) -> JsName {
-        self.select(source_name, &sig);
-        let target_name = self
-            .names
-            .entry(callee)
-            .or_insert_with(|| source_name.clone())
-            .clone();
-        self.flat.insert(callee, sig);
-        self.touched.insert(target_name.clone());
-        target_name
-    }
-
-    /// Transactionally registers a newly cloned ByteStr specialization for `source_item`, updating
-    /// `decisions` (if `source_item` wasn't already flat), `clones`, `synthetic_items`, `names`,
-    /// `flat`, and `touched`.
-    pub(crate) fn register_clone_bstr(
-        &mut self,
-        source_item: ItemId,
-        source_name: &JsName,
-        clone_name: JsName,
-        synth_id: ItemId,
-        sig: FlatSig,
-    ) {
-        if !self.flat.contains_key(&source_item) {
-            self.select(source_name, &sig);
-        }
-        self.clones.insert(clone_name.clone(), source_name.clone());
-        self.synthetic_items.insert(clone_name.clone(), synth_id);
-        self.names.insert(synth_id, clone_name.clone());
-        self.flat.insert(synth_id, sig);
-        self.touched.insert(clone_name);
-    }
-
-    /// Records `caller` as a direct caller of an in-place flattened `callee`.
-    pub(crate) fn add_in_place_caller(&mut self, callee: ItemId, caller: JsName) {
-        self.callers
-            .entry(callee)
-            .or_default()
-            .insert(caller.clone());
-        self.touched.insert(caller);
-    }
-
-    /// Transactionally registers a per-call-site retarget from `caller` at `(block, op_idx)` to
-    /// synthetic clone `(synth_id, clone_name)`.
-    pub(crate) fn add_site_retarget(
-        &mut self,
-        caller: JsName,
-        block: RBlockId,
-        op_idx: usize,
-        synth_id: ItemId,
-        clone_name: JsName,
-    ) {
-        self.site_retargets
-            .entry(caller.clone())
-            .or_default()
-            .insert((block, op_idx), synth_id);
-        self.call_retargets
-            .entry(caller.clone())
-            .or_default()
-            .insert(synth_id, clone_name);
-        self.callers
-            .entry(synth_id)
-            .or_default()
-            .insert(caller.clone());
-        self.touched.insert(caller);
-    }
-
-    /// Marks top-level slice parameter `param_pos` of `item` as zero-offset (`off === 0`).
-    pub(super) fn mark_zero_offset_slice(&mut self, item: ItemId, param_pos: usize) -> bool {
-        self.flat
-            .get_mut(&item)
-            .and_then(|sig| sig.params.get_mut(param_pos))
-            .and_then(Option::as_mut)
-            .is_some_and(FlatParam::set_off_zero_slice)
-    }
-
-    /// Marks top-level slice return of `item` as zero-offset (`off === 0`) and updates its spill
-    /// count from 2 (`$r1=off, $r2=len`) to 1 (`$r1=len`).
-    pub(super) fn mark_zero_offset_slice_result(&mut self, item: ItemId) -> bool {
-        let Some(sig) = self.flat.get_mut(&item) else {
-            return false;
-        };
-        let changed = sig
-            .result
-            .as_mut()
-            .is_some_and(FlatResult::set_off_zero_slice);
-        if changed {
-            let outs = sig.out_fields().len() as u32;
-            sig.spill = sig.result_spills() + outs - u32::from(sig.returns_out_field);
-        }
-        changed
-    }
-
-    /// Recomputes the peak spill register count across all selected signatures.
-    pub(super) fn recompute_registers(&mut self) {
-        self.registers = self.flat.values().map(|sig| sig.spill).max().unwrap_or(0);
-    }
-
-    /// Narrows a direct slice leaf `field_idx` inside recursive parameter `param_pos` of `item`
-    /// from `[Buffer, Offset, Length]` to `[Buffer, Length]`.
-    pub(super) fn mark_zero_offset_recursive_field(
-        &mut self,
-        item: ItemId,
-        param_pos: usize,
-        field_idx: usize,
-    ) -> bool {
-        let Some(rec) = self
-            .flat
-            .get_mut(&item)
-            .and_then(|sig| sig.params.get_mut(param_pos))
-            .and_then(Option::as_mut)
-            .and_then(FlatParam::recursive_mut)
-        else {
-            return false;
-        };
-        let ProductNode::Product { fields, .. } = &mut rec.root else {
-            return false;
-        };
-        let Some(ProductNode::Leaf { components, .. }) = fields.get_mut(field_idx) else {
-            return false;
-        };
-        if components.as_slice()
-            == [
-                LaneComponent::Buffer,
-                LaneComponent::Offset,
-                LaneComponent::Length,
-            ]
-        {
-            *components = vec![LaneComponent::Buffer, LaneComponent::Length];
-            return true;
-        }
-        false
-    }
-
-    /// Refreshes the sidecar decision shape for `item` after a post-pass signature update (e.g.
-    /// zero-offset slice narrowing).
-    pub(super) fn refresh_decision_for_item<F: Borrow<Func>>(
-        &mut self,
-        item: ItemId,
-        funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    ) {
-        let Some(target) = self.names.get(&item) else {
-            return;
-        };
-        let source = self.clones.get(target).unwrap_or(target).clone();
-        let is_synth = self.synthetic_items.values().any(|&id| id == item);
-        let skip_decision = is_synth
-            && funcs
-                .get(&source)
-                .and_then(|r| r.as_ref().ok())
-                .is_some_and(|f| self.flat.contains_key(&f.borrow().item));
-        if skip_decision {
-            return;
-        }
-        if let Some(sig) = self.flat.get(&item).cloned() {
-            self.select(&source, &sig);
-        }
     }
 
     /// The plan a retry falls back to: no callee flattened, nothing touched, but the refusals
@@ -367,13 +704,14 @@ impl AbiPlan {
         let decisions = self
             .decisions
             .iter()
-            .map(|(name, decision)| {
-                let mut decision = decision.clone();
-                if decision.selected {
-                    decision.selected = false;
-                    decision.reason = Some("validation.plan-retry".to_owned());
+            .map(|(name, record)| {
+                let mut record = record.clone();
+                if record.decision.is_selected() {
+                    record.decision = record
+                        .decision
+                        .reject_preserving_shape(AbiReason::PlanRetry);
                 }
-                (name.clone(), decision)
+                (name.clone(), record)
             })
             .collect();
         AbiPlan {
@@ -515,7 +853,7 @@ impl AbiPlan {
             .collect();
         let mut touched = targets;
         touched.extend(callers.values().flatten().cloned());
-        let registers = flat.values().map(|sig| sig.spill).max().unwrap_or(0);
+        let registers = flat.values().map(FlatSig::derived_spill).max().unwrap_or(0);
         let spill_names = self
             .spill_names
             .iter()
@@ -534,7 +872,6 @@ impl AbiPlan {
             declined: self.declined.clone(),
             decisions: self.decisions.clone(),
             touched,
-            registers,
             spill_names,
             sentinel_err,
             clones,
@@ -550,7 +887,7 @@ impl AbiPlan {
     pub(crate) fn with_economic_selection(
         &self,
         selected: &BTreeSet<ItemId>,
-        reasons: &BTreeMap<ItemId, String>,
+        reasons: &BTreeMap<ItemId, AbiReason>,
     ) -> AbiPlan {
         let mut plan = self.subset(selected);
         let mut by_source: BTreeMap<JsName, Vec<ItemId>> = BTreeMap::new();
@@ -562,24 +899,22 @@ impl AbiPlan {
         plan.decisions = self
             .decisions
             .iter()
-            .map(|(name, decision)| {
-                let mut decision = decision.clone();
-                if decision.selected {
+            .map(|(name, record)| {
+                let mut record = record.clone();
+                if record.decision.is_selected() {
                     let items = by_source
                         .get(name)
                         .expect("every selected decision has a flat signature");
-                    decision.selected = items.iter().any(|item| selected.contains(item));
-                    decision.reason = (!decision.selected).then(|| {
+                    if !items.iter().any(|item| selected.contains(item)) {
                         let first = items[0];
-                        terminal_reason(
-                            reasons
-                                .get(&first)
-                                .map(String::as_str)
-                                .unwrap_or("validation.physical-measurement"),
-                        )
-                    });
+                        let reason = reasons
+                            .get(&first)
+                            .cloned()
+                            .unwrap_or(AbiReason::PhysicalMeasurement);
+                        record.decision = record.decision.reject_preserving_shape(reason);
+                    }
                 }
-                (name.clone(), decision)
+                (name.clone(), record)
             })
             .collect();
         plan
@@ -590,71 +925,22 @@ impl AbiPlan {
         Some(self.clones.get(target).unwrap_or(target))
     }
 
-    fn consider_mut(
-        &mut self,
-        name: &JsName,
-        default_reason: impl Into<String>,
-    ) -> &mut AbiDecision {
-        self.decisions
-            .entry(name.clone())
-            .or_insert_with(|| AbiDecision {
-                item: name.clone(),
-                shape: None,
-                selected: false,
-                reason: Some(default_reason.into()),
-                cross_crate: CrossCrateEvidence::default(),
-            })
-    }
-
-    fn record_evidence(&mut self, name: &JsName, evidence: CrossCrateEvidence) {
-        self.consider_mut(name, "not-considered.no-physical-shape")
-            .cross_crate = evidence;
-    }
-
-    fn record_callers(
-        &mut self,
-        table: &BTreeMap<JsName, LinkItem>,
-        name: &JsName,
-        callers: &BTreeSet<JsName>,
-    ) {
-        let Some(decision) = self.decisions.get_mut(name) else {
-            return;
-        };
-        let producer = table.get(name).map(|item| item.crate_name.as_str());
-        let caller_crates: BTreeSet<String> = callers
-            .iter()
-            .filter_map(|caller| table.get(caller))
-            .map(|item| item.crate_name.clone())
-            .collect();
-        decision.cross_crate.caller_count = callers.len().min(u32::MAX as usize) as u32;
-        decision.cross_crate.crosses_crate =
-            producer.is_some_and(|producer| caller_crates.iter().any(|caller| caller != producer));
-        decision.cross_crate.caller_crates = caller_crates.into_iter().collect();
-    }
-
-    fn summary_validated(&self, name: &JsName) -> bool {
-        self.decisions
-            .get(name)
-            .is_some_and(|decision| decision.cross_crate.summary_validated)
-    }
-
-    fn record_reason(&mut self, name: &JsName, reason: impl Into<String>) {
-        let reason = terminal_reason(&reason.into());
-        let decision = self.consider_mut(name, reason.clone());
-        decision.selected = false;
-        decision.reason = Some(reason);
-    }
-
-    fn decline(&mut self, name: JsName, decline: Decline) {
-        self.record_reason(&name, decline.code());
-        self.declined.insert(name, decline);
-    }
-
+    #[cfg(test)]
     pub(super) fn select(&mut self, name: &JsName, sig: &FlatSig) {
-        let decision = self.consider_mut(name, "not-considered.no-physical-shape");
-        decision.shape = Some(signature_shape(sig));
-        decision.selected = true;
-        decision.reason = None;
+        let record = self
+            .decisions
+            .entry(name.clone())
+            .or_insert_with(|| AbiDecisionRecord {
+                item: name.clone(),
+                decision: AbiDecision::Rejected {
+                    shape: None,
+                    reason: AbiReason::NoPhysicalShape,
+                },
+                cross_crate: CrossCrateEvidence::default(),
+            });
+        record.decision = AbiDecision::Selected {
+            shape: signature_shape(sig),
+        };
     }
 
     /// Whether the plan changes `name`'s own signature or a call it makes.
@@ -708,6 +994,11 @@ impl AbiPlan {
 
     #[cfg(test)]
     pub(crate) fn insert_test_target(&mut self, item: ItemId, name: JsName, sig: FlatSig) {
+        let needed_spills = sig.derived_spill().max(sig.spill) as usize;
+        while self.spill_names.len() < needed_spills {
+            let idx = self.spill_names.len() + 1;
+            self.spill_names.push(JsName::new(format!("$r{idx}")));
+        }
         self.select(&name, &sig);
         self.flat.insert(item, sig);
         self.names.insert(item, name);
@@ -715,7 +1006,7 @@ impl AbiPlan {
 
     #[cfg(test)]
     pub(crate) fn decision(&self, name: &JsName) -> Option<&AbiDecision> {
-        self.decisions.get(name)
+        self.decisions.get(name).map(|record| &record.decision)
     }
 
     #[cfg(test)]
@@ -748,8 +1039,8 @@ impl AbiPlan {
             };
             let mut cloned_item = crate::plan::native_types::clone_link_item(item, clone);
             if let Some(&synth_id) = self.synthetic_items.get(clone) {
-                if let Some(body) = cloned_item.jir.body.as_mut() {
-                    body.item = synth_id;
+                if let Some(body) = cloned_item.jir.body_mut() {
+                    *body.item_mut() = synth_id;
                 }
             }
             table.insert(clone.clone(), cloned_item);
@@ -803,7 +1094,7 @@ impl AbiPlan {
         let _ = write!(
             out,
             "{{\"applied\":{applied},\"registers\":{},\"flat\":[",
-            self.registers
+            self.registers()
         );
         for (index, (name, sig)) in rows.iter().enumerate() {
             if index > 0 {
@@ -856,8 +1147,8 @@ impl AbiPlan {
             };
             let mut cloned_item = crate::plan::native_types::clone_link_item(item, clone);
             if let Some(&synth_id) = self.synthetic_items.get(clone) {
-                if let Some(body) = cloned_item.jir.body.as_mut() {
-                    body.item = synth_id;
+                if let Some(body) = cloned_item.jir.body_mut() {
+                    *body.item_mut() = synth_id;
                 }
             }
             clone_items.insert(clone.clone(), cloned_item);
@@ -898,53 +1189,52 @@ impl AbiPlan {
                 if sites.is_none() && callee_sig.is_none() && !is_touched {
                     return (name, Ok(vf.into_abi_rewritten_unchanged()));
                 }
-                let mut func = vf.into_inner();
-                // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
-                // `rewrite_callee_with` prepends entry ops into block 0, so `(block_id, op_idx)`
-                // indices match `plan_excluding` 1-to-1.
-                if let Some(sites) = sites {
-                    for block in &mut func.blocks {
-                        let block_id = block.id;
-                        for (op_idx, op) in block.all_ops_mut().enumerate() {
-                            if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
-                                if let OpKind::Call {
-                                    callee: Callee::Direct { item, .. },
-                                    ..
-                                } = &mut op.kind
-                                {
-                                    *item = target_item;
+                let Some(types) = lookup_types(&name) else {
+                    return (
+                        name,
+                        Err(Decline::Lower(LowerDecline::Other {
+                            op: OpClass::Region,
+                            detail: "plan/abi_flat: missing type table for rewritten function"
+                                .to_owned(),
+                        })),
+                    );
+                };
+                let carriers = vf.carrier_policy();
+                let verified = vf
+                    .try_rewrite_to_abi(types, carriers, |func| {
+                        // Apply per-call-site retargets (mixed-caller ByteStr clones) BEFORE
+                        // `rewrite_callee_with` prepends entry ops into block 0, so
+                        // `(block_id, op_idx)` indices match `plan_excluding` 1-to-1.
+                        if let Some(sites) = sites {
+                            for (block_id, block) in func.blocks.iter_enumerated_mut() {
+                                for (op_idx, mut op) in block.all_ops_mut().enumerate() {
+                                    if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
+                                        if let Some(ThrowingOpMut::Call {
+                                            callee: RCallee::Direct { item, .. },
+                                            ..
+                                        }) = op.as_throwing_mut()
+                                        {
+                                            *item = target_item;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                let types = lookup_types(&name);
-                if let Some(sig) = callee_sig {
-                    rewrite_callee_with(&mut func, sig, types);
-                }
-                if is_touched {
-                    rewrite_calls(&mut func, self, types);
-                    if let Some(types) = types {
-                        unbox_scalar_ref_cells(&mut func, types);
-                    }
-                }
-                let verified = match types {
-                    Some(types) => {
-                        let carriers = crate::opt::observed_carriers(&func);
-                        func.into_verified_carriers::<AbiRewritten>(types, carriers)
-                            .map_err(|err| {
-                                Decline::Lower(LowerDecline::Other {
-                                    op: OpClass::Region,
-                                    detail: format!("plan/abi_flat: {err}"),
-                                })
-                            })
-                    }
-                    None => Err(Decline::Lower(LowerDecline::Other {
-                        op: OpClass::Region,
-                        detail: "plan/abi_flat: missing type table for rewritten function"
-                            .to_owned(),
-                    })),
-                };
+                        if let Some(sig) = callee_sig {
+                            rewrite_callee_with(func, sig, Some(types));
+                        }
+                        if is_touched {
+                            rewrite_calls(func, self, Some(types));
+                            unbox_scalar_ref_cells(func, types);
+                        }
+                    })
+                    .map(|(verified, ())| verified)
+                    .map_err(|err| {
+                        Decline::Lower(LowerDecline::Other {
+                            op: OpClass::Region,
+                            detail: format!("plan/abi_flat: {err}"),
+                        })
+                    });
                 (name, verified)
             })
             .collect()
@@ -991,41 +1281,41 @@ pub(super) fn type_table<'a>(
 }
 
 /// Validates the eager physical summary against the decoded body before a planner may consume it.
-fn physical_evidence(
-    table: &BTreeMap<JsName, LinkItem>,
+fn physical_evidence<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
     name: &JsName,
-) -> (CrossCrateEvidence, Result<(), &'static str>) {
+) -> (
+    CrossCrateEvidence,
+    Result<summary::ValidatedPhysicalSummary<'a>, AbiReason>,
+) {
     let Some(item) = table.get(name) else {
-        return (
-            CrossCrateEvidence::default(),
-            Err("validation.summary-item"),
-        );
+        return (CrossCrateEvidence::default(), Err(AbiReason::SummaryItem));
     };
     let mut evidence = CrossCrateEvidence {
-        body_decoded: item.jir.body.is_some(),
+        body_decoded: item.jir.body().is_some(),
         producer_crate: Some(item.crate_name.clone()),
         ..CrossCrateEvidence::default()
     };
-    let Some(index) = item.jir.summary.as_ref() else {
-        return (evidence, Err("validation.summary-missing"));
+    let Some(index) = item.jir.summary() else {
+        return (evidence, Err(AbiReason::SummaryMissing));
     };
-    let Some(physical) = index.physical.as_ref() else {
-        return (evidence, Err("validation.summary-missing"));
+    let Some(physical) = index.physical() else {
+        return (evidence, Err(AbiReason::SummaryMissing));
     };
     evidence.summary_available = true;
-    let Some(body) = item.jir.body.as_ref() else {
-        return (evidence, Err("validation.summary-body-unavailable"));
+    let Some(body) = item.jir.body() else {
+        return (evidence, Err(AbiReason::SummaryBodyUnavailable));
     };
     let Some(interns) = item.jir.interns() else {
-        return (evidence, Err("validation.summary-interns-unavailable"));
+        return (evidence, Err(AbiReason::SummaryInternsUnavailable));
     };
     let semantic_hash = summary::semantic_hash(body, interns);
     match physical.validate(body, &interns.types, semantic_hash) {
-        Ok(()) => {
-            evidence.summary_validated = true;
-            (evidence, Ok(()))
+        Ok(validated) => {
+            evidence.mark_validated(validated);
+            (evidence, Ok(validated))
         }
-        Err(validation) => (evidence, Err(validation.code())),
+        Err(validation) => (evidence, Err(AbiReason::from_code(validation.code()))),
     }
 }
 
@@ -1084,10 +1374,10 @@ impl AbiPlan {
         opaque_types: Option<&BTreeSet<TypeId>>,
         precomputed_effects: Option<&Summaries>,
     ) -> AbiPlan {
-        let mut plan = AbiPlan::default();
-        if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
-            return plan;
+        if !opts.link.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
+            return AbiPlan::default();
         }
+        let mut plan = PlannedAbi::default();
         let optimized = opts.is_optimized();
         let chunked = crate::link::is_chunked(opts, table);
         let allow_sentinel = optimized && !chunked;
@@ -1147,7 +1437,7 @@ impl AbiPlan {
         );
 
         // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
-        // `OptimizerMode::On` + `js-str=bytes`. Runs before `inherit_clone_retargets` so ByteStr
+        // `OptimizerMode::On` + `js-str=bytes`. Runs before `finalize_generated_names` so ByteStr
         // clones inherit any regular `abi_flat` direct-call retargets automatically.
         bstr_abi::augment_plan(
             BstrAugmentCx {
@@ -1180,8 +1470,7 @@ impl AbiPlan {
             );
         }
 
-        inherit_clone_retargets(&mut plan);
-        finalize_generated_names(&mut pool, plan)
+        plan.finalize_generated_names(&mut pool)
     }
 }
 
@@ -1191,24 +1480,24 @@ fn record_physical_summaries<F: Borrow<Func>>(
     allow_sentinel: bool,
     op_policy: InterceptedOpPolicy,
     opaque_types: Option<&BTreeSet<TypeId>>,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) {
     for (name, func) in funcs {
         let aggregate_body = table
             .get(name)
-            .and_then(|item| item.jir.summary.as_ref())
-            .is_some_and(|summary| summary.class.contains(ItemClass::AGGREGATE));
+            .and_then(|item| item.jir.summary())
+            .is_some_and(|summary| summary.class().contains(ItemClass::AGGREGATE));
         let item_intercepted_standard = matches!(
             table
                 .get(name)
-                .and_then(|item| item.jir.body.as_ref())
-                .map(|body| body.semantic),
+                .and_then(|item| item.jir.body())
+                .and_then(|body| body.semantic()),
             Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
         );
         let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
             let func: &Func = func.borrow();
             type_table(table, name).is_some_and(|types| {
-                func.params.iter().any(|param| {
+                func.params().iter().any(|param| {
                     let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty).is_some()
                         || flat_param_with_opaque(Some(func), types, ty, true, opaque_types)
@@ -1229,12 +1518,12 @@ fn record_physical_summaries<F: Borrow<Func>>(
         plan.record_evidence(name, evidence);
         match func {
             Ok(_) => match validation {
-                Ok(()) => {
-                    plan.consider_mut(name, "not-considered.no-physical-shape");
+                Ok(_validated) => {
+                    plan.consider_mut(name, AbiReason::NoPhysicalShape);
                 }
                 Err(reason) => plan.record_reason(name, reason),
             },
-            Err(decline) => plan.record_reason(name, decline.code()),
+            Err(decline) => plan.record_reason(name, AbiReason::from_code(decline.code())),
         }
     }
 }
@@ -1243,7 +1532,7 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     excluded: &mut BTreeSet<ItemId>,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) -> ProgramCallScan {
     let lowered: BTreeMap<ItemId, &JsName> = funcs
         .iter()
@@ -1270,13 +1559,15 @@ fn scan_program_refs_and_callers<F: Borrow<Func>>(
             for (op_index, op) in block.all_ops().enumerate() {
                 refs::scan_op(func, op, types, &mut scan);
                 if let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args,
                     semantic,
-                    host: None,
                     ..
                 } = &op.kind
                 {
+                    if semantic.is_host() {
+                        continue;
+                    }
                     let is_fmt_site = matches!(
                         semantic,
                         CallSemantic::Standard(op)
@@ -1351,7 +1642,7 @@ fn build_potential_params<F: Borrow<Func>>(
             let func: &Func = func.as_ref().ok()?.borrow();
             let types = type_table(table, name)?;
             let shapes = func
-                .params
+                .params()
                 .iter()
                 .map(|param| {
                     if func.values[*param].carrier != Carrier::Baseline {
@@ -1386,7 +1677,7 @@ struct EvaluatedResult {
     forwards: BTreeSet<(ItemId, usize)>,
     forward_sites: u32,
     hot_forward: bool,
-    reason: Option<&'static str>,
+    reason: Option<AbiReason>,
 }
 
 struct CandidateBuildCx<'a, F> {
@@ -1421,7 +1712,7 @@ fn evaluate_result_candidate<F: Borrow<Func>>(
         return out;
     };
     if !returns_baseline(func, candidate.ty) {
-        out.reason = Some("legality.result-carrier");
+        out.reason = Some(AbiReason::ResultCarrier);
         return out;
     }
     let Some(direct_callers) = cx
@@ -1430,7 +1721,7 @@ fn evaluate_result_candidate<F: Borrow<Func>>(
         .get(&func.item)
         .filter(|set| !set.is_empty())
     else {
-        out.reason = Some("not-considered.no-direct-caller");
+        out.reason = Some(AbiReason::NoDirectCaller);
         return out;
     };
 
@@ -1468,26 +1759,177 @@ fn evaluate_result_candidate<F: Borrow<Func>>(
                 rejected_callers += 1;
             }
             CallerResultStatus::Escaping | CallerResultStatus::Incompatible => {
-                out.reason = Some("boundary.result-use");
+                out.reason = Some(AbiReason::ResultUse);
                 return out;
             }
         }
     }
     if rejected_callers > 0 && accepted_callers < rejected_callers {
-        out.reason = Some("boundary.result-use");
+        out.reason = Some(AbiReason::ResultUse);
         return out;
     }
     if !observed_field {
-        out.reason = Some("not-considered.result-unused");
+        out.reason = Some(AbiReason::ResultUnused);
         return out;
     }
     out.result = Some(candidate);
     out
 }
 
+/// Summarizes parameter uses for one candidate function, applies copy-back/invoke/mutability
+/// filters to `shapes` and `eval_res`, and seeds per-field write masks on surviving `&mut`
+/// aggregate shapes.
+fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'_, F>,
+    name: &JsName,
+    func: &Func,
+    types: &TypeTable,
+    shapes: &mut [Option<FlatParam>],
+    eval_res: &mut EvaluatedResult,
+) -> Result<Vec<ParamUse>, BoundaryDecline> {
+    let kinds: Vec<Option<ParamKind>> = shapes
+        .iter()
+        .map(|shape| {
+            shape.as_ref().and_then(|shape| match &shape.kind {
+                FlatParamKind::I64Pair | FlatParamKind::ByteStr { .. } => None,
+                FlatParamKind::Slice { .. } => Some(ParamKind::Slice),
+                FlatParamKind::MutEnum { .. } => Some(ParamKind::ByRefEnum),
+                FlatParamKind::ScalarRef { .. } => Some(ParamKind::ByRefScalar),
+                FlatParamKind::Aggregate { .. } if shape.by_ref() => Some(ParamKind::ByRef),
+                FlatParamKind::Aggregate { .. }
+                | FlatParamKind::Tagged(_)
+                | FlatParamKind::Recursive(_) => Some(ParamKind::ByValue),
+            })
+        })
+        .collect();
+    let mut uses = param_use::summarize(func, types, &kinds);
+    if cx.opts.is_optimized() {
+        probe_slice_params(func, cx.table.get(name), types, cx.opts, &kinds, &mut uses);
+    }
+
+    let read_only_callee = cx
+        .effects
+        .usable(name)
+        .is_some_and(|summary| summary.purity <= Purity::Read);
+    let entry_targeted = func
+        .blocks
+        .iter()
+        .any(|block| block.term.successors().contains(&RBlockId(0)));
+    for (shape, use_) in shapes.iter_mut().zip(&uses) {
+        let mutated = matches!(
+            use_,
+            ParamUse::FieldOnly { access, .. } if access.is_mutated()
+        );
+        let unflattened_shared_scalar = shape
+            .as_ref()
+            .is_some_and(|shape| shape.is_scalar_ref() && !shape.mutable())
+            && (!read_only_callee || mutated);
+        let unflattened_loop_entry_by_ref = entry_targeted
+            && shape
+                .as_ref()
+                .is_some_and(|shape| shape.is_scalar_ref() || shape.is_mut_enum());
+        if unflattened_shared_scalar || unflattened_loop_entry_by_ref {
+            *shape = None;
+        }
+    }
+
+    let copy_back_unsafe = !cx
+        .effects
+        .usable(name)
+        .is_some_and(|summary| !summary.may_unwind)
+        || cx.call_scan.invoke_call_sites.contains(&func.item);
+    if copy_back_unsafe {
+        let mut dropped_written_mut_ref = false;
+        for (shape, use_) in shapes.iter_mut().zip(&uses) {
+            let written = matches!(
+                use_,
+                ParamUse::FieldOnly { access, .. } if access.is_written()
+            );
+            if shape
+                .as_ref()
+                .is_some_and(|shape| shape.by_ref() && shape.mutable())
+                && written
+            {
+                *shape = None;
+                dropped_written_mut_ref = true;
+            }
+        }
+        if dropped_written_mut_ref
+            && shapes.iter().all(Option::is_none)
+            && eval_res.result.is_none()
+        {
+            return Err(BoundaryDecline::ExceptionalCopyBack);
+        }
+    }
+
+    if cx.call_scan.invoke_call_sites.contains(&func.item) {
+        let mut dropped_for_invoke = false;
+        for shape in shapes.iter_mut() {
+            if shape.as_ref().is_some_and(FlatParam::is_mut_enum) {
+                *shape = None;
+                dropped_for_invoke = true;
+            }
+        }
+        if eval_res
+            .result
+            .as_ref()
+            .is_some_and(FlatResult::is_aggregate)
+        {
+            eval_res.result = None;
+            eval_res.forwards.clear();
+            dropped_for_invoke = true;
+        }
+        if dropped_for_invoke && shapes.iter().all(Option::is_none) && eval_res.result.is_none() {
+            return Err(BoundaryDecline::NonCallReference);
+        }
+    }
+
+    for (shape, use_) in shapes.iter_mut().zip(&uses) {
+        let ParamUse::FieldOnly {
+            access,
+            written_fields,
+            whole_forwards,
+            ..
+        } = use_
+        else {
+            continue;
+        };
+        if shape
+            .as_ref()
+            .is_some_and(|shape| shape.tagged().is_some() || shape.recursive().is_some())
+            && access.is_mutated()
+        {
+            *shape = None;
+            continue;
+        }
+        if let Some(shape) = shape {
+            if matches!(
+                shape.kind,
+                FlatParamKind::Aggregate {
+                    access: ParamAccess::MutRef { .. },
+                    ..
+                }
+            ) && whole_forwards.is_empty()
+            {
+                if !access.is_written() {
+                    shape.set_written_mask(0);
+                } else {
+                    match written_fields {
+                        WrittenFields::Mask(mask) => shape.set_written_mask(*mask),
+                        WrittenFields::All => shape.set_written(true),
+                    }
+                }
+            } else {
+                shape.set_written(access.is_written());
+            }
+        }
+    }
+    Ok(uses)
+}
+
 fn build_candidates<F: Borrow<Func>>(
     cx: &CandidateBuildCx<'_, F>,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) -> BTreeMap<ItemId, Candidate> {
     let CandidateBuildCx {
         table,
@@ -1499,7 +1941,7 @@ fn build_candidates<F: Borrow<Func>>(
         opaque_types,
         call_scan,
         potential_params,
-        effects,
+        ..
     } = *cx;
     let chunked = crate::link::is_chunked(opts, table);
     let mut candidates: BTreeMap<ItemId, Candidate> = BTreeMap::new();
@@ -1515,11 +1957,11 @@ fn build_candidates<F: Borrow<Func>>(
         let mut shapes = potential_params
             .get(&func.item)
             .cloned()
-            .unwrap_or_else(|| vec![None; func.params.len()]);
+            .unwrap_or_else(|| vec![None; func.params().len()]);
         let item = table.get(name);
         let semantic = item
-            .and_then(|item| item.jir.body.as_ref())
-            .map(|body| body.semantic);
+            .and_then(|item| item.jir.body())
+            .and_then(|body| body.semantic());
         let item_intercepted_standard = matches!(
             semantic,
             Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
@@ -1571,137 +2013,26 @@ fn build_candidates<F: Borrow<Func>>(
             continue;
         }
 
-        let kinds: Vec<Option<ParamKind>> = shapes
-            .iter()
-            .map(|shape| {
-                shape.as_ref().and_then(|shape| match &shape.kind {
-                    FlatParamKind::I64Pair | FlatParamKind::ByteStr { .. } => None,
-                    FlatParamKind::Slice { .. } => Some(ParamKind::Slice),
-                    FlatParamKind::MutEnum { .. } => Some(ParamKind::ByRefEnum),
-                    FlatParamKind::ScalarRef { .. } => Some(ParamKind::ByRefScalar),
-                    FlatParamKind::Aggregate { .. } if shape.by_ref() => Some(ParamKind::ByRef),
-                    FlatParamKind::Aggregate { .. }
-                    | FlatParamKind::Tagged(_)
-                    | FlatParamKind::Recursive(_) => Some(ParamKind::ByValue),
-                })
-            })
-            .collect();
-        let mut uses = param_use::summarize(func, types, &kinds);
-        if opts.is_optimized() {
-            probe_slice_params(func, item, types, opts, &kinds, &mut uses);
-        }
-
-        let read_only_callee = effects
-            .usable(name)
-            .is_some_and(|summary| summary.purity <= Purity::Read);
-        let entry_targeted = func
-            .blocks
-            .iter()
-            .any(|block| block.term.successors().contains(&RBlockId(0)));
-        for (shape, use_) in shapes.iter_mut().zip(&uses) {
-            let unflattened_shared_scalar = shape
-                .as_ref()
-                .is_some_and(|shape| shape.is_scalar_ref() && !shape.mutable())
-                && (!read_only_callee || use_.mutated);
-            let unflattened_loop_entry_by_ref = entry_targeted
-                && shape
-                    .as_ref()
-                    .is_some_and(|shape| shape.is_scalar_ref() || shape.is_mut_enum());
-            if unflattened_shared_scalar || unflattened_loop_entry_by_ref {
-                *shape = None;
-            }
-        }
-
-        let copy_back_unsafe = !effects
-            .usable(name)
-            .is_some_and(|summary| !summary.may_unwind)
-            || call_scan.invoke_call_sites.contains(&func.item);
-        if copy_back_unsafe {
-            let mut dropped_written_mut_ref = false;
-            for (shape, use_) in shapes.iter_mut().zip(&uses) {
-                if shape
-                    .as_ref()
-                    .is_some_and(|shape| shape.by_ref() && shape.mutable())
-                    && use_.written
-                {
-                    *shape = None;
-                    dropped_written_mut_ref = true;
-                }
-            }
-            if dropped_written_mut_ref
-                && shapes.iter().all(Option::is_none)
-                && eval_res.result.is_none()
-            {
-                plan.decline(
-                    name.clone(),
-                    Decline::Boundary(BoundaryDecline::ExceptionalCopyBack),
-                );
+        let uses = match summarize_and_filter_param_shapes(
+            cx,
+            name,
+            func,
+            types,
+            &mut shapes,
+            &mut eval_res,
+        ) {
+            Ok(uses) => uses,
+            Err(decline) => {
+                plan.decline(name.clone(), Decline::Boundary(decline));
                 continue;
             }
-        }
-
-        if call_scan.invoke_call_sites.contains(&func.item) {
-            let mut dropped_for_invoke = false;
-            for shape in &mut shapes {
-                if shape.as_ref().is_some_and(FlatParam::is_mut_enum) {
-                    *shape = None;
-                    dropped_for_invoke = true;
-                }
-            }
-            if eval_res
-                .result
-                .as_ref()
-                .is_some_and(FlatResult::is_aggregate)
-            {
-                eval_res.result = None;
-                eval_res.forwards.clear();
-                dropped_for_invoke = true;
-            }
-            if dropped_for_invoke && shapes.iter().all(Option::is_none) && eval_res.result.is_none()
-            {
-                plan.decline(
-                    name.clone(),
-                    Decline::Boundary(BoundaryDecline::NonCallReference),
-                );
-                continue;
-            }
-        }
+        };
 
         let tagged_leaf_consumer = scalar_leaf_result(types, func.sig.result)
             && func
                 .blocks
                 .iter()
                 .all(|block| block.all_ops().all(|op| scalar_leaf_op(types, func, op)));
-        for (shape, use_) in shapes.iter_mut().zip(&uses) {
-            if shape
-                .as_ref()
-                .is_some_and(|shape| shape.tagged().is_some() || shape.recursive().is_some())
-                && use_.mutated
-            {
-                *shape = None;
-                continue;
-            }
-            if let Some(shape) = shape {
-                if matches!(
-                    shape.kind,
-                    FlatParamKind::Aggregate {
-                        access: ParamAccess::MutRef { .. },
-                        ..
-                    }
-                ) && use_.whole_forwards.is_empty()
-                {
-                    if !use_.written {
-                        shape.set_written_mask(0);
-                    } else if let Some(mask) = use_.written_fields {
-                        shape.set_written_mask(mask);
-                    } else {
-                        shape.set_written(true);
-                    }
-                } else {
-                    shape.set_written(use_.written);
-                }
-            }
-        }
 
         if !call_scan
             .callers
@@ -1766,7 +2097,7 @@ fn materialize_flat_candidates(
     callers: &BTreeMap<ItemId, BTreeSet<JsName>>,
     result_used: &BTreeSet<ItemId>,
     pool: &mut NamePool,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) {
     for (item, mut candidate) in candidates {
         if !result_forwards_survive(&candidate.result_forwards, flat) {
@@ -1785,19 +2116,16 @@ fn materialize_flat_candidates(
             );
             continue;
         }
-        let mut sig = FlatSig {
-            params,
-            result: candidate.result,
-            spill: 0,
-            returns_out_field: false,
+        let probe = FlatSig::from_parts(params, FlatReturnMode::Canonical);
+        let has_outs = !probe.out_fields().is_empty();
+        let mode = match candidate.result {
+            Some(result) => FlatReturnMode::Direct(result),
+            None if has_outs && candidate.returns_zst && !result_used.contains(&item) => {
+                FlatReturnMode::OutFieldPrimary
+            }
+            None => FlatReturnMode::Canonical,
         };
-        let outs = sig.out_fields().len() as u32;
-        sig.returns_out_field = sig.result.is_none()
-            && outs > 0
-            && candidate.returns_zst
-            && !result_used.contains(&item);
-        sig.spill = sig.result_spills() + outs - u32::from(sig.returns_out_field);
-        plan.registers = plan.registers.max(sig.spill);
+        let sig = FlatSig::from_parts(probe.params, mode);
         let target = if candidate.canonical {
             let clone = match pool.alloc_native_version(candidate.name.as_str()) {
                 Ok(clone) => clone,
@@ -1829,44 +2157,6 @@ fn materialize_flat_candidates(
     }
 }
 
-fn finalize_generated_names(pool: &mut NamePool, mut plan: AbiPlan) -> AbiPlan {
-    let mut name_collision = false;
-    match allocate_spill_names_from_pool(plan.registers, pool) {
-        Some(names) => plan.spill_names = names,
-        None => name_collision = true,
-    }
-    if !name_collision && plan.needs_sentinel_err() {
-        match pool.alloc_suffixed("$se") {
-            Some(name) => plan.sentinel_err = Some(name),
-            None => name_collision = true,
-        }
-    }
-    if !name_collision {
-        return plan;
-    }
-    let mut declined = plan.declined;
-    let mut decisions = plan.decisions;
-    for name in plan.names.into_values() {
-        let decline = Decline::Boundary(BoundaryDecline::GeneratedNameCollision);
-        if let Some(decision) = decisions.get_mut(&name) {
-            decision.selected = false;
-            decision.reason = Some(terminal_reason(decline.code()));
-        }
-        declined.insert(name, decline);
-    }
-    for decision in decisions.values_mut().filter(|decision| decision.selected) {
-        decision.selected = false;
-        decision.reason = Some(terminal_reason(
-            Decline::Boundary(BoundaryDecline::GeneratedNameCollision).code(),
-        ));
-    }
-    AbiPlan {
-        declined,
-        decisions,
-        ..AbiPlan::default()
-    }
-}
-
 /// Maps the compiler-wide decline vocabulary onto the physical report's terminal-state contract.
 pub(super) fn terminal_reason(reason: &str) -> String {
     let category = reason.split('.').next().unwrap_or_default();
@@ -1879,19 +2169,6 @@ pub(super) fn terminal_reason(reason: &str) -> String {
         _ => "validation",
     };
     format!("{terminal}.{reason}")
-}
-
-/// Copies a canonical source's already selected direct-call targets to its private body.
-pub(super) fn inherit_clone_retargets(plan: &mut AbiPlan) {
-    for (clone, source) in plan.clones.clone() {
-        let Some(retargets) = plan.call_retargets.get(&source).cloned() else {
-            continue;
-        };
-        let entry = plan.call_retargets.entry(clone).or_default();
-        for (item, target) in retargets {
-            entry.entry(item).or_insert(target);
-        }
-    }
 }
 
 fn allocate_spill_names_from_pool(registers: u32, pool: &mut NamePool) -> Option<Vec<JsName>> {
@@ -1949,11 +2226,15 @@ pub(super) fn tagged_chain_members(candidates: &BTreeMap<ItemId, Candidate>) -> 
                 .iter()
                 .enumerate()
                 .filter_map(move |(position, shape)| {
-                    let use_ = candidate.uses.get(position)?;
+                    let ParamUse::FieldOnly {
+                        access, forwards, ..
+                    } = candidate.uses.get(position)?
+                    else {
+                        return None;
+                    };
                     (shape.as_ref().is_some_and(|shape| shape.tagged().is_some())
-                        && !use_.escapes
-                        && !use_.mutated
-                        && (candidate.tagged_leaf_consumer || !use_.forwards.is_empty()))
+                        && !access.is_mutated()
+                        && (candidate.tagged_leaf_consumer || !forwards.is_empty()))
                     .then_some((*item, position))
                 })
         })
@@ -1963,10 +2244,13 @@ pub(super) fn tagged_chain_members(candidates: &BTreeMap<ItemId, Candidate>) -> 
         let snapshot = eligible.clone();
         eligible.retain(|(item, position)| {
             let candidate = &candidates[item];
-            let use_ = &candidate.uses[*position];
             candidate.tagged_leaf_consumer
-                || (!use_.forwards.is_empty()
-                    && use_.forwards.iter().all(|target| snapshot.contains(target)))
+                || matches!(
+                    &candidate.uses[*position],
+                    ParamUse::FieldOnly { forwards, .. }
+                        if !forwards.is_empty()
+                            && forwards.iter().all(|target| snapshot.contains(target))
+                )
         });
         if eligible.len() == before {
             break;
@@ -1981,15 +2265,13 @@ pub(super) fn tagged_chain_members(candidates: &BTreeMap<ItemId, Candidate>) -> 
     loop {
         let before = reaches_leaf.len();
         for key in &eligible {
-            let use_ = &candidates[&key.0].uses[key.1];
-            if !use_.forwards.is_empty()
-                && use_.forwards.iter().all(|target| eligible.contains(target))
-                && use_
-                    .forwards
-                    .iter()
-                    .any(|target| reaches_leaf.contains(target))
-            {
-                reaches_leaf.insert(*key);
+            if let ParamUse::FieldOnly { forwards, .. } = &candidates[&key.0].uses[key.1] {
+                if !forwards.is_empty()
+                    && forwards.iter().all(|target| eligible.contains(target))
+                    && forwards.iter().any(|target| reaches_leaf.contains(target))
+                {
+                    reaches_leaf.insert(*key);
+                }
             }
         }
         if reaches_leaf.len() == before {
@@ -2024,7 +2306,9 @@ pub(super) fn tagged_chain_members(candidates: &BTreeMap<ItemId, Candidate>) -> 
             continue;
         }
         if !candidate.tagged_leaf_consumer {
-            pending.extend(candidate.uses[position].forwards.iter().copied());
+            if let ParamUse::FieldOnly { forwards, .. } = &candidate.uses[position] {
+                pending.extend(forwards.iter().copied());
+            }
         }
     }
     chains
@@ -2046,7 +2330,7 @@ fn canonical_clone_allowed(
         && !matches!(
             semantic,
             Some(
-                BodySemantic::DropGlue(_)
+                BodySemantic::DropGlue { .. }
                     | BodySemantic::JsExport
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
@@ -2082,7 +2366,7 @@ pub(super) fn refuses(
     if matches!(
         semantic,
         Some(
-            BodySemantic::DropGlue(_)
+            BodySemantic::DropGlue { .. }
                 | BodySemantic::JsExport
                 | BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
@@ -2122,7 +2406,7 @@ fn probe_slice_params(
         .zip(uses.iter())
         .enumerate()
         .filter_map(|(pos, (kind, use_))| {
-            (*kind == Some(ParamKind::Slice) && use_.escapes).then_some(pos)
+            (*kind == Some(ParamKind::Slice) && use_.is_escaping()).then_some(pos)
         })
         .collect();
     if escaping_slices.is_empty() {
@@ -2147,7 +2431,7 @@ fn probe_slice_params(
         scratch = func.clone();
         let _ = crate::opt::slice_iter::run(&mut scratch, types);
     }
-    if scratch.params.len() != func.params.len() {
+    if scratch.params().len() != func.params().len() {
         return;
     }
     let mut probe_kinds: Vec<Option<ParamKind>> = vec![None; kinds.len()];
@@ -2157,7 +2441,7 @@ fn probe_slice_params(
     let probe_uses = param_use::summarize(&scratch, types, &probe_kinds);
     for pos in escaping_slices {
         if let Some(probed) = probe_uses.get(pos) {
-            if !probed.escapes {
+            if !probed.is_escaping() {
                 uses[pos] = probed.clone();
             }
         }
@@ -2179,13 +2463,17 @@ fn caller_agrees_initial(
     };
     shapes.iter().zip(uses).all(|(shape, use_)| {
         let Some(shape) = shape else { return true };
+        let has_whole_forwards = matches!(
+            use_,
+            ParamUse::FieldOnly { whole_forwards, .. } if !whole_forwards.is_empty()
+        );
         let defer_copy_back = matches!(
             shape.kind,
             FlatParamKind::Aggregate {
                 access: ParamAccess::MutRef { .. },
                 ..
             }
-        ) && !use_.whole_forwards.is_empty();
+        ) && has_whole_forwards;
         shape_agrees_with_opaque(types, shape, !defer_copy_back, opaque_types)
     })
 }
@@ -2262,26 +2550,19 @@ fn propagate_mut_ref_written_masks(
                 continue;
             }
             let Some(shape) = shape_opt else { continue };
-            let FlatParamKind::Aggregate { passed, access, .. } = &shape.kind else {
+            let FlatParamKind::Aggregate { passed, .. } = &shape.kind else {
                 continue;
             };
-            let seed = match access {
-                ParamAccess::SharedRef | ParamAccess::ByValue => {
-                    if !use_.written {
-                        0
-                    } else {
-                        use_.written_fields
-                            .unwrap_or_else(|| ParamAccess::all_written_mask(passed))
-                    }
-                }
-                ParamAccess::MutRef { .. } => {
-                    if !use_.written {
-                        0
-                    } else {
-                        use_.written_fields
-                            .unwrap_or_else(|| ParamAccess::all_written_mask(passed))
-                    }
-                }
+            let seed = match use_ {
+                ParamUse::FieldOnly {
+                    access,
+                    written_fields,
+                    ..
+                } if access.is_written() => match written_fields {
+                    WrittenFields::Mask(mask) => *mask,
+                    WrittenFields::All => ParamAccess::all_written_mask(passed),
+                },
+                ParamUse::FieldOnly { .. } | ParamUse::Escapes => 0,
             };
             masks.insert((item, pos), seed & ParamAccess::all_written_mask(passed));
         }
@@ -2295,7 +2576,10 @@ fn propagate_mut_ref_written_masks(
                 let Some(&cur_mask) = masks.get(&(item, pos)) else {
                     continue;
                 };
-                if use_.whole_forwards.is_empty() {
+                let ParamUse::FieldOnly { whole_forwards, .. } = use_ else {
+                    continue;
+                };
+                if whole_forwards.is_empty() {
                     continue;
                 }
                 let Some(shape) = shape_opt else { continue };
@@ -2307,7 +2591,7 @@ fn propagate_mut_ref_written_masks(
                 };
                 let all_mask = ParamAccess::all_written_mask(passed);
                 let mut next_mask = cur_mask;
-                for &(callee, cpos) in &use_.whole_forwards {
+                for &(callee, cpos) in whole_forwards {
                     let compatible_callee = candidates
                         .get(&callee)
                         .and_then(|c| c.shapes.get(cpos))
@@ -2393,14 +2677,14 @@ fn caller_accepts_result<F: Borrow<Func>>(
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
                     } = &op.kind
                     else {
                         continue;
                     };
-                    if *item != callee {
+                    if semantic.is_host() || *item != callee {
                         continue;
                     }
                     saw_call = true;
@@ -2429,19 +2713,21 @@ fn caller_accepts_result<F: Borrow<Func>>(
             }
             let caller_returns_same_sentinel = func.sig.result == result.ty
                 && sentinel_result_shape(types, func.sig.result).as_ref() == Some(sentinel)
-                && !table.get(caller).is_some_and(|item| item.linkage.exported);
+                && !table
+                    .get(caller)
+                    .is_some_and(|item| item.linkage.is_exported());
             let mut use_ = ResultUse::default();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
                     } = &op.kind
                     else {
                         continue;
                     };
-                    if *item != callee {
+                    if semantic.is_host() || *item != callee {
                         continue;
                     }
                     let Some(value) = op.result else {
@@ -2477,19 +2763,21 @@ fn caller_accepts_result<F: Borrow<Func>>(
                 && niche_product_result_shape_with_opaque(types, func.sig.result, opaque_types)
                     .as_ref()
                     == Some(niche)
-                && !table.get(caller).is_some_and(|item| item.linkage.exported);
+                && !table
+                    .get(caller)
+                    .is_some_and(|item| item.linkage.is_exported());
             let mut use_ = ResultUse::default();
             for block in &func.blocks {
                 for op in block.all_ops() {
                     let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
                     } = &op.kind
                     else {
                         continue;
                     };
-                    if *item != callee {
+                    if semantic.is_host() || *item != callee {
                         continue;
                     }
                     let Some(value) = op.result else {
@@ -2535,8 +2823,8 @@ fn caller_accepts_result<F: Borrow<Func>>(
         FlatResultKind::Aggregate { field_tys, .. } => {
             let agrees = !opaque_types.is_some_and(|set| {
                 set.contains(&result.ty) || set.contains(&types.peeled(result.ty))
-            }) && candidates::shape(types, result.ty, 0).as_deref()
-                == Some(field_tys.as_slice())
+            }) && candidates::scalar_shape(types, result.ty)
+                .is_some_and(|shape| shape.fields == *field_tys)
                 && candidates::field_reads_resolve(types, result.ty, 0, field_tys.len());
             if !agrees {
                 return CallerResultStatus::Incompatible;
@@ -2547,17 +2835,17 @@ fn caller_accepts_result<F: Borrow<Func>>(
     let loop_depths = crate::analysis::alloc_sites::loop_depths(func);
     let mut use_ = ResultUse::default();
     let mut escaped = false;
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for op in block.all_ops() {
             let OpKind::Call {
-                callee: Callee::Direct { item, .. },
-                host: None,
+                callee: RCallee::Direct { item, .. },
+                semantic,
                 ..
             } = &op.kind
             else {
                 continue;
             };
-            if *item != callee {
+            if semantic.is_host() || *item != callee {
                 continue;
             }
             let Some(value) = op.result else { continue };
@@ -2579,9 +2867,7 @@ fn caller_accepts_result<F: Borrow<Func>>(
             use_.read |= observed.read;
             if !observed.forwards.is_empty() {
                 use_.forward_sites += 1;
-                use_.hot_forward |= loop_depths
-                    .get(block.id.0 as usize)
-                    .is_some_and(|depth| *depth > 0);
+                use_.hot_forward |= loop_depths.get(block_id).is_some_and(|depth| *depth > 0);
             }
             use_.forwards.extend(observed.forwards);
         }
@@ -2617,11 +2903,6 @@ fn sentinel_result_site_unboxed(
             .err_field
             .is_some_and(|(_, ty)| types.needs_clone(ty));
     let mut aliases = BTreeSet::from([value]);
-    let block_index: BTreeMap<RBlockId, RBlockId> = func
-        .blocks
-        .iter_enumerated()
-        .map(|(i, b)| (b.id, i))
-        .collect();
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -2641,12 +2922,12 @@ fn sentinel_result_site_unboxed(
                 if target == RBlockId(0) {
                     continue;
                 }
-                let Some(&bi) = block_index.get(&target) else {
+                let Some(target_block) = func.blocks.get(target) else {
                     continue;
                 };
                 for (pos, arg) in args.iter().enumerate() {
                     if aliases.contains(arg) {
-                        if let Some(&param) = func.blocks[bi].params.get(pos) {
+                        if let Some(&param) = target_block.params.get(pos) {
                             aliases.insert(param);
                         }
                     }
@@ -2710,14 +2991,14 @@ fn sentinel_result_site_unboxed(
                 }
                 saw_use = true;
             }
-            RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+            RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
                 if let RTerm::Switch { scrut, .. } = &block.term {
                     if aliases.contains(scrut) {
                         return false;
                     }
                 }
                 for (target, args) in block.term.edges() {
-                    let Some(&bi) = block_index.get(&target) else {
+                    let Some(target_block) = func.blocks.get(target) else {
                         if args.iter().any(|a| aliases.contains(a)) {
                             return false;
                         }
@@ -2726,7 +3007,7 @@ fn sentinel_result_site_unboxed(
                     for (pos, arg) in args.iter().enumerate() {
                         if aliases.contains(arg)
                             && (target == RBlockId(0)
-                                || func.blocks[bi]
+                                || target_block
                                     .params
                                     .get(pos)
                                     .is_none_or(|p| !aliases.contains(p)))
@@ -2803,11 +3084,11 @@ pub(super) fn field_only_value(
                 }
                 OpKind::Move(source) | OpKind::Copy(source) if aliases.contains(source) => {}
                 OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args,
-                    host: None,
+                    semantic,
                     ..
-                } => {
+                } if !semantic.is_host() => {
                     let mut forwarded = false;
                     for (position, argument) in args.iter().enumerate() {
                         if !aliases.contains(argument) {
@@ -2866,11 +3147,6 @@ fn niche_product_result_site_unboxed(
 ) -> bool {
     let payload_needs_clone = niche_payload_needs_clone(types, &niche.payload);
     let mut aliases = BTreeSet::from([value]);
-    let block_index: BTreeMap<RBlockId, RBlockId> = func
-        .blocks
-        .iter_enumerated()
-        .map(|(i, b)| (b.id, i))
-        .collect();
     loop {
         let before = aliases.len();
         for block in &func.blocks {
@@ -2890,12 +3166,12 @@ fn niche_product_result_site_unboxed(
                 if target == RBlockId(0) {
                     continue;
                 }
-                let Some(&bi) = block_index.get(&target) else {
+                let Some(target_block) = func.blocks.get(target) else {
                     continue;
                 };
                 for (pos, arg) in args.iter().enumerate() {
                     if aliases.contains(arg) {
-                        if let Some(&param) = func.blocks[bi].params.get(pos) {
+                        if let Some(&param) = target_block.params.get(pos) {
                             aliases.insert(param);
                         }
                     }
@@ -2958,14 +3234,14 @@ fn niche_product_result_site_unboxed(
                 }
                 saw_use = true;
             }
-            RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+            RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
                 if let RTerm::Switch { scrut, .. } = &block.term {
                     if aliases.contains(scrut) {
                         return false;
                     }
                 }
                 for (target, args) in block.term.edges() {
-                    let Some(&bi) = block_index.get(&target) else {
+                    let Some(target_block) = func.blocks.get(target) else {
                         if args.iter().any(|a| aliases.contains(a)) {
                             return false;
                         }
@@ -2974,7 +3250,7 @@ fn niche_product_result_site_unboxed(
                     for (pos, arg) in args.iter().enumerate() {
                         if aliases.contains(arg)
                             && (target == RBlockId(0)
-                                || func.blocks[bi]
+                                || target_block
                                     .params
                                     .get(pos)
                                     .is_none_or(|p| !aliases.contains(p)))
@@ -3096,11 +3372,11 @@ fn slice_only_value(
                     glue: DropGlue::None,
                 } if aliases.contains(r) && path.is_empty() => {}
                 OpKind::Call {
-                    callee: Callee::Direct { item, .. },
+                    callee: RCallee::Direct { item, .. },
                     args,
-                    host: None,
+                    semantic,
                     ..
-                } => {
+                } if !semantic.is_host() => {
                     let mut forwarded = false;
                     for (position, argument) in args.iter().enumerate() {
                         if !aliases.contains(argument) {
@@ -3183,13 +3459,16 @@ pub(super) fn close_over_forwards(
                 {
                     continue;
                 }
-                let keeps = !use_.escapes
-                    && use_.forwards.iter().all(|(callee, argument)| {
-                        flat.get(callee)
-                            .and_then(|params| params.get(*argument))
-                            .copied()
-                            .unwrap_or(false)
-                    });
+                let keeps = matches!(
+                    use_,
+                    ParamUse::FieldOnly { forwards, .. }
+                        if forwards.iter().all(|(callee, argument)| {
+                            flat.get(callee)
+                                .and_then(|params| params.get(*argument))
+                                .copied()
+                                .unwrap_or(false)
+                        })
+                );
                 if !keeps {
                     flat.get_mut(item).expect("a candidate")[position] = false;
                     changed = true;

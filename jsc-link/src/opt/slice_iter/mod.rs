@@ -4,13 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::jir::repr::{
-    Carrier, Func, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RTerm, Root, ValueId,
+    BlockTarget, Carrier, Func, Op, OpKind, Proj, RAssertMessage, RBlock, RBlockId, RCallee, RTerm,
+    Root, SwitchCase, ValueId,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, Callee, CastKind, ConstTree, TypeId, UnaryOp};
-use crate::jir::types::{IntRepr, IteratorIdentity, NominalForm, TypeKind};
+use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, TypeId, UnaryOp};
+use crate::jir::types::{AdtKind, IntRepr, IteratorIdentity, TypeKind};
 use crate::jir::{OriginId, TypeTable};
+use rcgjs_object::index_vec::IndexVec;
 
-use super::cfg::{Cfg, DefUse};
+use super::cfg::{Cfg, DefUse, ValueDef};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SliceIteratorLoop {
@@ -58,7 +60,111 @@ impl SliceIteratorLoop {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Adapter {
     Plain,
-    Enumerate,
+    Enumerate { old_index: ValueId },
+}
+
+impl Adapter {
+    const fn old_index(self) -> Option<ValueId> {
+        match self {
+            Self::Plain => None,
+            Self::Enumerate { old_index } => Some(old_index),
+        }
+    }
+}
+
+/// How the scalarized loop body accesses the current slice element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ItemAccess {
+    /// Direct immutable `Deref(ptr)` without an intermediate `&T` borrow.
+    ByValue { old_item: ValueId },
+    /// Element reference (`&T` / `&mut T`) — either from an explicit `BorrowView`
+    /// (`direct_ptr_access: false`), or directly via `StoreThrough`/`Deref` on the loop pointer
+    /// parameter (`direct_ptr_access: true`, where `old_item_ref` is `ptr_param`).
+    ///
+    /// Immutable `BorrowView` loops may also hoist an immediate `Deref(old_item_ref)` into
+    /// `hoisted_item`, or forward `item_ref` across a bypassed driver block (`pass_to_body`).
+    ByRef {
+        old_item_ref: ValueId,
+        mutable: bool,
+        direct_ptr_access: bool,
+        hoisted_item: Option<ValueId>,
+        pass_to_body: bool,
+    },
+}
+
+impl ItemAccess {
+    const fn mutable(self) -> bool {
+        match self {
+            Self::ByValue { .. } => false,
+            Self::ByRef { mutable, .. } => mutable,
+        }
+    }
+
+    const fn hoisted_item(self) -> Option<ValueId> {
+        match self {
+            Self::ByValue { old_item } => Some(old_item),
+            Self::ByRef { hoisted_item, .. } => hoisted_item,
+        }
+    }
+
+    /// Borrowed `&T`/`&mut T` produced by `BorrowView` (excluding `direct_ptr_access`).
+    const fn borrow_item_ref(self) -> Option<ValueId> {
+        match self {
+            Self::ByRef {
+                old_item_ref,
+                direct_ptr_access: false,
+                ..
+            } => Some(old_item_ref),
+            _ => None,
+        }
+    }
+
+    /// Borrowed `&T`/`&mut T` exposed directly to the loop body (excluding `pass_to_body` and
+    /// `direct_ptr_access`).
+    const fn exposed_item_ref(self) -> Option<ValueId> {
+        match self {
+            Self::ByRef {
+                old_item_ref,
+                direct_ptr_access: false,
+                pass_to_body: false,
+                ..
+            } => Some(old_item_ref),
+            _ => None,
+        }
+    }
+
+    const fn direct_ptr_param(self) -> Option<ValueId> {
+        match self {
+            Self::ByRef {
+                old_item_ref,
+                direct_ptr_access: true,
+                ..
+            } => Some(old_item_ref),
+            _ => None,
+        }
+    }
+
+    const fn pass_to_body(self) -> bool {
+        matches!(
+            self,
+            Self::ByRef {
+                pass_to_body: true,
+                ..
+            }
+        )
+    }
+
+    /// Value to substitute with the newly synthesized `item_ref` in `rewrite_blocks`.
+    const fn rewritten_item_ref(self) -> Option<ValueId> {
+        match self {
+            Self::ByRef {
+                old_item_ref,
+                pass_to_body: false,
+                ..
+            } => Some(old_item_ref),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +176,7 @@ struct Site {
 #[derive(Clone, Debug)]
 struct LoopMatch {
     adapter: Adapter,
+    item: ItemAccess,
     header: RBlockId,
     preheader: RBlockId,
     backedges: Vec<RBlockId>,
@@ -79,16 +186,9 @@ struct LoopMatch {
     removed_header_params: Vec<usize>,
     removed_invariant_params: BTreeMap<RBlockId, Vec<usize>>,
     rewrite_blocks: BTreeSet<RBlockId>,
-    pass_item_ref: bool,
-    mutable: bool,
-    direct_ptr_access: bool,
-    old_ptr_param: ValueId,
     exit: RBlockId,
     source: ValueId,
     len: ValueId,
-    old_index: Option<ValueId>,
-    old_item_ref: Option<ValueId>,
-    old_byte: Option<ValueId>,
     item_ref_ty: TypeId,
     byte_ty: TypeId,
     cursor_ty: TypeId,
@@ -103,8 +203,8 @@ struct MatchCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
     def_use: &'a DefUse,
-    defs: &'a [Option<Site>],
-    single_edge: &'a [Option<ValueId>],
+    defs: &'a IndexVec<ValueId, Option<Site>>,
+    single_edge: &'a IndexVec<ValueId, Option<ValueId>>,
     cfg: &'a Cfg,
 }
 
@@ -141,9 +241,7 @@ struct DriverMatch {
     driver: RBlockId,
     removed_driver_ops: BTreeSet<usize>,
     removed_invariant_params: BTreeMap<RBlockId, Vec<usize>>,
-    old_item_ref: Option<ValueId>,
-    old_item: Option<ValueId>,
-    direct_ptr_access: bool,
+    item: ItemAccess,
     item_ref_ty: TypeId,
     origin: OriginId,
 }
@@ -152,7 +250,6 @@ struct EnumerateMatch {
     adapter: Adapter,
     removed_driver_ops: BTreeSet<usize>,
     removed_header_params: Vec<usize>,
-    old_index: Option<ValueId>,
 }
 
 struct LocalityCheck<'a> {
@@ -222,7 +319,7 @@ fn reserve_region(
 fn is_sized_non_zst(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(table.peeled(ty))
-        .is_some_and(|d| d.layout.sized && !d.layout.zst)
+        .is_some_and(|d| d.layout.is_sized() && !d.layout.is_zst())
 }
 
 fn signed_i32_type(table: &TypeTable) -> Option<TypeId> {
@@ -287,7 +384,7 @@ impl<'a> MatchCx<'a> {
     }
 
     fn def_site(&self, value: ValueId) -> Option<Site> {
-        self.defs.get(value.0 as usize).copied().flatten()
+        self.defs.get(value).copied().flatten()
     }
 
     fn definition(&self, value: ValueId) -> Option<&'a Op> {
@@ -332,11 +429,14 @@ impl<'a> MatchCx<'a> {
         else {
             return None;
         };
-        if *scrut_ty != bool_ty || !default.1.is_empty() {
+        if *scrut_ty != bool_ty || !default.args.is_empty() {
             return None;
         }
         let (case_val, case_target) = match cases.as_slice() {
-            [(val @ (0 | 1), target, args)] if args.is_empty() => (*val, *target),
+            [SwitchCase {
+                value: val @ (0 | 1),
+                target,
+            }] if target.args.is_empty() => (*val, target.block),
             _ => return None,
         };
         let cmp_val = self.strip_copies_local(header_id, *scrut);
@@ -354,8 +454,8 @@ impl<'a> MatchCx<'a> {
             return None;
         };
         let (continue_to, exit_target) = match (cmp_kind, case_val) {
-            (BinaryOp::Eq, 0) | (BinaryOp::Ne, 1) => (case_target, default.0),
-            (BinaryOp::Eq, 1) | (BinaryOp::Ne, 0) => (default.0, case_target),
+            (BinaryOp::Eq, 0) | (BinaryOp::Ne, 1) => (case_target, default.block),
+            (BinaryOp::Eq, 1) | (BinaryOp::Ne, 0) => (default.block, case_target),
             _ => return None,
         };
 
@@ -399,20 +499,21 @@ impl<'a> MatchCx<'a> {
     /// Stage 2: identifies the single preheader, backedges, and dominated natural loop region.
     fn match_loop_region(&self, shape: &HeaderShape) -> Option<LoopRegion> {
         let doms = &self.cfg.doms;
-        let header = self.block(shape.header)?;
+        let header_id = shape.header;
+        let header = self.block(header_id)?;
         let mut predecessors = Vec::new();
-        for block in &self.func.blocks {
-            if matches!(&block.term, RTerm::Goto(target, args) if *target == header.id && args.len() == header.params.len())
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
+            if matches!(&block.term, RTerm::Goto(target) if target.block == header_id && target.args.len() == header.params.len())
             {
-                predecessors.push(block.id);
-            } else if block.term.successors().contains(&header.id) {
+                predecessors.push(block_id);
+            } else if block.term.successors().contains(&header_id) {
                 return None;
             }
         }
         let outside_preds: Vec<RBlockId> = predecessors
             .iter()
             .copied()
-            .filter(|&b| !doms.dominates(header.id, b))
+            .filter(|&b| !doms.dominates(header_id, b))
             .collect();
         let [preheader] = outside_preds.as_slice() else {
             return None;
@@ -420,20 +521,20 @@ impl<'a> MatchCx<'a> {
         let preheader = *preheader;
         let backedges: Vec<RBlockId> = predecessors
             .into_iter()
-            .filter(|&b| doms.dominates(header.id, b))
+            .filter(|&b| doms.dominates(header_id, b))
             .collect();
-        if backedges.is_empty() || !doms.dominates(preheader, header.id) {
+        if backedges.is_empty() || !doms.dominates(preheader, header_id) {
             return None;
         }
-        let scc: BTreeSet<RBlockId> = self.cfg.natural_loop(header.id);
+        let scc: BTreeSet<RBlockId> = self.cfg.natural_loop(header_id);
         if !scc.contains(&shape.continue_to)
             || scc.contains(&shape.exit_target)
-            || !scc.iter().all(|&block| doms.dominates(header.id, block))
+            || !scc.iter().all(|&block| doms.dominates(header_id, block))
         {
             return None;
         }
         Some(LoopRegion {
-            header: shape.header,
+            header: header_id,
             preheader,
             backedges,
             scc,
@@ -449,7 +550,7 @@ impl<'a> MatchCx<'a> {
     ) -> Option<CursorBounds> {
         let header = self.block(region.header)?;
         let preheader_args = match &self.block(region.preheader)?.term {
-            RTerm::Goto(_, args) => args.as_slice(),
+            RTerm::Goto(target) => target.args.as_slice(),
             _ => return None,
         };
         self.match_cursor_orientation(
@@ -515,10 +616,10 @@ impl<'a> MatchCx<'a> {
                     return None;
                 }
                 for &be in &region.backedges {
-                    let RTerm::Goto(_, args) = &self.block(be)?.term else {
+                    let RTerm::Goto(target) = &self.block(be)?.term else {
                         return None;
                     };
-                    if args.get(e_idx).copied() != Some(end_leaf) {
+                    if target.args.get(e_idx).copied() != Some(end_leaf) {
                         return None;
                     }
                 }
@@ -636,10 +737,9 @@ impl<'a> MatchCx<'a> {
         if let Some(site) = self.def_site(one_val) {
             if site.block == driver {
                 // Only remove `one_val` if unused outside removed_ops.
-                let used_elsewhere = self.func.blocks.iter().any(|b| {
+                let used_elsewhere = self.func.blocks.iter_enumerated().any(|(bid, b)| {
                     b.all_ops().enumerate().any(|(oi, op)| {
-                        !(b.id == driver
-                            && (oi == next_ptr_idx || removed_driver_ops.contains(&oi)))
+                        !(bid == driver && (oi == next_ptr_idx || removed_driver_ops.contains(&oi)))
                             && op_uses_any(&op.kind, |u| u == one_val)
                     }) || term_uses_any(&b.term, |u| u == one_val)
                 });
@@ -654,10 +754,10 @@ impl<'a> MatchCx<'a> {
         let mut invariant_param_candidates: Vec<(RBlockId, usize, ValueId)> = Vec::new();
         for &be in &region.backedges {
             driver_reach[be.0 as usize]?;
-            let RTerm::Goto(_, args) = &self.block(be)?.term else {
+            let RTerm::Goto(target) = &self.block(be)?.term else {
                 return None;
             };
-            let arg = args[bounds.p_idx];
+            let arg = target.args[bounds.p_idx];
             if self.strip_ptr_wrapper(arg) != Some(next_ptr) {
                 return None;
             }
@@ -673,11 +773,10 @@ impl<'a> MatchCx<'a> {
         let removed_invariant_params =
             self.validate_dead_invariant_params(region, bounds.p_idx, &invariant_param_candidates)?;
 
-        // Find old_item_ref and/or old_item (or direct mutable StoreThrough on ptr_param) in driver.
+        // Find element access (`BorrowView`, hoisted `Deref`, or direct mutable `StoreThrough`
+        // on `ptr_param`) in `driver`.
         let mut old_item_ref = None;
         let mut old_item_ref_op = None;
-        let mut old_item = None;
-        let mut direct_ptr_access = false;
         let mut item_ref_ty = None;
         let mut origin = shape.cmp_origin;
 
@@ -713,18 +812,19 @@ impl<'a> MatchCx<'a> {
                 }
             }
         }
-        if let Some(ref_val) = old_item_ref {
+        let item = if let Some(ref_val) = old_item_ref {
             removed_driver_ops.insert(old_item_ref_op?);
             // For immutable loops, hoist an immediate `Deref(item_ref)` into `direct`. For mutable
             // loops, leave `Deref(item_ref)` in place so relative ordering against `StoreThrough`
             // on `item_ref` is always preserved.
+            let mut hoisted_item = None;
             if !bounds.mutable {
                 for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
                     if let OpKind::Deref(target) = op.kind {
                         if self.strip_copies_local(driver, target) == ref_val {
                             if let Some(res) = op.result {
                                 if self.value_ty(res) == Some(bounds.elem_ty) {
-                                    old_item = Some(res);
+                                    hoisted_item = Some(res);
                                     origin = op.origin;
                                     removed_driver_ops.insert(op_idx);
                                     break;
@@ -734,6 +834,13 @@ impl<'a> MatchCx<'a> {
                     }
                 }
             }
+            ItemAccess::ByRef {
+                old_item_ref: ref_val,
+                mutable: bounds.mutable,
+                direct_ptr_access: false,
+                hoisted_item,
+                pass_to_body: false,
+            }
         } else if bounds.mutable {
             let has_direct_store = driver_block.plain_ops.iter().any(|op| {
                 matches!(
@@ -741,11 +848,19 @@ impl<'a> MatchCx<'a> {
                     OpKind::StoreThrough { ptr, v } if ptr == bounds.ptr_param && v != bounds.ptr_param
                 )
             });
-            if has_direct_store {
-                direct_ptr_access = true;
-                item_ref_ty = ref_to_type(self.table, bounds.elem_ty, true);
+            if !has_direct_store {
+                return None;
+            }
+            item_ref_ty = ref_to_type(self.table, bounds.elem_ty, true);
+            ItemAccess::ByRef {
+                old_item_ref: bounds.ptr_param,
+                mutable: true,
+                direct_ptr_access: true,
+                hoisted_item: None,
+                pass_to_body: false,
             }
         } else {
+            let mut old_item = None;
             for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
                 if let OpKind::Deref(ptr) = op.kind {
                     if self.strip_ptr_wrapper(ptr) == Some(bounds.ptr_param) {
@@ -768,20 +883,18 @@ impl<'a> MatchCx<'a> {
                 }
             }
             item_ref_ty = ref_to_type(self.table, bounds.elem_ty, false);
-        }
+            ItemAccess::ByValue {
+                old_item: old_item?,
+            }
+        };
         let item_ref_ty = item_ref_ty?;
-        if old_item_ref.is_none() && old_item.is_none() && !direct_ptr_access {
-            return None;
-        }
         self.collect_unused_zst_ops_in_block(driver, zst_candidates, &mut removed_driver_ops);
 
         Some(DriverMatch {
             driver,
             removed_driver_ops,
             removed_invariant_params,
-            old_item_ref,
-            old_item,
-            direct_ptr_access,
+            item,
             item_ref_ty,
             origin,
         })
@@ -796,7 +909,7 @@ impl<'a> MatchCx<'a> {
     ) -> EnumerateMatch {
         let header = &self.func.blocks[region.header];
         let preheader_args = match &self.func.blocks[region.preheader].term {
-            RTerm::Goto(_, args) => args.as_slice(),
+            RTerm::Goto(target) => target.args.as_slice(),
             _ => &[],
         };
         let mut removed_driver_ops = driver.removed_driver_ops.clone();
@@ -805,7 +918,6 @@ impl<'a> MatchCx<'a> {
             removed_header_params.push(e_idx);
         }
         let mut adapter = Adapter::Plain;
-        let mut old_index = None;
 
         for (i_idx, &idx_param) in header.params.iter().enumerate() {
             if i_idx == bounds.p_idx
@@ -840,14 +952,19 @@ impl<'a> MatchCx<'a> {
                     removed_invariant_params: &driver.removed_invariant_params,
                     bypassed_driver: None,
                     removed_params: &candidate_params,
-                    exposed: &[Some(idx_param), driver.old_item_ref, driver.old_item],
-                    direct_ptr_param: driver.direct_ptr_access.then_some(bounds.ptr_param),
+                    exposed: &[
+                        Some(idx_param),
+                        driver.item.borrow_item_ref(),
+                        driver.item.hoisted_item(),
+                    ],
+                    direct_ptr_param: driver.item.direct_ptr_param(),
                     extra_backedge_roots: &[next_idx],
                 }) {
                     removed_driver_ops.extend(counter_ops);
                     removed_header_params.push(i_idx);
-                    adapter = Adapter::Enumerate;
-                    old_index = Some(idx_param);
+                    adapter = Adapter::Enumerate {
+                        old_index: idx_param,
+                    };
                     break;
                 }
             }
@@ -857,7 +974,6 @@ impl<'a> MatchCx<'a> {
             adapter,
             removed_driver_ops,
             removed_header_params,
-            old_index,
         }
     }
 
@@ -879,29 +995,37 @@ impl<'a> MatchCx<'a> {
 
         // Check if driver is a pure forwarding block to `body(item_ref)` or `body()`.
         let mut body = driver.driver;
-        let mut pass_item_ref = false;
+        let mut item = driver.item;
         let driver_remaining = driver_block
             .op_count()
             .saturating_sub(enumerated.removed_driver_ops.len());
-        let sole_header_pred =
-            driver.driver != RBlockId(0)
-                && self.func.blocks.iter().all(|b| {
-                    b.id == region.header || !b.term.successors().contains(&driver.driver)
-                });
+        let sole_header_pred = driver.driver != RBlockId(0)
+            && self.func.blocks.iter_enumerated().all(|(bid, b)| {
+                bid == region.header || !b.term.successors().contains(&driver.driver)
+            });
         if driver_remaining == 0 && sole_header_pred {
-            if let RTerm::Goto(next_b, args) = &driver_block.term {
-                if *next_b != region.header && region.scc.contains(next_b) {
-                    let body_block = self.block(*next_b)?;
+            if let RTerm::Goto(target) = &driver_block.term {
+                let next_b = target.block;
+                let args = &target.args;
+                if next_b != region.header && region.scc.contains(&next_b) {
+                    let body_block = self.block(next_b)?;
                     if args.is_empty() && body_block.params.is_empty() {
-                        body = *next_b;
-                    } else if let (Some(ref_val), [arg], [_]) = (
-                        driver.old_item_ref,
-                        args.as_slice(),
-                        body_block.params.as_slice(),
-                    ) {
-                        if *arg == ref_val && driver.old_item.is_none() {
-                            body = *next_b;
-                            pass_item_ref = true;
+                        body = next_b;
+                    } else if let (
+                        ItemAccess::ByRef {
+                            old_item_ref,
+                            direct_ptr_access: false,
+                            hoisted_item: None,
+                            pass_to_body,
+                            ..
+                        },
+                        [arg],
+                        [_],
+                    ) = (&mut item, args.as_slice(), body_block.params.as_slice())
+                    {
+                        if *arg == *old_item_ref {
+                            body = next_b;
+                            *pass_to_body = true;
                         }
                     }
                 }
@@ -909,7 +1033,7 @@ impl<'a> MatchCx<'a> {
         }
 
         let bypassed_driver = (body != driver.driver).then_some(driver.driver);
-        let direct_ptr_param = driver.direct_ptr_access.then_some(bounds.ptr_param);
+        let direct_ptr_param = item.direct_ptr_param();
         if !self.removed_ops_are_local(&LocalityCheck {
             region: &region,
             removed_ops: &removed_ops,
@@ -917,13 +1041,9 @@ impl<'a> MatchCx<'a> {
             bypassed_driver,
             removed_params: &enumerated.removed_header_params,
             exposed: &[
-                enumerated.old_index,
-                if pass_item_ref {
-                    None
-                } else {
-                    driver.old_item_ref
-                },
-                driver.old_item,
+                enumerated.adapter.old_index(),
+                item.exposed_item_ref(),
+                item.hoisted_item(),
             ],
             direct_ptr_param,
             extra_backedge_roots: &[],
@@ -935,9 +1055,9 @@ impl<'a> MatchCx<'a> {
         let taint_seeds = vec![bounds.ptr_param];
         let tainted = self.tainted_values(
             &taint_seeds,
-            enumerated.old_index,
-            driver.old_item_ref,
-            driver.old_item,
+            enumerated.adapter.old_index(),
+            item.borrow_item_ref(),
+            item.hoisted_item(),
             direct_ptr_param,
         );
         if !self.non_escaping(&region.scc, &tainted, direct_ptr_param) {
@@ -968,6 +1088,7 @@ impl<'a> MatchCx<'a> {
 
         Some(LoopMatch {
             adapter: enumerated.adapter,
+            item,
             header: region.header,
             preheader: region.preheader,
             backedges: region.backedges,
@@ -977,20 +1098,9 @@ impl<'a> MatchCx<'a> {
             removed_header_params: enumerated.removed_header_params,
             removed_invariant_params: driver.removed_invariant_params,
             rewrite_blocks: region.scc,
-            pass_item_ref,
-            mutable: bounds.mutable,
-            direct_ptr_access: driver.direct_ptr_access,
-            old_ptr_param: bounds.ptr_param,
             exit,
             source: bounds.source,
             len: bounds.len,
-            old_index: enumerated.old_index,
-            old_item_ref: if pass_item_ref {
-                None
-            } else {
-                driver.old_item_ref
-            },
-            old_byte: driver.old_item,
             item_ref_ty: driver.item_ref_ty,
             byte_ty: bounds.elem_ty,
             cursor_ty,
@@ -1039,16 +1149,16 @@ impl<'a> MatchCx<'a> {
         let before_val = before_val?;
         let one_val = one_val?;
         for &be in &region.backedges {
-            let RTerm::Goto(_, args) = &self.block(be)?.term else {
+            let RTerm::Goto(target) = &self.block(be)?.term else {
                 return None;
             };
-            if self.strip_copies(args[i_idx])? != next_idx {
+            if self.strip_copies(target.args[i_idx])? != next_idx {
                 return None;
             }
         }
         // Check idx_param does not escape scc.
-        for b in &self.func.blocks {
-            if !region.scc.contains(&b.id)
+        for (bid, b) in self.func.blocks.iter_enumerated() {
+            if !region.scc.contains(&bid)
                 && (b
                     .all_ops()
                     .any(|op| op_uses_any(&op.kind, |u| u == idx_param))
@@ -1066,9 +1176,9 @@ impl<'a> MatchCx<'a> {
         }
         if let Some(site) = self.def_site(one_val) {
             if site.block == driver {
-                let used_elsewhere = self.func.blocks.iter().any(|b| {
+                let used_elsewhere = self.func.blocks.iter_enumerated().any(|(bid, b)| {
                     b.all_ops().enumerate().any(|(oi, op)| {
-                        !(b.id == driver && oi == next_idx_op)
+                        !(bid == driver && oi == next_idx_op)
                             && op_uses_any(&op.kind, |u| u == one_val)
                     }) || term_uses_any(&b.term, |u| u == one_val)
                 });
@@ -1167,7 +1277,7 @@ impl<'a> MatchCx<'a> {
                 return Some(value);
             }
             let Some(op) = self.definition(value) else {
-                if let Some(source) = self.single_edge.get(value.0 as usize).copied().flatten() {
+                if let Some(source) = self.single_edge.get(value).copied().flatten() {
                     value = source;
                     continue;
                 }
@@ -1225,7 +1335,7 @@ impl<'a> MatchCx<'a> {
                 return Some(value);
             }
             let Some(op) = self.definition(value) else {
-                value = self.single_edge.get(value.0 as usize).copied().flatten()?;
+                value = self.single_edge.get(value).copied().flatten()?;
                 continue;
             };
             match &op.kind {
@@ -1347,14 +1457,15 @@ impl<'a> MatchCx<'a> {
                 return Some(());
             }
             let Some(site) = self.def_site(cur) else {
-                let (param_block, param_pos) = self.func.blocks.iter().find_map(|b| {
-                    b.params
-                        .iter()
-                        .position(|p| *p == cur)
-                        .map(|pos| (b.id, pos))
-                })?;
+                let (param_block, param_pos) =
+                    self.func.blocks.iter_enumerated().find_map(|(bid, b)| {
+                        b.params
+                            .iter()
+                            .position(|p| *p == cur)
+                            .map(|pos| (bid, pos))
+                    })?;
                 invariant_param_candidates.push((param_block, param_pos, cur));
-                cur = self.single_edge.get(cur.0 as usize).copied().flatten()?;
+                cur = self.single_edge.get(cur).copied().flatten()?;
                 continue;
             };
             if site.block == driver {
@@ -1434,9 +1545,9 @@ impl<'a> MatchCx<'a> {
             if !is_pure_zst {
                 continue;
             }
-            let used_elsewhere = self.func.blocks.iter().any(|b| {
+            let used_elsewhere = self.func.blocks.iter_enumerated().any(|(bid, b)| {
                 b.all_ops().enumerate().any(|(oi, other)| {
-                    !(b.id == block && removed_ops.contains(&oi))
+                    !(bid == block && removed_ops.contains(&oi))
                         && op_uses_any(&other.kind, |u| u == val)
                 }) || term_uses_any(&b.term, |u| u == val)
             });
@@ -1472,7 +1583,7 @@ impl<'a> MatchCx<'a> {
             positions.sort_unstable();
             positions.dedup();
         }
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             if block
                 .all_ops()
                 .any(|op| op_uses_any(&op.kind, |u| candidate_vals.contains(&u)))
@@ -1498,7 +1609,7 @@ impl<'a> MatchCx<'a> {
                     }
                     let allowed_edge = (target == region.header
                         && pos == p_idx
-                        && backedge_set.contains(&block.id))
+                        && backedge_set.contains(&block_id))
                         || candidate_slots.contains(&(target, pos));
                     if !allowed_edge {
                         return None;
@@ -1533,21 +1644,21 @@ impl<'a> MatchCx<'a> {
         }
         let backedge_set: BTreeSet<RBlockId> = region.backedges.iter().copied().collect();
         let param_set: BTreeSet<usize> = check.removed_params.iter().copied().collect();
-        for block in &self.func.blocks {
-            if block.id == region.header {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
+            if block_id == region.header {
                 continue;
             }
-            let is_bypassed = check.bypassed_driver == Some(block.id);
+            let is_bypassed = check.bypassed_driver == Some(block_id);
             for (op_index, op) in block.all_ops().enumerate() {
                 if check
                     .removed_ops
-                    .get(&block.id)
+                    .get(&block_id)
                     .is_some_and(|set| set.contains(&op_index))
                 {
                     continue;
                 }
                 let allowed_direct_ptr = check.direct_ptr_param.is_some_and(|dp| {
-                    region.scc.contains(&block.id)
+                    region.scc.contains(&block_id)
                         && !is_bypassed
                         && match &op.kind {
                             OpKind::StoreThrough { ptr, v } => *ptr == dp && *v != dp,
@@ -1562,7 +1673,7 @@ impl<'a> MatchCx<'a> {
                 }) {
                     return false;
                 }
-                if (!region.scc.contains(&block.id) || is_bypassed)
+                if (!region.scc.contains(&block_id) || is_bypassed)
                     && op_uses_any(&op.kind, |value| allowed.contains(&value))
                 {
                     return false;
@@ -1581,12 +1692,12 @@ impl<'a> MatchCx<'a> {
             };
             if let Some(v) = non_edge_use {
                 if (removed.contains(&v) && !allowed.contains(&v))
-                    || (!region.scc.contains(&block.id) && allowed.contains(&v))
+                    || (!region.scc.contains(&block_id) && allowed.contains(&v))
                 {
                     return false;
                 }
             }
-            let is_backedge = backedge_set.contains(&block.id);
+            let is_backedge = backedge_set.contains(&block_id);
             for (target, args) in block.term.edges() {
                 let skip_invariant = check.removed_invariant_params.get(&target);
                 for (pos, arg) in args.iter().enumerate() {
@@ -1605,7 +1716,7 @@ impl<'a> MatchCx<'a> {
                     {
                         return false;
                     }
-                    if !region.scc.contains(&block.id) && allowed.contains(arg) {
+                    if !region.scc.contains(&block_id) && allowed.contains(arg) {
                         return false;
                     }
                 }
@@ -1805,7 +1916,7 @@ impl<'a> MatchCx<'a> {
         tainted: &BTreeSet<ValueId>,
         direct_ptr_param: Option<ValueId>,
     ) -> bool {
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for op in block.all_ops() {
                 if !op_uses_any(&op.kind, |value| tainted.contains(&value)) {
                     continue;
@@ -1828,7 +1939,7 @@ impl<'a> MatchCx<'a> {
                     OpKind::StoreThrough { ptr, v } => {
                         (tainted.contains(ptr) && self.mutable_borrow(*ptr))
                             || (direct_ptr_param == Some(*ptr)
-                                && loop_blocks.contains(&block.id)
+                                && loop_blocks.contains(&block_id)
                                 && !tainted.contains(v))
                     }
                     OpKind::Assert { .. } => true,
@@ -1839,7 +1950,7 @@ impl<'a> MatchCx<'a> {
                 }
             }
             let term_uses_tainted = term_uses_any(&block.term, |value| tainted.contains(&value));
-            if term_uses_tainted && !loop_blocks.contains(&block.id) {
+            if term_uses_tainted && !loop_blocks.contains(&block_id) {
                 return false;
             }
             if matches!(&block.term, RTerm::Return(value) | RTerm::Throw(value)
@@ -1904,11 +2015,11 @@ impl<'a> MatchCx<'a> {
             let Some(block) = self.block(at) else {
                 return false;
             };
-            let RTerm::Goto(next, args) = &block.term else {
+            let RTerm::Goto(target) = &block.term else {
                 return false;
             };
             if !block.params.is_empty()
-                || !args.is_empty()
+                || !target.args.is_empty()
                 || block
                     .plain_ops
                     .iter()
@@ -1916,7 +2027,7 @@ impl<'a> MatchCx<'a> {
             {
                 return false;
             }
-            at = *next;
+            at = target.block;
         }
         true
     }
@@ -1943,7 +2054,7 @@ impl<'a> MatchCx<'a> {
     fn strip_copies(&self, mut value: ValueId) -> Option<ValueId> {
         for _ in 0..16 {
             let Some(op) = self.definition(value) else {
-                value = self.single_edge.get(value.0 as usize).copied().flatten()?;
+                value = self.single_edge.get(value).copied().flatten()?;
                 continue;
             };
             match op.kind {
@@ -1960,8 +2071,7 @@ impl<'a> MatchCx<'a> {
                 Some(OpKind::Copy(source) | OpKind::Move(source)) => value = *source,
                 Some(_) => return Some(value),
                 None => {
-                    if let Some(source) = self.single_edge.get(value.0 as usize).copied().flatten()
-                    {
+                    if let Some(source) = self.single_edge.get(value).copied().flatten() {
                         value = source;
                     } else {
                         return Some(value);
@@ -1998,7 +2108,7 @@ impl<'a> MatchCx<'a> {
                     return true;
                 }
                 OpKind::Call {
-                    callee: Callee::Runtime { sysroot: true, .. },
+                    callee: RCallee::Runtime { sysroot: true, .. },
                     semantic: CallSemantic::RawParts,
                     args,
                     ..
@@ -2042,22 +2152,18 @@ fn is_raw_ptr_to(table: &TypeTable, ptr: TypeId, pointee: TypeId, require_mut: b
 
 fn ptr_wrapper_field(table: &TypeTable, ty: TypeId) -> Option<usize> {
     let descriptor = table.get(ty)?;
-    if descriptor.meta.iterator != IteratorIdentity::None {
+    if descriptor.iterator() != IteratorIdentity::None {
         return None;
     }
     let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &descriptor.kind
     else {
         return None;
     };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
     let mut non_zst = None;
-    for (idx, field) in variant.fields.iter().enumerate() {
+    for (idx, field) in fields.iter().enumerate() {
         if !table.is_zst(field.ty) {
             if non_zst.is_some() {
                 return None;
@@ -2075,13 +2181,8 @@ fn ptr_wrapper_field(table: &TypeTable, ty: TypeId) -> Option<usize> {
 
 fn ptr_wrapper_aggregate_field(table: &TypeTable, ty: TypeId, fields_len: usize) -> Option<usize> {
     let idx = ptr_wrapper_field(table, ty)?;
-    let TypeKind::Adt { variants, .. } = &table.get(ty)?.kind else {
-        return None;
-    };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    (fields_len == variant.fields.len() && idx < fields_len).then_some(idx)
+    let fields = table.struct_fields(ty)?;
+    (fields_len == fields.len() && idx < fields_len).then_some(idx)
 }
 
 fn resolve_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
@@ -2094,10 +2195,7 @@ fn resolve_ptr_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
             return Some(*pointee);
         }
         let idx = ptr_wrapper_field(table, ty)?;
-        let TypeKind::Adt { variants, .. } = &table.get(ty)?.kind else {
-            return None;
-        };
-        ty = variants.first()?.fields.get(idx)?.ty;
+        ty = table.struct_fields(ty)?.get(idx)?.ty;
     }
     None
 }
@@ -2174,15 +2272,14 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     let condition = fresh_bool(func, found.bool_ty, found.origin);
     let index = match found.adapter {
         Adapter::Plain => body_cursor,
-        Adapter::Enumerate if found.cursor_ty == found.usize_ty || found.old_index.is_none() => {
-            body_cursor
-        }
-        Adapter::Enumerate => fresh_with_type(func, found.usize_ty, found.origin),
+        Adapter::Enumerate { .. } if found.cursor_ty == found.usize_ty => body_cursor,
+        Adapter::Enumerate { .. } => fresh_with_type(func, found.usize_ty, found.origin),
     };
     let item_ref = fresh_with_type(func, found.item_ref_ty, found.origin);
-    let byte = found
-        .old_byte
-        .map(|_| fresh_with_type(func, found.byte_ty, found.origin));
+    let hoisted_byte = found
+        .item
+        .hoisted_item()
+        .map(|old| (old, fresh_with_type(func, found.byte_ty, found.origin)));
     let one = fresh_with_type(func, found.cursor_ty, found.origin);
     let next = fresh_with_type(func, found.cursor_ty, found.origin);
     let direct = RBlockId(func.blocks.len() as u32);
@@ -2208,8 +2305,8 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     func.blocks[found.header].term = RTerm::Switch {
         scrut: condition,
         scrut_ty: found.bool_ty,
-        cases: vec![(0, found.exit, Vec::new())],
-        default: (direct, vec![cursor]),
+        cases: vec![SwitchCase::bare(0, found.exit)],
+        default: BlockTarget::new(direct, vec![cursor]),
     };
 
     let preheader_args = edge_to(&mut func.blocks[found.preheader].term, found.header)
@@ -2228,10 +2325,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     }
 
     let mut direct_ops = Vec::new();
-    if found.adapter == Adapter::Enumerate
-        && found.cursor_ty != found.usize_ty
-        && found.old_index.is_some()
-    {
+    if matches!(found.adapter, Adapter::Enumerate { .. }) && found.cursor_ty != found.usize_ty {
         direct_ops.push(Op {
             result: Some(index),
             origin: found.origin,
@@ -2249,10 +2343,10 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         kind: OpKind::BorrowView {
             root: Root::Value(found.source),
             path: vec![Proj::Deref, Proj::Index(body_cursor)],
-            mutable: found.mutable,
+            mutable: found.item.mutable(),
         },
     });
-    if let Some(byte) = byte {
+    if let Some((_, byte)) = hoisted_byte {
         direct_ops.push(Op {
             result: Some(byte),
             origin: found.origin,
@@ -2277,16 +2371,15 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             ty: found.cursor_ty,
         },
     });
-    let body_args = if found.pass_item_ref {
+    let body_args = if found.item.pass_to_body() {
         vec![item_ref]
     } else {
         Vec::new()
     };
     func.blocks.push(RBlock {
-        id: direct,
         params: vec![body_cursor],
         plain_ops: direct_ops,
-        term: RTerm::Goto(found.body, body_args),
+        term: RTerm::Goto(BlockTarget::new(found.body, body_args)),
     });
 
     if !found.removed_invariant_params.is_empty() {
@@ -2325,14 +2418,16 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         }
     }
     let rewrite = |value: ValueId| {
-        if Some(value) == found.old_index {
+        if found.adapter.old_index() == Some(value) {
             index
-        } else if Some(value) == found.old_item_ref
-            || (found.direct_ptr_access && value == found.old_ptr_param)
-        {
+        } else if found.item.rewritten_item_ref() == Some(value) {
             item_ref
-        } else if Some(value) == found.old_byte {
-            byte.expect("matched old_byte implies new byte")
+        } else if let Some((old_byte, new_byte)) = hoisted_byte {
+            if value == old_byte {
+                new_byte
+            } else {
+                value
+            }
         } else {
             value
         }
@@ -2350,7 +2445,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         #[cfg(test)]
         adapter: match found.adapter {
             Adapter::Plain => IteratorIdentity::Slice,
-            Adapter::Enumerate => IteratorIdentity::Enumerate,
+            Adapter::Enumerate { .. } => IteratorIdentity::Enumerate,
         },
         preheader: found.preheader,
         header: found.header,
@@ -2366,7 +2461,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         #[cfg(test)]
         enumerate_index: index,
         #[cfg(test)]
-        byte,
+        byte: hoisted_byte.map(|(_, byte)| byte),
         #[cfg(test)]
         byte_ty: found.byte_ty,
         #[cfg(test)]
@@ -2415,7 +2510,7 @@ fn is_str_ref_to_byte_slice_ref(table: &TypeTable, from: TypeId, to: TypeId) -> 
 
 fn edge_to(term: &mut RTerm, target: RBlockId) -> Option<&mut Vec<ValueId>> {
     match term {
-        RTerm::Goto(found, args) if *found == target => Some(args),
+        RTerm::Goto(goto_target) if goto_target.block == target => Some(&mut goto_target.args),
         _ => None,
     }
 }
@@ -2428,19 +2523,27 @@ fn fresh_bool(func: &mut Func, ty: TypeId, origin: OriginId) -> ValueId {
     fresh_with_type(func, ty, origin)
 }
 
-fn definitions(def_use: &DefUse) -> Vec<Option<Site>> {
+fn definitions(def_use: &DefUse) -> IndexVec<ValueId, Option<Site>> {
     def_use
-        .def_op
+        .defs
         .iter()
-        .map(|site| site.map(|(block, op)| Site { block, op }))
+        .map(|def| match *def {
+            ValueDef::Op { block, index } => Some(Site { block, op: index }),
+            ValueDef::Undefined | ValueDef::Param { .. } => None,
+        })
         .collect()
 }
 
-fn single_edge_param_sources(func: &Func, cfg: &Cfg, def_use: &DefUse) -> Vec<Option<ValueId>> {
-    let mut sources = vec![None; func.values.len()];
+fn single_edge_param_sources(
+    func: &Func,
+    cfg: &Cfg,
+    def_use: &DefUse,
+) -> IndexVec<ValueId, Option<ValueId>> {
+    let mut sources = IndexVec::from_elem(None, func.values.len());
     let incoming = cfg.reachable_incoming_args(func);
-    for (b_idx, block) in func.blocks.iter().enumerate() {
-        if b_idx == 0 || !cfg.doms.is_reachable(block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        let b_idx = block_id.0 as usize;
+        if b_idx == 0 || !cfg.doms.is_reachable(block_id) {
             continue;
         }
         let edges = &incoming[b_idx];
@@ -2478,11 +2581,11 @@ fn single_edge_param_sources(func: &Func, cfg: &Cfg, def_use: &DefUse) -> Vec<Op
                 let Some(def_b) = def_b else {
                     continue;
                 };
-                if !cfg.doms.dominates(def_b, block.id) {
+                if !cfg.doms.dominates(def_b, block_id) {
                     continue;
                 }
             }
-            if let Some(slot) = sources.get_mut(param.0 as usize) {
+            if let Some(slot) = sources.get_mut(param) {
                 *slot = Some(source);
             }
         }
@@ -2526,7 +2629,7 @@ mod mut_tests {
     use super::*;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
-    use crate::jir::types::{IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
 
     const BOOL: TypeId = TypeId(1);
     const U8: TypeId = TypeId(2);
@@ -2550,16 +2653,14 @@ mod mut_tests {
 
     fn mut_table() -> TypeTable {
         let mut tbl = TypeTable::new();
-        let mk = |id, kind, int, size, byte_element| TypeDescriptor {
+        let mk = |id, kind, int, size: Option<u64>, byte_element| TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size,
-                sized: size.is_some(),
-                ..LayoutFacts::default()
+            layout: match size {
+                Some(sz) => LayoutFacts::sized(sz, std::num::NonZeroU64::MIN),
+                None => LayoutFacts::unknown(false),
             },
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int,
                 is_indirect: false,
@@ -2569,17 +2670,15 @@ mod mut_tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element,
                 fields: Vec::new(),
             },
         };
-        let int_f = |signed, bits| {
+        let int_f = |signed, bits: u32| {
             Some(IntFacts {
                 signed,
-                bits,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
             })
         };
         tbl.insert(mk(BOOL, TypeKind::Bool, None, Some(1), false));
@@ -2587,7 +2686,7 @@ mod mut_tests {
             U8,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             int_f(false, 8),
             Some(1),
@@ -2597,7 +2696,7 @@ mod mut_tests {
             USIZE,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             int_f(false, 32),
             Some(4),
@@ -2607,7 +2706,7 @@ mod mut_tests {
             ISIZE,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             int_f(true, 32),
             Some(4),
@@ -2745,7 +2844,7 @@ mod mut_tests {
             Some(_) => vec![start_ptr, zero],
             None => vec![start_ptr],
         };
-        b.terminate(entry, RTerm::Goto(header, init_args));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, init_args)));
 
         let eq = b.op(
             header,
@@ -2763,8 +2862,8 @@ mod mut_tests {
             RTerm::Switch {
                 scrut: eq,
                 scrut_ty: BOOL,
-                cases: vec![(0, driver, Vec::new())],
-                default: (exit, Vec::new()),
+                cases: vec![SwitchCase::bare(0, driver)],
+                default: BlockTarget::bare(exit),
             },
         );
 
@@ -2898,7 +2997,7 @@ mod mut_tests {
             }
             None => vec![next_ptr],
         };
-        b.terminate(driver, RTerm::Goto(header, back_args));
+        b.terminate(driver, RTerm::Goto(BlockTarget::new(header, back_args)));
         b.terminate(exit, RTerm::Return(Some(len)));
 
         let mut func = b.finish();

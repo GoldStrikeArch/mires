@@ -36,6 +36,16 @@ pub enum BuildError {
         "invalid Rust module file name `{path}` (expected a non-empty relative path inside out_dir)"
     )]
     InvalidRustModulePath { path: String },
+    #[error(
+        "invalid output file name `{path}` (expected a non-empty relative path inside out_dir)"
+    )]
+    InvalidOutputName { path: String },
+    #[error("invalid Rust edition `{value}` (expected `2021` or `2024`)")]
+    InvalidEdition { value: String },
+    #[error("invalid `--cfg` specification `{spec}`: {detail}")]
+    InvalidCfg { spec: String, detail: String },
+    #[error("invalid mires-build configuration: {detail}")]
+    InvalidConfig { detail: String },
     #[error("the compiler produced no {}", path.display())]
     MissingOutput { path: PathBuf },
     #[error("io error at {}: {source}", path.display())]

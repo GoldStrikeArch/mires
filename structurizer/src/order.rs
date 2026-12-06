@@ -9,6 +9,8 @@ use crate::StructureError;
 /// duplicate free lists, so two branches of a `Cond` to the same target count
 /// as one edge just as they do in the emitted code.
 pub(crate) struct Order {
+    /// Entry block of the graph (always the first element of `rpo`).
+    pub entry: BlockId,
     pub succs: Vec<Vec<BlockId>>,
     pub preds: Vec<Vec<BlockId>>,
     /// Reachable blocks, entry first, in reverse post order.
@@ -86,7 +88,9 @@ impl Order {
             p.dedup();
         }
 
+        debug_assert_eq!(rpo.first().copied(), Some(cfg.entry));
         Ok(Order {
+            entry: cfg.entry,
             succs,
             preds,
             rpo,
@@ -227,6 +231,7 @@ mod tests {
             ],
         };
         let order = Order::build(&mut cfg).unwrap();
+        assert_eq!(order.entry, BlockId(0));
         assert_eq!(order.order, vec![Some(0), Some(1), None]);
         assert_eq!(
             order.ord(BlockId(2)),
@@ -236,6 +241,31 @@ mod tests {
         let mut blocks = [BlockId(2), BlockId(0), BlockId(1)];
         order.sort_in_post_order(&mut blocks);
         assert_eq!(blocks, [BlockId(1), BlockId(0), BlockId(2)]);
+    }
+
+    #[test]
+    fn order_records_non_zero_entry_explicitly() {
+        let mut cfg: Cfg<(), ()> = Cfg {
+            entry: BlockId(1),
+            blocks: vec![
+                Block {
+                    stmts: (),
+                    term: Term::Return,
+                },
+                Block {
+                    stmts: (),
+                    term: Term::Goto(BlockId(2)),
+                },
+                Block {
+                    stmts: (),
+                    term: Term::Return,
+                },
+            ],
+        };
+        let order = Order::build(&mut cfg).unwrap();
+        assert_eq!(order.entry, BlockId(1));
+        assert_eq!(order.rpo, vec![BlockId(1), BlockId(2)]);
+        assert_eq!(order.order, vec![None, Some(0), Some(1)]);
     }
 
     #[test]

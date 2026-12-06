@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 
 use crate::ast::{
-    DtsFile, DtsItem, TsClass, TsClassMember, TsConst, TsEnum, TsEnumValue, TsFunction,
-    TsInterface, TsInterfaceMember, TsLiteral, TsNamespace, TsParam, TsPrimitive, TsType,
-    TsTypeAlias, TsTypeParam, TsTypeRef,
+    DtsFile, DtsItem, ExportKind, ParamKind, TsClass, TsClassMember, TsConst, TsEnum, TsEnumValue,
+    TsFunction, TsInterface, TsInterfaceMember, TsLiteral, TsNamespace, TsParam, TsPrimitive,
+    TsType, TsTypeAlias, TsTypeParam, TsTypeRef, TypePredicate,
 };
+use crate::resolve::ResolvedDtsProgram;
 use crate::{BindgenOptions, BindgenOutput, BindgenStats};
 
 /// Syntactic context in which a TypeScript type is being mapped to a Rust type.
@@ -50,6 +51,24 @@ impl MiresBuiltin {
     }
 }
 
+/// Rust primitive scalar types produced by `.d.ts` lowering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RustPrimitive {
+    F64,
+    Bool,
+    I64,
+}
+
+impl RustPrimitive {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::Bool => "bool",
+            Self::I64 => "i64",
+        }
+    }
+}
+
 /// Typed Rust type IR constructed during `.d.ts` → Rust lowering and rendered at emission time.
 ///
 /// Replaces stringly-typed prefix/suffix matching (`Option<`, `JsArray<`, `TypedPromise<`, `()`)
@@ -65,7 +84,7 @@ enum RustType {
     /// `&[T]` (variadic rest parameter)
     SliceRef(Box<RustType>),
     /// Rust primitive scalar (`f64`, `bool`, `i64`).
-    Primitive(&'static str),
+    Primitive(RustPrimitive),
     /// Non-generic `mires` host type (`JsValue`, `JsString`, `JsObject`, `JsUint8Array`, `Promise`).
     Mires(MiresBuiltin),
     /// `Option<T>` (or `::core::option::Option<T>` when `Option` is shadowed).
@@ -176,7 +195,7 @@ impl RustType {
                 elem.write_rendered(out, is_shadowed);
                 out.push(']');
             }
-            Self::Primitive(name) => out.push_str(name),
+            Self::Primitive(prim) => out.push_str(prim.as_str()),
             Self::Mires(builtin) => {
                 let ident = builtin.ident();
                 if is_shadowed(ident) {
@@ -260,93 +279,160 @@ impl fmt::Display for RustType {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SymbolKind {
-    Class,
-    Interface,
-    TypeAliasObject,
-    StringUnionEnum,
-    TypeAlias,
+/// Explicit active lexical scope (top-level or inside a TypeScript namespace).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ScopeId<'a> {
+    Root,
+    Namespace(&'a str),
+}
+
+impl<'a> ScopeId<'a> {
+    fn as_option(self) -> Option<&'a str> {
+        match self {
+            Self::Root => None,
+            Self::Namespace(ns) => Some(ns),
+        }
+    }
+
+    fn to_owned_key(self) -> Option<String> {
+        self.as_option().map(str::to_owned)
+    }
+
+    fn child_ns_key(self, child_name: &str) -> String {
+        match self {
+            Self::Root => child_name.to_owned(),
+            Self::Namespace(parent) => format!("{parent}.{child_name}"),
+        }
+    }
+}
+
+/// Variant-specific metadata for an indexed TypeScript symbol.
+#[derive(Clone, Debug)]
+enum SymbolShape {
+    Class {
+        param_arity: usize,
+    },
+    Interface {
+        param_arity: usize,
+    },
+    TypeAliasObject {
+        param_arity: usize,
+    },
+    StringUnionEnum {
+        /// True when the string union includes `null` or `undefined`.
+        nullable: bool,
+    },
+    TypeAlias {
+        /// Positional indices of TS type params that remain on the emitted Rust declaration.
+        kept_param_indices: Vec<usize>,
+        /// For a non-generic `TypeAlias` that resolves to a non-`HostValue` container
+        /// (`JsArray<...>` / `TypedPromise<...>` / `Option<...>`), holds the inline expansion so
+        /// `#[js_interface]` fields stay valid.
+        inline_for_field: Option<RustType>,
+        /// True when a non-generic `TypeAlias` represents a nullable (`| null | undefined`) type.
+        nullable: bool,
+    },
     Enum,
     Namespace,
 }
 
-#[derive(Clone, Debug)]
-struct SymbolInfo {
-    rust_name: String,
-    kind: SymbolKind,
-    /// Positional indices of TS type params that remain on the emitted Rust declaration.
-    kept_param_indices: Vec<usize>,
-    /// For `TypeAlias` that resolves to a non-`HostValue` container (`JsArray<...>` /
-    /// `TypedPromise<...>` / `Option<...>`), holds the inline expansion so `#[js_interface]`
-    /// fields stay valid.
-    inline_for_field: Option<RustType>,
-    /// True when a `TypeAlias` or `StringUnionEnum` represents a nullable (`| null | undefined`)
-    /// type so returning it from `js_bindings!` attaches `#[js(nullable)]` and optional fields
-    /// don't double-wrap `Option`.
-    is_nullable_alias: bool,
-}
+impl SymbolShape {
+    fn is_extendable(&self) -> bool {
+        matches!(
+            self,
+            Self::Class { .. } | Self::Interface { .. } | Self::TypeAliasObject { .. }
+        )
+    }
 
-/// Merged declarations belonging to one Rust module scope and one JS module specifier.
-struct MergedScope {
-    module: Option<String>,
-    js_prefix: Option<String>,
-    order: Vec<OrderedItem>,
-    functions: Vec<TsFunction>,
-    consts: Vec<TsConst>,
-    classes: Vec<TsClass>,
-    interfaces: Vec<TsInterface>,
-    type_aliases: Vec<TsTypeAlias>,
-    enums: Vec<TsEnum>,
-    namespaces: Vec<TsNamespace>,
-}
-
-#[derive(Clone, Copy)]
-enum OrderedItem {
-    Function(usize),
-    Const(usize),
-    Class(usize),
-    Interface(usize),
-    TypeAlias(usize),
-    Enum(usize),
-    Namespace(usize),
-}
-
-impl MergedScope {
-    fn new(module: Option<String>, js_prefix: Option<String>) -> Self {
-        Self {
-            module,
-            js_prefix,
-            order: Vec::new(),
-            functions: Vec::new(),
-            consts: Vec::new(),
-            classes: Vec::new(),
-            interfaces: Vec::new(),
-            type_aliases: Vec::new(),
-            enums: Vec::new(),
-            namespaces: Vec::new(),
+    fn string_union_nullable(&self) -> Option<bool> {
+        match self {
+            Self::StringUnionEnum { nullable } => Some(*nullable),
+            _ => None,
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.order.is_empty()
+    fn is_nullable_alias(&self) -> bool {
+        match self {
+            Self::StringUnionEnum { nullable } | Self::TypeAlias { nullable, .. } => *nullable,
+            _ => false,
+        }
+    }
+
+    fn inline_for_field(&self) -> Option<&RustType> {
+        match self {
+            Self::TypeAlias {
+                inline_for_field, ..
+            } => inline_for_field.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn has_no_kept_params(&self) -> bool {
+        match self {
+            Self::Class { param_arity }
+            | Self::Interface { param_arity }
+            | Self::TypeAliasObject { param_arity } => *param_arity == 0,
+            Self::TypeAlias {
+                kept_param_indices, ..
+            } => kept_param_indices.is_empty(),
+            Self::StringUnionEnum { .. } | Self::Enum | Self::Namespace => true,
+        }
     }
 }
 
-/// Generates compile-ready `mires` Rust bindings from a parsed [`DtsFile`].
-pub fn emit_file(file: &DtsFile, options: &BindgenOptions) -> BindgenOutput {
-    let mut emitter = Emitter::new(options, file.warnings.clone());
-    emitter.generate(file)
+#[derive(Clone, Debug)]
+struct SymbolEntry {
+    rust_name: String,
+    shape: SymbolShape,
 }
 
-struct Emitter<'a> {
-    options: &'a BindgenOptions,
+/// One merged declaration inside a [`MergedScope`].
+#[derive(Clone, Debug)]
+enum ScopedDecl {
+    Function(TsFunction),
+    Const(TsConst),
+    Class(TsClass),
+    Interface(TsInterface),
+    TypeAlias(TsTypeAlias),
+    Enum(TsEnum),
+    Namespace(MergedNamespace),
+}
+
+/// A merged TypeScript namespace whose child declarations are already partitioned and merged.
+#[derive(Clone, Debug)]
+struct MergedNamespace {
+    doc: Option<String>,
+    name: String,
+    scope: MergedScope,
+}
+
+/// Merged declarations belonging to one Rust module scope and one JS module specifier.
+#[derive(Clone, Debug)]
+struct MergedScope {
+    module: Option<String>,
+    js_prefix: Option<String>,
+    decls: Vec<ScopedDecl>,
+}
+
+impl MergedScope {
+    fn is_empty(&self) -> bool {
+        self.decls.is_empty()
+    }
+}
+
+/// Phase 3 of the bindgen pipeline: a resolved `.d.ts` program whose scopes have been merged,
+/// filtered, symbol-indexed, cycle-checked, and alias-refined.
+///
+/// All symbol tables and definitions on `IndexedProgram` are frozen prior to code emission.
+/// Consume it via [`IndexedProgram::emit`] to produce [`BindgenOutput`].
+#[derive(Clone, Debug)]
+pub struct IndexedProgram {
+    options: BindgenOptions,
+    scopes: Vec<MergedScope>,
     warnings: Vec<String>,
-    stats: BindgenStats,
-    uses_uint8_array: bool,
-    symbols: HashMap<String, SymbolInfo>,
-    /// Namespace-qualified symbol table: `(ns_name, item_name) -> SymbolInfo`.
-    ns_symbols: HashMap<(String, String), SymbolInfo>,
+    symbols: HashMap<String, SymbolEntry>,
+    /// Namespace-qualified symbol table: `(ns_name, item_name) -> SymbolEntry`.
+    ns_symbols: HashMap<(String, String), SymbolEntry>,
     /// Rust module identifier for each TypeScript namespace (kept separate from `symbols` so
     /// declaration-merged `class Foo` + `namespace Foo` never overwrite the namespace's mod name).
     ns_mod_names: HashMap<String, String>,
@@ -364,17 +450,18 @@ struct Emitter<'a> {
     defined_type_idents: HashSet<String>,
     /// Per-namespace defined Rust type identifiers.
     ns_defined_type_idents: HashMap<String, HashSet<String>>,
-    /// Active namespace name when emitting inside a `pub mod <ns>` block.
-    current_ns: Option<String>,
 }
 
-impl<'a> Emitter<'a> {
-    fn new(options: &'a BindgenOptions, warnings: Vec<String>) -> Self {
-        Self {
-            options,
-            warnings,
-            stats: BindgenStats::default(),
-            uses_uint8_array: false,
+impl ResolvedDtsProgram {
+    /// Consumes this resolved program and builds an immutable [`IndexedProgram`] ready for
+    /// Rust code emission.
+    #[must_use]
+    pub fn index(self, options: &BindgenOptions) -> IndexedProgram {
+        let file = self.into_inner();
+        let mut program = IndexedProgram {
+            options: options.clone(),
+            scopes: Vec::new(),
+            warnings: file.warnings.clone(),
             symbols: HashMap::new(),
             ns_symbols: HashMap::new(),
             ns_mod_names: HashMap::new(),
@@ -385,12 +472,38 @@ impl<'a> Emitter<'a> {
             cyclic_aliases: HashSet::new(),
             defined_type_idents: HashSet::new(),
             ns_defined_type_idents: HashMap::new(),
-            current_ns: None,
-        }
+        };
+        program.build_from_file(&file);
+        program
+    }
+}
+
+impl IndexedProgram {
+    /// Non-fatal diagnostics collected through parsing, resolution, and indexing.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
-    fn generate(&mut self, file: &DtsFile) -> BindgenOutput {
-        let scopes = self.partition_scopes(file);
+    /// Consumes this indexed program and emits compile-ready `mires` Rust bindings.
+    ///
+    /// Emission borrows the frozen symbol tables immutably, ensuring no symbol table or scope
+    /// definition can be mutated while generating Rust code.
+    #[must_use]
+    pub fn emit(self) -> BindgenOutput {
+        let mut ctx = EmitContext {
+            program: &self,
+            sink: EmitSink {
+                warnings: self.warnings.clone(),
+                uses_uint8_array: false,
+            },
+            stats: BindgenStats::default(),
+        };
+        ctx.generate()
+    }
+
+    fn build_from_file(&mut self, file: &DtsFile) {
+        let scopes = partition_scopes(file, &self.options);
 
         // Apply transitive `--include` filtering when requested.
         let retained_names = if self.options.include.is_empty() {
@@ -401,24 +514,24 @@ impl<'a> Emitter<'a> {
 
         let scopes: Vec<MergedScope> = scopes
             .into_iter()
-            .map(|scope| self.filter_scope(scope, retained_names.as_ref()))
+            .map(|scope| filter_scope(scope, retained_names.as_ref()))
             .filter(|scope| !scope.is_empty())
             .collect();
 
         // Pass 1: index interfaces and type aliases so utility expansion works regardless of order.
         for scope in &scopes {
-            self.index_scope_definitions(scope, None);
+            self.index_scope_definitions(scope, ScopeId::Root);
         }
 
         // Pass 2: register all symbol kinds, disambiguate builder collisions, and record shadowed
         // Rust/mires prelude identifiers.
         for scope in &scopes {
-            self.register_scope_symbols(scope, None);
+            self.register_scope_symbols(scope, ScopeId::Root);
         }
 
         // Pass 3: detect cyclic `pub type` aliases so Rust never hits E0391.
         for scope in &scopes {
-            self.detect_cyclic_aliases(scope, None);
+            self.detect_cyclic_aliases(scope, ScopeId::Root);
         }
 
         // Pass 4: iteratively prune unused generic params on plain `pub type` aliases (prevents
@@ -426,7 +539,7 @@ impl<'a> Emitter<'a> {
         for _ in 0..8 {
             let mut changed = false;
             for scope in &scopes {
-                if self.refine_type_alias_symbols(scope, None) {
+                if self.refine_type_alias_symbols(scope, ScopeId::Root) {
                     changed = true;
                 }
             }
@@ -435,295 +548,7 @@ impl<'a> Emitter<'a> {
             }
         }
 
-        let effective_banner_module = self.infer_banner_module(&scopes);
-        let mut body = String::new();
-        let mut top_level_fns = HashSet::new();
-        let mut top_level_types = BTreeSet::new();
-        for scope in &scopes {
-            self.collect_scope_exported_rust_types(scope, None, &mut top_level_types);
-        }
-        for (idx, scope) in scopes.iter().enumerate() {
-            if idx > 0 && !body.ends_with("\n\n") {
-                body.push('\n');
-            }
-            self.emit_scope(&mut body, scope, 0, &mut top_level_fns, &top_level_types);
-        }
-
-        let mut code = String::new();
-        if self.options.emit_header {
-            self.emit_header(&mut code, effective_banner_module.as_deref());
-        }
-        code.push_str(&body);
-        if !code.is_empty() && !code.ends_with('\n') {
-            code.push('\n');
-        }
-
-        BindgenOutput {
-            code,
-            warnings: std::mem::take(&mut self.warnings),
-            stats: self.stats.clone(),
-        }
-    }
-
-    /// Partitions top-level items, `declare module "..."`, and `declare global` into merged scopes.
-    fn partition_scopes(&mut self, file: &DtsFile) -> Vec<MergedScope> {
-        let mut declared_modules = BTreeSet::new();
-        for item in &file.items {
-            if let DtsItem::Module(m) = item {
-                declared_modules.insert(m.specifier.clone());
-            }
-        }
-
-        // If `options.module` is `None` and the file declares a single `declare module "pkg"`,
-        // inherit `"pkg"` automatically as the default module specifier.
-        let inherited_single_module =
-            if self.options.module.is_none() && declared_modules.len() == 1 {
-                declared_modules.iter().next().cloned()
-            } else {
-                None
-            };
-        let default_module = self.options.module.clone().or(inherited_single_module);
-
-        let mut top_items = Vec::new();
-        let mut module_groups: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
-        let mut global_items = Vec::new();
-
-        for item in &file.items {
-            match item {
-                DtsItem::Module(m) => {
-                    let target = self
-                        .options
-                        .module
-                        .clone()
-                        .unwrap_or_else(|| m.specifier.clone());
-                    if default_module.as_deref() == Some(target.as_str()) {
-                        top_items.extend(m.items.iter().cloned());
-                    } else {
-                        module_groups
-                            .entry(target)
-                            .or_default()
-                            .extend(m.items.iter().cloned());
-                    }
-                }
-                DtsItem::Global(items) => {
-                    if default_module.is_none() {
-                        top_items.extend(items.iter().cloned());
-                    } else {
-                        global_items.extend(items.iter().cloned());
-                    }
-                }
-                other => top_items.push(other.clone()),
-            }
-        }
-
-        let mut scopes = Vec::new();
-        if !top_items.is_empty() {
-            scopes.push(self.merge_items(default_module, None, &top_items));
-        }
-        for (spec, items) in module_groups {
-            if !items.is_empty() {
-                scopes.push(self.merge_items(Some(spec), None, &items));
-            }
-        }
-        if !global_items.is_empty() {
-            scopes.push(self.merge_items(None, None, &global_items));
-        }
-        scopes
-    }
-
-    fn merge_items(
-        &mut self,
-        module: Option<String>,
-        js_prefix: Option<String>,
-        items: &[DtsItem],
-    ) -> MergedScope {
-        let mut scope = MergedScope::new(module, js_prefix);
-        let mut class_idx: HashMap<String, usize> = HashMap::new();
-        let mut iface_idx: HashMap<String, usize> = HashMap::new();
-        let mut alias_seen: HashSet<String> = HashSet::new();
-        let mut const_seen: HashSet<String> = HashSet::new();
-        let mut enum_idx: HashMap<String, usize> = HashMap::new();
-        let mut ns_idx: HashMap<String, usize> = HashMap::new();
-
-        for item in items {
-            match item {
-                DtsItem::Function(f) => {
-                    let idx = scope.functions.len();
-                    scope.functions.push(f.clone());
-                    scope.order.push(OrderedItem::Function(idx));
-                }
-                DtsItem::Const(c) => {
-                    if const_seen.insert(c.name.clone()) {
-                        let idx = scope.consts.len();
-                        scope.consts.push(c.clone());
-                        scope.order.push(OrderedItem::Const(idx));
-                    }
-                }
-                DtsItem::Class(cls) => {
-                    if let Some(&idx) = class_idx.get(&cls.name) {
-                        scope.classes[idx]
-                            .members
-                            .extend(cls.members.iter().cloned());
-                    } else {
-                        let idx = scope.classes.len();
-                        let mut merged = cls.clone();
-                        // If an interface with the same name was already parsed, merge its members
-                        // into the class so we never emit duplicate Rust type definitions.
-                        if let Some(&i_idx) = iface_idx.get(&cls.name) {
-                            let existing = &scope.interfaces[i_idx];
-                            merge_interface_into_class(&mut merged, existing);
-                        }
-                        class_idx.insert(cls.name.clone(), idx);
-                        scope.classes.push(merged);
-                        scope.order.push(OrderedItem::Class(idx));
-                    }
-                }
-                DtsItem::Interface(iface) => {
-                    if let Some(&c_idx) = class_idx.get(&iface.name) {
-                        merge_interface_into_class(&mut scope.classes[c_idx], iface);
-                    } else if let Some(&idx) = iface_idx.get(&iface.name) {
-                        merge_interface_into_interface(&mut scope.interfaces[idx], iface);
-                    } else {
-                        let idx = scope.interfaces.len();
-                        iface_idx.insert(iface.name.clone(), idx);
-                        scope.interfaces.push(iface.clone());
-                        scope.order.push(OrderedItem::Interface(idx));
-                    }
-                }
-                DtsItem::TypeAlias(alias) => {
-                    if alias_seen.insert(alias.name.clone()) {
-                        let idx = scope.type_aliases.len();
-                        scope.type_aliases.push(alias.clone());
-                        scope.order.push(OrderedItem::TypeAlias(idx));
-                    }
-                }
-                DtsItem::Enum(ts_enum) => {
-                    if let Some(&idx) = enum_idx.get(&ts_enum.name) {
-                        scope.enums[idx]
-                            .members
-                            .extend(ts_enum.members.iter().cloned());
-                    } else {
-                        let idx = scope.enums.len();
-                        enum_idx.insert(ts_enum.name.clone(), idx);
-                        scope.enums.push(ts_enum.clone());
-                        scope.order.push(OrderedItem::Enum(idx));
-                    }
-                }
-                DtsItem::Namespace(ns) => {
-                    if let Some(&idx) = ns_idx.get(&ns.name) {
-                        scope.namespaces[idx].items.extend(ns.items.iter().cloned());
-                    } else {
-                        let idx = scope.namespaces.len();
-                        ns_idx.insert(ns.name.clone(), idx);
-                        scope.namespaces.push(ns.clone());
-                        scope.order.push(OrderedItem::Namespace(idx));
-                    }
-                }
-                DtsItem::Module(m) => {
-                    for sub in &m.items {
-                        if let DtsItem::Function(f) = sub {
-                            let idx = scope.functions.len();
-                            scope.functions.push(f.clone());
-                            scope.order.push(OrderedItem::Function(idx));
-                        }
-                    }
-                }
-                DtsItem::Global(_) => {}
-            }
-        }
-
-        // Promote paired `interface Foo { ... }` + `declare const Foo: FooConstructor` /
-        // `declare var Foo: { new(...): Foo; ... }` into a single `TsClass` with constructor and
-        // static members so callers get ergonomic `Foo::new(...)` without duplicate definitions.
-        let mut promoted_ifaces: HashMap<usize, usize> = HashMap::new();
-        let mut consumed_consts: HashSet<usize> = HashSet::new();
-        let const_count = scope.consts.len();
-        for c_idx in 0..const_count {
-            let c_name = scope.consts[c_idx].name.clone();
-            if class_idx.contains_key(&c_name) {
-                continue;
-            }
-            let Some(&i_idx) = iface_idx.get(&c_name) else {
-                continue;
-            };
-            let ctor_members: Option<(Vec<TsInterfaceMember>, bool)> =
-                match unwrap_parens(&scope.consts[c_idx].ty) {
-                    TsType::Object(members) if has_construct_signature(members) => {
-                        Some((members.clone(), false))
-                    }
-                    TsType::Reference(r) if r.path.len() == 1 => {
-                        iface_idx.get(&r.path[0]).and_then(|&target_idx| {
-                            let target_members = &scope.interfaces[target_idx].members;
-                            has_construct_signature(target_members)
-                                .then(|| (target_members.clone(), target_idx == i_idx))
-                        })
-                    }
-                    _ => None,
-                };
-            let Some((ctor_members, same_as_instance)) = ctor_members else {
-                continue;
-            };
-
-            let iface = scope.interfaces[i_idx].clone();
-            let c_js_name = scope.consts[c_idx].js_name.clone();
-            let c_exported = scope.consts[c_idx].exported || iface.exported;
-            let mut promoted = TsClass {
-                doc: iface
-                    .doc
-                    .clone()
-                    .or_else(|| scope.consts[c_idx].doc.clone()),
-                name: iface.name.clone(),
-                exported: c_exported,
-                js_name: c_js_name,
-                internal_only: false,
-                type_params: iface.type_params.clone(),
-                extends: iface.extends.first().cloned(),
-                implements: Vec::new(),
-                is_abstract: false,
-                members: Vec::new(),
-            };
-            merge_interface_into_class(&mut promoted, &iface);
-            merge_ctor_interface_into_class(&mut promoted, &ctor_members, same_as_instance);
-
-            let new_c_idx = scope.classes.len();
-            scope.classes.push(promoted);
-            class_idx.insert(c_name, new_c_idx);
-            promoted_ifaces.insert(i_idx, new_c_idx);
-            consumed_consts.insert(c_idx);
-        }
-
-        if !promoted_ifaces.is_empty() {
-            for ord in &mut scope.order {
-                if let OrderedItem::Interface(i) = *ord {
-                    if let Some(&new_c_idx) = promoted_ifaces.get(&i) {
-                        *ord = OrderedItem::Class(new_c_idx);
-                    }
-                }
-            }
-            scope.order.retain(|ord| match *ord {
-                OrderedItem::Const(c) => !consumed_consts.contains(&c),
-                _ => true,
-            });
-        }
-
-        // Remove any interface that later merged into a class of the same name.
-        if !class_idx.is_empty() {
-            scope.order.retain(|ord| match *ord {
-                OrderedItem::Interface(i) => !class_idx.contains_key(&scope.interfaces[i].name),
-                OrderedItem::TypeAlias(t) => {
-                    let name = &scope.type_aliases[t].name;
-                    !class_idx.contains_key(name) && !iface_idx.contains_key(name)
-                }
-                _ => true,
-            });
-        } else {
-            scope.order.retain(|ord| match *ord {
-                OrderedItem::TypeAlias(t) => !iface_idx.contains_key(&scope.type_aliases[t].name),
-                _ => true,
-            });
-        }
-
-        scope
+        self.scopes = scopes;
     }
 
     fn compute_include_closure(&mut self, scopes: &[MergedScope]) -> HashSet<String> {
@@ -759,87 +584,55 @@ impl<'a> Emitter<'a> {
         retained
     }
 
-    fn filter_scope(
-        &self,
-        mut scope: MergedScope,
-        retained: Option<&HashSet<String>>,
-    ) -> MergedScope {
-        let Some(keep) = retained else {
-            return scope;
-        };
-        scope.order.retain(|ord| match *ord {
-            OrderedItem::Function(i) => keep.contains(&scope.functions[i].name),
-            OrderedItem::Const(i) => keep.contains(&scope.consts[i].name),
-            OrderedItem::Class(i) => keep.contains(&scope.classes[i].name),
-            OrderedItem::Interface(i) => keep.contains(&scope.interfaces[i].name),
-            OrderedItem::TypeAlias(i) => keep.contains(&scope.type_aliases[i].name),
-            OrderedItem::Enum(i) => keep.contains(&scope.enums[i].name),
-            OrderedItem::Namespace(i) => {
-                let head = scope.namespaces[i]
-                    .name
-                    .split('.')
-                    .next()
-                    .unwrap_or(&scope.namespaces[i].name);
-                keep.contains(&scope.namespaces[i].name) || keep.contains(head)
-            }
-        });
-        scope
-    }
-
-    fn index_scope_definitions(&mut self, scope: &MergedScope, parent_ns: Option<&str>) {
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Interface(i) => {
-                    let iface = &scope.interfaces[i];
-                    if let Some(ns) = parent_ns {
+    fn index_scope_definitions(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Interface(iface) => match scope_id {
+                    ScopeId::Namespace(ns) => {
                         self.ns_interfaces
                             .insert((ns.to_owned(), iface.name.clone()), iface.clone());
-                    } else {
+                    }
+                    ScopeId::Root => {
                         self.local_interfaces
                             .insert(iface.name.clone(), iface.clone());
                     }
-                }
-                OrderedItem::TypeAlias(i) => {
-                    let alias = &scope.type_aliases[i];
-                    if let Some(ns) = parent_ns {
+                },
+                ScopedDecl::TypeAlias(alias) => match scope_id {
+                    ScopeId::Namespace(ns) => {
                         self.ns_aliases
                             .insert((ns.to_owned(), alias.name.clone()), alias.clone());
-                    } else {
+                    }
+                    ScopeId::Root => {
                         self.local_aliases.insert(alias.name.clone(), alias.clone());
                     }
+                },
+                ScopedDecl::Namespace(ns) => {
+                    self.index_scope_definitions(&ns.scope, ScopeId::Namespace(&ns.name));
                 }
-                OrderedItem::Namespace(i) => {
-                    let ns = &scope.namespaces[i];
-                    let sub_scope =
-                        self.merge_items(scope.module.clone(), Some(ns.name.clone()), &ns.items);
-                    self.index_scope_definitions(&sub_scope, Some(&ns.name));
-                }
-                _ => {}
+                ScopedDecl::Function(_)
+                | ScopedDecl::Const(_)
+                | ScopedDecl::Class(_)
+                | ScopedDecl::Enum(_) => {}
             }
         }
     }
 
-    fn register_scope_symbols(&mut self, scope: &MergedScope, parent_ns: Option<&str>) {
-        let prev_ns = self.current_ns.clone();
-        self.current_ns = parent_ns.map(str::to_owned);
-
+    fn register_scope_symbols(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
         // Pre-collect `#[js_interface]` builder names (`{Name}Builder`) so no class/interface/alias
         // collides with a macro-synthesized builder struct in the same module.
         let mut reserved_builders: HashSet<String> = HashSet::new();
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Interface(i) => {
-                    let name = sanitize_type_ident(&scope.interfaces[i].name);
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Interface(iface) => {
+                    let name = sanitize_type_ident(&iface.name);
                     reserved_builders.insert(format!("{name}Builder"));
                 }
-                OrderedItem::TypeAlias(i) => {
-                    let alias = &scope.type_aliases[i];
+                ScopedDecl::TypeAlias(alias)
                     if is_object_interface_alias(&alias.ty)
-                        || self.expand_utility_alias(alias).is_some()
-                    {
-                        let name = sanitize_type_ident(&alias.name);
-                        reserved_builders.insert(format!("{name}Builder"));
-                    }
+                        || self.expand_utility_alias(alias, scope_id).is_some() =>
+                {
+                    let name = sanitize_type_ident(&alias.name);
+                    reserved_builders.insert(format!("{name}Builder"));
                 }
                 _ => {}
             }
@@ -860,42 +653,35 @@ impl<'a> Emitter<'a> {
             candidate
         };
 
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Class(i) => {
-                    let cls = &scope.classes[i];
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Class(cls) => {
                     let rust_name =
                         alloc_rust_type(class_rust_ident(&cls.name), &mut used_rust_names);
-                    self.record_defined_type(parent_ns, &rust_name);
-                    let arity = cls.type_params.len();
-                    let info = SymbolInfo {
+                    self.record_defined_type(scope_id, &rust_name);
+                    let entry = SymbolEntry {
                         rust_name,
-                        kind: SymbolKind::Class,
-                        kept_param_indices: (0..arity).collect(),
-                        inline_for_field: None,
-                        is_nullable_alias: false,
+                        shape: SymbolShape::Class {
+                            param_arity: cls.type_params.len(),
+                        },
                     };
-                    self.insert_symbol(parent_ns, cls.name.clone(), info);
+                    self.insert_symbol(scope_id, cls.name.clone(), entry);
                 }
-                OrderedItem::Interface(i) => {
-                    let iface = &scope.interfaces[i];
+                ScopedDecl::Interface(iface) => {
                     let rust_name =
                         alloc_rust_type(sanitize_type_ident(&iface.name), &mut used_rust_names);
-                    self.record_defined_type(parent_ns, &rust_name);
-                    let arity = iface.type_params.len();
-                    let info = SymbolInfo {
+                    self.record_defined_type(scope_id, &rust_name);
+                    let entry = SymbolEntry {
                         rust_name,
-                        kind: SymbolKind::Interface,
-                        kept_param_indices: (0..arity).collect(),
-                        inline_for_field: None,
-                        is_nullable_alias: false,
+                        shape: SymbolShape::Interface {
+                            param_arity: iface.type_params.len(),
+                        },
                     };
-                    self.insert_symbol(parent_ns, iface.name.clone(), info);
+                    self.insert_symbol(scope_id, iface.name.clone(), entry);
                 }
-                OrderedItem::TypeAlias(i) => {
-                    let alias = &scope.type_aliases[i];
+                ScopedDecl::TypeAlias(alias) => {
                     let is_obj = is_object_interface_alias(&alias.ty)
-                        || self.expand_utility_alias(alias).is_some();
+                        || self.expand_utility_alias(alias, scope_id).is_some();
                     let string_union = if !is_obj && alias.type_params.is_empty() {
                         extract_string_literal_union(&alias.ty)
                     } else {
@@ -903,40 +689,33 @@ impl<'a> Emitter<'a> {
                     };
                     let rust_name =
                         alloc_rust_type(sanitize_type_ident(&alias.name), &mut used_rust_names);
-                    self.record_defined_type(parent_ns, &rust_name);
+                    self.record_defined_type(scope_id, &rust_name);
                     let arity = alias.type_params.len();
-                    let (kind, is_nullable_alias) = if is_obj {
-                        (SymbolKind::TypeAliasObject, false)
-                    } else if let Some((_, has_nullish)) = string_union {
-                        (SymbolKind::StringUnionEnum, has_nullish)
+                    let shape = if is_obj {
+                        SymbolShape::TypeAliasObject { param_arity: arity }
+                    } else if let Some((_, nullable)) = string_union {
+                        SymbolShape::StringUnionEnum { nullable }
                     } else {
-                        (SymbolKind::TypeAlias, false)
+                        SymbolShape::TypeAlias {
+                            kept_param_indices: (0..arity).collect(),
+                            inline_for_field: None,
+                            nullable: false,
+                        }
                     };
-                    let info = SymbolInfo {
-                        rust_name,
-                        kind,
-                        kept_param_indices: (0..arity).collect(),
-                        inline_for_field: None,
-                        is_nullable_alias,
-                    };
-                    self.insert_symbol(parent_ns, alias.name.clone(), info);
+                    let entry = SymbolEntry { rust_name, shape };
+                    self.insert_symbol(scope_id, alias.name.clone(), entry);
                 }
-                OrderedItem::Enum(i) => {
-                    let e = &scope.enums[i];
+                ScopedDecl::Enum(e) => {
                     let rust_name =
                         alloc_rust_type(sanitize_type_ident(&e.name), &mut used_rust_names);
-                    self.record_defined_type(parent_ns, &rust_name);
-                    let info = SymbolInfo {
+                    self.record_defined_type(scope_id, &rust_name);
+                    let entry = SymbolEntry {
                         rust_name,
-                        kind: SymbolKind::Enum,
-                        kept_param_indices: Vec::new(),
-                        inline_for_field: None,
-                        is_nullable_alias: false,
+                        shape: SymbolShape::Enum,
                     };
-                    self.insert_symbol(parent_ns, e.name.clone(), info);
+                    self.insert_symbol(scope_id, e.name.clone(), entry);
                 }
-                OrderedItem::Namespace(i) => {
-                    let ns = &scope.namespaces[i];
+                ScopedDecl::Namespace(ns) => {
                     let mut rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
                     if used_rust_names.contains(&rust_mod) || reserved_builders.contains(&rust_mod)
                     {
@@ -951,55 +730,50 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     used_rust_names.insert(rust_mod.clone());
-                    let ns_key = match parent_ns {
-                        Some(p) => format!("{p}.{}", ns.name),
-                        None => ns.name.clone(),
-                    };
+                    let ns_key = scope_id.child_ns_key(&ns.name);
                     self.ns_mod_names.insert(ns_key, rust_mod.clone());
                     // Only insert into `symbols` if no class/interface/type with the same TS name
                     // already exists (declaration merging like `class JSZip` + `namespace JSZip`).
-                    if self.lookup_symbol(parent_ns, &ns.name).is_none() {
-                        let info = SymbolInfo {
+                    if self.lookup_symbol(scope_id, &ns.name).is_none() {
+                        let entry = SymbolEntry {
                             rust_name: rust_mod,
-                            kind: SymbolKind::Namespace,
-                            kept_param_indices: Vec::new(),
-                            inline_for_field: None,
-                            is_nullable_alias: false,
+                            shape: SymbolShape::Namespace,
                         };
-                        self.insert_symbol(parent_ns, ns.name.clone(), info);
+                        self.insert_symbol(scope_id, ns.name.clone(), entry);
                     }
-                    let sub_scope =
-                        self.merge_items(scope.module.clone(), Some(ns.name.clone()), &ns.items);
-                    self.register_scope_symbols(&sub_scope, Some(&ns.name));
+                    self.register_scope_symbols(&ns.scope, ScopeId::Namespace(&ns.name));
                 }
-                OrderedItem::Function(_) | OrderedItem::Const(_) => {}
+                ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
             }
         }
-
-        self.current_ns = prev_ns;
     }
 
-    fn record_defined_type(&mut self, parent_ns: Option<&str>, rust_name: &str) {
-        if let Some(ns) = parent_ns {
-            self.ns_defined_type_idents
-                .entry(ns.to_owned())
-                .or_default()
-                .insert(rust_name.to_owned());
-        } else {
-            self.defined_type_idents.insert(rust_name.to_owned());
+    fn record_defined_type(&mut self, scope_id: ScopeId<'_>, rust_name: &str) {
+        match scope_id {
+            ScopeId::Namespace(ns) => {
+                self.ns_defined_type_idents
+                    .entry(ns.to_owned())
+                    .or_default()
+                    .insert(rust_name.to_owned());
+            }
+            ScopeId::Root => {
+                self.defined_type_idents.insert(rust_name.to_owned());
+            }
         }
     }
 
-    fn detect_cyclic_aliases(&mut self, scope: &MergedScope, parent_ns: Option<&str>) {
+    fn detect_cyclic_aliases(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
         // Build directed graph among plain `TypeAlias` definitions in this scope.
         let mut edges: HashMap<String, Vec<String>> = HashMap::new();
         let mut alias_names: Vec<String> = Vec::new();
 
-        for ord in &scope.order {
-            if let OrderedItem::TypeAlias(i) = *ord {
-                let alias = &scope.type_aliases[i];
-                let sym_kind = self.lookup_symbol(parent_ns, &alias.name).map(|s| s.kind);
-                if sym_kind != Some(SymbolKind::TypeAlias) {
+        for decl in &scope.decls {
+            if let ScopedDecl::TypeAlias(alias) = decl {
+                let is_plain_alias = matches!(
+                    self.lookup_symbol(scope_id, &alias.name).map(|s| &s.shape),
+                    Some(SymbolShape::TypeAlias { .. })
+                );
+                if !is_plain_alias {
                     continue;
                 }
                 alias_names.push(alias.name.clone());
@@ -1013,15 +787,12 @@ impl<'a> Emitter<'a> {
         let mut color: HashMap<String, u8> = HashMap::new();
         for start in &alias_names {
             let mut stack = Vec::new();
-            self.dfs_alias_cycle(start, &edges, &mut color, &mut stack, parent_ns);
+            self.dfs_alias_cycle(start, &edges, &mut color, &mut stack, scope_id);
         }
 
-        for ord in &scope.order {
-            if let OrderedItem::Namespace(i) = *ord {
-                let ns = &scope.namespaces[i];
-                let sub_scope =
-                    self.merge_items(scope.module.clone(), Some(ns.name.clone()), &ns.items);
-                self.detect_cyclic_aliases(&sub_scope, Some(&ns.name));
+        for decl in &scope.decls {
+            if let ScopedDecl::Namespace(ns) = decl {
+                self.detect_cyclic_aliases(&ns.scope, ScopeId::Namespace(&ns.name));
             }
         }
     }
@@ -1032,7 +803,7 @@ impl<'a> Emitter<'a> {
         edges: &HashMap<String, Vec<String>>,
         color: &mut HashMap<String, u8>,
         stack: &mut Vec<String>,
-        parent_ns: Option<&str>,
+        scope_id: ScopeId<'_>,
     ) {
         if color.get(node).copied() == Some(2) {
             return;
@@ -1040,7 +811,7 @@ impl<'a> Emitter<'a> {
         if color.get(node).copied() == Some(1) {
             // Mark the cycle-closing node so Rust never hits E0391.
             self.cyclic_aliases
-                .insert((parent_ns.map(str::to_owned), node.to_owned()));
+                .insert((scope_id.to_owned_key(), node.to_owned()));
             return;
         }
         color.insert(node.to_owned(), 1);
@@ -1048,7 +819,7 @@ impl<'a> Emitter<'a> {
         if let Some(neighbors) = edges.get(node) {
             for next in neighbors {
                 if edges.contains_key(next) {
-                    self.dfs_alias_cycle(next, edges, color, stack, parent_ns);
+                    self.dfs_alias_cycle(next, edges, color, stack, scope_id);
                 }
             }
         }
@@ -1056,26 +827,23 @@ impl<'a> Emitter<'a> {
         color.insert(node.to_owned(), 2);
     }
 
-    fn refine_type_alias_symbols(&mut self, scope: &MergedScope, parent_ns: Option<&str>) -> bool {
-        let prev_ns = self.current_ns.clone();
-        self.current_ns = parent_ns.map(str::to_owned);
+    fn refine_type_alias_symbols(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) -> bool {
         let mut changed = false;
 
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::TypeAlias(i) => {
-                    let alias = &scope.type_aliases[i];
-                    let Some(sym_snapshot) = self.lookup_symbol(parent_ns, &alias.name).cloned()
-                    else {
-                        continue;
-                    };
-                    if sym_snapshot.kind != SymbolKind::TypeAlias {
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::TypeAlias(alias) => {
+                    let is_plain_alias = matches!(
+                        self.lookup_symbol(scope_id, &alias.name).map(|s| &s.shape),
+                        Some(SymbolShape::TypeAlias { .. })
+                    );
+                    if !is_plain_alias {
                         continue;
                     }
 
                     let is_cyclic = self
                         .cyclic_aliases
-                        .contains(&(parent_ns.map(str::to_owned), alias.name.clone()));
+                        .contains(&(scope_id.to_owned_key(), alias.name.clone()));
 
                     let (type_param_list, param_renames) =
                         sanitize_type_params_with_renames(&alias.type_params);
@@ -1089,7 +857,14 @@ impl<'a> Emitter<'a> {
                     let mapped = if is_cyclic {
                         RustType::js_value()
                     } else {
-                        self.map_type(&alias_ty, TypePos::Field, &type_param_set, None)
+                        self.map_type(
+                            &alias_ty,
+                            TypePos::Field,
+                            scope_id,
+                            &type_param_set,
+                            None,
+                            None,
+                        )
                     };
 
                     // Prune any generic type parameter not referenced in the mapped Rust RHS
@@ -1110,53 +885,71 @@ impl<'a> Emitter<'a> {
                     };
                     let is_nullable_alias = kept_indices.is_empty() && mapped.is_option();
 
-                    let sym_opt = if let Some(ns) = parent_ns {
-                        self.ns_symbols
-                            .get_mut(&(ns.to_owned(), alias.name.clone()))
-                    } else {
-                        self.symbols.get_mut(&alias.name)
+                    let sym_opt = match scope_id {
+                        ScopeId::Namespace(ns) => self
+                            .ns_symbols
+                            .get_mut(&(ns.to_owned(), alias.name.clone())),
+                        ScopeId::Root => self.symbols.get_mut(&alias.name),
                     };
-                    if let Some(sym) = sym_opt {
-                        if sym.kept_param_indices != kept_indices
-                            || sym.inline_for_field != inline_for_field
-                            || sym.is_nullable_alias != is_nullable_alias
+                    if let Some(SymbolEntry {
+                        shape:
+                            SymbolShape::TypeAlias {
+                                kept_param_indices,
+                                inline_for_field: sym_inline,
+                                nullable: sym_nullable,
+                            },
+                        ..
+                    }) = sym_opt
+                    {
+                        if *kept_param_indices != kept_indices
+                            || *sym_inline != inline_for_field
+                            || *sym_nullable != is_nullable_alias
                         {
-                            sym.kept_param_indices = kept_indices;
-                            sym.inline_for_field = inline_for_field;
-                            sym.is_nullable_alias = is_nullable_alias;
+                            *kept_param_indices = kept_indices;
+                            *sym_inline = inline_for_field;
+                            *sym_nullable = is_nullable_alias;
                             changed = true;
                         }
                     }
                 }
-                OrderedItem::Namespace(i) => {
-                    let ns = &scope.namespaces[i];
-                    let sub_scope =
-                        self.merge_items(scope.module.clone(), Some(ns.name.clone()), &ns.items);
-                    if self.refine_type_alias_symbols(&sub_scope, Some(&ns.name)) {
+                ScopedDecl::Namespace(ns) => {
+                    if self.refine_type_alias_symbols(&ns.scope, ScopeId::Namespace(&ns.name)) {
                         changed = true;
                     }
                 }
-                _ => {}
+                ScopedDecl::Function(_)
+                | ScopedDecl::Const(_)
+                | ScopedDecl::Class(_)
+                | ScopedDecl::Interface(_)
+                | ScopedDecl::Enum(_) => {}
             }
         }
 
-        self.current_ns = prev_ns;
         changed
     }
 
-    fn lookup_symbol(&self, parent_ns: Option<&str>, name: &str) -> Option<&SymbolInfo> {
-        if let Some(ns) = parent_ns {
-            self.ns_symbols.get(&(ns.to_owned(), name.to_owned()))
-        } else {
-            self.symbols.get(name)
+    fn lookup_symbol(&self, scope_id: ScopeId<'_>, name: &str) -> Option<&SymbolEntry> {
+        match scope_id {
+            ScopeId::Namespace(ns) => self.ns_symbols.get(&(ns.to_owned(), name.to_owned())),
+            ScopeId::Root => self.symbols.get(name),
         }
     }
 
-    fn is_ident_shadowed(&self, ident: &str) -> bool {
+    fn lookup_visible_symbol(&self, scope_id: ScopeId<'_>, name: &str) -> Option<&SymbolEntry> {
+        match scope_id {
+            ScopeId::Namespace(ns) => self
+                .ns_symbols
+                .get(&(ns.to_owned(), name.to_owned()))
+                .or_else(|| self.symbols.get(name)),
+            ScopeId::Root => self.symbols.get(name),
+        }
+    }
+
+    fn is_ident_shadowed(&self, scope_id: ScopeId<'_>, ident: &str) -> bool {
         if self.defined_type_idents.contains(ident) {
             return true;
         }
-        if let Some(ns) = &self.current_ns {
+        if let ScopeId::Namespace(ns) = scope_id {
             if self
                 .ns_defined_type_idents
                 .get(ns)
@@ -1168,31 +961,38 @@ impl<'a> Emitter<'a> {
         false
     }
 
-    fn mires_ty(&self, name: &str) -> String {
-        if self.is_ident_shadowed(name) {
+    fn mires_ty(&self, scope_id: ScopeId<'_>, name: &str) -> String {
+        if self.is_ident_shadowed(scope_id, name) {
             format!("::mires::{name}")
         } else {
             name.to_owned()
         }
     }
 
-    fn render_type(&self, ty: &RustType) -> String {
-        ty.render(&|ident| self.is_ident_shadowed(ident))
+    fn render_type(&self, scope_id: ScopeId<'_>, ty: &RustType) -> String {
+        ty.render(&|ident| self.is_ident_shadowed(scope_id, ident))
     }
 
-    fn insert_symbol(&mut self, parent_ns: Option<&str>, name: String, info: SymbolInfo) {
-        if let Some(ns) = parent_ns {
-            self.ns_symbols.insert((ns.to_owned(), name), info);
-        } else {
-            self.symbols.insert(name, info);
+    fn insert_symbol(&mut self, scope_id: ScopeId<'_>, name: String, entry: SymbolEntry) {
+        match scope_id {
+            ScopeId::Namespace(ns) => {
+                self.ns_symbols.insert((ns.to_owned(), name), entry);
+            }
+            ScopeId::Root => {
+                self.symbols.insert(name, entry);
+            }
         }
     }
 
-    fn infer_banner_module(&self, scopes: &[MergedScope]) -> Option<String> {
+    fn infer_banner_module(&self) -> Option<String> {
         if let Some(m) = &self.options.module {
             return Some(m.clone());
         }
-        let mods: BTreeSet<&str> = scopes.iter().filter_map(|s| s.module.as_deref()).collect();
+        let mods: BTreeSet<&str> = self
+            .scopes
+            .iter()
+            .filter_map(|s| s.module.as_deref())
+            .collect();
         if mods.len() == 1 {
             mods.into_iter().next().map(str::to_owned)
         } else {
@@ -1200,8 +1000,1373 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    fn collect_scope_exported_rust_types(
+        &self,
+        scope: &MergedScope,
+        scope_id: ScopeId<'_>,
+        out: &mut BTreeSet<String>,
+    ) {
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Class(cls) => {
+                    let rust = self
+                        .lookup_symbol(scope_id, &cls.name)
+                        .map(|s| s.rust_name.clone())
+                        .unwrap_or_else(|| class_rust_ident(&cls.name));
+                    out.insert(rust);
+                }
+                ScopedDecl::Interface(iface) => {
+                    let rust = self
+                        .lookup_symbol(scope_id, &iface.name)
+                        .map(|s| s.rust_name.clone())
+                        .unwrap_or_else(|| sanitize_type_ident(&iface.name));
+                    out.insert(rust);
+                }
+                ScopedDecl::TypeAlias(alias) => {
+                    let rust = self
+                        .lookup_symbol(scope_id, &alias.name)
+                        .map(|s| s.rust_name.clone())
+                        .unwrap_or_else(|| sanitize_type_ident(&alias.name));
+                    out.insert(rust);
+                }
+                ScopedDecl::Enum(e) => {
+                    let rust = self
+                        .lookup_symbol(scope_id, &e.name)
+                        .map(|s| s.rust_name.clone())
+                        .unwrap_or_else(|| sanitize_type_ident(&e.name));
+                    out.insert(rust);
+                }
+                ScopedDecl::Namespace(ns) => {
+                    let ns_key = scope_id.child_ns_key(&ns.name);
+                    let rust_mod = self
+                        .ns_mod_names
+                        .get(&ns_key)
+                        .cloned()
+                        .unwrap_or_else(|| sanitize_snake_ident(&ns.name.replace('.', "_")));
+                    out.insert(rust_mod);
+                }
+                ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
+            }
+        }
+    }
+
+    fn is_nullable_return(&self, scope_id: ScopeId<'_>, rust_ty: &RustType) -> bool {
+        if rust_ty.is_option() {
+            return true;
+        }
+        let RustType::Named { path, args } = rust_ty else {
+            return false;
+        };
+        if !args.is_empty() {
+            return false;
+        }
+        if let ScopeId::Namespace(ns) = scope_id {
+            if self.ns_symbols.iter().any(|((s_ns, _), sym)| {
+                s_ns == ns && sym.rust_name == *path && sym.shape.is_nullable_alias()
+            }) {
+                return true;
+            }
+        }
+        self.symbols
+            .values()
+            .any(|sym| sym.rust_name == *path && sym.shape.is_nullable_alias())
+    }
+
+    fn map_primitive_ty(prim: TsPrimitive, pos: TypePos) -> RustType {
+        match prim {
+            TsPrimitive::String => match pos {
+                TypePos::Param => RustType::StrRef,
+                TypePos::Return
+                | TypePos::Field
+                | TypePos::GenericArg
+                | TypePos::FnArg
+                | TypePos::FnReturn => RustType::js_string(),
+            },
+            TsPrimitive::Number => RustType::Primitive(RustPrimitive::F64),
+            TsPrimitive::Boolean => RustType::Primitive(RustPrimitive::Bool),
+            TsPrimitive::BigInt => RustType::Primitive(RustPrimitive::I64),
+            TsPrimitive::Void | TsPrimitive::Undefined | TsPrimitive::Never => match pos {
+                TypePos::Return | TypePos::FnReturn => RustType::Unit,
+                TypePos::Param | TypePos::Field | TypePos::GenericArg | TypePos::FnArg => {
+                    RustType::js_value()
+                }
+            },
+            TsPrimitive::Any
+            | TsPrimitive::Unknown
+            | TsPrimitive::Object
+            | TsPrimitive::Symbol
+            | TsPrimitive::Null => RustType::js_value(),
+        }
+    }
+
+    fn map_type(
+        &self,
+        ty: &TsType,
+        pos: TypePos,
+        scope_id: ScopeId<'_>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        match ty {
+            TsType::Parenthesized(inner) => {
+                self.map_type(inner, pos, scope_id, type_params, self_name, sink)
+            }
+            TsType::Primitive(prim) => Self::map_primitive_ty(*prim, pos),
+            TsType::Literal(lit) => match lit {
+                TsLiteral::String(_) => Self::map_primitive_ty(TsPrimitive::String, pos),
+                TsLiteral::Number(_) => RustType::Primitive(RustPrimitive::F64),
+                TsLiteral::Boolean(_) => RustType::Primitive(RustPrimitive::Bool),
+            },
+            TsType::TemplateLiteral => Self::map_primitive_ty(TsPrimitive::String, pos),
+            TsType::Array(elem) => {
+                let inner = if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                    RustType::js_value()
+                } else {
+                    self.map_type(
+                        elem,
+                        TypePos::GenericArg,
+                        scope_id,
+                        type_params,
+                        self_name,
+                        sink,
+                    )
+                };
+                RustType::JsArray(Box::new(inner))
+            }
+            TsType::Tuple(_) => RustType::JsArray(Box::new(RustType::js_value())),
+            TsType::Object(_) => RustType::js_object(),
+            TsType::This => match self_name {
+                Some(_) => RustType::SelfTy,
+                None => RustType::js_value(),
+            },
+            TsType::TypePredicate(pred) => match pred {
+                TypePredicate::Is(_) => RustType::Primitive(RustPrimitive::Bool),
+                TypePredicate::Asserts(_) => Self::map_primitive_ty(TsPrimitive::Void, pos),
+            },
+            TsType::Function {
+                params,
+                return_type,
+                ..
+            } => {
+                self.map_function_type(params, return_type, scope_id, type_params, self_name, sink)
+            }
+            TsType::Constructor { .. } => RustType::js_value(),
+            TsType::Union(members) => {
+                self.map_union_type(members, pos, scope_id, type_params, self_name, sink)
+            }
+            TsType::Intersection(_) => RustType::js_value(),
+            TsType::Unknown(raw) => {
+                if raw.starts_with('`') && raw.ends_with('`') {
+                    Self::map_primitive_ty(TsPrimitive::String, pos)
+                } else {
+                    RustType::js_value()
+                }
+            }
+            TsType::Reference(type_ref) => {
+                self.map_type_ref(type_ref, pos, scope_id, type_params, self_name, sink)
+            }
+        }
+    }
+
+    fn map_function_type(
+        &self,
+        params: &[TsParam],
+        return_type: &TsType,
+        scope_id: ScopeId<'_>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+        mut sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        if params.len() > 4 || params.iter().any(|p| p.kind.is_rest()) {
+            if let Some(sink) = sink {
+                sink.warnings.push(format!(
+                    "function type with {} parameter(s) degraded to `JsValue` (`JsFn` supports arity 0..=4 without rest params)",
+                    params.len()
+                ));
+            }
+            return RustType::js_value();
+        }
+        let mut arg_tys = Vec::with_capacity(params.len());
+        for p in params {
+            if p.kind.is_optional() {
+                arg_tys.push(RustType::js_value());
+            } else {
+                arg_tys.push(self.map_type(
+                    &p.ty,
+                    TypePos::FnArg,
+                    scope_id,
+                    type_params,
+                    self_name,
+                    sink.as_deref_mut(),
+                ));
+            }
+        }
+        let ret = self.map_type(
+            return_type,
+            TypePos::FnReturn,
+            scope_id,
+            type_params,
+            self_name,
+            sink,
+        );
+        RustType::JsFn {
+            args: arg_tys,
+            ret: Box::new(ret),
+        }
+    }
+
+    fn map_union_type(
+        &self,
+        members: &[TsType],
+        pos: TypePos,
+        scope_id: ScopeId<'_>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        let mut flat = Vec::new();
+        flatten_union(members, &mut flat);
+
+        let mut has_nullish = false;
+        let mut non_null = Vec::new();
+        for m in flat {
+            match m {
+                TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
+                    has_nullish = true;
+                }
+                other => non_null.push(other),
+            }
+        }
+
+        if non_null.is_empty() {
+            return RustType::js_value();
+        }
+
+        let allow_option = matches!(
+            pos,
+            TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+        );
+
+        let base = if non_null.len() == 1 {
+            self.map_type(non_null[0], pos, scope_id, type_params, self_name, sink)
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::String(_))
+                    | TsType::Primitive(TsPrimitive::String)
+                    | TsType::TemplateLiteral
+            ) || is_string_branded_intersection(t)
+        }) {
+            Self::map_primitive_ty(TsPrimitive::String, pos)
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::Number(_)) | TsType::Primitive(TsPrimitive::Number)
+            )
+        }) {
+            RustType::Primitive(RustPrimitive::F64)
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::Boolean(_)) | TsType::Primitive(TsPrimitive::Boolean)
+            )
+        }) {
+            RustType::Primitive(RustPrimitive::Bool)
+        } else {
+            RustType::js_value()
+        };
+
+        if has_nullish {
+            if allow_option && !base.is_unit() {
+                base.option_wrap()
+            } else if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                RustType::js_value()
+            } else {
+                base
+            }
+        } else {
+            base
+        }
+    }
+
+    fn map_type_ref(
+        &self,
+        type_ref: &TsTypeRef,
+        pos: TypePos,
+        scope_id: ScopeId<'_>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+        sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        if type_ref.path.len() == 1 {
+            let name = &type_ref.path[0];
+
+            // Active generic type parameter in scope.
+            let sanitized_tp = sanitize_type_ident(name);
+            if type_params.contains(&sanitized_tp) && type_ref.type_args.is_empty() {
+                return RustType::GenericParam(sanitized_tp);
+            }
+
+            // Built-in JS/TS generic & utility types.
+            match name.as_str() {
+                "Uint8Array" => {
+                    if let Some(sink) = sink {
+                        sink.uses_uint8_array = true;
+                    }
+                    return RustType::js_uint8_array();
+                }
+                "Array" | "ReadonlyArray" => {
+                    if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                        return RustType::JsArray(Box::new(RustType::js_value()));
+                    }
+                    let elem = type_ref
+                        .type_args
+                        .first()
+                        .map(|t| {
+                            self.map_type(
+                                t,
+                                TypePos::GenericArg,
+                                scope_id,
+                                type_params,
+                                self_name,
+                                sink,
+                            )
+                        })
+                        .unwrap_or_else(RustType::js_value);
+                    return RustType::JsArray(Box::new(elem));
+                }
+                "Promise" | "PromiseLike" => {
+                    if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                        return RustType::promise();
+                    }
+                    return match type_ref.type_args.first().map(unwrap_parens) {
+                        None
+                        | Some(TsType::Primitive(
+                            TsPrimitive::Void
+                            | TsPrimitive::Any
+                            | TsPrimitive::Unknown
+                            | TsPrimitive::Undefined,
+                        )) => RustType::promise(),
+                        Some(inner) => {
+                            let mapped = self.map_type(
+                                inner,
+                                TypePos::GenericArg,
+                                scope_id,
+                                type_params,
+                                self_name,
+                                sink,
+                            );
+                            RustType::TypedPromise(Box::new(mapped))
+                        }
+                    };
+                }
+                "Record" | "Object" => return RustType::js_object(),
+                "NonNullable" => {
+                    if let Some(inner) = type_ref.type_args.first() {
+                        let non_null = strip_nullish(inner);
+                        return self.map_type(
+                            &non_null,
+                            pos,
+                            scope_id,
+                            type_params,
+                            self_name,
+                            sink,
+                        );
+                    }
+                    return RustType::js_value();
+                }
+                "Readonly" | "Required" => {
+                    if let Some(inner) = type_ref.type_args.first() {
+                        return self.map_type(inner, pos, scope_id, type_params, self_name, sink);
+                    }
+                    return RustType::js_object();
+                }
+                "Partial" | "Pick" | "Omit" => return RustType::js_object(),
+                "String" => return Self::map_primitive_ty(TsPrimitive::String, pos),
+                "Number" => return RustType::Primitive(RustPrimitive::F64),
+                "Boolean" => return RustType::Primitive(RustPrimitive::Bool),
+                "BigInt" => return RustType::Primitive(RustPrimitive::I64),
+                "Function"
+                | "Date"
+                | "RegExp"
+                | "Error"
+                | "TypeError"
+                | "RangeError"
+                | "Map"
+                | "ReadonlyMap"
+                | "Set"
+                | "ReadonlySet"
+                | "WeakMap"
+                | "WeakSet"
+                | "ArrayBuffer"
+                | "SharedArrayBuffer"
+                | "ArrayBufferView"
+                | "DataView"
+                | "Int8Array"
+                | "Uint8ClampedArray"
+                | "Int16Array"
+                | "Uint16Array"
+                | "Int32Array"
+                | "Uint32Array"
+                | "Float32Array"
+                | "Float64Array"
+                | "BigInt64Array"
+                | "BigUint64Array"
+                | "Iterable"
+                | "IterableIterator"
+                | "Iterator"
+                | "AsyncIterable"
+                | "AsyncIterator"
+                | "Generator"
+                | "AsyncGenerator"
+                | "Symbol"
+                | "PropertyKey"
+                | "ThisParameterType"
+                | "OmitThisParameter"
+                | "ReturnType"
+                | "Parameters"
+                | "ConstructorParameters"
+                | "InstanceType"
+                | "Awaited"
+                | "Exclude"
+                | "Extract"
+                | "Uppercase"
+                | "Lowercase"
+                | "Capitalize"
+                | "Uncapitalize" => {
+                    return RustType::js_value();
+                }
+                _ => {}
+            }
+
+            // Local declared type in the current namespace or top-level scope.
+            if let Some(sym) = self.lookup_visible_symbol(scope_id, name) {
+                if let Some(is_nullable) = sym.shape.string_union_nullable() {
+                    return Self::map_string_union_enum_ref(is_nullable, pos);
+                }
+                if pos == TypePos::Field {
+                    if let Some(inlined) = sym.shape.inline_for_field() {
+                        return inlined.clone();
+                    }
+                }
+                // Inside `impl Foo<T>`, a self-reference matching `Foo` (with matching arity or
+                // empty type args when non-generic) maps ergonomically to `Self`.
+                if self_name == Some(sym.rust_name.as_str())
+                    && sym.shape.has_no_kept_params()
+                    && type_ref.type_args.is_empty()
+                {
+                    return RustType::SelfTy;
+                }
+                return self.build_symbol_ref(
+                    &sym.rust_name,
+                    &sym.shape,
+                    &type_ref.type_args,
+                    scope_id,
+                    type_params,
+                    self_name,
+                    sink,
+                );
+            }
+
+            // Standard DOM / Web API type mapped to `mires_web::*` when enabled.
+            if self.options.use_mires_web {
+                if let Some(web_ty) = map_mires_web_type(name) {
+                    return RustType::Named {
+                        path: web_ty.to_owned(),
+                        args: Vec::new(),
+                    };
+                }
+            }
+
+            return RustType::js_value();
+        }
+
+        // Namespace-qualified type reference like `Chart.ChartOptions` or `A.B.Config`.
+        for split in 1..type_ref.path.len() {
+            let ns_key = type_ref.path[..split].join(".");
+            let item_key = type_ref.path[split..].join(".");
+            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key)) {
+                if let Some(is_nullable) = sym.shape.string_union_nullable() {
+                    return Self::map_string_union_enum_ref(is_nullable, pos);
+                }
+                if pos == TypePos::Field {
+                    if let Some(inlined) = sym.shape.inline_for_field() {
+                        return inlined.clone();
+                    }
+                }
+                let mod_name = self
+                    .ns_mod_names
+                    .get(&ns_key)
+                    .cloned()
+                    .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
+                let qualified = format!("{mod_name}::{}", sym.rust_name);
+                return self.build_symbol_ref(
+                    &qualified,
+                    &sym.shape,
+                    &type_ref.type_args,
+                    scope_id,
+                    type_params,
+                    self_name,
+                    sink,
+                );
+            }
+        }
+
+        RustType::js_value()
+    }
+
+    fn map_string_union_enum_ref(is_nullable: bool, pos: TypePos) -> RustType {
+        // String-literal union enums implement `ToJs`/`FromJs` (for Rust & `#[js_export]`),
+        // whereas raw `js_bindings!` and `#[js_interface]` cross the JS boundary as host strings.
+        let base = Self::map_primitive_ty(TsPrimitive::String, pos);
+        if is_nullable {
+            if matches!(
+                pos,
+                TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+            ) {
+                base.option_wrap()
+            } else {
+                RustType::js_value()
+            }
+        } else {
+            base
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "generic symbol reference lowering requires explicit scope and sink context"
+    )]
+    fn build_symbol_ref(
+        &self,
+        rust_path: &str,
+        shape: &SymbolShape,
+        raw_args: &[TsType],
+        scope_id: ScopeId<'_>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+        mut sink: Option<&mut EmitSink>,
+    ) -> RustType {
+        let map_arg = |idx: usize| -> RustType {
+            if let Some(arg) = raw_args.get(idx) {
+                self.map_type(
+                    arg,
+                    TypePos::GenericArg,
+                    scope_id,
+                    type_params,
+                    self_name,
+                    sink.as_deref_mut(),
+                )
+            } else {
+                RustType::js_value()
+            }
+        };
+        let args = match shape {
+            SymbolShape::Class { param_arity }
+            | SymbolShape::Interface { param_arity }
+            | SymbolShape::TypeAliasObject { param_arity } => {
+                (0..*param_arity).map(map_arg).collect()
+            }
+            SymbolShape::TypeAlias {
+                kept_param_indices, ..
+            } => kept_param_indices.iter().copied().map(map_arg).collect(),
+            SymbolShape::StringUnionEnum { .. } | SymbolShape::Enum | SymbolShape::Namespace => {
+                Vec::new()
+            }
+        };
+        RustType::Named {
+            path: rust_path.to_owned(),
+            args,
+        }
+    }
+
+    /// Resolves `extends` type references to valid Rust host-handle paths (`Class`, `Interface`,
+    /// object `TypeAlias`, or `mires_web::*`). Skips self-extension, duplicates, and unresolved
+    /// types so generated `extends` clauses always compile.
+    fn resolve_extends(
+        &self,
+        refs: &[TsTypeRef],
+        scope_id: ScopeId<'_>,
+        self_rust_name: &str,
+        type_params: &HashSet<String>,
+        mut sink: Option<&mut EmitSink>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for type_ref in refs {
+            let resolved = if type_ref.path.len() == 1 {
+                let name = &type_ref.path[0];
+                if let Some(sym) = self.lookup_visible_symbol(scope_id, name) {
+                    if sym.shape.is_extendable() && sym.rust_name != self_rust_name {
+                        let ty = self.build_symbol_ref(
+                            &sym.rust_name,
+                            &sym.shape,
+                            &type_ref.type_args,
+                            scope_id,
+                            type_params,
+                            None,
+                            sink.as_deref_mut(),
+                        );
+                        Some(self.render_type(scope_id, &ty))
+                    } else {
+                        None
+                    }
+                } else if self.options.use_mires_web {
+                    map_mires_web_type(name).map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                let head = &type_ref.path[0];
+                let tail = type_ref.path[1..].join(".");
+                self.ns_symbols.get(&(head.clone(), tail)).and_then(|sym| {
+                    if sym.shape.is_extendable() {
+                        let mod_name = self
+                            .ns_mod_names
+                            .get(head)
+                            .cloned()
+                            .unwrap_or_else(|| sanitize_snake_ident(head));
+                        let qualified = format!("{mod_name}::{}", sym.rust_name);
+                        let ty = self.build_symbol_ref(
+                            &qualified,
+                            &sym.shape,
+                            &type_ref.type_args,
+                            scope_id,
+                            type_params,
+                            None,
+                            sink.as_deref_mut(),
+                        );
+                        Some(self.render_type(scope_id, &ty))
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            if let Some(path) = resolved {
+                if seen.insert(path.clone()) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    // ========================================================================
+    // Local Utility Type Expansion (`Partial`, `Required`, `Readonly`, `Pick`, `Omit`)
+    // ========================================================================
+
+    /// Expands a named type alias using local TS utility types (`Partial<I>`, `Required<I>`,
+    /// `Readonly<I>`, `Pick<I, K>`, `Omit<I, K>`, including compositions and intersections like
+    /// `Omit<I, 'a'> & { extra: number }`) into a concrete `TsInterface` when resolvable.
+    fn expand_utility_alias(
+        &self,
+        alias: &TsTypeAlias,
+        scope_id: ScopeId<'_>,
+    ) -> Option<TsInterface> {
+        let mut visited = HashSet::new();
+        visited.insert(alias.name.clone());
+        let members = self.expand_utility_type_members(&alias.ty, scope_id, &mut visited)?;
+        Some(TsInterface {
+            doc: alias.doc.clone(),
+            name: alias.name.clone(),
+            export: alias.export.clone(),
+            type_params: alias.type_params.clone(),
+            extends: Vec::new(),
+            members,
+        })
+    }
+
+    fn expand_utility_type_members(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut HashSet<String>,
+    ) -> Option<Vec<TsInterfaceMember>> {
+        match unwrap_parens(ty) {
+            TsType::Reference(r) if r.path.len() == 1 => match r.path[0].as_str() {
+                "Partial" => {
+                    let target = r.type_args.first()?;
+                    let mut members = self.resolve_interface_members(target, scope_id, visited)?;
+                    for m in &mut members {
+                        match m {
+                            TsInterfaceMember::Property { optional, .. }
+                            | TsInterfaceMember::Method { optional, .. } => {
+                                *optional = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(members)
+                }
+                "Required" => {
+                    let target = r.type_args.first()?;
+                    let mut members = self.resolve_interface_members(target, scope_id, visited)?;
+                    for m in &mut members {
+                        match m {
+                            TsInterfaceMember::Property { optional, ty, .. } => {
+                                *optional = false;
+                                *ty = strip_undefined(ty);
+                            }
+                            TsInterfaceMember::Method { optional, .. } => {
+                                *optional = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(members)
+                }
+                "Readonly" => {
+                    let target = r.type_args.first()?;
+                    let mut members = self.resolve_interface_members(target, scope_id, visited)?;
+                    for m in &mut members {
+                        match m {
+                            TsInterfaceMember::Property { readonly, .. }
+                            | TsInterfaceMember::IndexSignature { readonly, .. } => {
+                                *readonly = true;
+                            }
+                            TsInterfaceMember::Method {
+                                doc,
+                                name,
+                                type_params,
+                                params,
+                                return_type,
+                                optional: true,
+                            } => {
+                                *m = TsInterfaceMember::Property {
+                                    doc: doc.clone(),
+                                    name: name.clone(),
+                                    ty: TsType::Function {
+                                        type_params: type_params.clone(),
+                                        params: params.clone(),
+                                        return_type: Box::new(
+                                            return_type
+                                                .clone()
+                                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                                        ),
+                                    },
+                                    optional: true,
+                                    readonly: true,
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(members)
+                }
+                "Pick" => {
+                    let target = r.type_args.first()?;
+                    let key_ty = r.type_args.get(1)?;
+                    let keys =
+                        self.extract_string_literal_keys(key_ty, scope_id, &mut HashSet::new())?;
+                    let members = self.resolve_interface_members(target, scope_id, visited)?;
+                    let filtered = members
+                        .into_iter()
+                        .filter(|m| match m {
+                            TsInterfaceMember::Property { name, .. }
+                            | TsInterfaceMember::Method { name, .. } => keys.contains(name),
+                            _ => false,
+                        })
+                        .collect();
+                    Some(filtered)
+                }
+                "Omit" => {
+                    let target = r.type_args.first()?;
+                    let key_ty = r.type_args.get(1)?;
+                    let keys =
+                        self.extract_string_literal_keys(key_ty, scope_id, &mut HashSet::new())?;
+                    let members = self.resolve_interface_members(target, scope_id, visited)?;
+                    let filtered = members
+                        .into_iter()
+                        .filter(|m| match m {
+                            TsInterfaceMember::Property { name, .. }
+                            | TsInterfaceMember::Method { name, .. } => !keys.contains(name),
+                            TsInterfaceMember::IndexSignature { .. } => true,
+                            _ => false,
+                        })
+                        .collect();
+                    Some(filtered)
+                }
+                _ => None,
+            },
+            TsType::Intersection(parts) => {
+                // Only trigger utility intersection expansion when at least one branch is a
+                // utility type (`Omit<I, 'k'> & { k: number }`, `Base & Partial<Extra>`).
+                let has_utility = parts.iter().any(is_utility_type_ref);
+                if !has_utility {
+                    return None;
+                }
+                let mut combined = Vec::new();
+                let mut seen_idx: HashMap<String, usize> = HashMap::new();
+                for part in parts {
+                    let part_members = self.resolve_interface_members(part, scope_id, visited)?;
+                    for m in part_members {
+                        let key = match &m {
+                            TsInterfaceMember::Property { name, .. }
+                            | TsInterfaceMember::Method { name, .. } => Some(name.clone()),
+                            _ => None,
+                        };
+                        if let Some(k) = key {
+                            if let Some(&prev) = seen_idx.get(&k) {
+                                // Later intersection members refine earlier ones (e.g. `Omit<A, 'x'> & { x: T }`).
+                                combined[prev] = m;
+                            } else {
+                                seen_idx.insert(k, combined.len());
+                                combined.push(m);
+                            }
+                        } else {
+                            combined.push(m);
+                        }
+                    }
+                }
+                Some(combined)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_interface_members(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut HashSet<String>,
+    ) -> Option<Vec<TsInterfaceMember>> {
+        match unwrap_parens(ty) {
+            TsType::Object(members) => Some(members.clone()),
+            TsType::Reference(r) => {
+                if r.path.len() == 1 && is_utility_name(&r.path[0]) {
+                    return self.expand_utility_type_members(ty, scope_id, visited);
+                }
+                let (key_name, iface_opt, alias_opt) =
+                    self.lookup_interface_or_alias(scope_id, &r.path);
+                if !visited.insert(key_name.clone()) {
+                    return None;
+                }
+                let result = if let Some(iface) = iface_opt {
+                    self.flatten_interface_with_args(&iface, &r.type_args, scope_id, visited)
+                } else if let Some(alias) = alias_opt {
+                    let instantiated = instantiate_type_alias(&alias, &r.type_args)?;
+                    if let Some((bases, own)) = extract_object_interface_parts(&instantiated) {
+                        let synth = TsInterface {
+                            doc: alias.doc.clone(),
+                            name: alias.name.clone(),
+                            export: alias.export,
+                            type_params: Vec::new(),
+                            extends: bases,
+                            members: own,
+                        };
+                        self.flatten_interface_with_args(&synth, &[], scope_id, visited)
+                    } else {
+                        self.resolve_interface_members(&instantiated, scope_id, visited)
+                    }
+                } else {
+                    None
+                };
+                visited.remove(&key_name);
+                result
+            }
+            TsType::Intersection(_) => {
+                if let Some(m) = self.expand_utility_type_members(ty, scope_id, visited) {
+                    return Some(m);
+                }
+                let (bases, own) = extract_object_interface_parts(ty)?;
+                let synth = TsInterface {
+                    doc: None,
+                    name: String::new(),
+                    export: ExportKind::Local,
+                    type_params: Vec::new(),
+                    extends: bases,
+                    members: own,
+                };
+                self.flatten_interface_with_args(&synth, &[], scope_id, visited)
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_interface_or_alias(
+        &self,
+        scope_id: ScopeId<'_>,
+        path: &[String],
+    ) -> (String, Option<TsInterface>, Option<TsTypeAlias>) {
+        if path.len() == 1 {
+            let name = &path[0];
+            if let ScopeId::Namespace(ns) = scope_id {
+                if let Some(iface) = self.ns_interfaces.get(&(ns.to_owned(), name.clone())) {
+                    return (format!("{ns}.{name}"), Some(iface.clone()), None);
+                }
+                if let Some(alias) = self.ns_aliases.get(&(ns.to_owned(), name.clone())) {
+                    return (format!("{ns}.{name}"), None, Some(alias.clone()));
+                }
+            }
+            if let Some(iface) = self.local_interfaces.get(name) {
+                return (name.clone(), Some(iface.clone()), None);
+            }
+            if let Some(alias) = self.local_aliases.get(name) {
+                return (name.clone(), None, Some(alias.clone()));
+            }
+            return (name.clone(), None, None);
+        }
+        let full = path.join(".");
+        for split in 1..path.len() {
+            let ns_key = path[..split].join(".");
+            let item_key = path[split..].join(".");
+            if let Some(iface) = self.ns_interfaces.get(&(ns_key.clone(), item_key.clone())) {
+                return (full, Some(iface.clone()), None);
+            }
+            if let Some(alias) = self.ns_aliases.get(&(ns_key, item_key)) {
+                return (full, None, Some(alias.clone()));
+            }
+        }
+        (full, None, None)
+    }
+
+    fn flatten_interface_with_args(
+        &self,
+        iface: &TsInterface,
+        type_args: &[TsType],
+        scope_id: ScopeId<'_>,
+        visited: &mut HashSet<String>,
+    ) -> Option<Vec<TsInterfaceMember>> {
+        let subst = build_type_param_subst(&iface.type_params, type_args)?;
+        let mut combined: Vec<TsInterfaceMember> = Vec::new();
+        let mut seen_idx: HashMap<String, usize> = HashMap::new();
+
+        for base_ref in &iface.extends {
+            let inst_base = if subst.is_empty() {
+                base_ref.clone()
+            } else {
+                substitute_type_ref(base_ref, &subst)
+            };
+            if let Some(base_members) =
+                self.resolve_interface_members(&TsType::Reference(inst_base), scope_id, visited)
+            {
+                for m in base_members {
+                    insert_or_override_member(&mut combined, &mut seen_idx, m);
+                }
+            }
+        }
+
+        for member in &iface.members {
+            let inst_member = if subst.is_empty() {
+                member.clone()
+            } else {
+                substitute_iface_member(member, &subst)
+            };
+            insert_or_override_member(&mut combined, &mut seen_idx, inst_member);
+        }
+        Some(combined)
+    }
+
+    fn extract_string_literal_keys(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        visited: &mut HashSet<String>,
+    ) -> Option<HashSet<String>> {
+        let mut out = HashSet::new();
+        self.collect_string_keys_rec(ty, scope_id, &mut out, visited)?;
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    fn collect_string_keys_rec(
+        &self,
+        ty: &TsType,
+        scope_id: ScopeId<'_>,
+        out: &mut HashSet<String>,
+        visited: &mut HashSet<String>,
+    ) -> Option<()> {
+        match unwrap_parens(ty) {
+            TsType::Literal(TsLiteral::String(s)) => {
+                out.insert(s.clone());
+                Some(())
+            }
+            TsType::Union(members) => {
+                for m in members {
+                    self.collect_string_keys_rec(m, scope_id, out, visited)?;
+                }
+                Some(())
+            }
+            TsType::Reference(r) if r.type_args.is_empty() => {
+                let (key_name, _, alias_opt) = self.lookup_interface_or_alias(scope_id, &r.path);
+                let alias = alias_opt?;
+                if !alias.type_params.is_empty() || !visited.insert(key_name) {
+                    return None;
+                }
+                self.collect_string_keys_rec(&alias.ty, scope_id, out, visited)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Partition top-level items, `declare module "..."`, and `declare global` into merged scopes.
+fn partition_scopes(file: &DtsFile, options: &BindgenOptions) -> Vec<MergedScope> {
+    let mut declared_modules = BTreeSet::new();
+    for item in &file.items {
+        if let DtsItem::Module(m) = item {
+            declared_modules.insert(m.specifier.clone());
+        }
+    }
+
+    // If `options.module` is `None` and the file declares a single `declare module "pkg"`,
+    // inherit `"pkg"` automatically as the default module specifier.
+    let inherited_single_module = if options.module.is_none() && declared_modules.len() == 1 {
+        declared_modules.iter().next().cloned()
+    } else {
+        None
+    };
+    let default_module = options.module.clone().or(inherited_single_module);
+
+    let mut top_items = Vec::new();
+    let mut module_groups: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
+    let mut global_items = Vec::new();
+
+    for item in &file.items {
+        match item {
+            DtsItem::Module(m) => {
+                let target = options
+                    .module
+                    .clone()
+                    .unwrap_or_else(|| m.specifier.clone());
+                if default_module.as_deref() == Some(target.as_str()) {
+                    top_items.extend(m.items.iter().cloned());
+                } else {
+                    module_groups
+                        .entry(target)
+                        .or_default()
+                        .extend(m.items.iter().cloned());
+                }
+            }
+            DtsItem::Global(items) => {
+                if default_module.is_none() {
+                    top_items.extend(items.iter().cloned());
+                } else {
+                    global_items.extend(items.iter().cloned());
+                }
+            }
+            other => top_items.push(other.clone()),
+        }
+    }
+
+    let mut scopes = Vec::new();
+    if !top_items.is_empty() {
+        scopes.push(merge_items(default_module, None, &top_items));
+    }
+    for (spec, items) in module_groups {
+        if !items.is_empty() {
+            scopes.push(merge_items(Some(spec), None, &items));
+        }
+    }
+    if !global_items.is_empty() {
+        scopes.push(merge_items(None, None, &global_items));
+    }
+    scopes
+}
+
+enum RawDecl {
+    Function(TsFunction),
+    Const(TsConst),
+    Class(TsClass),
+    Interface(TsInterface),
+    TypeAlias(TsTypeAlias),
+    Enum(TsEnum),
+    Namespace(TsNamespace),
+}
+
+fn merge_items(
+    module: Option<String>,
+    js_prefix: Option<String>,
+    items: &[DtsItem],
+) -> MergedScope {
+    let mut raw: Vec<RawDecl> = Vec::with_capacity(items.len());
+    let mut class_idx: HashMap<String, usize> = HashMap::new();
+    let mut iface_idx: HashMap<String, usize> = HashMap::new();
+    let mut alias_seen: HashSet<String> = HashSet::new();
+    let mut const_seen: HashSet<String> = HashSet::new();
+    let mut const_indices: Vec<usize> = Vec::new();
+    let mut enum_idx: HashMap<String, usize> = HashMap::new();
+    let mut ns_idx: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        match item {
+            DtsItem::Function(f) => {
+                raw.push(RawDecl::Function(f.clone()));
+            }
+            DtsItem::Const(c) => {
+                if const_seen.insert(c.name.clone()) {
+                    const_indices.push(raw.len());
+                    raw.push(RawDecl::Const(c.clone()));
+                }
+            }
+            DtsItem::Class(cls) => {
+                if let Some(&idx) = class_idx.get(&cls.name) {
+                    if let RawDecl::Class(existing) = &mut raw[idx] {
+                        existing.members.extend(cls.members.iter().cloned());
+                    }
+                } else {
+                    let mut merged = cls.clone();
+                    // If an interface with the same name was already parsed, merge its members
+                    // into the class so we never emit duplicate Rust type definitions.
+                    if let Some(&i_idx) = iface_idx.get(&cls.name) {
+                        if let RawDecl::Interface(existing) = &raw[i_idx] {
+                            merge_interface_into_class(&mut merged, existing);
+                        }
+                    }
+                    let idx = raw.len();
+                    class_idx.insert(cls.name.clone(), idx);
+                    raw.push(RawDecl::Class(merged));
+                }
+            }
+            DtsItem::Interface(iface) => {
+                if let Some(&c_idx) = class_idx.get(&iface.name) {
+                    if let RawDecl::Class(existing) = &mut raw[c_idx] {
+                        merge_interface_into_class(existing, iface);
+                    }
+                } else if let Some(&idx) = iface_idx.get(&iface.name) {
+                    if let RawDecl::Interface(existing) = &mut raw[idx] {
+                        merge_interface_into_interface(existing, iface);
+                    }
+                } else {
+                    let idx = raw.len();
+                    iface_idx.insert(iface.name.clone(), idx);
+                    raw.push(RawDecl::Interface(iface.clone()));
+                }
+            }
+            DtsItem::TypeAlias(alias) => {
+                if alias_seen.insert(alias.name.clone()) {
+                    raw.push(RawDecl::TypeAlias(alias.clone()));
+                }
+            }
+            DtsItem::Enum(ts_enum) => {
+                if let Some(&idx) = enum_idx.get(&ts_enum.name) {
+                    if let RawDecl::Enum(existing) = &mut raw[idx] {
+                        existing.members.extend(ts_enum.members.iter().cloned());
+                    }
+                } else {
+                    let idx = raw.len();
+                    enum_idx.insert(ts_enum.name.clone(), idx);
+                    raw.push(RawDecl::Enum(ts_enum.clone()));
+                }
+            }
+            DtsItem::Namespace(ns) => {
+                if let Some(&idx) = ns_idx.get(&ns.name) {
+                    if let RawDecl::Namespace(existing) = &mut raw[idx] {
+                        existing.items.extend(ns.items.iter().cloned());
+                    }
+                } else {
+                    let idx = raw.len();
+                    ns_idx.insert(ns.name.clone(), idx);
+                    raw.push(RawDecl::Namespace(ns.clone()));
+                }
+            }
+            DtsItem::Module(m) => {
+                for sub in &m.items {
+                    if let DtsItem::Function(f) = sub {
+                        raw.push(RawDecl::Function(f.clone()));
+                    }
+                }
+            }
+            DtsItem::Global(_) => {}
+        }
+    }
+
+    // Promote paired `interface Foo { ... }` + `declare const Foo: FooConstructor` /
+    // `declare var Foo: { new(...): Foo; ... }` into a single `TsClass` with constructor and
+    // static members so callers get ergonomic `Foo::new(...)` without duplicate definitions.
+    let mut promotions: Vec<(usize, usize, String, TsClass)> = Vec::new();
+    for &c_idx in &const_indices {
+        let RawDecl::Const(c) = &raw[c_idx] else {
+            continue;
+        };
+        if class_idx.contains_key(&c.name) {
+            continue;
+        }
+        let Some(&i_idx) = iface_idx.get(&c.name) else {
+            continue;
+        };
+        let ctor_members: Option<(Vec<TsInterfaceMember>, bool)> = match unwrap_parens(&c.ty) {
+            TsType::Object(members) if has_construct_signature(members) => {
+                Some((members.clone(), false))
+            }
+            TsType::Reference(r) if r.path.len() == 1 => {
+                iface_idx.get(&r.path[0]).and_then(|&target_idx| {
+                    if let RawDecl::Interface(target_iface) = &raw[target_idx] {
+                        has_construct_signature(&target_iface.members)
+                            .then(|| (target_iface.members.clone(), target_idx == i_idx))
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+        let Some((ctor_members, same_as_instance)) = ctor_members else {
+            continue;
+        };
+
+        let RawDecl::Interface(iface) = &raw[i_idx] else {
+            continue;
+        };
+        let export = if c.export.is_exported() {
+            c.export.clone()
+        } else if iface.export.is_exported() {
+            ExportKind::Named { alias: None }
+        } else {
+            ExportKind::Local
+        };
+        let mut promoted = TsClass {
+            doc: iface.doc.clone().or_else(|| c.doc.clone()),
+            name: iface.name.clone(),
+            export,
+            type_params: iface.type_params.clone(),
+            extends: iface.extends.first().cloned(),
+            implements: Vec::new(),
+            is_abstract: false,
+            members: Vec::new(),
+        };
+        merge_interface_into_class(&mut promoted, iface);
+        merge_ctor_interface_into_class(&mut promoted, &ctor_members, same_as_instance);
+        promotions.push((i_idx, c_idx, c.name.clone(), promoted));
+    }
+
+    let mut consumed_consts: HashSet<usize> = HashSet::new();
+    for (i_idx, c_idx, name, promoted) in promotions {
+        raw[i_idx] = RawDecl::Class(promoted);
+        class_idx.insert(name, i_idx);
+        consumed_consts.insert(c_idx);
+    }
+
+    // Finalize declarations into `Vec<ScopedDecl>`, dropping consumed consts, interfaces that
+    // merged into a class of the same name, and shadowed type aliases, and recursively merging
+    // nested namespaces once.
+    let mut decls = Vec::with_capacity(raw.len());
+    for (idx, decl) in raw.into_iter().enumerate() {
+        if consumed_consts.contains(&idx) {
+            continue;
+        }
+        match decl {
+            RawDecl::Function(f) => decls.push(ScopedDecl::Function(f)),
+            RawDecl::Const(c) => decls.push(ScopedDecl::Const(c)),
+            RawDecl::Class(c) => decls.push(ScopedDecl::Class(c)),
+            RawDecl::Interface(i) => {
+                if !class_idx.contains_key(&i.name) {
+                    decls.push(ScopedDecl::Interface(i));
+                }
+            }
+            RawDecl::TypeAlias(t) => {
+                if !class_idx.contains_key(&t.name) && !iface_idx.contains_key(&t.name) {
+                    decls.push(ScopedDecl::TypeAlias(t));
+                }
+            }
+            RawDecl::Enum(e) => decls.push(ScopedDecl::Enum(e)),
+            RawDecl::Namespace(ns) => {
+                let ns_js = ns.export.js_name(&ns.name);
+                let full_prefix = match &js_prefix {
+                    Some(prev) => format!("{prev}.{ns_js}"),
+                    None => ns_js.to_owned(),
+                };
+                let sub_scope = merge_items(module.clone(), Some(full_prefix), &ns.items);
+                decls.push(ScopedDecl::Namespace(MergedNamespace {
+                    doc: ns.doc,
+                    name: ns.name,
+                    scope: sub_scope,
+                }));
+            }
+        }
+    }
+
+    MergedScope {
+        module,
+        js_prefix,
+        decls,
+    }
+}
+
+fn filter_scope(mut scope: MergedScope, retained: Option<&HashSet<String>>) -> MergedScope {
+    let Some(keep) = retained else {
+        return scope;
+    };
+    scope.decls.retain(|decl| match decl {
+        ScopedDecl::Function(f) => keep.contains(&f.name),
+        ScopedDecl::Const(c) => keep.contains(&c.name),
+        ScopedDecl::Class(c) => keep.contains(&c.name),
+        ScopedDecl::Interface(i) => keep.contains(&i.name),
+        ScopedDecl::TypeAlias(t) => keep.contains(&t.name),
+        ScopedDecl::Enum(e) => keep.contains(&e.name),
+        ScopedDecl::Namespace(ns) => {
+            let head = ns.name.split('.').next().unwrap_or(&ns.name);
+            keep.contains(&ns.name) || keep.contains(head)
+        }
+    });
+    scope
+}
+
+/// Emission-only mutable accumulator (warnings + `JsUint8Array` usage tracking).
+struct EmitSink {
+    warnings: Vec<String>,
+    uses_uint8_array: bool,
+}
+
+/// Read-only code generator borrowing an immutable [`IndexedProgram`].
+struct EmitContext<'a> {
+    program: &'a IndexedProgram,
+    sink: EmitSink,
+    stats: BindgenStats,
+}
+
+impl<'a> EmitContext<'a> {
+    fn generate(&mut self) -> BindgenOutput {
+        let effective_banner_module = self.program.infer_banner_module();
+        let mut body = String::new();
+        let mut top_level_fns = HashSet::new();
+        let mut top_level_types = BTreeSet::new();
+        for scope in &self.program.scopes {
+            self.program.collect_scope_exported_rust_types(
+                scope,
+                ScopeId::Root,
+                &mut top_level_types,
+            );
+        }
+        for (idx, scope) in self.program.scopes.iter().enumerate() {
+            if idx > 0 && !body.ends_with("\n\n") {
+                body.push('\n');
+            }
+            self.emit_scope(
+                &mut body,
+                scope,
+                ScopeId::Root,
+                0,
+                &mut top_level_fns,
+                &top_level_types,
+            );
+        }
+
+        let mut code = String::new();
+        if self.program.options.emit_header {
+            self.emit_header(&mut code, effective_banner_module.as_deref());
+        }
+        code.push_str(&body);
+        if !code.is_empty() && !code.ends_with('\n') {
+            code.push('\n');
+        }
+
+        BindgenOutput {
+            code,
+            warnings: std::mem::take(&mut self.sink.warnings),
+            stats: self.stats.clone(),
+        }
+    }
+
     fn emit_header(&self, out: &mut String, module: Option<&str>) {
         let source = self
+            .program
             .options
             .source_name
             .as_deref()
@@ -1228,74 +2393,17 @@ impl<'a> Emitter<'a> {
              TypeScript bindings preserve source API shapes\"\n)]\n\n",
         );
         out.push_str("use mires::prelude::*;\n");
-        if self.uses_uint8_array {
+        if self.sink.uses_uint8_array {
             out.push_str("use mires::JsUint8Array;\n");
         }
         out.push('\n');
-    }
-
-    fn collect_scope_exported_rust_types(
-        &self,
-        scope: &MergedScope,
-        parent_ns: Option<&str>,
-        out: &mut BTreeSet<String>,
-    ) {
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Class(i) => {
-                    let name = &scope.classes[i].name;
-                    let rust = self
-                        .lookup_symbol(parent_ns, name)
-                        .map(|s| s.rust_name.clone())
-                        .unwrap_or_else(|| class_rust_ident(name));
-                    out.insert(rust);
-                }
-                OrderedItem::Interface(i) => {
-                    let name = &scope.interfaces[i].name;
-                    let rust = self
-                        .lookup_symbol(parent_ns, name)
-                        .map(|s| s.rust_name.clone())
-                        .unwrap_or_else(|| sanitize_type_ident(name));
-                    out.insert(rust);
-                }
-                OrderedItem::TypeAlias(i) => {
-                    let name = &scope.type_aliases[i].name;
-                    let rust = self
-                        .lookup_symbol(parent_ns, name)
-                        .map(|s| s.rust_name.clone())
-                        .unwrap_or_else(|| sanitize_type_ident(name));
-                    out.insert(rust);
-                }
-                OrderedItem::Enum(i) => {
-                    let name = &scope.enums[i].name;
-                    let rust = self
-                        .lookup_symbol(parent_ns, name)
-                        .map(|s| s.rust_name.clone())
-                        .unwrap_or_else(|| sanitize_type_ident(name));
-                    out.insert(rust);
-                }
-                OrderedItem::Namespace(i) => {
-                    let ns = &scope.namespaces[i];
-                    let ns_key = match parent_ns {
-                        Some(p) => format!("{p}.{}", ns.name),
-                        None => ns.name.clone(),
-                    };
-                    let rust_mod = self
-                        .ns_mod_names
-                        .get(&ns_key)
-                        .cloned()
-                        .unwrap_or_else(|| sanitize_snake_ident(&ns.name.replace('.', "_")));
-                    out.insert(rust_mod);
-                }
-                OrderedItem::Function(_) | OrderedItem::Const(_) => {}
-            }
-        }
     }
 
     fn emit_scope(
         &mut self,
         out: &mut String,
         scope: &MergedScope,
+        scope_id: ScopeId<'_>,
         indent: usize,
         used_free_fns: &mut HashSet<String>,
         scope_visible_types: &BTreeSet<String>,
@@ -1304,47 +2412,44 @@ impl<'a> Emitter<'a> {
 
         // Track type-namespace names in this scope to prevent enum module collisions.
         let mut used_type_ns = HashSet::new();
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Class(i) => {
-                    used_type_ns.insert(class_rust_ident(&scope.classes[i].name));
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Class(c) => {
+                    used_type_ns.insert(class_rust_ident(&c.name));
                 }
-                OrderedItem::Interface(i) => {
-                    used_type_ns.insert(sanitize_type_ident(&scope.interfaces[i].name));
+                ScopedDecl::Interface(i) => {
+                    used_type_ns.insert(sanitize_type_ident(&i.name));
                 }
-                OrderedItem::TypeAlias(i) => {
-                    used_type_ns.insert(sanitize_type_ident(&scope.type_aliases[i].name));
+                ScopedDecl::TypeAlias(t) => {
+                    used_type_ns.insert(sanitize_type_ident(&t.name));
                 }
-                OrderedItem::Enum(i) => {
-                    used_type_ns.insert(sanitize_type_ident(&scope.enums[i].name));
+                ScopedDecl::Enum(e) => {
+                    used_type_ns.insert(sanitize_type_ident(&e.name));
                 }
-                OrderedItem::Namespace(i) => {
-                    used_type_ns.insert(sanitize_snake_ident(
-                        &scope.namespaces[i].name.replace('.', "_"),
-                    ));
+                ScopedDecl::Namespace(ns) => {
+                    used_type_ns.insert(sanitize_snake_ident(&ns.name.replace('.', "_")));
                 }
-                OrderedItem::Function(_) | OrderedItem::Const(_) => {}
+                ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
             }
         }
 
         // 1. Emit `#[js_interface]` structs, type aliases, and enums (outside `js_bindings!`).
         let mut iface_impl_blocks: Vec<String> = Vec::new();
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Interface(i) => {
-                    let iface = &scope.interfaces[i];
-                    let extra_impl = self.emit_interface(out, iface, indent);
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Interface(iface) => {
+                    let extra_impl = self.emit_interface(out, iface, scope_id, indent);
                     if let Some(impl_block) = extra_impl {
                         iface_impl_blocks.push(impl_block);
                     }
                     self.stats.interfaces += 1;
                 }
-                OrderedItem::TypeAlias(i) => {
-                    let alias = &scope.type_aliases[i];
+                ScopedDecl::TypeAlias(alias) => {
                     let is_string_enum = self
-                        .lookup_symbol(self.current_ns.as_deref(), &alias.name)
-                        .is_some_and(|s| s.kind == SymbolKind::StringUnionEnum);
-                    if let Some(impl_block) = self.emit_type_alias(out, alias, indent) {
+                        .program
+                        .lookup_symbol(scope_id, &alias.name)
+                        .is_some_and(|s| s.shape.string_union_nullable().is_some());
+                    if let Some(impl_block) = self.emit_type_alias(out, alias, scope_id, indent) {
                         iface_impl_blocks.push(impl_block);
                     }
                     if is_string_enum {
@@ -1353,12 +2458,14 @@ impl<'a> Emitter<'a> {
                         self.stats.type_aliases += 1;
                     }
                 }
-                OrderedItem::Enum(i) => {
-                    let ts_enum = &scope.enums[i];
-                    self.emit_enum(out, ts_enum, indent, &mut used_type_ns);
+                ScopedDecl::Enum(ts_enum) => {
+                    self.emit_enum(out, ts_enum, scope_id, indent, &mut used_type_ns);
                     self.stats.enums += 1;
                 }
-                _ => {}
+                ScopedDecl::Function(_)
+                | ScopedDecl::Const(_)
+                | ScopedDecl::Class(_)
+                | ScopedDecl::Namespace(_) => {}
             }
         }
 
@@ -1367,13 +2474,13 @@ impl<'a> Emitter<'a> {
         let mut bindings_body = String::new();
         let inner_indent = indent + 4;
 
-        for ord in &scope.order {
-            match *ord {
-                OrderedItem::Const(i) => {
-                    let c = &scope.consts[i];
+        for decl in &scope.decls {
+            match decl {
+                ScopedDecl::Const(c) => {
                     if self.emit_const(
                         &mut bindings_body,
                         c,
+                        scope_id,
                         scope.module.as_deref(),
                         scope.js_prefix.as_deref(),
                         inner_indent,
@@ -1382,11 +2489,11 @@ impl<'a> Emitter<'a> {
                         self.stats.constants += 1;
                     }
                 }
-                OrderedItem::Function(i) => {
-                    let f = &scope.functions[i];
+                ScopedDecl::Function(f) => {
                     if self.emit_function(
                         &mut bindings_body,
                         f,
+                        scope_id,
                         scope.js_prefix.as_deref(),
                         inner_indent,
                         used_free_fns,
@@ -1394,17 +2501,20 @@ impl<'a> Emitter<'a> {
                         self.stats.functions += 1;
                     }
                 }
-                OrderedItem::Class(i) => {
-                    let cls = &scope.classes[i];
+                ScopedDecl::Class(cls) => {
                     self.emit_class(
                         &mut bindings_body,
                         cls,
+                        scope_id,
                         scope.js_prefix.as_deref(),
                         inner_indent,
                     );
                     self.stats.classes += 1;
                 }
-                _ => {}
+                ScopedDecl::Interface(_)
+                | ScopedDecl::TypeAlias(_)
+                | ScopedDecl::Enum(_)
+                | ScopedDecl::Namespace(_) => {}
             }
         }
 
@@ -1432,38 +2542,29 @@ impl<'a> Emitter<'a> {
         //    Import only identifiers guaranteed to exist in `super` (plus `mires::prelude::*`)
         //    instead of `use super::*;` so `js_bindings!`'s private `__mires_binding_*` modules
         //    in the parent scope never cause E0659 ambiguity inside child modules.
-        for ord in &scope.order {
-            if let OrderedItem::Namespace(i) = *ord {
-                let ns = &scope.namespaces[i];
-                let ns_js = ns.js_name.as_deref().unwrap_or(&ns.name);
-                let full_prefix = match &scope.js_prefix {
-                    Some(prev) => format!("{prev}.{ns_js}"),
-                    None => ns_js.to_owned(),
-                };
-                let ns_lookup_key = match &self.current_ns {
-                    Some(p) => format!("{p}.{}", ns.name),
-                    None => ns.name.clone(),
-                };
+        for decl in &scope.decls {
+            if let ScopedDecl::Namespace(ns) = decl {
+                if ns.scope.is_empty() {
+                    continue;
+                }
+                let ns_lookup_key = scope_id.child_ns_key(&ns.name);
                 let rust_mod = self
+                    .program
                     .ns_mod_names
                     .get(&ns_lookup_key)
                     .cloned()
                     .unwrap_or_else(|| sanitize_snake_ident(&ns.name.replace('.', "_")));
-                let sub_scope =
-                    self.merge_items(scope.module.clone(), Some(full_prefix), &ns.items);
-                if sub_scope.is_empty() {
-                    continue;
-                }
                 if !out.is_empty() && !out.ends_with("\n\n") {
                     out.push('\n');
                 }
 
+                let child_scope_id = ScopeId::Namespace(&ns.name);
                 // Compute identifiers declared directly in this child namespace so we never
                 // import a parent item that collides with a child declaration.
                 let mut child_own_types = BTreeSet::new();
-                self.collect_scope_exported_rust_types(
-                    &sub_scope,
-                    Some(&ns.name),
+                self.program.collect_scope_exported_rust_types(
+                    &ns.scope,
+                    child_scope_id,
                     &mut child_own_types,
                 );
 
@@ -1479,20 +2580,18 @@ impl<'a> Emitter<'a> {
                 child_visible.extend(imported.iter().cloned());
 
                 let mut sub_body = String::new();
-                let prev_ns = self.current_ns.replace(ns.name.clone());
-                let prev_u8 = self.uses_uint8_array;
-                self.uses_uint8_array = false;
+                let prev_u8 = std::mem::replace(&mut self.sink.uses_uint8_array, false);
                 let mut ns_fns = HashSet::new();
                 self.emit_scope(
                     &mut sub_body,
-                    &sub_scope,
+                    &ns.scope,
+                    child_scope_id,
                     indent + 4,
                     &mut ns_fns,
                     &child_visible,
                 );
-                let sub_uses_u8 = self.uses_uint8_array;
-                self.uses_uint8_array = prev_u8 || sub_uses_u8;
-                self.current_ns = prev_ns;
+                let sub_uses_u8 = self.sink.uses_uint8_array;
+                self.sink.uses_uint8_array = prev_u8 || sub_uses_u8;
 
                 emit_doc_comment(out, ns.doc.as_deref(), indent);
                 let _ = writeln!(out, "{pad}pub mod {rust_mod} {{");
@@ -1514,11 +2613,13 @@ impl<'a> Emitter<'a> {
         &mut self,
         out: &mut String,
         iface: &TsInterface,
+        scope_id: ScopeId<'_>,
         indent: usize,
     ) -> Option<String> {
         let pad = " ".repeat(indent);
         let struct_name = self
-            .lookup_symbol(self.current_ns.as_deref(), &iface.name)
+            .program
+            .lookup_symbol(scope_id, &iface.name)
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| sanitize_type_ident(&iface.name));
         let (type_param_list, param_renames) =
@@ -1546,7 +2647,13 @@ impl<'a> Emitter<'a> {
         };
 
         // Collect valid `extends` bases.
-        let extends_paths = self.resolve_extends(&renamed_extends, &struct_name, &type_param_set);
+        let extends_paths = self.program.resolve_extends(
+            &renamed_extends,
+            scope_id,
+            &struct_name,
+            &type_param_set,
+            Some(&mut self.sink),
+        );
 
         // Split interface members into struct fields vs attached `js_bindings!` impl methods/indexers.
         let mut fields: Vec<PreparedField> = Vec::new();
@@ -1580,7 +2687,17 @@ impl<'a> Emitter<'a> {
                     let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
                     let raw_ident = strip_raw_prefix(&rust_ident).to_owned();
                     used_field_idents.insert(format!("{raw_ident}_getter"));
-                    let mut mapped_ty = self.map_type_for_interface_field(ty, &type_param_set);
+                    let mut mapped_ty = self
+                        .program
+                        .map_type(
+                            ty,
+                            TypePos::Field,
+                            scope_id,
+                            &type_param_set,
+                            None,
+                            Some(&mut self.sink),
+                        )
+                        .non_unit_or_js_value();
                     if *optional {
                         mapped_ty = mapped_ty.option_wrap();
                     }
@@ -1617,7 +2734,14 @@ impl<'a> Emitter<'a> {
                                 .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
                         ),
                     };
-                    let raw_fn_ty = self.map_type(&fn_ty, TypePos::Field, &type_param_set, None);
+                    let raw_fn_ty = self.program.map_type(
+                        &fn_ty,
+                        TypePos::Field,
+                        scope_id,
+                        &type_param_set,
+                        None,
+                        Some(&mut self.sink),
+                    );
                     let mapped_ty = raw_fn_ty.option_wrap();
                     fields.push(PreparedField {
                         doc: doc.clone(),
@@ -1699,12 +2823,41 @@ impl<'a> Emitter<'a> {
                 if !field_attrs.is_empty() {
                     let _ = writeln!(out, "{pad}    #[js({})]", field_attrs.join(", "));
                 }
-                let field_ty = self.render_type(&field.rust_ty);
+                let field_ty = self.program.render_type(scope_id, &field.rust_ty);
                 let _ = writeln!(out, "{pad}    pub {}: {field_ty},", field.rust_ident);
             }
             let _ = writeln!(out, "{pad}}}\n");
         }
 
+        self.emit_interface_impl_block(
+            &struct_name,
+            &generics_decl,
+            &type_param_list,
+            &type_param_set,
+            &fields,
+            &methods,
+            &indexers,
+            scope_id,
+            indent,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "interface impl block emission requires resolved type params, fields, and scope"
+    )]
+    fn emit_interface_impl_block(
+        &mut self,
+        struct_name: &str,
+        generics_decl: &str,
+        type_param_list: &[String],
+        type_param_set: &HashSet<String>,
+        fields: &[PreparedField],
+        methods: &[&TsInterfaceMember],
+        indexers: &[&TsInterfaceMember],
+        scope_id: ScopeId<'_>,
+        indent: usize,
+    ) -> Option<String> {
         // Emit attached `js_bindings! { impl ... }` block if the interface has required methods
         // or index signatures.
         if methods.is_empty() && indexers.is_empty() {
@@ -1715,7 +2868,7 @@ impl<'a> Emitter<'a> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-        for f in &fields {
+        for f in fields {
             let raw = strip_raw_prefix(&f.rust_ident);
             used_impl_methods.insert(f.rust_ident.clone());
             used_impl_methods.insert(format!("set_{raw}"));
@@ -1742,8 +2895,9 @@ impl<'a> Emitter<'a> {
                         params,
                         return_type: return_type.as_ref(),
                         is_static: false,
-                        owner_type_params: &type_param_list,
-                        owner_name: &struct_name,
+                        owner_type_params: type_param_list,
+                        owner_name: struct_name,
+                        scope_id,
                         indent: impl_indent + 4,
                     },
                     &mut used_impl_methods,
@@ -1766,8 +2920,9 @@ impl<'a> Emitter<'a> {
                     key_type,
                     value_type,
                     *readonly,
-                    &type_param_set,
-                    &struct_name,
+                    scope_id,
+                    type_param_set,
+                    struct_name,
                     impl_indent + 4,
                     &mut used_impl_methods,
                 );
@@ -1793,6 +2948,7 @@ impl<'a> Emitter<'a> {
         &mut self,
         out: &mut String,
         alias: &TsTypeAlias,
+        scope_id: ScopeId<'_>,
         indent: usize,
     ) -> Option<String> {
         let pad = " ".repeat(indent);
@@ -1803,29 +2959,30 @@ impl<'a> Emitter<'a> {
             let synthetic = TsInterface {
                 doc: alias.doc.clone(),
                 name: alias.name.clone(),
-                exported: alias.exported,
+                export: alias.export.clone(),
                 type_params: alias.type_params.clone(),
                 extends,
                 members,
             };
-            return self.emit_interface(out, &synthetic, indent);
+            return self.emit_interface(out, &synthetic, scope_id, indent);
         }
 
         // 2. Local utility type expansion (`Partial<I>`, `Required<I>`, `Readonly<I>`,
         //    `Pick<I, 'a' | 'b'>`, `Omit<I, 'secret'>`, and intersections thereof).
-        if let Some(synthetic) = self.expand_utility_alias(alias) {
-            return self.emit_interface(out, &synthetic, indent);
+        if let Some(synthetic) = self.program.expand_utility_alias(alias, scope_id) {
+            return self.emit_interface(out, &synthetic, scope_id, indent);
         }
 
         let rust_name = self
-            .lookup_symbol(self.current_ns.as_deref(), &alias.name)
+            .program
+            .lookup_symbol(scope_id, &alias.name)
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| sanitize_type_ident(&alias.name));
 
         // 3. Named string-literal union enum (`export type ChartType = 'line' | 'bar' | 'pie';`).
         if alias.type_params.is_empty() {
             if let Some((literals, _has_nullish)) = extract_string_literal_union(&alias.ty) {
-                self.emit_string_union_enum(out, alias, &rust_name, &literals, indent);
+                self.emit_string_union_enum(out, alias, &rust_name, &literals, scope_id, indent);
                 return None;
             }
         }
@@ -1841,32 +2998,45 @@ impl<'a> Emitter<'a> {
         };
 
         let is_cyclic = self
+            .program
             .cyclic_aliases
-            .contains(&(self.current_ns.clone(), alias.name.clone()));
+            .contains(&(scope_id.to_owned_key(), alias.name.clone()));
 
         let union_doc = describe_literal_union(&alias.ty);
         let mut rhs = if is_cyclic {
             RustType::js_value()
         } else {
-            self.map_type(&alias_ty, TypePos::Field, &type_param_set, None)
+            self.program.map_type(
+                &alias_ty,
+                TypePos::Field,
+                scope_id,
+                &type_param_set,
+                None,
+                Some(&mut self.sink),
+            )
         };
         // Prevent trivial self-referential alias cycle (`pub type Foo = Foo;`).
         if rhs.is_named(&rust_name) {
             rhs = RustType::js_value();
         }
 
-        let kept_params: Vec<String> =
-            if let Some(sym) = self.lookup_symbol(self.current_ns.as_deref(), &alias.name) {
-                sym.kept_param_indices
-                    .iter()
-                    .filter_map(|&idx| all_type_params.get(idx).cloned())
-                    .collect()
-            } else {
-                all_type_params
-                    .into_iter()
-                    .filter(|tp| rhs.mentions_param(tp))
-                    .collect()
-            };
+        let kept_params: Vec<String> = if let Some(SymbolEntry {
+            shape: SymbolShape::TypeAlias {
+                kept_param_indices, ..
+            },
+            ..
+        }) = self.program.lookup_symbol(scope_id, &alias.name)
+        {
+            kept_param_indices
+                .iter()
+                .filter_map(|&idx| all_type_params.get(idx).cloned())
+                .collect()
+        } else {
+            all_type_params
+                .into_iter()
+                .filter(|tp| rhs.mentions_param(tp))
+                .collect()
+        };
         let generics_decl = format_generics(&kept_params);
 
         if !out.is_empty() && !out.ends_with("\n\n") {
@@ -1876,7 +3046,7 @@ impl<'a> Emitter<'a> {
         if let Some(extra_doc) = union_doc {
             let _ = writeln!(out, "{pad}/// {extra_doc}");
         }
-        let rhs_rendered = self.render_type(&rhs);
+        let rhs_rendered = self.program.render_type(scope_id, &rhs);
         let _ = writeln!(
             out,
             "{pad}pub type {rust_name}{generics_decl} = {rhs_rendered};\n"
@@ -1890,13 +3060,14 @@ impl<'a> Emitter<'a> {
         alias: &TsTypeAlias,
         rust_name: &str,
         literals: &[String],
+        scope_id: ScopeId<'_>,
         indent: usize,
     ) {
         let pad = " ".repeat(indent);
-        let to_js_derive = self.mires_ty("ToJs");
-        let from_js_derive = self.mires_ty("FromJs");
-        let js_string_ty = self.mires_ty("JsString");
-        let js_value_ty = self.mires_ty("JsValue");
+        let to_js_derive = self.program.mires_ty(scope_id, "ToJs");
+        let from_js_derive = self.program.mires_ty(scope_id, "FromJs");
+        let js_string_ty = self.program.mires_ty(scope_id, "JsString");
+        let js_value_ty = self.program.mires_ty(scope_id, "JsValue");
 
         let mut used_variants = HashSet::new();
         let mut variants: Vec<(String, &str)> = Vec::with_capacity(literals.len());
@@ -1991,15 +3162,17 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_enum(
-        &mut self,
+        &self,
         out: &mut String,
         ts_enum: &TsEnum,
+        scope_id: ScopeId<'_>,
         indent: usize,
         used_type_ns: &mut HashSet<String>,
     ) {
         let pad = " ".repeat(indent);
         let rust_name = self
-            .lookup_symbol(self.current_ns.as_deref(), &ts_enum.name)
+            .program
+            .lookup_symbol(scope_id, &ts_enum.name)
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| sanitize_type_ident(&ts_enum.name));
 
@@ -2039,7 +3212,7 @@ impl<'a> Emitter<'a> {
         let alias_ty = if all_string {
             RustType::js_string()
         } else if all_numeric {
-            RustType::Primitive("f64")
+            RustType::Primitive(RustPrimitive::F64)
         } else {
             RustType::js_value()
         };
@@ -2049,7 +3222,7 @@ impl<'a> Emitter<'a> {
         }
         emit_doc_comment(out, ts_enum.doc.as_deref(), indent);
         let _ = writeln!(out, "{pad}/// TypeScript enum `{}`.", ts_enum.name);
-        let alias_rendered = self.render_type(&alias_ty);
+        let alias_rendered = self.program.render_type(scope_id, &alias_ty);
         let _ = writeln!(out, "{pad}pub type {rust_name} = {alias_rendered};\n");
 
         if resolved_members.is_empty() {
@@ -2098,19 +3271,24 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(out, "{pad}}}\n");
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "const emission requires explicit scope, module, and prefix context"
+    )]
     fn emit_const(
         &mut self,
         out: &mut String,
         c: &TsConst,
+        scope_id: ScopeId<'_>,
         module: Option<&str>,
         js_prefix: Option<&str>,
         indent: usize,
         used_fns: &mut HashSet<String>,
     ) -> bool {
-        let js_target = c.js_name.as_deref().unwrap_or(&c.name);
+        let js_target = c.export.js_name(&c.name);
         let js_path = qualify_js_name(js_prefix, js_target);
         if !is_js_name(&js_path) {
-            self.warnings.push(format!(
+            self.sink.warnings.push(format!(
                 "skipped constant `{js_path}`: not a valid JS identifier path"
             ));
             return false;
@@ -2118,10 +3296,18 @@ impl<'a> Emitter<'a> {
         let pad = " ".repeat(indent);
         let empty_params = HashSet::new();
         let ret_ty = self
-            .map_type(&c.ty, TypePos::Return, &empty_params, None)
+            .program
+            .map_type(
+                &c.ty,
+                TypePos::Return,
+                scope_id,
+                &empty_params,
+                None,
+                Some(&mut self.sink),
+            )
             .non_unit_or_js_value();
-        let nullable = self.is_nullable_return(&ret_ty);
-        let ret_rendered = self.render_type(&ret_ty);
+        let nullable = self.program.is_nullable_return(scope_id, &ret_ty);
+        let ret_rendered = self.program.render_type(scope_id, &ret_ty);
         let rust_fn = allocate_unique_free_fn_ident(&c.name, used_fns);
 
         let mut attr_parts = Vec::new();
@@ -2139,8 +3325,15 @@ impl<'a> Emitter<'a> {
 
         if c.mutable {
             let setter_fn = allocate_unique_free_fn_ident(&format!("set_{}", c.name), used_fns);
-            let param_ty = self.map_type(&c.ty, TypePos::Param, &empty_params, None);
-            let param_rendered = self.render_type(&param_ty);
+            let param_ty = self.program.map_type(
+                &c.ty,
+                TypePos::Param,
+                scope_id,
+                &empty_params,
+                None,
+                Some(&mut self.sink),
+            );
+            let param_rendered = self.program.render_type(scope_id, &param_ty);
             let mut set_parts = Vec::new();
             if module.is_none() {
                 set_parts.push("global".to_owned());
@@ -2156,14 +3349,15 @@ impl<'a> Emitter<'a> {
         &mut self,
         out: &mut String,
         f: &TsFunction,
+        scope_id: ScopeId<'_>,
         js_prefix: Option<&str>,
         indent: usize,
         used_fns: &mut HashSet<String>,
     ) -> bool {
-        let js_target = f.js_name.as_deref().unwrap_or(&f.name);
+        let js_target = f.export.js_name(&f.name);
         let js_path = qualify_js_name(js_prefix, js_target);
         if !is_js_name(&js_path) {
-            self.warnings.push(format!(
+            self.sink.warnings.push(format!(
                 "skipped function `{js_path}`: not a valid JS identifier path"
             ));
             return false;
@@ -2190,9 +3384,11 @@ impl<'a> Emitter<'a> {
         });
 
         let (params_str, is_variadic) =
-            self.format_fn_params(&renamed_params, &type_param_set, None);
-        let ret_ty = self.map_return_type(renamed_ret.as_ref(), &type_param_set, None);
-        let nullable = ret_ty.as_ref().is_some_and(|r| self.is_nullable_return(r));
+            self.format_fn_params(&renamed_params, scope_id, &type_param_set, None);
+        let ret_ty = self.map_return_type(renamed_ret.as_ref(), scope_id, &type_param_set, None);
+        let nullable = ret_ty
+            .as_ref()
+            .is_some_and(|r| self.program.is_nullable_return(scope_id, r));
 
         let rust_fn = allocate_unique_free_fn_ident(&f.name, used_fns);
         let mut attr_parts = Vec::new();
@@ -2208,7 +3404,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
         match ret_ty {
             Some(ret) => {
-                let ret_rendered = self.render_type(&ret);
+                let ret_rendered = self.program.render_type(scope_id, &ret);
                 let _ = writeln!(
                     out,
                     "{pad}pub fn {rust_fn}{generics_decl}({params_str}) -> {ret_rendered};\n"
@@ -2225,22 +3421,25 @@ impl<'a> Emitter<'a> {
         &mut self,
         out: &mut String,
         cls: &TsClass,
+        scope_id: ScopeId<'_>,
         js_prefix: Option<&str>,
         indent: usize,
     ) {
         let pad = " ".repeat(indent);
         let rust_name = self
-            .lookup_symbol(self.current_ns.as_deref(), &cls.name)
+            .program
+            .lookup_symbol(scope_id, &cls.name)
             .map(|s| s.rust_name.clone())
             .unwrap_or_else(|| class_rust_ident(&cls.name));
-        let js_target = cls.js_name.as_deref().unwrap_or(&cls.name);
+        let js_target = cls.export.js_name(&cls.name);
         let full_js_name = qualify_js_name(js_prefix, js_target);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&cls.type_params);
         let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
         let generics_decl = format_generics(&type_param_list);
+        let internal_only = cls.export.is_internal_only();
 
         let mut type_attrs = Vec::new();
-        if !cls.internal_only
+        if !internal_only
             && full_js_name != strip_raw_prefix(&rust_name)
             && is_js_name(&full_js_name)
         {
@@ -2255,7 +3454,13 @@ impl<'a> Emitter<'a> {
             };
             extends_refs.push(ext_renamed);
         }
-        let extends_paths = self.resolve_extends(&extends_refs, &rust_name, &type_param_set);
+        let extends_paths = self.program.resolve_extends(
+            &extends_refs,
+            scope_id,
+            &rust_name,
+            &type_param_set,
+            Some(&mut self.sink),
+        );
         if let Some(ext_attr) = format_extends_attr(&extends_paths) {
             type_attrs.push(ext_attr);
         }
@@ -2305,13 +3510,14 @@ impl<'a> Emitter<'a> {
         for member in &renamed_members {
             match member {
                 TsClassMember::Constructor { doc, params } => {
-                    if cls.is_abstract || cls.internal_only {
+                    if cls.is_abstract || internal_only {
                         continue;
                     }
                     self.emit_constructor(
                         &mut impl_body,
                         doc.as_deref(),
                         params,
+                        scope_id,
                         &type_param_set,
                         &rust_name,
                         member_indent,
@@ -2324,7 +3530,7 @@ impl<'a> Emitter<'a> {
                     ty,
                     is_static,
                 } => {
-                    if *is_static && cls.internal_only {
+                    if *is_static && internal_only {
                         continue;
                     }
                     self.emit_class_getter(
@@ -2334,6 +3540,7 @@ impl<'a> Emitter<'a> {
                         ty,
                         false,
                         *is_static,
+                        scope_id,
                         &type_param_set,
                         &rust_name,
                         member_indent,
@@ -2346,7 +3553,7 @@ impl<'a> Emitter<'a> {
                     param,
                     is_static,
                 } => {
-                    if *is_static && cls.internal_only {
+                    if *is_static && internal_only {
                         continue;
                     }
                     self.emit_class_setter(
@@ -2354,8 +3561,9 @@ impl<'a> Emitter<'a> {
                         doc.as_deref(),
                         name,
                         &param.ty,
-                        param.optional,
+                        param.kind.is_optional(),
                         *is_static,
+                        scope_id,
                         &type_param_set,
                         &rust_name,
                         member_indent,
@@ -2370,7 +3578,7 @@ impl<'a> Emitter<'a> {
                     readonly,
                     is_static,
                 } => {
-                    if *is_static && cls.internal_only {
+                    if *is_static && internal_only {
                         continue;
                     }
                     let key = (*is_static, name.clone());
@@ -2385,6 +3593,7 @@ impl<'a> Emitter<'a> {
                             ty,
                             *optional,
                             *is_static,
+                            scope_id,
                             &type_param_set,
                             &rust_name,
                             member_indent,
@@ -2399,6 +3608,7 @@ impl<'a> Emitter<'a> {
                             ty,
                             *optional,
                             *is_static,
+                            scope_id,
                             &type_param_set,
                             &rust_name,
                             member_indent,
@@ -2415,7 +3625,7 @@ impl<'a> Emitter<'a> {
                     is_static,
                     ..
                 } => {
-                    if *is_static && cls.internal_only {
+                    if *is_static && internal_only {
                         continue;
                     }
                     self.emit_class_method(
@@ -2429,6 +3639,7 @@ impl<'a> Emitter<'a> {
                             is_static: *is_static,
                             owner_type_params: &type_param_list,
                             owner_name: &rust_name,
+                            scope_id,
                             indent: member_indent,
                         },
                         &mut used_methods,
@@ -2448,6 +3659,7 @@ impl<'a> Emitter<'a> {
                         key_type,
                         value_type,
                         *readonly,
+                        scope_id,
                         &type_param_set,
                         &rust_name,
                         member_indent,
@@ -2469,20 +3681,22 @@ impl<'a> Emitter<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "constructor emission requires explicit class context"
+        reason = "constructor emission requires explicit class and scope context"
     )]
     fn emit_constructor(
         &mut self,
         out: &mut String,
         doc: Option<&str>,
         params: &[TsParam],
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: &str,
         indent: usize,
         used_methods: &mut HashSet<String>,
     ) {
         let pad = " ".repeat(indent);
-        let (params_str, is_variadic) = self.format_fn_params(params, type_params, Some(self_name));
+        let (params_str, is_variadic) =
+            self.format_fn_params(params, scope_id, type_params, Some(self_name));
         let rust_fn = allocate_unique_fn_ident("new", used_methods);
         let attr = if is_variadic {
             "#[js(variadic, constructor)]"
@@ -2496,7 +3710,7 @@ impl<'a> Emitter<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "getter emission requires class and nullability context"
+        reason = "getter emission requires class, scope, and nullability context"
     )]
     fn emit_class_getter(
         &mut self,
@@ -2506,26 +3720,35 @@ impl<'a> Emitter<'a> {
         ty: &TsType,
         optional: bool,
         is_static: bool,
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: &str,
         indent: usize,
         used_methods: &mut HashSet<String>,
     ) {
         if !is_js_ident(js_name) {
-            self.warnings.push(format!(
+            self.sink.warnings.push(format!(
                 "skipped property getter `{self_name}.{js_name}`: not a valid JS identifier"
             ));
             return;
         }
         let pad = " ".repeat(indent);
         let mut ret_ty = self
-            .map_type(ty, TypePos::Return, type_params, Some(self_name))
+            .program
+            .map_type(
+                ty,
+                TypePos::Return,
+                scope_id,
+                type_params,
+                Some(self_name),
+                Some(&mut self.sink),
+            )
             .non_unit_or_js_value();
         if optional {
             ret_ty = ret_ty.option_wrap();
         }
-        let nullable = self.is_nullable_return(&ret_ty);
-        let ret_rendered = self.render_type(&ret_ty);
+        let nullable = self.program.is_nullable_return(scope_id, &ret_ty);
+        let ret_rendered = self.program.render_type(scope_id, &ret_ty);
         let rust_fn = allocate_unique_fn_ident(js_name, used_methods);
         let raw_rust = strip_raw_prefix(&rust_fn);
 
@@ -2552,7 +3775,7 @@ impl<'a> Emitter<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "setter emission requires class and optionality context"
+        reason = "setter emission requires class, scope, and optionality context"
     )]
     fn emit_class_setter(
         &mut self,
@@ -2562,6 +3785,7 @@ impl<'a> Emitter<'a> {
         ty: &TsType,
         optional: bool,
         is_static: bool,
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: &str,
         indent: usize,
@@ -2571,11 +3795,18 @@ impl<'a> Emitter<'a> {
             return;
         }
         let pad = " ".repeat(indent);
-        let mut param_ty = self.map_type(ty, TypePos::Param, type_params, Some(self_name));
+        let mut param_ty = self.program.map_type(
+            ty,
+            TypePos::Param,
+            scope_id,
+            type_params,
+            Some(self_name),
+            Some(&mut self.sink),
+        );
         if optional {
             param_ty = param_ty.option_wrap();
         }
-        let param_rendered = self.render_type(&param_ty);
+        let param_rendered = self.program.render_type(scope_id, &param_ty);
         let base_snake = strip_raw_prefix(&sanitize_snake_ident(js_name)).to_owned();
         let rust_fn = allocate_unique_fn_ident(&format!("set_{base_snake}"), used_methods);
         let attr = if is_static {
@@ -2603,7 +3834,7 @@ impl<'a> Emitter<'a> {
         used_methods: &mut HashSet<String>,
     ) {
         if !is_js_ident(spec.js_name) {
-            self.warnings.push(format!(
+            self.sink.warnings.push(format!(
                 "skipped method `{}.{}`: not a valid JS identifier",
                 spec.owner_name, spec.js_name
             ));
@@ -2648,10 +3879,21 @@ impl<'a> Emitter<'a> {
 
         let pad = " ".repeat(spec.indent);
         let generics_decl = format_generics(&method_generics);
-        let (params_str, is_variadic) =
-            self.format_fn_params(&renamed_params, &owner_set, Some(spec.owner_name));
-        let ret_ty = self.map_return_type(renamed_ret.as_ref(), &owner_set, Some(spec.owner_name));
-        let nullable = ret_ty.as_ref().is_some_and(|r| self.is_nullable_return(r));
+        let (params_str, is_variadic) = self.format_fn_params(
+            &renamed_params,
+            spec.scope_id,
+            &owner_set,
+            Some(spec.owner_name),
+        );
+        let ret_ty = self.map_return_type(
+            renamed_ret.as_ref(),
+            spec.scope_id,
+            &owner_set,
+            Some(spec.owner_name),
+        );
+        let nullable = ret_ty
+            .as_ref()
+            .is_some_and(|r| self.program.is_nullable_return(spec.scope_id, r));
         let rust_fn = allocate_unique_fn_ident(spec.js_name, used_methods);
 
         let mut attr_parts = Vec::new();
@@ -2682,7 +3924,7 @@ impl<'a> Emitter<'a> {
         let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
         match ret_ty {
             Some(ret) => {
-                let ret_rendered = self.render_type(&ret);
+                let ret_rendered = self.program.render_type(spec.scope_id, &ret);
                 let _ = writeln!(
                     out,
                     "{pad}pub fn {rust_fn}{generics_decl}({full_params}) -> {ret_rendered};\n"
@@ -2699,7 +3941,7 @@ impl<'a> Emitter<'a> {
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "index signature emission requires key/value and owner context"
+        reason = "index signature emission requires key/value, scope, and owner context"
     )]
     fn emit_index_signature(
         &mut self,
@@ -2709,6 +3951,7 @@ impl<'a> Emitter<'a> {
         key_type: &TsType,
         value_type: &TsType,
         readonly: bool,
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: &str,
         indent: usize,
@@ -2716,13 +3959,28 @@ impl<'a> Emitter<'a> {
     ) {
         let pad = " ".repeat(indent);
         let key_ident = sanitize_param_ident(key_name, 0);
-        let key_ty = self.map_type(key_type, TypePos::Param, type_params, Some(self_name));
-        let key_rendered = self.render_type(&key_ty);
+        let key_ty = self.program.map_type(
+            key_type,
+            TypePos::Param,
+            scope_id,
+            type_params,
+            Some(self_name),
+            Some(&mut self.sink),
+        );
+        let key_rendered = self.program.render_type(scope_id, &key_ty);
         let val_ret = self
-            .map_type(value_type, TypePos::Return, type_params, Some(self_name))
+            .program
+            .map_type(
+                value_type,
+                TypePos::Return,
+                scope_id,
+                type_params,
+                Some(self_name),
+                Some(&mut self.sink),
+            )
             .non_unit_or_js_value();
-        let nullable = self.is_nullable_return(&val_ret);
-        let val_ret_rendered = self.render_type(&val_ret);
+        let nullable = self.program.is_nullable_return(scope_id, &val_ret);
+        let val_ret_rendered = self.program.render_type(scope_id, &val_ret);
 
         let get_fn = allocate_unique_fn_ident("get_index", used_methods);
         let get_attr = if nullable {
@@ -2739,8 +3997,15 @@ impl<'a> Emitter<'a> {
 
         if !readonly {
             let set_fn = allocate_unique_fn_ident("set_index", used_methods);
-            let val_param = self.map_type(value_type, TypePos::Param, type_params, Some(self_name));
-            let val_param_rendered = self.render_type(&val_param);
+            let val_param = self.program.map_type(
+                value_type,
+                TypePos::Param,
+                scope_id,
+                type_params,
+                Some(self_name),
+                Some(&mut self.sink),
+            );
+            let val_param_rendered = self.program.render_type(scope_id, &val_param);
             let val_ident = if key_ident == "value" { "val" } else { "value" };
             let _ = writeln!(out, "{pad}#[js(index_set)]");
             let _ = writeln!(
@@ -2753,6 +4018,7 @@ impl<'a> Emitter<'a> {
     fn format_fn_params(
         &mut self,
         params: &[TsParam],
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: Option<&str>,
     ) -> (String, bool) {
@@ -2770,17 +4036,32 @@ impl<'a> Emitter<'a> {
             }
 
             let is_last = idx + 1 == params.len();
-            let rust_ty = if param.rest && is_last {
-                is_variadic = true;
-                self.map_rest_param_type(&param.ty, type_params, self_name)
-            } else {
-                let mut ty = self.map_type(&param.ty, TypePos::Param, type_params, self_name);
-                if param.optional {
-                    ty = ty.option_wrap();
+            let rust_ty = match param.kind {
+                ParamKind::Rest if is_last => {
+                    is_variadic = true;
+                    self.map_rest_param_type(&param.ty, scope_id, type_params, self_name)
                 }
-                ty
+                ParamKind::Optional => self
+                    .program
+                    .map_type(
+                        &param.ty,
+                        TypePos::Param,
+                        scope_id,
+                        type_params,
+                        self_name,
+                        Some(&mut self.sink),
+                    )
+                    .option_wrap(),
+                ParamKind::Required | ParamKind::Rest => self.program.map_type(
+                    &param.ty,
+                    TypePos::Param,
+                    scope_id,
+                    type_params,
+                    self_name,
+                    Some(&mut self.sink),
+                ),
             };
-            let ty_rendered = self.render_type(&rust_ty);
+            let ty_rendered = self.program.render_type(scope_id, &rust_ty);
             out.push(format!("{rust_name}: {ty_rendered}"));
         }
 
@@ -2790,6 +4071,7 @@ impl<'a> Emitter<'a> {
     fn map_rest_param_type(
         &mut self,
         ty: &TsType,
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: Option<&str>,
     ) -> RustType {
@@ -2804,7 +4086,14 @@ impl<'a> Emitter<'a> {
         };
         let elem_ty = match inner {
             Some(TsType::Primitive(TsPrimitive::String)) => RustType::StrRef,
-            Some(elem) => self.map_type(elem, TypePos::GenericArg, type_params, self_name),
+            Some(elem) => self.program.map_type(
+                elem,
+                TypePos::GenericArg,
+                scope_id,
+                type_params,
+                self_name,
+                Some(&mut self.sink),
+            ),
             None => RustType::js_value(),
         };
         RustType::SliceRef(Box::new(elem_ty))
@@ -2813,893 +4102,20 @@ impl<'a> Emitter<'a> {
     fn map_return_type(
         &mut self,
         ret: Option<&TsType>,
+        scope_id: ScopeId<'_>,
         type_params: &HashSet<String>,
         self_name: Option<&str>,
     ) -> Option<RustType> {
         let ret = ret?;
-        let mapped = self.map_type(ret, TypePos::Return, type_params, self_name);
-        (!mapped.is_unit()).then_some(mapped)
-    }
-
-    fn is_nullable_return(&self, rust_ty: &RustType) -> bool {
-        if rust_ty.is_option() {
-            return true;
-        }
-        let RustType::Named { path, args } = rust_ty else {
-            return false;
-        };
-        if !args.is_empty() {
-            return false;
-        }
-        if let Some(ns) = &self.current_ns {
-            if self.ns_symbols.iter().any(|((s_ns, _), sym)| {
-                s_ns == ns && sym.rust_name == *path && sym.is_nullable_alias
-            }) {
-                return true;
-            }
-        }
-        self.symbols
-            .values()
-            .any(|sym| sym.rust_name == *path && sym.is_nullable_alias)
-    }
-
-    fn map_type_for_interface_field(
-        &mut self,
-        ty: &TsType,
-        type_params: &HashSet<String>,
-    ) -> RustType {
-        self.map_type(ty, TypePos::Field, type_params, None)
-            .non_unit_or_js_value()
-    }
-
-    fn map_primitive_ty(&self, prim: TsPrimitive, pos: TypePos) -> RustType {
-        match prim {
-            TsPrimitive::String => match pos {
-                TypePos::Param => RustType::StrRef,
-                TypePos::Return
-                | TypePos::Field
-                | TypePos::GenericArg
-                | TypePos::FnArg
-                | TypePos::FnReturn => RustType::js_string(),
-            },
-            TsPrimitive::Number => RustType::Primitive("f64"),
-            TsPrimitive::Boolean => RustType::Primitive("bool"),
-            TsPrimitive::BigInt => RustType::Primitive("i64"),
-            TsPrimitive::Void | TsPrimitive::Undefined | TsPrimitive::Never => match pos {
-                TypePos::Return | TypePos::FnReturn => RustType::Unit,
-                TypePos::Param | TypePos::Field | TypePos::GenericArg | TypePos::FnArg => {
-                    RustType::js_value()
-                }
-            },
-            TsPrimitive::Any
-            | TsPrimitive::Unknown
-            | TsPrimitive::Object
-            | TsPrimitive::Symbol
-            | TsPrimitive::Null => RustType::js_value(),
-        }
-    }
-
-    fn map_type(
-        &mut self,
-        ty: &TsType,
-        pos: TypePos,
-        type_params: &HashSet<String>,
-        self_name: Option<&str>,
-    ) -> RustType {
-        match ty {
-            TsType::Parenthesized(inner) => self.map_type(inner, pos, type_params, self_name),
-            TsType::Primitive(prim) => self.map_primitive_ty(*prim, pos),
-            TsType::Literal(lit) => match lit {
-                TsLiteral::String(_) => self.map_primitive_ty(TsPrimitive::String, pos),
-                TsLiteral::Number(_) => RustType::Primitive("f64"),
-                TsLiteral::Boolean(_) => RustType::Primitive("bool"),
-            },
-            TsType::TemplateLiteral => self.map_primitive_ty(TsPrimitive::String, pos),
-            TsType::Array(elem) => {
-                let inner = if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
-                    RustType::js_value()
-                } else {
-                    self.map_type(elem, TypePos::GenericArg, type_params, self_name)
-                };
-                RustType::JsArray(Box::new(inner))
-            }
-            TsType::Tuple(_) => RustType::JsArray(Box::new(RustType::js_value())),
-            TsType::Object(_) => RustType::js_object(),
-            TsType::This => match self_name {
-                Some(_) => RustType::SelfTy,
-                None => RustType::js_value(),
-            },
-            TsType::TypePredicate {
-                is_asserts,
-                ty: pred_ty,
-            } => {
-                if *is_asserts || pred_ty.is_none() {
-                    self.map_primitive_ty(TsPrimitive::Void, pos)
-                } else {
-                    RustType::Primitive("bool")
-                }
-            }
-            TsType::Function {
-                params,
-                return_type,
-                ..
-            } => self.map_function_type(params, return_type, type_params, self_name),
-            TsType::Constructor { .. } => RustType::js_value(),
-            TsType::Union(members) => self.map_union_type(members, pos, type_params, self_name),
-            TsType::Intersection(_) => RustType::js_value(),
-            TsType::Unknown(raw) => {
-                if raw.starts_with('`') && raw.ends_with('`') {
-                    self.map_primitive_ty(TsPrimitive::String, pos)
-                } else {
-                    RustType::js_value()
-                }
-            }
-            TsType::Reference(type_ref) => self.map_type_ref(type_ref, pos, type_params, self_name),
-        }
-    }
-
-    fn map_function_type(
-        &mut self,
-        params: &[TsParam],
-        return_type: &TsType,
-        type_params: &HashSet<String>,
-        self_name: Option<&str>,
-    ) -> RustType {
-        if params.len() > 4 || params.iter().any(|p| p.rest) {
-            self.warnings.push(format!(
-                "function type with {} parameter(s) degraded to `JsValue` (`JsFn` supports arity 0..=4 without rest params)",
-                params.len()
-            ));
-            return RustType::js_value();
-        }
-        let mut arg_tys = Vec::with_capacity(params.len());
-        for p in params {
-            if p.optional {
-                arg_tys.push(RustType::js_value());
-            } else {
-                arg_tys.push(self.map_type(&p.ty, TypePos::FnArg, type_params, self_name));
-            }
-        }
-        let ret = self.map_type(return_type, TypePos::FnReturn, type_params, self_name);
-        RustType::JsFn {
-            args: arg_tys,
-            ret: Box::new(ret),
-        }
-    }
-
-    fn map_union_type(
-        &mut self,
-        members: &[TsType],
-        pos: TypePos,
-        type_params: &HashSet<String>,
-        self_name: Option<&str>,
-    ) -> RustType {
-        let mut flat = Vec::new();
-        flatten_union(members, &mut flat);
-
-        let mut has_nullish = false;
-        let mut non_null = Vec::new();
-        for m in flat {
-            match m {
-                TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
-                    has_nullish = true;
-                }
-                other => non_null.push(other),
-            }
-        }
-
-        if non_null.is_empty() {
-            return RustType::js_value();
-        }
-
-        let allow_option = matches!(
-            pos,
-            TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+        let mapped = self.program.map_type(
+            ret,
+            TypePos::Return,
+            scope_id,
+            type_params,
+            self_name,
+            Some(&mut self.sink),
         );
-
-        let base = if non_null.len() == 1 {
-            self.map_type(non_null[0], pos, type_params, self_name)
-        } else if non_null.iter().all(|t| {
-            matches!(
-                t,
-                TsType::Literal(TsLiteral::String(_))
-                    | TsType::Primitive(TsPrimitive::String)
-                    | TsType::TemplateLiteral
-            ) || is_string_branded_intersection(t)
-        }) {
-            self.map_primitive_ty(TsPrimitive::String, pos)
-        } else if non_null.iter().all(|t| {
-            matches!(
-                t,
-                TsType::Literal(TsLiteral::Number(_)) | TsType::Primitive(TsPrimitive::Number)
-            )
-        }) {
-            RustType::Primitive("f64")
-        } else if non_null.iter().all(|t| {
-            matches!(
-                t,
-                TsType::Literal(TsLiteral::Boolean(_)) | TsType::Primitive(TsPrimitive::Boolean)
-            )
-        }) {
-            RustType::Primitive("bool")
-        } else {
-            RustType::js_value()
-        };
-
-        if has_nullish {
-            if allow_option && !base.is_unit() {
-                base.option_wrap()
-            } else if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
-                RustType::js_value()
-            } else {
-                base
-            }
-        } else {
-            base
-        }
-    }
-
-    fn map_type_ref(
-        &mut self,
-        type_ref: &TsTypeRef,
-        pos: TypePos,
-        type_params: &HashSet<String>,
-        self_name: Option<&str>,
-    ) -> RustType {
-        if type_ref.path.len() == 1 {
-            let name = &type_ref.path[0];
-
-            // Active generic type parameter in scope.
-            let sanitized_tp = sanitize_type_ident(name);
-            if type_params.contains(&sanitized_tp) && type_ref.type_args.is_empty() {
-                return RustType::GenericParam(sanitized_tp);
-            }
-
-            // Built-in JS/TS generic & utility types.
-            match name.as_str() {
-                "Uint8Array" => {
-                    self.uses_uint8_array = true;
-                    return RustType::js_uint8_array();
-                }
-                "Array" | "ReadonlyArray" => {
-                    if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
-                        return RustType::JsArray(Box::new(RustType::js_value()));
-                    }
-                    let elem = type_ref
-                        .type_args
-                        .first()
-                        .map(|t| self.map_type(t, TypePos::GenericArg, type_params, self_name))
-                        .unwrap_or_else(RustType::js_value);
-                    return RustType::JsArray(Box::new(elem));
-                }
-                "Promise" | "PromiseLike" => {
-                    if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
-                        return RustType::promise();
-                    }
-                    return match type_ref.type_args.first().map(unwrap_parens) {
-                        None
-                        | Some(TsType::Primitive(
-                            TsPrimitive::Void
-                            | TsPrimitive::Any
-                            | TsPrimitive::Unknown
-                            | TsPrimitive::Undefined,
-                        )) => RustType::promise(),
-                        Some(inner) => {
-                            let mapped =
-                                self.map_type(inner, TypePos::GenericArg, type_params, self_name);
-                            RustType::TypedPromise(Box::new(mapped))
-                        }
-                    };
-                }
-                "Record" | "Object" => return RustType::js_object(),
-                "NonNullable" => {
-                    if let Some(inner) = type_ref.type_args.first() {
-                        let non_null = strip_nullish(inner);
-                        return self.map_type(&non_null, pos, type_params, self_name);
-                    }
-                    return RustType::js_value();
-                }
-                "Readonly" | "Required" => {
-                    if let Some(inner) = type_ref.type_args.first() {
-                        return self.map_type(inner, pos, type_params, self_name);
-                    }
-                    return RustType::js_object();
-                }
-                "Partial" | "Pick" | "Omit" => return RustType::js_object(),
-                "String" => return self.map_primitive_ty(TsPrimitive::String, pos),
-                "Number" => return RustType::Primitive("f64"),
-                "Boolean" => return RustType::Primitive("bool"),
-                "BigInt" => return RustType::Primitive("i64"),
-                "Function"
-                | "Date"
-                | "RegExp"
-                | "Error"
-                | "TypeError"
-                | "RangeError"
-                | "Map"
-                | "ReadonlyMap"
-                | "Set"
-                | "ReadonlySet"
-                | "WeakMap"
-                | "WeakSet"
-                | "ArrayBuffer"
-                | "SharedArrayBuffer"
-                | "ArrayBufferView"
-                | "DataView"
-                | "Int8Array"
-                | "Uint8ClampedArray"
-                | "Int16Array"
-                | "Uint16Array"
-                | "Int32Array"
-                | "Uint32Array"
-                | "Float32Array"
-                | "Float64Array"
-                | "BigInt64Array"
-                | "BigUint64Array"
-                | "Iterable"
-                | "IterableIterator"
-                | "Iterator"
-                | "AsyncIterable"
-                | "AsyncIterator"
-                | "Generator"
-                | "AsyncGenerator"
-                | "Symbol"
-                | "PropertyKey"
-                | "ThisParameterType"
-                | "OmitThisParameter"
-                | "ReturnType"
-                | "Parameters"
-                | "ConstructorParameters"
-                | "InstanceType"
-                | "Awaited"
-                | "Exclude"
-                | "Extract"
-                | "Uppercase"
-                | "Lowercase"
-                | "Capitalize"
-                | "Uncapitalize" => {
-                    return RustType::js_value();
-                }
-                _ => {}
-            }
-
-            // Local declared type in the current namespace or top-level scope.
-            let local_sym = self
-                .current_ns
-                .as_ref()
-                .and_then(|ns| self.ns_symbols.get(&(ns.clone(), name.clone())))
-                .or_else(|| self.symbols.get(name))
-                .cloned();
-            if let Some(sym) = local_sym {
-                if sym.kind == SymbolKind::StringUnionEnum {
-                    return self.map_string_union_enum_ref(sym.is_nullable_alias, pos);
-                }
-                if pos == TypePos::Field {
-                    if let Some(inlined) = &sym.inline_for_field {
-                        return inlined.clone();
-                    }
-                }
-                // Inside `impl Foo<T>`, a self-reference matching `Foo` (with matching arity or
-                // empty type args when non-generic) maps ergonomically to `Self`.
-                if self_name == Some(sym.rust_name.as_str())
-                    && sym.kept_param_indices.is_empty()
-                    && type_ref.type_args.is_empty()
-                {
-                    return RustType::SelfTy;
-                }
-                return self.build_symbol_ref(
-                    &sym.rust_name,
-                    &sym.kept_param_indices,
-                    &type_ref.type_args,
-                    type_params,
-                    self_name,
-                );
-            }
-
-            // Standard DOM / Web API type mapped to `mires_web::*` when enabled.
-            if self.options.use_mires_web {
-                if let Some(web_ty) = map_mires_web_type(name) {
-                    return RustType::Named {
-                        path: web_ty.to_owned(),
-                        args: Vec::new(),
-                    };
-                }
-            }
-
-            return RustType::js_value();
-        }
-
-        // Namespace-qualified type reference like `Chart.ChartOptions` or `A.B.Config`.
-        for split in 1..type_ref.path.len() {
-            let ns_key = type_ref.path[..split].join(".");
-            let item_key = type_ref.path[split..].join(".");
-            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key)).cloned() {
-                if sym.kind == SymbolKind::StringUnionEnum {
-                    return self.map_string_union_enum_ref(sym.is_nullable_alias, pos);
-                }
-                if pos == TypePos::Field {
-                    if let Some(inlined) = &sym.inline_for_field {
-                        return inlined.clone();
-                    }
-                }
-                let mod_name = self
-                    .ns_mod_names
-                    .get(&ns_key)
-                    .cloned()
-                    .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
-                let qualified = format!("{mod_name}::{}", sym.rust_name);
-                return self.build_symbol_ref(
-                    &qualified,
-                    &sym.kept_param_indices,
-                    &type_ref.type_args,
-                    type_params,
-                    self_name,
-                );
-            }
-        }
-
-        RustType::js_value()
-    }
-
-    fn map_string_union_enum_ref(&self, is_nullable: bool, pos: TypePos) -> RustType {
-        // String-literal union enums implement `ToJs`/`FromJs` (for Rust & `#[js_export]`),
-        // whereas raw `js_bindings!` and `#[js_interface]` cross the JS boundary as host strings.
-        let base = self.map_primitive_ty(TsPrimitive::String, pos);
-        if is_nullable {
-            if matches!(
-                pos,
-                TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
-            ) {
-                base.option_wrap()
-            } else {
-                RustType::js_value()
-            }
-        } else {
-            base
-        }
-    }
-
-    fn build_symbol_ref(
-        &mut self,
-        rust_path: &str,
-        kept_indices: &[usize],
-        raw_args: &[TsType],
-        type_params: &HashSet<String>,
-        self_name: Option<&str>,
-    ) -> RustType {
-        let mut args = Vec::with_capacity(kept_indices.len());
-        for &idx in kept_indices {
-            if let Some(arg) = raw_args.get(idx) {
-                args.push(self.map_type(arg, TypePos::GenericArg, type_params, self_name));
-            } else {
-                args.push(RustType::js_value());
-            }
-        }
-        RustType::Named {
-            path: rust_path.to_owned(),
-            args,
-        }
-    }
-
-    /// Resolves `extends` type references to valid Rust host-handle paths (`Class`, `Interface`,
-    /// object `TypeAlias`, or `mires_web::*`). Skips self-extension, duplicates, and unresolved
-    /// types so generated `extends` clauses always compile.
-    fn resolve_extends(
-        &mut self,
-        refs: &[TsTypeRef],
-        self_rust_name: &str,
-        type_params: &HashSet<String>,
-    ) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-
-        for type_ref in refs {
-            let resolved = if type_ref.path.len() == 1 {
-                let name = &type_ref.path[0];
-                let local_sym = self
-                    .current_ns
-                    .as_ref()
-                    .and_then(|ns| self.ns_symbols.get(&(ns.clone(), name.clone())))
-                    .or_else(|| self.symbols.get(name))
-                    .cloned();
-                if let Some(sym) = local_sym {
-                    if matches!(
-                        sym.kind,
-                        SymbolKind::Class | SymbolKind::Interface | SymbolKind::TypeAliasObject
-                    ) && sym.rust_name != self_rust_name
-                    {
-                        let ty = self.build_symbol_ref(
-                            &sym.rust_name,
-                            &sym.kept_param_indices,
-                            &type_ref.type_args,
-                            type_params,
-                            None,
-                        );
-                        Some(self.render_type(&ty))
-                    } else {
-                        None
-                    }
-                } else if self.options.use_mires_web {
-                    map_mires_web_type(name).map(str::to_owned)
-                } else {
-                    None
-                }
-            } else {
-                let head = &type_ref.path[0];
-                let tail = type_ref.path[1..].join(".");
-                self.ns_symbols
-                    .get(&(head.clone(), tail))
-                    .cloned()
-                    .and_then(|sym| {
-                        if matches!(
-                            sym.kind,
-                            SymbolKind::Class | SymbolKind::Interface | SymbolKind::TypeAliasObject
-                        ) {
-                            let mod_name = self
-                                .ns_mod_names
-                                .get(head)
-                                .cloned()
-                                .unwrap_or_else(|| sanitize_snake_ident(head));
-                            let qualified = format!("{mod_name}::{}", sym.rust_name);
-                            let ty = self.build_symbol_ref(
-                                &qualified,
-                                &sym.kept_param_indices,
-                                &type_ref.type_args,
-                                type_params,
-                                None,
-                            );
-                            Some(self.render_type(&ty))
-                        } else {
-                            None
-                        }
-                    })
-            };
-
-            if let Some(path) = resolved {
-                if seen.insert(path.clone()) {
-                    out.push(path);
-                }
-            }
-        }
-        out
-    }
-
-    // ========================================================================
-    // Local Utility Type Expansion (`Partial`, `Required`, `Readonly`, `Pick`, `Omit`)
-    // ========================================================================
-
-    /// Expands a named type alias using local TS utility types (`Partial<I>`, `Required<I>`,
-    /// `Readonly<I>`, `Pick<I, K>`, `Omit<I, K>`, including compositions and intersections like
-    /// `Omit<I, 'a'> & { extra: number }`) into a concrete `TsInterface` when resolvable.
-    fn expand_utility_alias(&self, alias: &TsTypeAlias) -> Option<TsInterface> {
-        let mut visited = HashSet::new();
-        visited.insert(alias.name.clone());
-        let members = self.expand_utility_type_members(&alias.ty, &mut visited)?;
-        Some(TsInterface {
-            doc: alias.doc.clone(),
-            name: alias.name.clone(),
-            exported: alias.exported,
-            type_params: alias.type_params.clone(),
-            extends: Vec::new(),
-            members,
-        })
-    }
-
-    fn expand_utility_type_members(
-        &self,
-        ty: &TsType,
-        visited: &mut HashSet<String>,
-    ) -> Option<Vec<TsInterfaceMember>> {
-        match unwrap_parens(ty) {
-            TsType::Reference(r) if r.path.len() == 1 => match r.path[0].as_str() {
-                "Partial" => {
-                    let target = r.type_args.first()?;
-                    let mut members = self.resolve_interface_members(target, visited)?;
-                    for m in &mut members {
-                        match m {
-                            TsInterfaceMember::Property { optional, .. }
-                            | TsInterfaceMember::Method { optional, .. } => {
-                                *optional = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(members)
-                }
-                "Required" => {
-                    let target = r.type_args.first()?;
-                    let mut members = self.resolve_interface_members(target, visited)?;
-                    for m in &mut members {
-                        match m {
-                            TsInterfaceMember::Property { optional, ty, .. } => {
-                                *optional = false;
-                                *ty = strip_undefined(ty);
-                            }
-                            TsInterfaceMember::Method { optional, .. } => {
-                                *optional = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(members)
-                }
-                "Readonly" => {
-                    let target = r.type_args.first()?;
-                    let mut members = self.resolve_interface_members(target, visited)?;
-                    for m in &mut members {
-                        match m {
-                            TsInterfaceMember::Property { readonly, .. }
-                            | TsInterfaceMember::IndexSignature { readonly, .. } => {
-                                *readonly = true;
-                            }
-                            TsInterfaceMember::Method {
-                                doc,
-                                name,
-                                type_params,
-                                params,
-                                return_type,
-                                optional: true,
-                            } => {
-                                *m = TsInterfaceMember::Property {
-                                    doc: doc.clone(),
-                                    name: name.clone(),
-                                    ty: TsType::Function {
-                                        type_params: type_params.clone(),
-                                        params: params.clone(),
-                                        return_type: Box::new(
-                                            return_type
-                                                .clone()
-                                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
-                                        ),
-                                    },
-                                    optional: true,
-                                    readonly: true,
-                                };
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(members)
-                }
-                "Pick" => {
-                    let target = r.type_args.first()?;
-                    let key_ty = r.type_args.get(1)?;
-                    let keys = self.extract_string_literal_keys(key_ty, &mut HashSet::new())?;
-                    let members = self.resolve_interface_members(target, visited)?;
-                    let filtered = members
-                        .into_iter()
-                        .filter(|m| match m {
-                            TsInterfaceMember::Property { name, .. }
-                            | TsInterfaceMember::Method { name, .. } => keys.contains(name),
-                            _ => false,
-                        })
-                        .collect();
-                    Some(filtered)
-                }
-                "Omit" => {
-                    let target = r.type_args.first()?;
-                    let key_ty = r.type_args.get(1)?;
-                    let keys = self.extract_string_literal_keys(key_ty, &mut HashSet::new())?;
-                    let members = self.resolve_interface_members(target, visited)?;
-                    let filtered = members
-                        .into_iter()
-                        .filter(|m| match m {
-                            TsInterfaceMember::Property { name, .. }
-                            | TsInterfaceMember::Method { name, .. } => !keys.contains(name),
-                            TsInterfaceMember::IndexSignature { .. } => true,
-                            _ => false,
-                        })
-                        .collect();
-                    Some(filtered)
-                }
-                _ => None,
-            },
-            TsType::Intersection(parts) => {
-                // Only trigger utility intersection expansion when at least one branch is a
-                // utility type (`Omit<I, 'k'> & { k: number }`, `Base & Partial<Extra>`).
-                let has_utility = parts.iter().any(is_utility_type_ref);
-                if !has_utility {
-                    return None;
-                }
-                let mut combined = Vec::new();
-                let mut seen_idx: HashMap<String, usize> = HashMap::new();
-                for part in parts {
-                    let part_members = self.resolve_interface_members(part, visited)?;
-                    for m in part_members {
-                        let key = match &m {
-                            TsInterfaceMember::Property { name, .. }
-                            | TsInterfaceMember::Method { name, .. } => Some(name.clone()),
-                            _ => None,
-                        };
-                        if let Some(k) = key {
-                            if let Some(&prev) = seen_idx.get(&k) {
-                                // Later intersection members refine earlier ones (e.g. `Omit<A, 'x'> & { x: T }`).
-                                combined[prev] = m;
-                            } else {
-                                seen_idx.insert(k, combined.len());
-                                combined.push(m);
-                            }
-                        } else {
-                            combined.push(m);
-                        }
-                    }
-                }
-                Some(combined)
-            }
-            _ => None,
-        }
-    }
-
-    fn resolve_interface_members(
-        &self,
-        ty: &TsType,
-        visited: &mut HashSet<String>,
-    ) -> Option<Vec<TsInterfaceMember>> {
-        match unwrap_parens(ty) {
-            TsType::Object(members) => Some(members.clone()),
-            TsType::Reference(r) => {
-                if r.path.len() == 1 && is_utility_name(&r.path[0]) {
-                    return self.expand_utility_type_members(ty, visited);
-                }
-                let (key_name, iface_opt, alias_opt) = self.lookup_interface_or_alias(&r.path);
-                if !visited.insert(key_name.clone()) {
-                    return None;
-                }
-                let result = if let Some(iface) = iface_opt {
-                    self.flatten_interface_with_args(&iface, &r.type_args, visited)
-                } else if let Some(alias) = alias_opt {
-                    let instantiated = instantiate_type_alias(&alias, &r.type_args)?;
-                    if let Some((bases, own)) = extract_object_interface_parts(&instantiated) {
-                        let synth = TsInterface {
-                            doc: alias.doc.clone(),
-                            name: alias.name.clone(),
-                            exported: alias.exported,
-                            type_params: Vec::new(),
-                            extends: bases,
-                            members: own,
-                        };
-                        self.flatten_interface_with_args(&synth, &[], visited)
-                    } else {
-                        self.resolve_interface_members(&instantiated, visited)
-                    }
-                } else {
-                    None
-                };
-                visited.remove(&key_name);
-                result
-            }
-            TsType::Intersection(_) => {
-                if let Some(m) = self.expand_utility_type_members(ty, visited) {
-                    return Some(m);
-                }
-                let (bases, own) = extract_object_interface_parts(ty)?;
-                let synth = TsInterface {
-                    doc: None,
-                    name: String::new(),
-                    exported: false,
-                    type_params: Vec::new(),
-                    extends: bases,
-                    members: own,
-                };
-                self.flatten_interface_with_args(&synth, &[], visited)
-            }
-            _ => None,
-        }
-    }
-
-    fn lookup_interface_or_alias(
-        &self,
-        path: &[String],
-    ) -> (String, Option<TsInterface>, Option<TsTypeAlias>) {
-        if path.len() == 1 {
-            let name = &path[0];
-            if let Some(ns) = &self.current_ns {
-                if let Some(iface) = self.ns_interfaces.get(&(ns.clone(), name.clone())) {
-                    return (format!("{ns}.{name}"), Some(iface.clone()), None);
-                }
-                if let Some(alias) = self.ns_aliases.get(&(ns.clone(), name.clone())) {
-                    return (format!("{ns}.{name}"), None, Some(alias.clone()));
-                }
-            }
-            if let Some(iface) = self.local_interfaces.get(name) {
-                return (name.clone(), Some(iface.clone()), None);
-            }
-            if let Some(alias) = self.local_aliases.get(name) {
-                return (name.clone(), None, Some(alias.clone()));
-            }
-            return (name.clone(), None, None);
-        }
-        let full = path.join(".");
-        for split in 1..path.len() {
-            let ns_key = path[..split].join(".");
-            let item_key = path[split..].join(".");
-            if let Some(iface) = self.ns_interfaces.get(&(ns_key.clone(), item_key.clone())) {
-                return (full, Some(iface.clone()), None);
-            }
-            if let Some(alias) = self.ns_aliases.get(&(ns_key, item_key)) {
-                return (full, None, Some(alias.clone()));
-            }
-        }
-        (full, None, None)
-    }
-
-    fn flatten_interface_with_args(
-        &self,
-        iface: &TsInterface,
-        type_args: &[TsType],
-        visited: &mut HashSet<String>,
-    ) -> Option<Vec<TsInterfaceMember>> {
-        let subst = build_type_param_subst(&iface.type_params, type_args)?;
-        let mut combined: Vec<TsInterfaceMember> = Vec::new();
-        let mut seen_idx: HashMap<String, usize> = HashMap::new();
-
-        for base_ref in &iface.extends {
-            let inst_base = if subst.is_empty() {
-                base_ref.clone()
-            } else {
-                substitute_type_ref(base_ref, &subst)
-            };
-            if let Some(base_members) =
-                self.resolve_interface_members(&TsType::Reference(inst_base), visited)
-            {
-                for m in base_members {
-                    insert_or_override_member(&mut combined, &mut seen_idx, m);
-                }
-            }
-        }
-
-        for member in &iface.members {
-            let inst_member = if subst.is_empty() {
-                member.clone()
-            } else {
-                substitute_iface_member(member, &subst)
-            };
-            insert_or_override_member(&mut combined, &mut seen_idx, inst_member);
-        }
-        Some(combined)
-    }
-
-    fn extract_string_literal_keys(
-        &self,
-        ty: &TsType,
-        visited: &mut HashSet<String>,
-    ) -> Option<HashSet<String>> {
-        let mut out = HashSet::new();
-        self.collect_string_keys_rec(ty, &mut out, visited)?;
-        if out.is_empty() {
-            None
-        } else {
-            Some(out)
-        }
-    }
-
-    fn collect_string_keys_rec(
-        &self,
-        ty: &TsType,
-        out: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
-    ) -> Option<()> {
-        match unwrap_parens(ty) {
-            TsType::Literal(TsLiteral::String(s)) => {
-                out.insert(s.clone());
-                Some(())
-            }
-            TsType::Union(members) => {
-                for m in members {
-                    self.collect_string_keys_rec(m, out, visited)?;
-                }
-                Some(())
-            }
-            TsType::Reference(r) if r.type_args.is_empty() => {
-                let (key_name, _, alias_opt) = self.lookup_interface_or_alias(&r.path);
-                let alias = alias_opt?;
-                if !alias.type_params.is_empty() || !visited.insert(key_name) {
-                    return None;
-                }
-                self.collect_string_keys_rec(&alias.ty, out, visited)
-            }
-            _ => None,
-        }
+        (!mapped.is_unit()).then_some(mapped)
     }
 }
 
@@ -3726,6 +4142,7 @@ struct MethodEmitSpec<'a> {
     is_static: bool,
     owner_type_params: &'a [String],
     owner_name: &'a str,
+    scope_id: ScopeId<'a>,
     indent: usize,
 }
 
@@ -3918,8 +4335,7 @@ fn substitute_param(p: &TsParam, subst: &HashMap<String, TsType>) -> TsParam {
     TsParam {
         name: p.name.clone(),
         ty: substitute_type(&p.ty, subst),
-        optional: p.optional,
-        rest: p.rest,
+        kind: p.kind,
     }
 }
 
@@ -3986,13 +4402,12 @@ fn substitute_type(ty: &TsType, subst: &HashMap<String, TsType>) -> TsType {
                 return_type: Box::new(substitute_type(return_type, &local_subst)),
             }
         }
-        TsType::TypePredicate {
-            is_asserts,
-            ty: Some(inner),
-        } => TsType::TypePredicate {
-            is_asserts: *is_asserts,
-            ty: Some(Box::new(substitute_type(inner, subst))),
-        },
+        TsType::TypePredicate(TypePredicate::Is(inner)) => {
+            TsType::TypePredicate(TypePredicate::Is(Box::new(substitute_type(inner, subst))))
+        }
+        TsType::TypePredicate(TypePredicate::Asserts(Some(inner))) => TsType::TypePredicate(
+            TypePredicate::Asserts(Some(Box::new(substitute_type(inner, subst)))),
+        ),
         _ => ty.clone(),
     }
 }
@@ -4444,10 +4859,9 @@ fn collect_scope_dependencies(
     defined: &mut HashSet<String>,
     deps: &mut HashMap<String, Vec<String>>,
 ) {
-    for ord in &scope.order {
-        match *ord {
-            OrderedItem::Function(i) => {
-                let f = &scope.functions[i];
+    for decl in &scope.decls {
+        match decl {
+            ScopedDecl::Function(f) => {
                 defined.insert(f.name.clone());
                 let entry = deps.entry(f.name.clone()).or_default();
                 collect_type_params_deps(&f.type_params, entry);
@@ -4458,14 +4872,12 @@ fn collect_scope_dependencies(
                     collect_type_deps(ret, entry);
                 }
             }
-            OrderedItem::Const(i) => {
-                let c = &scope.consts[i];
+            ScopedDecl::Const(c) => {
                 defined.insert(c.name.clone());
                 let entry = deps.entry(c.name.clone()).or_default();
                 collect_type_deps(&c.ty, entry);
             }
-            OrderedItem::Class(i) => {
-                let cls = &scope.classes[i];
+            ScopedDecl::Class(cls) => {
                 defined.insert(cls.name.clone());
                 let entry = deps.entry(cls.name.clone()).or_default();
                 collect_type_params_deps(&cls.type_params, entry);
@@ -4479,8 +4891,7 @@ fn collect_scope_dependencies(
                     collect_class_member_deps(m, entry);
                 }
             }
-            OrderedItem::Interface(i) => {
-                let iface = &scope.interfaces[i];
+            ScopedDecl::Interface(iface) => {
                 defined.insert(iface.name.clone());
                 let entry = deps.entry(iface.name.clone()).or_default();
                 collect_type_params_deps(&iface.type_params, entry);
@@ -4491,24 +4902,66 @@ fn collect_scope_dependencies(
                     collect_iface_member_deps(m, entry);
                 }
             }
-            OrderedItem::TypeAlias(i) => {
-                let alias = &scope.type_aliases[i];
+            ScopedDecl::TypeAlias(alias) => {
                 defined.insert(alias.name.clone());
                 let entry = deps.entry(alias.name.clone()).or_default();
                 collect_type_params_deps(&alias.type_params, entry);
                 collect_type_deps(&alias.ty, entry);
             }
-            OrderedItem::Enum(i) => {
-                defined.insert(scope.enums[i].name.clone());
+            ScopedDecl::Enum(e) => {
+                defined.insert(e.name.clone());
             }
-            OrderedItem::Namespace(i) => {
-                let ns = &scope.namespaces[i];
+            ScopedDecl::Namespace(ns) => {
                 let head = ns.name.split('.').next().unwrap_or(&ns.name).to_owned();
                 defined.insert(ns.name.clone());
                 defined.insert(head.clone());
                 let entry = deps.entry(head).or_default();
-                collect_items_deps(&ns.items, entry);
+                collect_merged_scope_deps(&ns.scope, entry);
             }
+        }
+    }
+}
+
+fn collect_merged_scope_deps(scope: &MergedScope, out: &mut Vec<String>) {
+    for decl in &scope.decls {
+        match decl {
+            ScopedDecl::Function(f) => {
+                collect_type_params_deps(&f.type_params, out);
+                for p in &f.params {
+                    collect_type_deps(&p.ty, out);
+                }
+                if let Some(ret) = &f.return_type {
+                    collect_type_deps(ret, out);
+                }
+            }
+            ScopedDecl::Const(c) => collect_type_deps(&c.ty, out),
+            ScopedDecl::Class(cls) => {
+                collect_type_params_deps(&cls.type_params, out);
+                if let Some(ext) = &cls.extends {
+                    collect_type_ref_deps(ext, out);
+                }
+                for imp in &cls.implements {
+                    collect_type_ref_deps(imp, out);
+                }
+                for m in &cls.members {
+                    collect_class_member_deps(m, out);
+                }
+            }
+            ScopedDecl::Interface(iface) => {
+                collect_type_params_deps(&iface.type_params, out);
+                for ext in &iface.extends {
+                    collect_type_ref_deps(ext, out);
+                }
+                for m in &iface.members {
+                    collect_iface_member_deps(m, out);
+                }
+            }
+            ScopedDecl::TypeAlias(alias) => {
+                collect_type_params_deps(&alias.type_params, out);
+                collect_type_deps(&alias.ty, out);
+            }
+            ScopedDecl::Namespace(ns) => collect_merged_scope_deps(&ns.scope, out),
+            ScopedDecl::Enum(_) => {}
         }
     }
 }
@@ -4687,13 +5140,13 @@ fn collect_type_deps(ty: &TsType, out: &mut Vec<String>) {
                 collect_iface_member_deps(m, out);
             }
         }
-        TsType::TypePredicate {
-            ty: Some(inner), ..
-        } => collect_type_deps(inner, out),
+        TsType::TypePredicate(TypePredicate::Is(inner) | TypePredicate::Asserts(Some(inner))) => {
+            collect_type_deps(inner, out);
+        }
         TsType::Primitive(_)
         | TsType::Literal(_)
         | TsType::TemplateLiteral
-        | TsType::TypePredicate { ty: None, .. }
+        | TsType::TypePredicate(TypePredicate::Asserts(None))
         | TsType::This
         | TsType::Unknown(_) => {}
     }
@@ -5211,7 +5664,7 @@ mod tests {
         assert!(!arr.mentions_param("U"));
         assert_eq!(arr.to_string(), "JsArray<T>");
 
-        let prom = RustType::TypedPromise(Box::new(RustType::Primitive("f64")));
+        let prom = RustType::TypedPromise(Box::new(RustType::Primitive(RustPrimitive::F64)));
         assert!(prom.is_typed_promise());
         assert_eq!(prom.to_string(), "TypedPromise<f64>");
 
@@ -5229,8 +5682,8 @@ mod tests {
             ret: Box::new(RustType::Unit),
         };
         let fn1 = RustType::JsFn {
-            args: vec![RustType::Primitive("f64")],
-            ret: Box::new(RustType::Primitive("bool")),
+            args: vec![RustType::Primitive(RustPrimitive::F64)],
+            ret: Box::new(RustType::Primitive(RustPrimitive::Bool)),
         };
         let fn2 = RustType::JsFn {
             args: vec![
@@ -5261,14 +5714,12 @@ mod tests {
                 TsParam {
                     name: "a".to_owned(),
                     ty: type_param_ref("T".to_owned()),
-                    optional: false,
-                    rest: false,
+                    kind: ParamKind::Required,
                 },
                 TsParam {
                     name: "b".to_owned(),
                     ty: type_param_ref("U".to_owned()),
-                    optional: false,
-                    rest: false,
+                    kind: ParamKind::Required,
                 },
             ],
             return_type: Box::new(type_param_ref("T".to_owned())),

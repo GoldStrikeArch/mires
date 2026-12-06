@@ -3,14 +3,13 @@
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    AggregateKind, BlockId, BlockTable, Body, Call, Callee, Constant, DirectItemRef, LocalId,
-    LocalRole, LocalTable, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
-    Terminator, TypeId,
+    AggregateKind, BlockId, Body, Call, Callee, Constant, FnBody, LocalId, LocalRole, Operand,
+    OperandKind, Place, Projection, Rvalue, StatementKind, Terminator, TypeId,
 };
 use rcgjs_object::jir::types::TypeTable;
 
 use super::eval;
-use super::heap::{fresh_aggregate, Heap, Navigated, PathStep, PlaceRef};
+use super::heap::{fresh_aggregate, Heap, NavMode, Navigated, NavigatedPlace, PathStep, PlaceRef};
 use super::value::{HeapId, Location, Value};
 use super::{Budget, Event, Hooks, Outcome, Trap};
 
@@ -45,9 +44,7 @@ pub fn run_body(
 /// The JIR-S evaluator over a caller-owned heap, so a test can share the heap between a body and
 /// a function.
 pub struct SemanticInterpreter<'a> {
-    body: &'a Body,
-    body_locals: &'a LocalTable,
-    body_blocks: &'a BlockTable,
+    func: &'a FnBody,
     table: &'a TypeTable,
     interns: &'a Interns,
     hooks: &'a Hooks<'a>,
@@ -66,27 +63,28 @@ impl<'a> SemanticInterpreter<'a> {
         heap: &'a mut Heap,
         args: Vec<Value>,
     ) -> Result<Self, Trap> {
-        let Some((body_locals, body_blocks)) = body.as_function() else {
+        let Some(func) = body.as_fn() else {
             return Err(Trap::Unsupported("evaluating a static or vtable body"));
         };
-        let mut locals = IndexVec::with_capacity(body_locals.len());
+        let mut locals = IndexVec::with_capacity(func.locals.len());
         let mut args = args.into_iter();
-        for local in body_locals {
-            let value = match local.role {
-                LocalRole::Argument => args
-                    .next()
-                    .ok_or(Trap::Malformed("fewer arguments than argument locals"))?,
-                LocalRole::Return | LocalRole::Temporary => Value::Undef,
+        for local in &func.locals {
+            let id = match local.role {
+                LocalRole::Argument => {
+                    let value = args
+                        .next()
+                        .ok_or(Trap::Malformed("fewer arguments than argument locals"))?;
+                    heap.alloc(value)
+                }
+                LocalRole::Return | LocalRole::Temporary => heap.alloc_uninit(),
             };
-            locals.push(heap.alloc(value));
+            locals.push(id);
         }
         if args.next().is_some() {
             return Err(Trap::Malformed("more arguments than argument locals"));
         }
         Ok(Self {
-            body,
-            body_locals,
-            body_blocks,
+            func,
             table,
             interns,
             hooks,
@@ -107,7 +105,8 @@ impl<'a> SemanticInterpreter<'a> {
     }
 
     fn local_type(&self, local: LocalId) -> Result<TypeId, Trap> {
-        self.body_locals
+        self.func
+            .locals
             .get(local)
             .map(|local| local.ty)
             .ok_or(Trap::Malformed("statement names a missing local"))
@@ -147,14 +146,14 @@ impl<'a> SemanticInterpreter<'a> {
                     },
                     Projection::Downcast { variant } => PathStep::Downcast { variant: *variant },
                     Projection::OpaqueCast(_) | Projection::UnwrapUnsafeBinder(_) => {
-                        return Err(Trap::Unsupported("binder projection"))
+                        return Err(Trap::Unsupported("binder projection"));
                     }
                 })
             })
             .collect()
     }
 
-    fn navigate(&self, place: &Place, strict: bool) -> Result<Navigated, Trap> {
+    fn navigate(&self, place: &Place, mode: NavMode) -> Result<Navigated, Trap> {
         let steps = self.steps(&place.projection)?;
         let start = PlaceRef::Loc(Location::root(self.local(place.local)?));
         self.heap.navigate(
@@ -162,13 +161,13 @@ impl<'a> SemanticInterpreter<'a> {
             self.local_type(place.local)?,
             steps,
             self.table,
-            strict,
+            mode,
         )
     }
 
     fn read_place(&self, place: &Place) -> Result<Value, Trap> {
-        let navigated = self.navigate(place, true)?;
-        let value = self.heap.read_place(&navigated.place)?;
+        let navigated = self.navigate(place, NavMode::Read)?;
+        let value = self.heap.read_place(&navigated.place.to_place_ref())?;
         if matches!(value, Value::Undef) {
             return Err(Trap::Ub("read of uninitialized storage"));
         }
@@ -176,12 +175,13 @@ impl<'a> SemanticInterpreter<'a> {
     }
 
     fn write_place(&mut self, place: &Place, value: Value) -> Result<(), Trap> {
-        let navigated = self.navigate(place, false)?;
-        let PlaceRef::Loc(location) = navigated.place else {
+        let navigated = self.navigate(place, NavMode::WriteOrBorrow)?;
+        let NavigatedPlace::Loc(write_path) = navigated.place else {
             return Err(Trap::Ub("write to an unsized place"));
         };
-        let created = navigated.created;
-        *self.heap.slot(&location, Some((&created, self.table)))? = value;
+        self.heap
+            .slot_for_write(&write_path, self.table)?
+            .set(value);
         Ok(())
     }
 
@@ -203,8 +203,8 @@ impl<'a> SemanticInterpreter<'a> {
                 .map(|s| Value::Str(s.to_owned()))
                 .ok_or(Trap::Malformed("string constant names a missing string")),
             Constant::Pointer { target, .. } => match target {
-                rcgjs_object::jir::semantic::GlobalReference::Function { link_name, .. } => {
-                    Ok(Value::Fn(*link_name))
+                rcgjs_object::jir::semantic::GlobalReference::Function(item) => {
+                    Ok(Value::Fn(item.link_name))
                 }
                 _ => Err(Trap::Unsupported("pointer constant to a static or type")),
             },
@@ -227,19 +227,18 @@ impl<'a> SemanticInterpreter<'a> {
             Rvalue::Reference { place, .. }
             | Rvalue::RawPointer { place, .. }
             | Rvalue::Reborrow { place, .. } => {
-                let navigated = self.navigate(place, false)?;
-                if let PlaceRef::Loc(location) = &navigated.place {
+                let navigated = self.navigate(place, NavMode::WriteOrBorrow)?;
+                if let NavigatedPlace::Loc(write_path) = &navigated.place {
                     // Borrowing a place brings its storage into existence (a `&mut` to a
                     // not-yet-initialized aggregate written through the reference).
                     if let Some(Projection::Downcast { .. }) = place.projection.last() {
                         return Err(Trap::Unsupported("reference to a downcast place"));
                     }
-                    let created = navigated.created.clone();
-                    if !created.is_empty() {
-                        self.heap.slot(location, Some((&created, self.table)))?;
+                    if write_path.has_creatable_steps() {
+                        self.heap.slot_for_write(write_path, self.table)?;
                     }
                 }
-                Ok(Heap::address_of(&navigated.place))
+                Ok(navigated.place.address_of())
             }
             Rvalue::Cast {
                 kind,
@@ -274,7 +273,7 @@ impl<'a> SemanticInterpreter<'a> {
                 let variant = match kind {
                     AggregateKind::Adt { variant, .. } => *variant,
                     AggregateKind::RawPointer { .. } => {
-                        return Err(Trap::Unsupported("raw pointer aggregate"))
+                        return Err(Trap::Unsupported("raw pointer aggregate"));
                     }
                     _ => 0,
                 };
@@ -309,18 +308,16 @@ impl<'a> SemanticInterpreter<'a> {
                 self.write_place(destination, value)
             }
             StatementKind::SetDiscriminant { place, variant } => {
-                let navigated = self.navigate(place, false)?;
-                let PlaceRef::Loc(location) = navigated.place else {
+                let navigated = self.navigate(place, NavMode::WriteOrBorrow)?;
+                let NavigatedPlace::Loc(write_path) = navigated.place else {
                     return Err(Trap::Ub("set discriminant of an unsized place"));
                 };
-                let created = navigated.created;
-                let ty = navigated.ty;
-                let mut slot = self.heap.slot(&location, Some((&created, self.table)))?;
-                eval::set_discriminant(&mut slot, *variant, ty, self.table)
+                let mut slot = self.heap.slot_for_write(&write_path, self.table)?;
+                eval::set_discriminant(&mut slot, *variant, navigated.ty, self.table)
             }
             StatementKind::StorageLive(local) => {
                 let heap = self.local(*local)?;
-                self.heap.write(&Location::root(heap), Value::Undef)
+                self.heap.clear_root(heap)
             }
             StatementKind::StorageDead(_) | StatementKind::Nop => Ok(()),
             StatementKind::Assume(operand) => {
@@ -357,11 +354,8 @@ impl<'a> SemanticInterpreter<'a> {
             .map(|argument| self.operand(argument))
             .collect::<Result<Vec<_>, _>>()?;
         let result = match &call.callee {
-            Callee::Direct { item, link_name } => {
-                let callee = DirectItemRef {
-                    item: *item,
-                    link_name: *link_name,
-                };
+            Callee::Direct(callee) => {
+                let callee = *callee;
                 let result = (self.hooks.call)(&callee, args.clone());
                 self.trace.push(Event::Call {
                     callee,
@@ -389,7 +383,8 @@ impl<'a> SemanticInterpreter<'a> {
         let mut pending_unwind: Option<Trap> = None;
         loop {
             let basic_block = self
-                .body_blocks
+                .func
+                .blocks
                 .get(block)
                 .ok_or(Trap::Malformed("terminator names a missing block"))?;
             for statement in &basic_block.statements {
@@ -415,17 +410,16 @@ impl<'a> SemanticInterpreter<'a> {
                         .map_or(*otherwise, |(_, target)| *target)
                 }
                 Terminator::Return => {
-                    let ret = self.heap.read(&Location::root(self.local(LocalId(0))?))?;
                     // A zero-sized result carries no bits, so it is the type's one value however
                     // much of the return place was written -- a `MaybeUninit<Z>::uninit()` leaves
                     // the union's other arm `Undef` -- exactly as JIR-R returns it.
-                    let ret = match ret {
-                        _ if self.table.is_zst(self.body.signature.result) => {
-                            eval::zero_sized(self.body.signature.result, self.table)?
-                        }
-                        Value::Undef => return Err(Trap::Ub("return of uninitialized storage")),
-                        ret => ret,
-                    };
+                    if self.table.is_zst(self.func.signature.result) {
+                        return eval::zero_sized(self.func.signature.result, self.table);
+                    }
+                    let ret = self.heap.read(&Location::root(self.local(LocalId(0))?))?;
+                    if matches!(ret, Value::Undef) {
+                        return Err(Trap::Ub("return of uninitialized storage"));
+                    }
                     return Ok(ret);
                 }
                 Terminator::Unreachable => return Err(Trap::Unreachable),

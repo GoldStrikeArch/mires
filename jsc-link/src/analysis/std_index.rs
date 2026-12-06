@@ -13,13 +13,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{Func, OpKind};
+use mires_jir_ssa::repr::{Func, OpKind, RCallee};
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, GlobalReference, StandardOperation, Terminator,
+    BodySemantic, CallSemantic, Callee, ConstTree, GlobalReference, StandardOperation, StaticRef,
+    Terminator,
 };
 use rcgjs_object::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 
+use crate::analysis::type_escape::InternsKey;
 use crate::item::{JsName, LinkItem};
 
 /// Canonical `StableCrateId` (`DefinitionId::crate_id`) sets discovered for Rust's standard
@@ -49,6 +51,7 @@ pub struct StdCrateIndex {
 pub fn is_core_std_op(op: StandardOperation) -> bool {
     op.is_str()
         || op.is_fast_str_op()
+        || op.is_type_id_cmp()
         || matches!(
             op,
             StandardOperation::SliceSwap
@@ -66,13 +69,13 @@ impl StdCrateIndex {
     /// pass (scanning each unique shared [`Interns`] / [`TypeTable`] at most once).
     pub fn discover(table: &BTreeMap<JsName, LinkItem>) -> Self {
         let mut idx = Self::default();
-        let mut seen_interns: HashSet<usize> = HashSet::new();
+        let mut seen_interns: HashSet<InternsKey> = HashSet::new();
 
         for item in table.values() {
-            let Some(body) = item.jir.body.as_ref() else {
+            let Some(body) = item.jir.body() else {
                 continue;
             };
-            let crate_id = body.item.definition.crate_id;
+            let crate_id = body.item().definition.crate_id;
 
             if item.crate_name == "core" || item.crate_name == "alloc" {
                 idx.core_and_alloc.insert(crate_id);
@@ -80,24 +83,23 @@ impl StdCrateIndex {
                 idx.std.insert(crate_id);
             }
 
-            if matches!(body.semantic, BodySemantic::Standard(op) if is_core_std_op(op)) {
-                idx.auth_core.insert(crate_id);
-            }
+            if let Some(func) = body.as_fn() {
+                if matches!(func.semantic, BodySemantic::Standard(op) if is_core_std_op(op)) {
+                    idx.auth_core.insert(crate_id);
+                }
 
-            for block in body.function_blocks() {
-                if let Terminator::Call(call) = &block.terminator {
-                    if let CallSemantic::Standard(op) = call.semantic {
-                        if let Callee::Direct {
-                            item: callee_item, ..
-                        } = &call.callee
-                        {
-                            let cid = callee_item.definition.crate_id;
-                            idx.core_and_alloc.insert(cid);
-                            if is_core_std_op(op) {
-                                idx.auth_core.insert(cid);
-                            }
-                            if op == StandardOperation::StrIndex {
-                                idx.str_index_core.insert(cid);
+                for block in &func.blocks {
+                    if let Terminator::Call(call) = &block.terminator {
+                        if let CallSemantic::Standard(op) = call.semantic {
+                            if let Callee::Direct(callee_ref) = &call.callee {
+                                let cid = callee_ref.item.definition.crate_id;
+                                idx.core_and_alloc.insert(cid);
+                                if is_core_std_op(op) {
+                                    idx.auth_core.insert(cid);
+                                }
+                                if op == StandardOperation::StrIndex {
+                                    idx.str_index_core.insert(cid);
+                                }
                             }
                         }
                     }
@@ -115,7 +117,7 @@ impl StdCrateIndex {
             }
 
             // Items from the same crate/CGU share a single `Arc<Interns>` / `TypeTable`.
-            if seen_interns.insert(std::ptr::from_ref(interns) as usize) {
+            if seen_interns.insert(InternsKey::of(interns)) {
                 harvest_stdlib_adt_crates(interns, &mut idx.core_and_alloc);
             }
         }
@@ -143,7 +145,7 @@ impl StdCrateIndex {
                     idx.std.insert(crate_id);
                 }
                 if matches!(
-                    item.jir.body.as_ref().map(|b| b.semantic),
+                    item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic),
                     Some(BodySemantic::Standard(op)) if is_core_std_op(op)
                 ) {
                     idx.auth_core.insert(crate_id);
@@ -162,10 +164,8 @@ impl StdCrateIndex {
             for block in &func.blocks {
                 for op in block.all_ops() {
                     if let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        function: None,
+                        callee: RCallee::Direct { item, .. },
                         semantic: CallSemantic::Standard(std_op),
-                        host: None,
                         ..
                     } = &op.kind
                     {
@@ -217,7 +217,7 @@ fn harvest_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
     let mut work = Vec::new();
     for desc in interns.types.descriptors() {
         if matches!(
-            desc.meta.candidate,
+            desc.candidate(),
             RepresentationCandidate::Vec
                 | RepresentationCandidate::Box
                 | RepresentationCandidate::String
@@ -234,12 +234,20 @@ fn harvest_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
         let Some(desc) = interns.types.get(ty_id) else {
             continue;
         };
-        let TypeKind::Adt { def, variants, .. } = &desc.kind else {
+        let TypeKind::Adt { def, kind, .. } = &desc.kind else {
             continue;
         };
         out.insert(def.crate_id);
-        if variants.len() == 1 {
-            for field in &variants[0].fields {
+        let fields = match kind {
+            crate::jir::types::AdtKind::Struct { fields, .. }
+            | crate::jir::types::AdtKind::Union { fields, .. } => Some(fields.as_slice()),
+            crate::jir::types::AdtKind::Enum { variants, .. } if variants.len() == 1 => {
+                Some(variants[0].fields.as_slice())
+            }
+            _ => None,
+        };
+        if let Some(fields) = fields {
+            for field in fields {
                 let fty = interns.types.peeled(field.ty);
                 if matches!(
                     adt_short_name(&interns.types, interns, fty),
@@ -260,10 +268,11 @@ pub(crate) fn adt_short_name<'a>(
     let Some(desc) = table.get(ty) else {
         return "";
     };
-    if let TypeKind::Adt { variants, .. } = &desc.kind {
-        if variants.len() == 1 {
-            return interns.str(variants[0].name).unwrap_or("");
-        }
+    if let Some(name) = desc.adt_name() {
+        return interns.str(name).unwrap_or("");
+    }
+    if let Some([only]) = desc.enum_variants() {
+        return interns.str(only.name).unwrap_or("");
     }
     ""
 }
@@ -274,7 +283,7 @@ pub enum ConstTreeRef<'a> {
     /// `ConstTree::Global { target, .. }`
     Global(&'a GlobalReference),
     /// `ConstTree::StaticField { target, .. }` or `ConstTree::StaticSlice { target, .. }`
-    StaticAccess(&'a GlobalReference),
+    StaticAccess(&'a StaticRef),
     /// Vtable symbol referenced by `ConstTree::Dyn { vtable, .. }`.
     Vtable(StrId),
 }
@@ -286,7 +295,11 @@ pub fn visit_const_tree<'a, B>(
 ) -> ControlFlow<B> {
     visit(tree)?;
     match tree {
-        ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
+        ConstTree::Aggregate(items)
+        | ConstTree::Slice(items)
+        | ConstTree::ConstSlot {
+            elements: items, ..
+        } => {
             for item in items {
                 visit_const_tree(item, visit)?;
             }
@@ -334,8 +347,8 @@ pub fn visit_const_fn_names<'a>(
     visit: &mut impl FnMut(&'a str),
 ) {
     let _ = visit_const_tree_refs(tree, &mut |r| {
-        if let ConstTreeRef::Global(GlobalReference::Function { link_name, .. }) = r {
-            if let Some(name) = interns.str(*link_name) {
+        if let ConstTreeRef::Global(GlobalReference::Function(item)) = r {
+            if let Some(name) = interns.str(item.link_name) {
                 visit(name);
             }
         }
@@ -346,7 +359,7 @@ pub fn visit_const_fn_names<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgjs_object::jir::semantic::{DefinitionId, ItemId};
+    use rcgjs_object::jir::semantic::{DefinitionId, DirectItemRef, ItemId};
 
     fn dummy_item(hash: u64) -> ItemId {
         ItemId {
@@ -367,17 +380,17 @@ mod tests {
 
         let tree = ConstTree::Aggregate(vec![
             ConstTree::Reference(Box::new(ConstTree::Global {
-                target: GlobalReference::Function {
+                target: GlobalReference::Function(DirectItemRef {
                     item: dummy_item(1),
                     link_name: fn_name,
-                },
+                }),
                 offset: 0,
             })),
             ConstTree::Variant {
                 variant: 0,
                 fields: vec![ConstTree::Dyn {
                     data: Box::new(ConstTree::StaticSlice {
-                        target: GlobalReference::Static {
+                        target: StaticRef {
                             definition: dummy_item(2).definition,
                             link_name: stat_name,
                         },
@@ -398,11 +411,11 @@ mod tests {
         let mut refs = Vec::new();
         let _ = visit_const_tree_refs(&tree, &mut |r| {
             refs.push(match r {
-                ConstTreeRef::Global(GlobalReference::Function { link_name, .. }) => {
-                    format!("fn:{}", interns.str(*link_name).unwrap())
+                ConstTreeRef::Global(GlobalReference::Function(item)) => {
+                    format!("fn:{}", interns.str(item.link_name).unwrap())
                 }
-                ConstTreeRef::StaticAccess(GlobalReference::Static { link_name, .. }) => {
-                    format!("static:{}", interns.str(*link_name).unwrap())
+                ConstTreeRef::StaticAccess(stat) => {
+                    format!("static:{}", interns.str(stat.link_name).unwrap())
                 }
                 ConstTreeRef::Vtable(vt) => format!("vtable:{}", interns.str(vt).unwrap()),
                 _ => "other".to_owned(),
@@ -422,17 +435,17 @@ mod tests {
         let fn2 = interns.intern_str("f2");
         let tree = ConstTree::Slice(vec![
             ConstTree::Global {
-                target: GlobalReference::Function {
+                target: GlobalReference::Function(DirectItemRef {
                     item: dummy_item(1),
                     link_name: fn1,
-                },
+                }),
                 offset: 0,
             },
             ConstTree::Global {
-                target: GlobalReference::Function {
+                target: GlobalReference::Function(DirectItemRef {
                     item: dummy_item(2),
                     link_name: fn2,
-                },
+                }),
                 offset: 0,
             },
         ]);
@@ -452,7 +465,7 @@ mod tests {
             AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
         };
         use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
-        use crate::jir::repr::{FuncBuilder, RTerm};
+        use crate::jir::repr::{FuncBuilder, RCallee, RTerm};
         use crate::jir::semantic::{AbiSignature, Signature};
 
         const CORE_ID: u64 = 100;
@@ -485,7 +498,7 @@ mod tests {
                 b.op(
                     FuncBuilder::ENTRY,
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: ItemId {
                                 definition: DefinitionId {
                                     crate_id: CORE_ID,
@@ -495,11 +508,9 @@ mod tests {
                             },
                             link_name: helper_link,
                         },
-                        function: None,
                         args: Vec::new(),
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Standard(StandardOperation::StrIndex),
-                        host: None,
                     },
                     U32,
                     O,
@@ -516,15 +527,34 @@ mod tests {
         };
 
         let make_item = |name: &str, crate_name: &str, path: StrId| {
-            let mut jir = LinkJir::default();
-            jir.origins = Some(OriginTable {
-                origins: Vec::new(),
-                statements: Vec::new(),
-                terminators: Vec::new(),
-                locals: Vec::new(),
-                item_path: path,
-                root: None,
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 0,
+                },
+                instantiation: 0,
+            };
+            let body = crate::jir::semantic::Body::Function(crate::jir::semantic::FnBody {
+                item: item_id,
+                semantic: crate::jir::semantic::BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: Vec::new(),
+                    result: U32,
+                    abi: AbiSignature::default(),
+                },
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
             });
+            let jir = LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(item_id),
+                ),
+                body,
+                OriginTable::empty(path),
+                std::sync::Arc::new(Interns::default()),
+                crate::opts::StrRepr::Bytes,
+            );
             LinkItem {
                 name: JsName::new(name.to_owned()),
                 kind: ItemKind::Fn,

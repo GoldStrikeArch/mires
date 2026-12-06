@@ -9,17 +9,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use mires_jir_ssa::repr::{OpKind, RBlock, RBlockId, RTerm, ValueId};
+use mires_jir_ssa::repr::{
+    BlockTarget, OpKind, RBlock, RBlockId, RCallee, RTerm, ThrowingOpMut, ValueId,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, StandardOperation, UnaryOp,
+    BinaryOp, BodySemantic, CallSemantic, ConstTree, DropGlue, DropGlueLoop, StandardOperation,
+    UnaryOp,
 };
 use rcgjs_object::jir::types::TypeKind;
 
 use crate::analysis::heap::HeapPlan;
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{Func, VerifiedFunc};
+use crate::jir::repr::{Func, PassResult, VerifiedFunc};
 use crate::jir::Interns;
 use crate::opt::cfg::{mask_bits, Cfg, DefUse};
 
@@ -95,29 +98,22 @@ impl<'a> DropPruner<'a> {
     }
 
     fn is_stdlib_container_drop_impl(&self, item: &LinkItem) -> bool {
-        if !self.nvec || item.linkage.exported || item.kind != rcgjs_object::object::ItemKind::Fn {
+        if !self.nvec
+            || item.linkage.is_exported()
+            || item.kind != rcgjs_object::object::ItemKind::Fn
+        {
             return false;
         }
-        let Some(body) = item.jir.body.as_ref() else {
+        let Some(func) = item.jir.body().and_then(|b| b.as_fn()) else {
             return false;
         };
-        if !matches!(body.semantic, BodySemantic::Ordinary) {
+        if func.semantic != BodySemantic::StdContainerDrop {
             return false;
         }
         let Some(interns) = item.jir.interns() else {
             return false;
         };
-        if !interns.types.is_zst(body.signature.result) {
-            return false;
-        }
-        let dp = item.debug_path.as_str();
-        let name = item.name.as_str();
-        let is_drop_method = dp.ends_with("::drop") || name.contains("_drop$h");
-        let is_known_container = dp.contains("alloc::vec::")
-            || dp.contains("alloc::raw_vec::")
-            || name.starts_with("alloc$vec$")
-            || name.starts_with("alloc$raw_vec$");
-        is_drop_method && is_known_container
+        interns.types.is_zst(func.signature.result)
     }
 
     /// Pass 1: empty directly known no-op String / POD-Vec `DropGlue`s and strip
@@ -135,10 +131,11 @@ impl<'a> DropPruner<'a> {
             let is_noop_vec = self.nvec
                 && crate::analysis::heap::is_noop_global_vec_drop_glue(item, self.nstr, self.nvec);
             if is_noop_str || is_noop_vec {
-                let mut candidate = func.as_func().clone();
-                clear_to_empty_return(&mut candidate);
-                if let Some(verified) =
-                    verify_mutated_func::<S>(candidate, item.and_then(|i| i.jir.interns()))
+                if let Some((verified, ())) =
+                    verify_mutated_func(func, item.and_then(|i| i.jir.interns()), |candidate| {
+                        clear_to_empty_return(candidate);
+                        Some(())
+                    })
                 {
                     *func = verified;
                     modified.insert(name.clone());
@@ -155,7 +152,7 @@ impl<'a> DropPruner<'a> {
                     if let OpKind::Drop {
                         root,
                         path,
-                        glue: DropGlue::Direct { .. },
+                        glue: DropGlue::Direct(_),
                     } = &op.kind
                     {
                         let noop = (self.nstr
@@ -182,15 +179,19 @@ impl<'a> DropPruner<'a> {
                 }
             }
             if !to_clear.is_empty() {
-                let mut candidate = func.as_func().clone();
-                for (bi, oi) in to_clear {
-                    if let Some(op) = candidate.blocks[bi].op_mut(oi) {
-                        if let OpKind::Drop { glue, .. } = &mut op.kind {
-                            *glue = DropGlue::None;
+                if let Some((verified, ())) =
+                    verify_mutated_func(func, Some(interns), |candidate| {
+                        for (bi, oi) in to_clear {
+                            if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
+                                if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut()
+                                {
+                                    *glue = DropGlue::None;
+                                }
+                            }
                         }
-                    }
-                }
-                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
+                        Some(())
+                    })
+                {
                     *func = verified;
                     modified.insert(name.clone());
                 }
@@ -254,9 +255,10 @@ impl<'a> DropPruner<'a> {
             if !live.contains(name) {
                 let interns = self.table.get(name).and_then(|i| i.jir.interns());
                 if let Some(Ok(func)) = funcs.get_mut(name) {
-                    let mut candidate = func.as_func().clone();
-                    clear_to_empty_return(&mut candidate);
-                    if let Some(verified) = verify_mutated_func::<S>(candidate, interns) {
+                    if let Some((verified, ())) = verify_mutated_func(func, interns, |candidate| {
+                        clear_to_empty_return(candidate);
+                        Some(())
+                    }) {
                         *func = verified;
                         modified.insert(name.clone());
                         noop_funcs.insert(name.clone());
@@ -281,8 +283,8 @@ impl<'a> DropPruner<'a> {
                 }
                 let item = self.table.get(name)?;
                 let is_dg = matches!(
-                    item.jir.body.as_ref().map(|b| b.semantic),
-                    Some(BodySemantic::DropGlue(_))
+                    item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic),
+                    Some(BodySemantic::DropGlue { .. })
                 );
                 if !is_dg && !self.is_stdlib_container_drop_impl(item) {
                     return None;
@@ -305,9 +307,11 @@ impl<'a> DropPruner<'a> {
     ) -> Option<Vec<JsName>> {
         let item = &self.table[name];
         let interns = item.jir.interns()?;
-        let drop_ty_opt = match item.jir.body.as_ref().map(|b| b.semantic) {
-            Some(BodySemantic::DropGlue(drop_ty)) => Some(drop_ty),
-            Some(BodySemantic::Ordinary) if self.is_stdlib_container_drop_impl(item) => None,
+        let drop_info = match item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic) {
+            Some(BodySemantic::DropGlue { ty, loop_bound }) => Some((ty, loop_bound)),
+            Some(BodySemantic::StdContainerDrop) if self.is_stdlib_container_drop_impl(item) => {
+                None
+            }
             _ => return None,
         };
 
@@ -315,16 +319,15 @@ impl<'a> DropPruner<'a> {
         // containers (`Vec<T, Global>`, `[T]`, `[T; N]`, `vec::into_iter::{IntoIter, DropGuard}`,
         // `RawVec`).
         if Cfg::of(func).has_cycle() {
-            let known_bounded = match drop_ty_opt {
-                Some(drop_ty) => {
+            let known_bounded = match drop_info {
+                Some((drop_ty, loop_bound)) => {
                     let peeled = interns.types.peeled(drop_ty);
-                    crate::analysis::heap::is_direct_global_vec_ty(&interns.types, drop_ty)
+                    loop_bound == DropGlueLoop::BoundedStd
+                        || crate::analysis::heap::is_direct_global_vec_ty(&interns.types, drop_ty)
                         || matches!(
                             interns.types.get(peeled).map(|d| &d.kind),
                             Some(TypeKind::Slice(_) | TypeKind::Array { .. })
                         )
-                        || item.debug_path.contains("vec::into_iter::IntoIter")
-                        || item.debug_path.contains("vec::into_iter::DropGuard")
                 }
                 None => true,
             };
@@ -366,7 +369,7 @@ impl<'a> DropPruner<'a> {
             let term_ok = matches!(
                 &b.term,
                 RTerm::Return(None)
-                    | RTerm::Goto(_, _)
+                    | RTerm::Goto(_)
                     | RTerm::Switch { .. }
                     | RTerm::Invoke { .. }
                     | RTerm::Unreachable
@@ -395,7 +398,9 @@ impl<'a> DropPruner<'a> {
             let Some(item) = self.table.get(target) else {
                 return false;
             };
-            if let Some(BodySemantic::Standard(op)) = item.jir.body.as_ref().map(|b| b.semantic) {
+            if let Some(BodySemantic::Standard(op)) =
+                item.jir.body().and_then(|b| b.as_fn()).map(|f| f.semantic)
+            {
                 if self.is_pure_std_op(op) {
                     return true;
                 }
@@ -424,7 +429,7 @@ impl<'a> DropPruner<'a> {
                 let term_ok = matches!(
                     &block.term,
                     RTerm::Return(_)
-                        | RTerm::Goto(_, _)
+                        | RTerm::Goto(_)
                         | RTerm::Switch { .. }
                         | RTerm::Invoke { .. }
                         | RTerm::Unreachable
@@ -468,32 +473,29 @@ impl<'a> DropPruner<'a> {
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
             OpKind::Drop { glue, .. } => match glue {
                 DropGlue::None => true,
-                DropGlue::Direct { link_name, .. } => interns
-                    .str(*link_name)
+                DropGlue::Direct(target) => interns
+                    .str(target.link_name)
                     .is_some_and(|s| on_direct(DirectTarget::Drop(s))),
                 DropGlue::Dynamic => false,
             },
             OpKind::Call {
-                callee,
-                semantic,
-                host,
-                ..
+                callee, semantic, ..
             } => {
-                if host.is_some() {
+                if semantic.is_host() {
                     return false;
                 }
-                if let CallSemantic::Standard(op) = *semantic {
-                    if self.is_pure_std_op(op) {
+                if let CallSemantic::Standard(op) = semantic {
+                    if self.is_pure_std_op(*op) {
                         return true;
                     }
                 }
                 match callee {
-                    Callee::Nop => true,
-                    Callee::Runtime {
+                    RCallee::Nop => true,
+                    RCallee::Runtime {
                         member,
                         sysroot: true,
                     } => interns.str(*member).is_some_and(is_pure_runtime_member),
-                    Callee::Direct { link_name, .. } => interns
+                    RCallee::Direct { link_name, .. } => interns
                         .str(*link_name)
                         .is_some_and(|s| on_direct(DirectTarget::Call(s))),
                     _ => false,
@@ -521,12 +523,12 @@ impl<'a> DropPruner<'a> {
             for (bi, block) in func.blocks.iter_enumerated() {
                 for (oi, op) in block.all_ops().enumerate() {
                     if let OpKind::Drop {
-                        glue: DropGlue::Direct { link_name, .. },
+                        glue: DropGlue::Direct(target),
                         ..
                     } = &op.kind
                     {
                         if interns
-                            .str(*link_name)
+                            .str(target.link_name)
                             .is_some_and(|s| noop_funcs.contains(s))
                         {
                             to_clear.push((bi, oi));
@@ -535,15 +537,19 @@ impl<'a> DropPruner<'a> {
                 }
             }
             if !to_clear.is_empty() {
-                let mut candidate = func.as_func().clone();
-                for (bi, oi) in to_clear {
-                    if let Some(op) = candidate.blocks[bi].op_mut(oi) {
-                        if let OpKind::Drop { glue, .. } = &mut op.kind {
-                            *glue = DropGlue::None;
+                if let Some((verified, ())) =
+                    verify_mutated_func(func, Some(interns), |candidate| {
+                        for (bi, oi) in to_clear {
+                            if let Some(mut op) = candidate.blocks[bi].op_mut(oi) {
+                                if let Some(ThrowingOpMut::Drop { glue, .. }) = op.as_throwing_mut()
+                                {
+                                    *glue = DropGlue::None;
+                                }
+                            }
                         }
-                    }
-                }
-                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
+                        Some(())
+                    })
+                {
                     *func = verified;
                     modified.insert(name.clone());
                 }
@@ -568,30 +574,34 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
                 continue;
             };
-            let mut candidate = func.as_func().clone();
-            if self.prune_dead_drop_loops_in_func(&mut candidate, interns, noop_funcs) {
-                let mut witnesses = Vec::new();
-                crate::opt::dce::run_with(
-                    &mut candidate,
-                    &interns.types,
-                    &crate::opt::dce::Options::default(),
-                    &mut witnesses,
-                );
-                if let Some(verified) = verify_mutated_func::<S>(candidate, Some(interns)) {
-                    let witnesses_ok = !crate::opt::witness::enabled()
-                        || witnesses.is_empty()
-                        || crate::opt::witness::check_all_with_interns(
-                            &witnesses,
-                            &verified,
-                            &interns.types,
-                            Some(interns),
-                            None,
-                        )
-                        .is_ok();
-                    if witnesses_ok {
-                        *func = verified;
-                        modified.insert(name.clone());
+            if let Some((verified, witnesses)) =
+                verify_mutated_func(func, Some(interns), |candidate| {
+                    if !self.prune_dead_drop_loops_in_func(candidate, interns, noop_funcs) {
+                        return None;
                     }
+                    let mut witnesses = Vec::new();
+                    crate::opt::dce::run_with(
+                        candidate,
+                        &interns.types,
+                        &crate::opt::dce::Options::default(),
+                        &mut witnesses,
+                    );
+                    Some(witnesses)
+                })
+            {
+                let witnesses_ok = !crate::opt::witness::enabled()
+                    || witnesses.is_empty()
+                    || crate::opt::witness::check_all_with_interns(
+                        &witnesses,
+                        &verified,
+                        &interns.types,
+                        Some(interns),
+                        None,
+                    )
+                    .is_ok();
+                if witnesses_ok {
+                    *func = verified;
+                    modified.insert(name.clone());
                 }
             }
         }
@@ -608,12 +618,12 @@ impl<'a> DropPruner<'a> {
             self.find_prunable_dead_loop(func, interns, noop_funcs)
         {
             func.blocks[header].plain_ops.clear();
-            func.blocks[header].term = RTerm::Goto(exit_target, exit_args);
+            func.blocks[header].term = RTerm::Goto(BlockTarget::new(exit_target, exit_args));
             if header != RBlockId(0) && !func.blocks[header].params.is_empty() {
                 func.blocks[header].params.clear();
                 clear_incoming_args_to(func, header);
             }
-            crate::opt::dce::jump_thread::remove_unreachable_blocks(
+            let _ = crate::opt::dce::jump_thread::remove_unreachable_blocks(
                 func,
                 &crate::opt::dce::CfgCache::new(),
             );
@@ -712,7 +722,7 @@ impl<'a> DropPruner<'a> {
                     defs_in_loop.insert(res);
                 }
             }
-            if !matches!(block.term, RTerm::Goto(_, _) | RTerm::Switch { .. }) {
+            if !matches!(block.term, RTerm::Goto(_) | RTerm::Switch { .. }) {
                 return None;
             }
             for (target, args) in block.term.edges() {
@@ -791,32 +801,29 @@ impl<'a> DropPruner<'a> {
             OpKind::Intrinsic { name, .. } => interns.str(*name).is_some_and(is_pure_intrinsic),
             OpKind::Drop { glue, .. } => match glue {
                 DropGlue::None => true,
-                DropGlue::Direct { link_name, .. } => interns
-                    .str(*link_name)
+                DropGlue::Direct(target) => interns
+                    .str(target.link_name)
                     .is_some_and(|s| noop_funcs.contains(s)),
                 DropGlue::Dynamic => false,
             },
             OpKind::Call {
-                callee,
-                semantic,
-                host,
-                ..
+                callee, semantic, ..
             } => {
-                if host.is_some() {
+                if semantic.is_host() {
                     return false;
                 }
-                if let CallSemantic::Standard(op) = *semantic {
-                    if self.is_pure_std_op(op) {
+                if let CallSemantic::Standard(op) = semantic {
+                    if self.is_pure_std_op(*op) {
                         return true;
                     }
                 }
                 match callee {
-                    Callee::Nop => true,
-                    Callee::Runtime {
+                    RCallee::Nop => true,
+                    RCallee::Runtime {
                         member,
                         sysroot: true,
                     } => interns.str(*member).is_some_and(is_pure_runtime_member),
-                    Callee::Direct { link_name, .. } => interns
+                    RCallee::Direct { link_name, .. } => interns
                         .str(*link_name)
                         .is_some_and(|s| noop_funcs.contains(s)),
                     _ => false,
@@ -893,8 +900,8 @@ fn prove_unit_step_termination(
             else {
                 continue;
             };
-            let has_exit_edge =
-                cases.iter().any(|(_, t, _)| *t == exit_target) || default.0 == exit_target;
+            let has_exit_edge = cases.iter().any(|case| case.target.block == exit_target)
+                || default.block == exit_target;
             if !has_exit_edge {
                 continue;
             }
@@ -909,8 +916,8 @@ fn prove_unit_step_termination(
                 };
                 let direct_case_exits = cases
                     .iter()
-                    .any(|&(val, t, _)| t == exit_target && val <= max_val);
-                let default_exits = default.0 == exit_target
+                    .any(|case| case.target.block == exit_target && case.value <= max_val);
+                let default_exits = default.block == exit_target
                     && (bits >= 16 || (cases.len() as u128) < (1u128 << bits));
                 if direct_case_exits || default_exits {
                     return true;
@@ -927,12 +934,12 @@ fn prove_unit_step_termination(
             }
             let false_target = cases
                 .iter()
-                .find(|&&(val, _, _)| val == 0)
-                .map_or(default.0, |&(_, t, _)| t);
+                .find(|case| case.value == 0)
+                .map_or(default.block, |case| case.target.block);
             let true_target = cases
                 .iter()
-                .find(|&&(val, _, _)| val == 1)
-                .map_or(default.0, |&(_, t, _)| t);
+                .find(|case| case.value == 1)
+                .map_or(default.block, |case| case.target.block);
             let false_exits = false_target == exit_target;
             let true_exits = true_target == exit_target;
             let mut exit_on_true = match (true_exits, false_exits) {
@@ -1208,28 +1215,11 @@ fn can_loop_bypass(
 
 fn clear_incoming_args_to(func: &mut Func, target: RBlockId) {
     for block in &mut func.blocks {
-        match &mut block.term {
-            RTerm::Goto(t, args) if *t == target => args.clear(),
-            RTerm::Switch { cases, default, .. } => {
-                for (_, t, args) in cases {
-                    if *t == target {
-                        args.clear();
-                    }
-                }
-                if default.0 == target {
-                    default.1.clear();
-                }
+        block.term.for_each_target_mut(|edge| {
+            if edge.block == target {
+                edge.args.clear();
             }
-            RTerm::Invoke { normal, unwind, .. } => {
-                if normal.0 == target {
-                    normal.1.clear();
-                }
-                if unwind.0 == target {
-                    unwind.1.clear();
-                }
-            }
-            _ => {}
-        }
+        });
     }
 }
 
@@ -1239,16 +1229,27 @@ fn clear_to_empty_return(func: &mut Func) {
     crate::opt::dce::cleanup::compact_values(func);
 }
 
-fn verify_mutated_func<S>(func: Func, interns: Option<&Interns>) -> Option<VerifiedFunc<S>> {
+fn verify_mutated_func<S, T>(
+    func: &VerifiedFunc<S>,
+    interns: Option<&Interns>,
+    mutate: impl FnOnce(&mut Func) -> Option<T>,
+) -> Option<(VerifiedFunc<S>, T)> {
     let interns = interns?;
-    let carriers = crate::opt::pipeline::observed_carriers(&func);
-    func.into_verified_carriers_with_interns::<S>(interns, carriers)
+    func.clone()
+        .try_pass_with_interns(
+            interns,
+            crate::opt::pipeline::observed_carriers,
+            |candidate| match mutate(candidate) {
+                Some(out) => PassResult::Changed(out),
+                None => PassResult::Abort(()),
+            },
+            |_| (),
+        )
         .ok()
 }
 
 fn empty_blocks(func: &Func) -> IndexVec<RBlockId, RBlock> {
     IndexVec::from(vec![RBlock {
-        id: RBlockId(0),
         params: func
             .blocks
             .first()
@@ -1299,11 +1300,10 @@ fn is_pure_intrinsic(m: &str) -> bool {
 mod tests {
     use super::*;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{FuncBuilder, Root};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, Root, SwitchCase};
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature, TypeId};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
-        TypeMeta,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
     };
     use crate::jir::CallerLocation;
 
@@ -1324,7 +1324,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1334,20 +1333,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                align: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 ..base_js(U32)
             },
@@ -1356,26 +1348,14 @@ mod tests {
             id: BOOL,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(1),
-                align: Some(1),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: base_js(BOOL),
         });
         interns.intern_type(TypeDescriptor {
             id: CHECKED_U32,
             name: None,
             kind: TypeKind::Tuple(vec![U32, BOOL]),
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(8),
-                align: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 is_indirect: true,
                 needs_clone: true,
@@ -1448,7 +1428,7 @@ mod tests {
             let elem_cell = b.cell(U32, true, NO_ORIGIN);
             b.effect(entry, OpKind::CellAlloc(elem_cell), NO_ORIGIN);
             let zero = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![zero]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
 
             let r = b.block_param(header, U32, NO_ORIGIN);
             let eq = b.op(
@@ -1467,8 +1447,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: eq,
                     scrut_ty: BOOL,
-                    cases: vec![(0, body, Vec::new())],
-                    default: (exit, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, body)],
+                    default: BlockTarget::bare(exit),
                 },
             );
 
@@ -1493,7 +1473,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             b.terminate(exit, RTerm::Return(Some(ret)));
 
             let mut func = b.finish();
@@ -1514,7 +1494,7 @@ mod tests {
             let body = b.block();
             let exit = b.block();
             let init = b.param(U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![init]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![init])));
 
             let n = b.block_param(header, U32, NO_ORIGIN);
             b.terminate(
@@ -1522,8 +1502,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: n,
                     scrut_ty: U32,
-                    cases: vec![(0, exit, Vec::new())],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
                 },
             );
             let one = b.op(body, u32_const(1), U32, NO_ORIGIN);
@@ -1539,7 +1519,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![dec]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![dec])));
             b.terminate(exit, RTerm::Return(Some(init)));
 
             let mut func = b.finish();
@@ -1565,7 +1545,7 @@ mod tests {
             let n = b.param(U32, NO_ORIGIN);
             let m = b.param(U32, NO_ORIGIN);
             let z0 = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(outer_h, vec![z0]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(outer_h, vec![z0])));
 
             let i = b.block_param(outer_h, U32, NO_ORIGIN);
             let outer_lt = b.op(
@@ -1584,8 +1564,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: outer_lt,
                     scrut_ty: BOOL,
-                    cases: vec![(0, exit, Vec::new())],
-                    default: (inner_h, vec![z0]),
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::new(inner_h, vec![z0]),
                 },
             );
 
@@ -1606,8 +1586,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: inner_eq,
                     scrut_ty: BOOL,
-                    cases: vec![(1, outer_latch, Vec::new())],
-                    default: (inner_body, Vec::new()),
+                    cases: vec![SwitchCase::bare(1, outer_latch)],
+                    default: BlockTarget::bare(inner_body),
                 },
             );
             let one_j = b.op(inner_body, u32_const(1), U32, NO_ORIGIN);
@@ -1622,7 +1602,10 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(inner_body, RTerm::Goto(inner_h, vec![j_next]));
+            b.terminate(
+                inner_body,
+                RTerm::Goto(BlockTarget::new(inner_h, vec![j_next])),
+            );
 
             let one_i = b.op(outer_latch, u32_const(1), U32, NO_ORIGIN);
             let pair = b.op(
@@ -1646,7 +1629,10 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(outer_latch, RTerm::Goto(outer_h, vec![i_next]));
+            b.terminate(
+                outer_latch,
+                RTerm::Goto(BlockTarget::new(outer_h, vec![i_next])),
+            );
             b.terminate(exit, RTerm::Return(Some(n)));
 
             let mut func = b.finish();
@@ -1677,7 +1663,7 @@ mod tests {
             let exit = b.block();
             let limit = b.param(U32, NO_ORIGIN);
             let z = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![z]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![z])));
 
             let r = b.block_param(header, U32, NO_ORIGIN);
             let le = b.op(
@@ -1696,8 +1682,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: le,
                     scrut_ty: BOOL,
-                    cases: vec![(0, exit, Vec::new())],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
                 },
             );
             let one = b.op(body, u32_const(1), U32, NO_ORIGIN);
@@ -1712,7 +1698,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             b.terminate(exit, RTerm::Return(Some(limit)));
 
             let mut func = b.finish();
@@ -1732,7 +1718,7 @@ mod tests {
             let exit = b.block();
             let limit = b.param(U32, NO_ORIGIN);
             let z = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![z]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![z])));
 
             let r = b.block_param(header, U32, NO_ORIGIN);
             let eq = b.op(
@@ -1751,8 +1737,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: eq,
                     scrut_ty: BOOL,
-                    cases: vec![(1, exit, Vec::new())],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::bare(1, exit)],
+                    default: BlockTarget::bare(body),
                 },
             );
             let two = b.op(body, u32_const(2), U32, NO_ORIGIN);
@@ -1767,7 +1753,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             b.terminate(exit, RTerm::Return(Some(limit)));
 
             let mut func = b.finish();
@@ -1787,7 +1773,7 @@ mod tests {
             let exit = b.block();
             let limit = b.param(U32, NO_ORIGIN);
             let z = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![z]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![z])));
 
             let r = b.block_param(header, U32, NO_ORIGIN);
             let eq = b.op(
@@ -1806,14 +1792,14 @@ mod tests {
                 RTerm::Switch {
                     scrut: eq,
                     scrut_ty: BOOL,
-                    cases: vec![(1, exit, Vec::new())],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::bare(1, exit)],
+                    default: BlockTarget::bare(body),
                 },
             );
             b.effect(
                 body,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 0,
@@ -1823,11 +1809,9 @@ mod tests {
                         },
                         link_name: rcgjs_object::jir::interns::StrId(0),
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 NO_ORIGIN,
             );
@@ -1843,7 +1827,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             b.terminate(exit, RTerm::Return(Some(limit)));
 
             let mut func = b.finish();
@@ -1863,7 +1847,7 @@ mod tests {
             let exit = b.block();
             let limit = b.param(U32, NO_ORIGIN);
             let z = b.op(entry, u32_const(0), U32, NO_ORIGIN);
-            b.terminate(entry, RTerm::Goto(header, vec![z]));
+            b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![z])));
 
             let r = b.block_param(header, U32, NO_ORIGIN);
             let eq = b.op(
@@ -1882,8 +1866,8 @@ mod tests {
                 RTerm::Switch {
                     scrut: eq,
                     scrut_ty: BOOL,
-                    cases: vec![(1, exit, vec![r])],
-                    default: (body, Vec::new()),
+                    cases: vec![SwitchCase::new(1, BlockTarget::new(exit, vec![r]))],
+                    default: BlockTarget::bare(body),
                 },
             );
             let one = b.op(body, u32_const(1), U32, NO_ORIGIN);
@@ -1898,7 +1882,7 @@ mod tests {
                 U32,
                 NO_ORIGIN,
             );
-            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
             let out = b.block_param(exit, U32, NO_ORIGIN);
             b.terminate(exit, RTerm::Return(Some(out)));
 
@@ -1948,7 +1932,7 @@ mod tests {
             U32,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(header, vec![zero]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
 
         let r = b.block_param(header, U32, NO_ORIGIN);
         let eq = b.op(
@@ -1967,8 +1951,8 @@ mod tests {
             RTerm::Switch {
                 scrut: eq,
                 scrut_ty: BOOL,
-                cases: vec![(1, exit, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(1, exit)],
+                default: BlockTarget::bare(body),
             },
         );
         let one = b.op(
@@ -1988,7 +1972,7 @@ mod tests {
             U32,
             NO_ORIGIN,
         );
-        b.terminate(body, RTerm::Goto(header, vec![next]));
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
         b.terminate(exit, RTerm::Return(Some(limit)));
 
         let before = b.finish();
@@ -2005,11 +1989,212 @@ mod tests {
         };
         let hooks = rcgjs_interp::Hooks::new(&hook);
         let cases: Vec<rcgjs_interp::InputCase> = vec![
-            Box::new(|_| vec![rcgjs_interp::Value::int(0, 32, false)]),
-            Box::new(|_| vec![rcgjs_interp::Value::int(1, 32, false)]),
-            Box::new(|_| vec![rcgjs_interp::Value::int(7, 32, false)]),
+            Box::new(|_| {
+                vec![rcgjs_interp::Value::from_int(
+                    0,
+                    rcgjs_interp::IntWidth::W32,
+                    false,
+                )]
+            }),
+            Box::new(|_| {
+                vec![rcgjs_interp::Value::from_int(
+                    1,
+                    rcgjs_interp::IntWidth::W32,
+                    false,
+                )]
+            }),
+            Box::new(|_| {
+                vec![rcgjs_interp::Value::from_int(
+                    7,
+                    rcgjs_interp::IntWidth::W32,
+                    false,
+                )]
+            }),
         ];
         rcgjs_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
             .expect("dead drop loop pruning must preserve observable JIR-R semantics");
+    }
+
+    #[test]
+    fn canonical_std_container_drop_and_bounded_drop_glue_prune_without_symbol_substrings() {
+        use rcgjs_object::item::{AllocatorProvider, ItemKind, LinkJir, Linkage, OptimizationInfo};
+        use rcgjs_object::jir::origin::OriginTable;
+        use rcgjs_object::jir::semantic::{BasicBlock, Body, FnBody, Local, LocalRole, Terminator};
+        use rcgjs_object::object::ItemMap;
+
+        const UNIT: TypeId = TypeId(99);
+        let mut interns = test_interns();
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: UNIT,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let path_id = interns.intern_str("opaque");
+        let interns_arc = std::sync::Arc::new(interns.clone());
+
+        let make_loop_func = |hash: u64| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 7,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![U32],
+                    result: UNIT,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let header = b.block();
+            let exit = b.block();
+            let cond = b.param(U32, NO_ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(header)));
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(header),
+                },
+            );
+            b.terminate(exit, RTerm::Return(None));
+            b.finish()
+                .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns)
+                .expect("loop func verifies")
+        };
+
+        let make_item = |name: &str, hash: u64, semantic: BodySemantic| {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 7,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let body = Body::Function(FnBody {
+                item: item_id,
+                semantic,
+                signature: Signature {
+                    arguments: vec![U32],
+                    result: UNIT,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::from(vec![
+                    Local {
+                        role: LocalRole::Return,
+                        ty: UNIT,
+                    },
+                    Local {
+                        role: LocalRole::Argument,
+                        ty: U32,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            });
+            LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                // Deliberately opaque debug_path & crate_name: pruning must rely ONLY on
+                // canonical BodySemantic tags, never symbol/path substrings.
+                debug_path: "user::unrelated_name".to_owned(),
+                crate_name: "app".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Unknown,
+                jir: LinkJir::from_decoded(
+                    crate::jir::summary::ItemSummary::synthetic_available(
+                        JsName::from(name),
+                        Some(item_id),
+                    ),
+                    body,
+                    OriginTable::empty(path_id),
+                    std::sync::Arc::clone(&interns_arc),
+                    crate::opts::StrRepr::Bytes,
+                ),
+            }
+        };
+
+        let std_drop_name = JsName::new("fn_a".to_owned());
+        let bounded_dg_name = JsName::new("fn_b".to_owned());
+        let general_dg_name = JsName::new("fn_c".to_owned());
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            std_drop_name.clone(),
+            make_item("fn_a", 1, BodySemantic::StdContainerDrop),
+        );
+        table.insert(
+            bounded_dg_name.clone(),
+            make_item(
+                "fn_b",
+                2,
+                BodySemantic::DropGlue {
+                    ty: U32,
+                    loop_bound: DropGlueLoop::BoundedStd,
+                },
+            ),
+        );
+        table.insert(
+            general_dg_name.clone(),
+            make_item("fn_c", 3, BodySemantic::drop_glue(U32)),
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(std_drop_name.clone(), Ok(make_loop_func(1)));
+        funcs.insert(bounded_dg_name.clone(), Ok(make_loop_func(2)));
+        funcs.insert(general_dg_name.clone(), Ok(make_loop_func(3)));
+
+        let heap = HeapPlan {
+            native_vec_enabled: true,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let modified = run(&table, &mut funcs, &heap);
+        assert!(
+            modified.contains(&std_drop_name),
+            "BodySemantic::StdContainerDrop must be pruned without path substrings"
+        );
+        assert!(
+            modified.contains(&bounded_dg_name),
+            "DropGlueLoop::BoundedStd must allow bounded cycle pruning without path substrings"
+        );
+        assert!(
+            !modified.contains(&general_dg_name),
+            "General DropGlue with a cycle must stay live"
+        );
     }
 }

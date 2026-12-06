@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemKind, JsName, LinkItem};
-use crate::jsast::{self, walk_expr, walk_stmt, Expr, Stmt, UnOp, Visit, VisitMut};
+use crate::jsast::{
+    self, walk_expr, walk_stmt, ArgOrElem, AssignTarget, Expr, Stmt, UnOp, Visit, VisitMut,
+};
 
 use super::exclusions::ProgramExclusions;
-use super::{par_chunks, LoweredRow};
+use super::{par_chunks, LocalBindingState, LoweredEntry, LoweredEntryMut, LoweredRow};
 
 /// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
 /// names shadowed by local bindings inside the function so shadowed locals are never treated as
@@ -70,9 +72,10 @@ pub(super) fn is_scalar_array_lit(expr: &Expr, min_len: usize, allow_bigint: boo
         return false;
     };
     elems.len() >= min_len
-        && elems
-            .iter()
-            .all(|elem| is_pure_scalar_lit(elem, allow_bigint))
+        && elems.iter().all(|elem| {
+            elem.as_value()
+                .is_some_and(|e| is_pure_scalar_lit(e, allow_bigint))
+        })
 }
 
 fn is_pure_const_elem(
@@ -94,9 +97,10 @@ fn is_pure_const_elem(
         Expr::Array(elems) => {
             !elems.is_empty()
                 && elems.len() <= 16
-                && elems
-                    .iter()
-                    .all(|elem| is_pure_const_elem(elem, allow_bigint, const_env, depth + 1))
+                && elems.iter().all(|elem| {
+                    elem.as_value()
+                        .is_some_and(|e| is_pure_const_elem(e, allow_bigint, const_env, depth + 1))
+                })
         }
         Expr::Object(entries) => {
             !entries.is_empty()
@@ -124,9 +128,10 @@ fn is_nested_const_array_lit(
         return false;
     };
     elems.len() >= min_len
-        && elems
-            .iter()
-            .all(|elem| is_pure_const_aggregate(elem, allow_bigint, const_env))
+        && elems.iter().all(|elem| {
+            elem.as_value()
+                .is_some_and(|e| is_pure_const_aggregate(e, allow_bigint, const_env))
+        })
 }
 
 /// Matches a constant slice literal `{ buf: [...], off: 0, len: N }` (`N >= 4`) whose backing
@@ -158,15 +163,15 @@ fn is_pure_const_slice_lit(
     if elems.len() < 4 {
         return None;
     }
-    if elems
-        .iter()
-        .all(|elem| is_pure_scalar_lit(elem, allow_bigint))
-    {
+    if elems.iter().all(|elem| {
+        elem.as_value()
+            .is_some_and(|e| is_pure_scalar_lit(e, allow_bigint))
+    }) {
         Some(false)
-    } else if elems
-        .iter()
-        .all(|elem| is_pure_const_aggregate(elem, allow_bigint, const_env))
-    {
+    } else if elems.iter().all(|elem| {
+        elem.as_value()
+            .is_some_and(|e| is_pure_const_aggregate(e, allow_bigint, const_env))
+    }) {
         Some(true)
     } else {
         None
@@ -280,20 +285,16 @@ pub(super) fn collect_potential_table_locals(body: &[Stmt]) -> BTreeSet<String> 
     impl Visit for V {
         fn visit_stmt(&mut self, s: &Stmt) {
             match s {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
-                        if is_potential_table_rhs(rhs) {
-                            self.out.insert(n.clone());
-                        }
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) => {
+                    if is_potential_table_rhs(rhs) {
+                        self.out.insert(n.clone());
                     }
                 }
                 Stmt::ExprStmt(Expr::Seq(items)) => {
                     for item in items {
-                        if let Expr::Assign(lhs, rhs) = item {
-                            if let Expr::Ident(n) = lhs.as_ref() {
-                                if is_potential_table_rhs(rhs) {
-                                    self.out.insert(n.clone());
-                                }
+                        if let Expr::Assign(AssignTarget::Ident(n), rhs) = item {
+                            if is_potential_table_rhs(rhs) {
+                                self.out.insert(n.clone());
                             }
                         }
                     }
@@ -486,7 +487,7 @@ impl PathKind {
     }
 }
 
-fn table_elements(kind: ReadOnlyKind, init_expr: &Expr) -> Option<&[Expr]> {
+fn table_elements(kind: ReadOnlyKind, init_expr: &Expr) -> Option<&[ArgOrElem]> {
     match kind {
         ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray => match init_expr {
             Expr::Array(elems) => Some(elems.as_slice()),
@@ -535,7 +536,8 @@ fn classify_node(
     let (first, rest) = (&steps[0], &steps[1..]);
     match (node, first) {
         (Expr::Array(children), ProjStep::Index(Some(k))) => match children.get(*k) {
-            Some(child) => classify_node(child, rest, allow_bigint, const_env),
+            Some(ArgOrElem::Value(child)) => classify_node(child, rest, allow_bigint, const_env),
+            Some(ArgOrElem::Spread(_)) => PathKind::Invalid,
             None => {
                 if rest.is_empty() {
                     PathKind::Leaf
@@ -547,6 +549,9 @@ fn classify_node(
         (Expr::Array(children), ProjStep::Index(None)) => {
             let mut acc: Option<PathKind> = None;
             for child in children {
+                let Some(child) = child.as_value() else {
+                    return PathKind::Invalid;
+                };
                 let k = classify_node(child, rest, allow_bigint, const_env);
                 let combined = match acc {
                     None => k,
@@ -636,14 +641,14 @@ fn extract_proj_chain<'a>(
 }
 
 struct PathClassifier<'a> {
-    elems: &'a [Expr],
+    elems: &'a [ArgOrElem],
     allow_bigint: bool,
     const_env: ConstEnv<'a>,
     cache: BTreeMap<Vec<ProjStep>, PathKind>,
 }
 
 impl<'a> PathClassifier<'a> {
-    fn new(elems: &'a [Expr], allow_bigint: bool, const_env: ConstEnv<'a>) -> Self {
+    fn new(elems: &'a [ArgOrElem], allow_bigint: bool, const_env: ConstEnv<'a>) -> Self {
         Self {
             elems,
             allow_bigint,
@@ -658,6 +663,10 @@ impl<'a> PathClassifier<'a> {
         }
         let mut acc: Option<PathKind> = None;
         for elem in self.elems {
+            let Some(elem) = elem.as_value() else {
+                self.cache.insert(steps.to_vec(), PathKind::Invalid);
+                return PathKind::Invalid;
+            };
             let k = classify_node(elem, steps, self.allow_bigint, &self.const_env);
             let combined = match acc {
                 None => k,
@@ -713,37 +722,38 @@ struct LocalInitScan<'a> {
     kind: ReadOnlyKind,
     allow_bigint: bool,
     const_env: &'a ConstEnv<'a>,
-    decl_count: usize,
-    found_init: Option<(Expr, bool)>,
-    bad: bool,
+    state: Option<LocalBindingState<(Expr, bool)>>,
 }
 
 impl LocalInitScan<'_> {
+    fn is_disqualified(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(LocalBindingState::is_disqualified)
+    }
+
+    fn disqualify(&mut self) {
+        self.state = Some(LocalBindingState::Disqualified);
+    }
+
     fn check_init_rhs(&mut self, rhs: &Expr) {
         let Some(nested) = self.kind.match_init(rhs, self.allow_bigint, self.const_env) else {
-            self.bad = true;
+            self.disqualify();
             return;
         };
-        if let Some((prev, prev_nested)) = &self.found_init {
-            if prev != rhs || *prev_nested != nested {
-                self.bad = true;
-            }
-            return;
+        match &mut self.state {
+            Some(state) => state.bind_consistent((rhs.clone(), nested)),
+            None => self.disqualify(),
         }
-        self.found_init = Some((rhs.clone(), nested));
     }
 
     fn record_decl(&mut self, init: &Option<Expr>) {
-        self.decl_count += 1;
-        if self.decl_count > 1 {
-            self.bad = true;
+        if self.state.is_some() {
+            self.disqualify();
             return;
         }
+        self.state = Some(LocalBindingState::Declared);
         if let Some(rhs) = init {
-            if self.found_init.is_some() {
-                self.bad = true;
-                return;
-            }
             self.check_init_rhs(rhs);
         }
     }
@@ -751,18 +761,17 @@ impl LocalInitScan<'_> {
 
 impl Visit for LocalInitScan<'_> {
     fn visit_stmt(&mut self, s: &Stmt) {
-        if self.bad {
+        if self.is_disqualified() {
             return;
         }
         match s {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(n) if n == self.local) =>
-            {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(n), rhs)) if n == self.local => {
                 self.check_init_rhs(rhs);
             }
             Stmt::ExprStmt(Expr::Seq(items)) => {
                 for item in items {
-                    if let Expr::Assign(lhs, rhs) = item {
-                        if matches!(lhs.as_ref(), Expr::Ident(n) if n == self.local) {
+                    if let Expr::Assign(AssignTarget::Ident(n), rhs) = item {
+                        if n == self.local {
                             self.check_init_rhs(rhs);
                             continue;
                         }
@@ -780,14 +789,14 @@ impl Visit for LocalInitScan<'_> {
                     }
                 }
             }
-            Stmt::Const(n, _) if n == self.local => self.bad = true,
+            Stmt::Const(n, _) if n == self.local => self.disqualify(),
             Stmt::TryCatch {
                 body,
                 binding,
                 handler,
             } => {
                 if binding == self.local {
-                    self.bad = true;
+                    self.disqualify();
                     return;
                 }
                 self.visit_stmts(body);
@@ -795,23 +804,23 @@ impl Visit for LocalInitScan<'_> {
             }
             Stmt::FunctionDecl { name, params, body } => {
                 if name == self.local || params.iter().any(|p| p == self.local) {
-                    self.bad = true;
+                    self.disqualify();
                     return;
                 }
                 self.visit_stmts(body);
             }
-            Stmt::Raw(_) => self.bad = true,
+            Stmt::Raw(_) => self.disqualify(),
             _ => walk_stmt(self, s),
         }
     }
 
     fn visit_expr(&mut self, e: &Expr) {
-        if self.bad {
+        if self.is_disqualified() {
             return;
         }
         if let Expr::Arrow(params, _) = e {
             if params.iter().any(|p| p == self.local) {
-                self.bad = true;
+                self.disqualify();
                 return;
             }
         }
@@ -908,17 +917,13 @@ fn collect_read_only_aliases(
     impl Visit for AliasPass<'_, '_> {
         fn visit_stmt(&mut self, s: &Stmt) {
             match s {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    if let Expr::Ident(dst) = lhs.as_ref() {
-                        self.record(dst, rhs);
-                    }
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => {
+                    self.record(dst, rhs);
                 }
                 Stmt::ExprStmt(Expr::Seq(items)) => {
                     for item in items {
-                        if let Expr::Assign(lhs, rhs) = item {
-                            if let Expr::Ident(dst) = lhs.as_ref() {
-                                self.record(dst, rhs);
-                            }
+                        if let Expr::Assign(AssignTarget::Ident(dst), rhs) = item {
+                            self.record(dst, rhs);
                         }
                     }
                 }
@@ -1004,7 +1009,7 @@ impl ReadOnlyUseVerifier<'_, '_> {
                 if k == mires_jsast::ptr::BUF {
                     self.reads += 1;
                 } else {
-                    self.expr(v, false);
+                    self.visit_expr(v);
                 }
             }
         } else {
@@ -1033,12 +1038,12 @@ impl ReadOnlyUseVerifier<'_, '_> {
             ) {
                 self.reads += 1;
                 for idx in chain.idx_exprs {
-                    self.expr(idx, false);
+                    self.visit_expr(idx);
                 }
                 return;
             }
         }
-        self.expr(arg, false);
+        self.visit_expr(arg);
     }
 
     /// Handles binding/assignment to `local`, a slice alias, or a container alias.
@@ -1074,7 +1079,7 @@ impl ReadOnlyUseVerifier<'_, '_> {
                 {
                     self.reads += 1;
                     for idx in chain.idx_exprs {
-                        self.expr(idx, false);
+                        self.visit_expr(idx);
                     }
                     return true;
                 }
@@ -1085,19 +1090,19 @@ impl ReadOnlyUseVerifier<'_, '_> {
         false
     }
 
-    fn check_assign(&mut self, lhs: &Expr, rhs: &Expr) {
-        if let Expr::Ident(dst) = lhs {
+    fn check_assign(&mut self, lhs: &AssignTarget, rhs: &Expr) {
+        if let AssignTarget::Ident(dst) = lhs {
             if self.check_alias_write(dst, rhs) {
                 return;
             }
         }
-        self.expr(lhs, true);
-        self.expr(rhs, false);
+        self.visit_assign_target(lhs);
+        self.visit_expr(rhs);
     }
 
     /// Handles a projection chain rooted at `local` or an alias. Returns `true` if the expression
     /// was fully handled (either accepted as a leaf read or rejected as invalid/mutated).
-    fn check_proj_chain(&mut self, e: &Expr, is_lhs: bool) -> bool {
+    fn check_proj_chain(&mut self, e: &Expr) -> bool {
         let Some(chain) = extract_proj_chain(
             self.kind,
             e,
@@ -1107,10 +1112,6 @@ impl ReadOnlyUseVerifier<'_, '_> {
         ) else {
             return false;
         };
-        if is_lhs {
-            self.bad = true;
-            return true;
-        }
         match self
             .classifier
             .classify_chain(&chain, self.container_aliases)
@@ -1118,7 +1119,7 @@ impl ReadOnlyUseVerifier<'_, '_> {
             PathKind::Leaf => {
                 self.reads += 1;
                 for idx_expr in chain.idx_exprs {
-                    self.expr(idx_expr, false);
+                    self.visit_expr(idx_expr);
                 }
                 true
             }
@@ -1130,119 +1131,26 @@ impl ReadOnlyUseVerifier<'_, '_> {
         }
     }
 
-    fn expr(&mut self, e: &Expr, is_lhs: bool) {
-        if self.bad {
-            return;
+    fn is_mutated_table_base(&self, obj: &Expr) -> bool {
+        if matches!(obj, Expr::Ident(n) if self.is_tracked(n)) {
+            return true;
         }
-        match e {
-            Expr::Ident(name) => {
-                if self.is_tracked(name) {
-                    self.bad = true;
-                }
-            }
-            Expr::Index(obj, idx) => {
-                if self.check_proj_chain(e, is_lhs) {
-                    return;
-                }
-                self.expr(obj, false);
-                self.expr(idx, false);
-            }
-            Expr::Member(obj, prop) => {
-                if self.check_proj_chain(e, is_lhs) {
-                    return;
-                }
-                if let Expr::Ident(name) = obj.as_ref() {
-                    if matches!(
-                        self.kind,
-                        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray
-                    ) && !is_lhs
-                        && prop == "length"
-                        && name == self.local
-                    {
-                        self.reads += 1;
-                        return;
-                    }
-                    if matches!(
-                        self.kind,
-                        ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
-                    ) && self.slice_aliases.contains(name)
-                    {
-                        if !is_lhs
-                            && matches!(
-                                prop.as_str(),
-                                mires_jsast::ptr::OFF | mires_jsast::ptr::LEN
-                            )
-                        {
-                            self.reads += 1;
-                            return;
-                        }
-                        self.bad = true;
-                        return;
-                    }
-                }
-                self.expr(obj, false);
-            }
-            Expr::Call(callee, args)
-                if matches!(
-                    self.kind,
-                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
-                ) && is_rt_helper_callee(
-                    callee,
-                    self.classifier.const_env.shadowed,
-                    "ptr_eq",
-                    "$rt_ptr_eq",
-                ) && args.len() == 2 =>
-            {
-                for a in args {
-                    if matches!(a, Expr::Ident(n) if self.slice_aliases.contains(n)) {
-                        self.reads += 1;
-                    } else {
-                        self.expr(a, false);
-                    }
-                }
-            }
-            Expr::Call(callee, args)
-                if matches!(
-                    self.kind,
-                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
-                ) && is_rt_helper_callee(
-                    callee,
-                    self.classifier.const_env.shadowed,
-                    "compare_bytes",
-                    "$rt_compare_bytes",
-                ) && args.len() == 3 =>
-            {
-                for a in &args[..2] {
-                    self.check_readonly_ptr_arg(a);
-                }
-                self.expr(&args[2], false);
-            }
-            Expr::Call(callee, args) => {
-                if let Expr::Member(recv, _) | Expr::Index(recv, _) = callee.as_ref() {
-                    if self.is_tracked_container_expr(recv) {
-                        self.bad = true;
-                        return;
-                    }
-                }
-                self.expr(callee, false);
-                for a in args {
-                    self.expr(a, false);
-                }
-            }
-            Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-                self.expr(l, true);
-                self.expr(r, false);
-            }
-            Expr::Arrow(params, _) => {
-                if params.iter().any(|p| self.is_tracked(p)) {
-                    self.bad = true;
-                    return;
-                }
-                walk_expr(self, e);
-            }
-            Expr::Raw(_) => self.bad = true,
-            _ => walk_expr(self, e),
+        if matches!(
+            obj,
+            Expr::Member(base, prop)
+                if prop == mires_jsast::ptr::BUF
+                    && matches!(base.as_ref(), Expr::Ident(n) if self.slice_aliases.contains(n))
+        ) {
+            return true;
         }
+        extract_proj_chain(
+            self.kind,
+            obj,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        )
+        .is_some()
     }
 }
 
@@ -1258,7 +1166,7 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
                     if let Expr::Assign(lhs, rhs) = item {
                         self.check_assign(lhs, rhs);
                     } else {
-                        self.expr(item, false);
+                        self.visit_expr(item);
                     }
                     if self.bad {
                         return;
@@ -1267,7 +1175,7 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
             }
             Stmt::Let(n, Some(rhs)) => {
                 if !self.check_alias_write(n, rhs) {
-                    self.expr(rhs, false);
+                    self.visit_expr(rhs);
                 }
             }
             Stmt::Let(_, None) => {}
@@ -1275,7 +1183,7 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
                 for (n, init) in decls {
                     if let Some(rhs) = init {
                         if !self.check_alias_write(n, rhs) {
-                            self.expr(rhs, false);
+                            self.visit_expr(rhs);
                         }
                         if self.bad {
                             return;
@@ -1288,7 +1196,7 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
                     self.bad = true;
                     return;
                 }
-                self.expr(e, false);
+                self.visit_expr(e);
             }
             Stmt::TryCatch {
                 body,
@@ -1314,8 +1222,145 @@ impl Visit for ReadOnlyUseVerifier<'_, '_> {
         }
     }
 
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.bad {
+            return;
+        }
+        match target {
+            AssignTarget::Ident(name) => {
+                if self.is_tracked(name) {
+                    self.bad = true;
+                }
+            }
+            AssignTarget::Member(obj, _) => {
+                if self.is_mutated_table_base(obj) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_expr(obj);
+            }
+            AssignTarget::Index(obj, idx) => {
+                if self.is_mutated_table_base(obj) {
+                    self.bad = true;
+                    return;
+                }
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+        }
+    }
+
     fn visit_expr(&mut self, e: &Expr) {
-        self.expr(e, false);
+        if self.bad {
+            return;
+        }
+        match e {
+            Expr::Ident(name) => {
+                if self.is_tracked(name) {
+                    self.bad = true;
+                }
+            }
+            Expr::Index(obj, idx) => {
+                if self.check_proj_chain(e) {
+                    return;
+                }
+                self.visit_expr(obj);
+                self.visit_expr(idx);
+            }
+            Expr::Member(obj, prop) => {
+                if self.check_proj_chain(e) {
+                    return;
+                }
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray
+                    ) && prop == "length"
+                        && name == self.local
+                    {
+                        self.reads += 1;
+                        return;
+                    }
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                    ) && self.slice_aliases.contains(name)
+                    {
+                        if matches!(prop.as_str(), mires_jsast::ptr::OFF | mires_jsast::ptr::LEN) {
+                            self.reads += 1;
+                            return;
+                        }
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.visit_expr(obj);
+            }
+            Expr::Call(callee, args)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_rt_helper_callee(
+                    callee,
+                    self.classifier.const_env.shadowed,
+                    "ptr_eq",
+                    "$rt_ptr_eq",
+                ) && matches!(args.as_slice(), [ArgOrElem::Value(_), ArgOrElem::Value(_)]) =>
+            {
+                for a in args {
+                    if matches!(a, ArgOrElem::Value(Expr::Ident(n)) if self.slice_aliases.contains(n))
+                    {
+                        self.reads += 1;
+                    } else {
+                        self.visit_expr(a.expr());
+                    }
+                }
+            }
+            Expr::Call(callee, args)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_rt_helper_callee(
+                    callee,
+                    self.classifier.const_env.shadowed,
+                    "compare_bytes",
+                    "$rt_compare_bytes",
+                ) && matches!(
+                    args.as_slice(),
+                    [
+                        ArgOrElem::Value(_),
+                        ArgOrElem::Value(_),
+                        ArgOrElem::Value(_)
+                    ]
+                ) =>
+            {
+                for a in &args[..2] {
+                    self.check_readonly_ptr_arg(a.expr());
+                }
+                self.visit_expr(args[2].expr());
+            }
+            Expr::Call(callee, args) => {
+                if let Expr::Member(recv, _) | Expr::Index(recv, _) = callee.as_ref() {
+                    if self.is_tracked_container_expr(recv) {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a.expr());
+                }
+            }
+            Expr::Arrow(params, _) => {
+                if params.iter().any(|p| self.is_tracked(p)) {
+                    self.bad = true;
+                    return;
+                }
+                walk_expr(self, e);
+            }
+            Expr::Raw(_) => self.bad = true,
+            _ => walk_expr(self, e),
+        }
     }
 }
 
@@ -1334,15 +1379,10 @@ pub(super) fn find_read_only_local_init(
         kind,
         allow_bigint,
         const_env,
-        decl_count: 0,
-        found_init: None,
-        bad: false,
+        state: None,
     };
     scan.visit_stmts(body);
-    if scan.bad || scan.decl_count != 1 {
-        return None;
-    }
-    let (init_expr, nested_elems) = scan.found_init?;
+    let (init_expr, nested_elems) = scan.state.and_then(LocalBindingState::into_bound)?;
     let elems = table_elements(kind, &init_expr)?;
     let mut classifier = PathClassifier::new(elems, allow_bigint, *const_env);
 
@@ -1377,8 +1417,8 @@ pub(super) fn strip_hoisted_table_stmts(
         fn is_hoisted_init_assign(&self, expr: &Expr) -> bool {
             matches!(
                 expr,
-                Expr::Assign(lhs, rhs)
-                    if matches!(lhs.as_ref(), Expr::Ident(n) if self.hoisted.contains(n))
+                Expr::Assign(AssignTarget::Ident(n), rhs)
+                    if self.hoisted.contains(n)
                         && (is_scalar_array_lit(rhs, self.min_len, true)
                             || is_nested_const_array_lit(rhs, 8, true, self.const_env)
                             || is_pure_const_slice_lit(rhs, true, self.const_env).is_some())
@@ -1471,7 +1511,28 @@ fn exact_f64_lit(expr: &Expr) -> Option<f64> {
     }
 }
 
-fn typed_num_array_ctor(elems: &[Expr], min_len: usize) -> Option<&'static str> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScalarTypedArray {
+    Uint8,
+    Uint16,
+    Int32,
+    Uint32,
+    Float64,
+}
+
+impl ScalarTypedArray {
+    const fn js_ctor(self) -> &'static str {
+        match self {
+            Self::Uint8 => "Uint8Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+}
+
+fn classify_typed_num_array(elems: &[ArgOrElem], min_len: usize) -> Option<ScalarTypedArray> {
     if elems.len() < min_len {
         return None;
     }
@@ -1479,6 +1540,7 @@ fn typed_num_array_ctor(elems: &[Expr], min_len: usize) -> Option<&'static str> 
     let mut max_v = i64::MIN;
     let mut all_int = true;
     for e in elems {
+        let e = e.as_value()?;
         if let Some(v) = exact_int_lit(e) {
             min_v = min_v.min(v);
             max_v = max_v.max(v);
@@ -1489,17 +1551,20 @@ fn typed_num_array_ctor(elems: &[Expr], min_len: usize) -> Option<&'static str> 
     }
     if all_int {
         if min_v >= 0 && max_v <= 255 {
-            return Some("Uint8Array");
+            return Some(ScalarTypedArray::Uint8);
         } else if min_v >= 0 && max_v <= 65535 {
-            return Some("Uint16Array");
+            return Some(ScalarTypedArray::Uint16);
         } else if min_v >= i64::from(i32::MIN) && max_v <= i64::from(i32::MAX) {
-            return Some("Int32Array");
+            return Some(ScalarTypedArray::Int32);
         } else if min_v >= 0 && max_v <= i64::from(u32::MAX) {
-            return Some("Uint32Array");
+            return Some(ScalarTypedArray::Uint32);
         }
     }
-    if elems.iter().all(|e| exact_f64_lit(e).is_some()) {
-        Some("Float64Array")
+    if elems
+        .iter()
+        .all(|e| e.as_value().is_some_and(|e| exact_f64_lit(e).is_some()))
+    {
+        Some(ScalarTypedArray::Float64)
     } else {
         None
     }
@@ -1507,8 +1572,8 @@ fn typed_num_array_ctor(elems: &[Expr], min_len: usize) -> Option<&'static str> 
 
 pub(super) fn wrap_typed_num_array(expr: Expr, min_len: usize) -> Expr {
     if let Expr::Array(ref elems) = expr {
-        if let Some(ctor) = typed_num_array_ctor(elems, min_len) {
-            return Expr::New(Box::new(Expr::Ident(ctor.to_owned())), vec![expr]);
+        if let Some(kind) = classify_typed_num_array(elems, min_len) {
+            return jsast::new(jsast::id(kind.js_ctor()), vec![expr]);
         }
     }
     expr
@@ -1524,7 +1589,8 @@ pub(super) fn disqualify_non_lowered_refs(
 ) {
     let lowered_ok: BTreeSet<&JsName> = lowered
         .iter()
-        .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
+        .map(LoweredEntry::from_row)
+        .filter_map(|entry| entry.item().map(|_| entry.name))
         .collect();
     for item in table.values() {
         if !live.contains(&item.name) || lowered_ok.contains(&item.name) {
@@ -1563,50 +1629,6 @@ pub(super) fn filter_readonly_array_items(
                 self.disqualified.insert(id.to_owned());
             }
         }
-
-        fn expr(&mut self, e: &Expr, is_lhs: bool) {
-            if self.disqualified.len() == self.cands.len() {
-                return;
-            }
-            match e {
-                Expr::Ident(id) => {
-                    self.disqualify(id);
-                }
-                Expr::Index(obj, idx) => {
-                    if !is_lhs {
-                        if let Expr::Ident(id) = obj.as_ref() {
-                            if self.cands.contains(id) {
-                                self.expr(idx, false);
-                                return;
-                            }
-                        }
-                    }
-                    self.expr(obj, false);
-                    self.expr(idx, false);
-                }
-                Expr::Member(obj, prop) => {
-                    if !is_lhs && prop == "length" {
-                        if let Expr::Ident(id) = obj.as_ref() {
-                            if self.cands.contains(id) {
-                                return;
-                            }
-                        }
-                    }
-                    self.expr(obj, false);
-                }
-                Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-                    self.expr(l, true);
-                    self.expr(r, false);
-                }
-                Expr::Arrow(params, _) => {
-                    for p in params {
-                        self.disqualify(p);
-                    }
-                    walk_expr(self, e);
-                }
-                _ => walk_expr(self, e),
-            }
-        }
     }
     impl Visit for UseChecker<'_> {
         fn visit_stmt(&mut self, s: &Stmt) {
@@ -1615,13 +1637,13 @@ pub(super) fn filter_readonly_array_items(
             }
             match s {
                 Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.aliases.is_empty() => {
-                    if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+                    if let (AssignTarget::Ident(dst), Expr::Ident(src)) = (lhs, rhs.as_ref()) {
                         if self.aliases.get(dst).is_some_and(|t| t == src) {
                             return;
                         }
                     }
-                    self.expr(lhs, true);
-                    self.expr(rhs, false);
+                    self.visit_assign_target(lhs);
+                    self.visit_expr(rhs);
                     return;
                 }
                 Stmt::Const(n, _) | Stmt::Let(n, _) => {
@@ -1645,8 +1667,55 @@ pub(super) fn filter_readonly_array_items(
             }
             walk_stmt(self, s);
         }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.disqualified.len() == self.cands.len() {
+                return;
+            }
+            match target {
+                AssignTarget::Ident(id) => self.disqualify(id),
+                AssignTarget::Member(obj, _) => self.visit_expr(obj),
+                AssignTarget::Index(obj, idx) => {
+                    self.visit_expr(obj);
+                    self.visit_expr(idx);
+                }
+            }
+        }
         fn visit_expr(&mut self, e: &Expr) {
-            self.expr(e, false);
+            if self.disqualified.len() == self.cands.len() {
+                return;
+            }
+            match e {
+                Expr::Ident(id) => {
+                    self.disqualify(id);
+                }
+                Expr::Index(obj, idx) => {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        if self.cands.contains(id) {
+                            self.visit_expr(idx);
+                            return;
+                        }
+                    }
+                    self.visit_expr(obj);
+                    self.visit_expr(idx);
+                }
+                Expr::Member(obj, prop) => {
+                    if prop == "length" {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            if self.cands.contains(id) {
+                                return;
+                            }
+                        }
+                    }
+                    self.visit_expr(obj);
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                    walk_expr(self, e);
+                }
+                _ => walk_expr(self, e),
+            }
         }
     }
 
@@ -1655,11 +1724,13 @@ pub(super) fn filter_readonly_array_items(
     let disqualified_chunks: Vec<BTreeSet<String>> = crate::par::map(&chunks, |range| {
         let mut disqualified = BTreeSet::new();
         let empty_aliases = BTreeMap::new();
-        for (item_name, res, _, _) in &lowered[range.clone()] {
+        for row in &lowered[range.clone()] {
             if disqualified.len() == cand_snapshot.len() {
                 break;
             }
-            let Ok(item) = res else { continue };
+            let entry = LoweredEntry::from_row(row);
+            let item_name = entry.name;
+            let Some(item) = entry.item() else { continue };
             if cand_snapshot.contains(item_name.as_str()) {
                 // Skip scanning the candidate's own top-level declaration.
                 continue;
@@ -1710,14 +1781,16 @@ pub(super) fn upgrade_readonly_static_int_arrays(
     exclusions: &ProgramExclusions,
 ) {
     let mut cands: BTreeSet<String> = BTreeSet::new();
-    for (item_name, res, _, _) in lowered.iter() {
-        let Ok(item) = res else { continue };
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let item_name = entry.name;
+        let Some(item) = entry.item() else { continue };
         if !live.contains(item_name) {
             continue;
         }
         if table
             .get(item_name)
-            .is_some_and(|t| t.linkage.exported || t.kind == ItemKind::Import)
+            .is_some_and(|t| t.linkage.is_exported() || t.kind == ItemKind::Import)
         {
             continue;
         }
@@ -1730,7 +1803,7 @@ pub(super) fn upgrade_readonly_static_int_arrays(
             _ => None,
         };
         let Some(elems) = arr_opt else { continue };
-        if typed_num_array_ctor(elems, 4).is_some()
+        if classify_typed_num_array(elems, 4).is_some()
             && !exclusions.raw_tokens.contains(item_name.as_str())
         {
             cands.insert(item_name.as_str().to_owned());
@@ -1746,11 +1819,15 @@ pub(super) fn upgrade_readonly_static_int_arrays(
         return;
     }
 
-    for (item_name, res, _, _) in lowered.iter_mut() {
+    for row in lowered.iter_mut() {
+        let mut entry = LoweredEntryMut::from_row(row);
+        let item_name = entry.name;
         if !cands.contains(item_name.as_str()) {
             continue;
         }
-        let Ok(item) = res else { continue };
+        let Some(item) = entry.item_mut() else {
+            continue;
+        };
         let decl = std::mem::replace(&mut item.decl, Stmt::Comment(String::new()));
         let upgraded = match decl {
             Stmt::Let(n, Some(arr)) | Stmt::Const(n, arr) => {

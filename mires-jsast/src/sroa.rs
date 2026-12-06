@@ -23,8 +23,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArrowBody, BinOp, Expr, Stmt, Visit,
-    VisitMut,
+    self, walk_assign_target, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt,
+    walk_stmt_mut, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, Visit, VisitMut,
 };
 use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
 
@@ -51,7 +51,7 @@ pub fn optimize_jir_for_speed_tracked(
     str_repr: StrRepr,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_rounds(decl, mode, target, str_repr, speed_priority, 8, false, true)
+    optimize_jir_with_mode(decl, mode, target, str_repr, speed_priority, SroaMode::Full)
 }
 
 /// Fast single-round SROA variant for throwaway cost-pricing probes (`!final_lowering`): skips
@@ -64,103 +64,193 @@ pub fn optimize_jir_for_probe_tracked(
     str_repr: StrRepr,
     speed_priority: bool,
 ) -> (Stmt, bool) {
-    optimize_jir_with_rounds(decl, mode, target, str_repr, speed_priority, 1, true, false)
+    optimize_jir_with_mode(
+        decl,
+        mode,
+        target,
+        str_repr,
+        speed_priority,
+        SroaMode::Probe,
+    )
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal SROA driver shared by final emission and probe sizing"
-)]
-fn optimize_jir_with_rounds(
+/// Execution policy for iterative JIR-AST SROA rounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SroaMode {
+    /// Final emission: peel up to 8 layers, price copy-component forwarding, and keep peeling
+    /// past rejected intermediate rounds so deeper layers can still win.
+    Full,
+    /// Single-round cost-pricing probe: skip copy-component pricing, accept non-splitting
+    /// simplifications directly, and stop on first rejection.
+    Probe,
+}
+
+impl SroaMode {
+    const fn max_rounds(self) -> usize {
+        match self {
+            Self::Full => 8,
+            Self::Probe => 1,
+        }
+    }
+
+    const fn allow_copy_components(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    const fn accept_without_split_directly(self) -> bool {
+        matches!(self, Self::Probe)
+    }
+
+    const fn stop_on_reject(self) -> bool {
+        matches!(self, Self::Probe)
+    }
+}
+
+/// Lazy pre-round AST snapshot slot passed into the sub-passes of one SROA round.
+///
+/// Replaces `Option<&mut Option<Stmt>>`: avoids cloning the function declaration when no sub-pass
+/// mutates it, and captures at most once before the first mutating sub-pass in a round.
+enum SnapshotSink {
+    /// An earlier best AST is already saved in [`BestState::SavedBest`]; no snapshot is needed.
+    Skip,
+    /// `rewritten` is currently the best AST; capture a clone before the first mutation.
+    Pending,
+    /// Pre-round AST already captured by an earlier sub-pass in this round.
+    Captured(Stmt),
+}
+
+impl SnapshotSink {
+    fn capture_fn(&mut self, name: &str, params: &[String], body: &[Stmt]) {
+        if matches!(self, Self::Pending) {
+            *self = Self::Captured(Stmt::FunctionDecl {
+                name: name.to_owned(),
+                params: params.to_vec(),
+                body: body.to_vec(),
+            });
+        }
+    }
+}
+
+/// Algebraic state of the best AST and cost baseline observed across iterative SROA rounds.
+///
+/// Makes uninitialized baselines, missing saved snapshots, and contradictory `best_is_rewritten`
+/// flags unrepresentable.
+enum BestState {
+    /// No iterative round has mutated `rewritten` yet; costs have not been measured.
+    Initial,
+    /// `rewritten` itself is currently the best candidate.
+    CurrentBest { start: SroaCost, best: SroaCost },
+    /// An earlier snapshot `decl` remains strictly better than the speculative `rewritten`.
+    SavedBest {
+        start: SroaCost,
+        best: SroaCost,
+        decl: Stmt,
+    },
+}
+
+impl BestState {
+    fn snapshot_sink(&self) -> SnapshotSink {
+        match self {
+            Self::Initial | Self::CurrentBest { .. } => SnapshotSink::Pending,
+            Self::SavedBest { .. } => SnapshotSink::Skip,
+        }
+    }
+
+    fn finish(self, rewritten: Stmt) -> Stmt {
+        match self {
+            Self::Initial | Self::CurrentBest { .. } => rewritten,
+            Self::SavedBest { decl, .. } => decl,
+        }
+    }
+}
+
+fn is_better_sroa_cost(
+    next: SroaCost,
+    cur_best: SroaCost,
+    start: SroaCost,
+    speed_priority: bool,
+) -> bool {
+    if speed_priority {
+        (next.in_loop < cur_best.in_loop && next.compact <= cur_best.compact.saturating_add(512))
+            || (next.in_loop <= cur_best.in_loop && next.compact < cur_best.compact)
+    } else {
+        next.compact < cur_best.compact
+            || (next.in_loop == 0
+                && start.in_loop > 0
+                && next.compact <= start.compact.saturating_add(256)
+                && cur_best.in_loop > 0)
+    }
+}
+
+fn optimize_jir_with_mode(
     decl: Stmt,
     mode: OptimizerMode,
     target: EcmaTarget,
     str_repr: StrRepr,
     speed_priority: bool,
-    max_rounds: usize,
-    stop_on_reject: bool,
-    allow_copy_components: bool,
+    sroa_mode: SroaMode,
 ) -> (Stmt, bool) {
     if mode == OptimizerMode::Off {
         return (decl, false);
     }
 
     let mut rewritten = rewrite_stmt(decl);
-    let mut start_cost: Option<SroaCost> = None;
-    let mut best_decl: Option<Stmt> = None;
-    let mut best_cost: Option<SroaCost> = None;
-    let mut best_is_rewritten = true;
+    let mut best = BestState::Initial;
     let mut any_accepted = false;
-    for _ in 0..max_rounds {
-        let capture_snapshot = best_is_rewritten;
-        let mut snapshot: Option<Stmt> = None;
-        let pod_changed = scalarize_pod_init_slots_in_place(
-            &mut rewritten,
-            capture_snapshot.then_some(&mut snapshot),
-        );
+    for _ in 0..sroa_mode.max_rounds() {
+        let mut snapshot = best.snapshot_sink();
+        let pod_changed = scalarize_pod_init_slots_in_place(&mut rewritten, &mut snapshot);
         let alias_changed = forward_stable_aliases_in_place(
             &mut rewritten,
             target,
             str_repr,
-            allow_copy_components,
-            (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
+            sroa_mode.allow_copy_components(),
+            &mut snapshot,
         );
-        let split_changed = split_locals_in_place(
-            &mut rewritten,
-            true,
-            (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
-        );
+        let split_changed = split_locals_in_place(&mut rewritten, true, &mut snapshot);
         if !pod_changed && !alias_changed && !split_changed {
             break;
         }
         // In single-round probe mode without `split_locals`, `pod_init_slot` and direct alias
         // forwarding strictly simplify/shrink without risk of splitting bloat; skip two full JS
         // pretty-prints (`sroa_cost`) and accept directly.
-        if stop_on_reject && max_rounds == 1 && !split_changed {
+        if sroa_mode.accept_without_split_directly() && !split_changed {
             any_accepted = true;
             break;
         }
-        if capture_snapshot {
-            let prev = snapshot
-                .take()
-                .expect("snapshot captured before first SROA rewrite in round");
-            if start_cost.is_none() {
+        let (start_cost, cur_best_cost, saved_decl) = match (best, snapshot) {
+            (BestState::Initial, SnapshotSink::Captured(prev)) => {
                 let cost = sroa_cost(&prev, target, str_repr);
-                start_cost = Some(cost);
-                best_cost = Some(cost);
+                (cost, cost, prev)
             }
-            best_decl = Some(prev);
-            best_is_rewritten = false;
-        }
-        let sc = start_cost.expect("start_cost initialized on first change");
-        let cur_best_cost = best_cost.as_mut().expect("best_cost initialized");
-        let next_cost = sroa_cost(&rewritten, target, str_repr);
-        let accepted = if speed_priority {
-            (next_cost.in_loop < cur_best_cost.in_loop
-                && next_cost.compact <= cur_best_cost.compact.saturating_add(512))
-                || (next_cost.in_loop <= cur_best_cost.in_loop
-                    && next_cost.compact < cur_best_cost.compact)
-        } else {
-            next_cost.compact < cur_best_cost.compact
-                || (next_cost.in_loop == 0
-                    && sc.in_loop > 0
-                    && next_cost.compact <= sc.compact.saturating_add(256)
-                    && cur_best_cost.in_loop > 0)
+            (BestState::CurrentBest { start, best }, SnapshotSink::Captured(prev)) => {
+                (start, best, prev)
+            }
+            (BestState::SavedBest { start, best, decl }, _) => (start, best, decl),
+            (state, _) => {
+                best = state;
+                break;
+            }
         };
-        if accepted {
-            best_decl = None;
-            best_is_rewritten = true;
-            *cur_best_cost = next_cost;
+        let next_cost = sroa_cost(&rewritten, target, str_repr);
+        if is_better_sroa_cost(next_cost, cur_best_cost, start_cost, speed_priority) {
+            best = BestState::CurrentBest {
+                start: start_cost,
+                best: next_cost,
+            };
             any_accepted = true;
-        } else if stop_on_reject {
-            break;
+        } else {
+            best = BestState::SavedBest {
+                start: start_cost,
+                best: cur_best_cost,
+                decl: saved_decl,
+            };
+            if sroa_mode.stop_on_reject() {
+                break;
+            }
         }
     }
-    let mut result = if best_is_rewritten {
-        rewritten
-    } else {
-        best_decl.expect("best_decl captured when !best_is_rewritten")
-    };
+    let mut result = best.finish(rewritten);
     sink_boxed_array_inits_in_place(&mut result);
     // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
     // fresh-literal copies even when no iterative round accepted; report `true` unless the pass
@@ -248,7 +338,7 @@ impl FreshAllocations {
 impl Visit for FreshAllocations {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::LoopForever(_, body) => {
+            Stmt::LoopForever(body) => {
                 self.depth += 1;
                 self.visit_stmts(body);
                 self.depth -= 1;
@@ -349,7 +439,7 @@ fn forward_elements(expr: Expr) -> Expr {
     let Expr::Call(callee, args) = &expr else {
         return expr;
     };
-    let [Expr::Array(items)] = args.as_slice() else {
+    let [ArgOrElem::Value(Expr::Array(items))] = args.as_slice() else {
         return expr;
     };
     let Expr::Arrow(params, ArrowBody::Expr(body)) = callee.as_ref() else {
@@ -358,16 +448,26 @@ fn forward_elements(expr: Expr) -> Expr {
     let [param] = params.as_slice() else {
         return expr;
     };
+    let mut plain_items = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(value) = item.as_value() else {
+            return expr;
+        };
+        plain_items.push(value.clone());
+    }
     let mut reads = Vec::new();
     if !indexed_reads_in_order(body, param, &mut reads) {
         return expr;
     }
-    if reads.len() != items.len() || reads.iter().copied().ne(0..items.len()) {
+    if reads.len() != plain_items.len() || reads.iter().copied().ne(0..plain_items.len()) {
         return expr;
     }
-    let mut items = items.clone();
     let mut body = body.as_ref().clone();
-    substitute(&mut body, param, &mut items.iter_mut().map(Some).collect());
+    substitute(
+        &mut body,
+        param,
+        &mut plain_items.iter_mut().map(Some).collect(),
+    );
     body
 }
 
@@ -411,7 +511,11 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
         Expr::Object(entries) => entries
             .iter()
             .all(|(_, value)| indexed_reads_in_order(value, param, reads)),
-        Expr::Array(items) | Expr::Seq(items) => items
+        Expr::Array(items) => items.iter().all(|item| {
+            item.as_value()
+                .is_some_and(|e| indexed_reads_in_order(e, param, reads))
+        }),
+        Expr::Seq(items) => items
             .iter()
             .all(|item| indexed_reads_in_order(item, param, reads)),
         Expr::Call(..)
@@ -420,7 +524,6 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
         | Expr::CompoundAssign(..)
         | Expr::Cond(..)
         | Expr::Arrow(..)
-        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }
@@ -453,7 +556,12 @@ fn substitute(expr: &mut Expr, param: &str, replacements: &mut Vec<Option<&mut E
                 substitute(value, param, replacements);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                substitute(item.expr_mut(), param, replacements);
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 substitute(item, param, replacements);
             }
@@ -488,7 +596,13 @@ struct AliasFacts {
 /// in this body. Nested paths need a separate proof for each intermediate object.
 #[cfg(test)]
 fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
-    forward_stable_aliases_in_place(&mut decl, EcmaTarget::Es2018, StrRepr::Bytes, true, None);
+    forward_stable_aliases_in_place(
+        &mut decl,
+        EcmaTarget::Es2018,
+        StrRepr::Bytes,
+        true,
+        &mut SnapshotSink::Skip,
+    );
     decl
 }
 
@@ -497,7 +611,7 @@ fn forward_stable_aliases_in_place(
     target: EcmaTarget,
     str_repr: StrRepr,
     allow_copy_components: bool,
-    snapshot: Option<&mut Option<Stmt>>,
+    snapshot: &mut SnapshotSink,
 ) -> bool {
     const COPY_COMPONENT_MIN_COMPACT_SAVING: u64 = 32;
 
@@ -591,9 +705,8 @@ fn forward_stable_aliases_in_place(
                         Some(RawShape::Object(_))
                     )
                     || !uses[&canonical.root]
-                        .written
-                        .iter()
-                        .all(|fields| fields.contains(field))
+                        .as_object()
+                        .is_some_and(|obj| obj.written.iter().all(|fields| fields.contains(field)))
                     || facts.member_writes.contains(field)
                 {
                     continue;
@@ -622,15 +735,7 @@ fn forward_stable_aliases_in_place(
     if forwarded.is_empty() {
         return false;
     }
-    if let Some(slot) = snapshot {
-        if slot.is_none() {
-            *slot = Some(Stmt::FunctionDecl {
-                name: name.clone(),
-                params: params.clone(),
-                body: body.clone(),
-            });
-        }
-    }
+    snapshot.capture_fn(name, params, body);
     rewrite_alias_stmts_in_place(body, &forwarded)
 }
 
@@ -763,6 +868,21 @@ fn fixed_path(expr: &Expr) -> Option<FixedPath> {
     }
 }
 
+fn fixed_path_target(target: &AssignTarget) -> Option<FixedPath> {
+    match target {
+        AssignTarget::Ident(root) => Some(FixedPath {
+            root: root.clone(),
+            fields: Vec::new(),
+        }),
+        AssignTarget::Member(object, field) => {
+            let mut path = fixed_path(object)?;
+            path.fields.push(field.clone());
+            Some(path)
+        }
+        AssignTarget::Index(..) => None,
+    }
+}
+
 impl Visit for AliasFacts {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         match stmt {
@@ -804,7 +924,7 @@ impl Visit for AliasFacts {
     fn visit_expr(&mut self, expr: &Expr) {
         match expr {
             Expr::Assign(target, value) => {
-                if let Some(path) = fixed_path(target) {
+                if let Some(path) = fixed_path_target(target) {
                     if let Some(field) = path.fields.last() {
                         self.member_writes.insert(field.clone());
                     } else {
@@ -814,7 +934,7 @@ impl Visit for AliasFacts {
                 walk_expr(self, expr);
             }
             Expr::CompoundAssign(_, target, _) => {
-                if let Some(path) = fixed_path(target) {
+                if let Some(path) = fixed_path_target(target) {
                     if let Some(field) = path.fields.last() {
                         self.member_writes.insert(field.clone());
                     } else {
@@ -868,8 +988,7 @@ impl AliasRewriter<'_> {
     fn is_alias_assign(&self, expr: &Expr) -> bool {
         matches!(
             expr,
-            Expr::Assign(target, _)
-                if matches!(target.as_ref(), Expr::Ident(name) if self.aliases.contains_key(name))
+            Expr::Assign(AssignTarget::Ident(name), _) if self.aliases.contains_key(name)
         )
     }
 
@@ -949,7 +1068,7 @@ impl VisitMut for AliasRewriter<'_> {
             // In value position (e.g. `Math.imul($t = cur$0, x)`), an assignment evaluates to its
             // assigned value, NOT `undefined`; substitute the forwarded canonical path directly.
             Expr::Assign(target, _) => {
-                if let Expr::Ident(name) = target.as_ref() {
+                if let AssignTarget::Ident(name) = target {
                     if let Some(path) = self.aliases.get(name) {
                         self.changed = true;
                         *expr = path_expr(path);
@@ -1004,12 +1123,6 @@ const MAX_ARRAY_LEN: usize = 10;
 /// Maximum fixed array length for copied array components (`x = y`).
 const MAX_EXTENDED_ARRAY_COPY_LEN: usize = 4;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AggregateKind {
-    Object,
-    Array,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum RawShape {
     Object(Vec<String>),
@@ -1056,50 +1169,181 @@ fn classify_buf_source(expr: &Expr) -> BufSource {
     }
 }
 
-/// What one function-scoped local is used for, as far as splitting it is concerned.
+/// In-place property mutation state for an object local.
+///
+/// Makes `stores_buf == true && stores_field == false` unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ObjectFieldStore {
+    /// No in-place property assignment observed.
+    #[default]
+    None,
+    /// In-place assignment to a non-`$b` property observed (`local.field = ...`).
+    NonBufField,
+    /// In-place assignment to `$b` (and possibly other properties) observed (`local.$b = ...`).
+    IncludesBuf,
+}
+
+impl ObjectFieldStore {
+    const fn any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    const fn stores_buf(self) -> bool {
+        matches!(self, Self::IncludesBuf)
+    }
+
+    fn record(&mut self, is_buf: bool) {
+        if is_buf {
+            *self = Self::IncludesBuf;
+        } else if *self == Self::None {
+            *self = Self::NonBufField;
+        }
+    }
+}
+
+/// Usage facts for a local classified as an object aggregate.
 #[derive(Default)]
-struct LocalUse {
-    /// Whether this local has been used as an object aggregate or a fixed-length array aggregate.
-    /// Mixing the two marks the local opaque.
-    kind: Option<AggregateKind>,
+struct ObjectLocalUse {
     /// The field names of each whole-value object assignment, in the order the literal writes them.
     written: Vec<Vec<String>>,
     /// The `$b` buffer sources observed in whole-value object assignments to this local.
     written_bufs: Vec<BufSource>,
-    /// The lengths of each whole-value fixed-length array assignment.
-    written_array_lens: Vec<usize>,
-    /// Other locals assigned to this local as a whole value. A connected group can be split
-    /// together, turning the copy into one assignment per lane.
-    copies: BTreeSet<String>,
     /// Other locals compared with this one by `__rt.ptr_eq`. Pointer identity is the scalar
     /// `buf`/`off`/`sc` tuple, so a connected record group can compare those lanes directly.
     pointer_eq: BTreeSet<String>,
+    /// The field names read or written through an object local.
+    fields: BTreeSet<String>,
     /// Whether a literal assignment reads the previous value of this local one lane at a time.
     /// This is safe to split, but belongs to the bounded small-product extension rather than the
     /// historical same-literal rule.
     self_update: bool,
-    /// The field names read or written through an object local.
-    fields: BTreeSet<String>,
+    /// Whether a field (and specifically `$b`) of the local is assigned in place.
+    field_store: ObjectFieldStore,
+}
+
+/// Usage facts for a local classified as a fixed-length array aggregate.
+#[derive(Default)]
+struct ArrayLocalUse {
+    /// The lengths of each whole-value fixed-length array assignment.
+    written_lens: Vec<usize>,
     /// Constant integer indices read or written through an array local.
-    array_indices: BTreeSet<usize>,
-    /// Whether a field/element of the local is assigned in place: `local.field = ...`,
-    /// `local[k] = ...`, or compound assignments. Splitting turns a whole-local copy into one copy
-    /// per lane, which means the same as the JavaScript assignment only while the shared object is
-    /// never changed in place.
-    stores_field: bool,
-    /// Whether the `$b` lane of this local is directly assigned in place (`local.$b = ...`).
-    stores_buf: bool,
-    /// Whether the local is used in any way that is not one whole-value assignment or one lane.
-    opaque: bool,
+    indices: BTreeSet<usize>,
+    /// Whether a literal assignment reads the previous value of this local one lane at a time.
+    self_update: bool,
+    /// Whether an element of the local is assigned in place (`local[k] = ...`).
+    stores_elem: bool,
+}
+
+/// Exclusive aggregate classification of a function-scoped local during SROA collection.
+///
+/// Replaces the flat tagged-union fields on [`LocalUse`] so contradictory object/array/opaque
+/// states cannot be constructed.
+#[derive(Default)]
+enum LocalUseState {
+    /// No object- or array-specific access observed yet (may still have whole-local copies).
+    #[default]
+    Undetermined,
+    /// Used exclusively as an object aggregate.
+    Object(ObjectLocalUse),
+    /// Used exclusively as a fixed-length array aggregate.
+    Array(ArrayLocalUse),
+    /// Used in a way incompatible with scalar replacement.
+    Opaque,
+}
+
+/// What one function-scoped local is used for, as far as splitting it is concerned.
+#[derive(Default)]
+struct LocalUse {
+    /// Other locals assigned to this local as a whole value (`this = source`).
+    ///
+    /// Kept alongside [`LocalUseState`] so whole-local copy edges stay visible to connected
+    /// components even after one endpoint transitions to [`LocalUseState::Opaque`].
+    copies: BTreeSet<String>,
+    /// Mutually exclusive aggregate classification for this local.
+    state: LocalUseState,
 }
 
 impl LocalUse {
-    fn note_kind(&mut self, kind: AggregateKind) {
-        match self.kind {
-            None => self.kind = Some(kind),
-            Some(existing) if existing == kind => {}
-            Some(_) => self.opaque = true,
+    fn is_opaque(&self) -> bool {
+        matches!(self.state, LocalUseState::Opaque)
+    }
+
+    fn mark_opaque(&mut self) {
+        self.state = LocalUseState::Opaque;
+    }
+
+    fn as_object(&self) -> Option<&ObjectLocalUse> {
+        match &self.state {
+            LocalUseState::Object(obj) => Some(obj),
+            _ => None,
         }
+    }
+
+    fn as_array(&self) -> Option<&ArrayLocalUse> {
+        match &self.state {
+            LocalUseState::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    fn as_object_mut(&mut self) -> Option<&mut ObjectLocalUse> {
+        match self.state {
+            LocalUseState::Opaque => return None,
+            LocalUseState::Array(_) => {
+                self.state = LocalUseState::Opaque;
+                return None;
+            }
+            LocalUseState::Undetermined => {
+                self.state = LocalUseState::Object(ObjectLocalUse::default());
+            }
+            LocalUseState::Object(_) => {}
+        }
+        match &mut self.state {
+            LocalUseState::Object(obj) => Some(obj),
+            _ => None,
+        }
+    }
+
+    fn as_array_mut(&mut self) -> Option<&mut ArrayLocalUse> {
+        match self.state {
+            LocalUseState::Opaque => return None,
+            LocalUseState::Object(_) => {
+                self.state = LocalUseState::Opaque;
+                return None;
+            }
+            LocalUseState::Undetermined => {
+                self.state = LocalUseState::Array(ArrayLocalUse::default());
+            }
+            LocalUseState::Array(_) => {}
+        }
+        match &mut self.state {
+            LocalUseState::Array(arr) => Some(arr),
+            _ => None,
+        }
+    }
+
+    fn has_literal_writes(&self) -> bool {
+        match &self.state {
+            LocalUseState::Object(obj) => !obj.written.is_empty(),
+            LocalUseState::Array(arr) => !arr.written_lens.is_empty(),
+            LocalUseState::Undetermined | LocalUseState::Opaque => false,
+        }
+    }
+
+    fn stores_lane(&self) -> bool {
+        match &self.state {
+            LocalUseState::Object(obj) => obj.field_store.any(),
+            LocalUseState::Array(arr) => arr.stores_elem,
+            LocalUseState::Undetermined | LocalUseState::Opaque => false,
+        }
+    }
+
+    fn peers(&self) -> impl Iterator<Item = &String> {
+        let ptr_eq = match &self.state {
+            LocalUseState::Object(obj) => Some(&obj.pointer_eq),
+            _ => None,
+        };
+        self.copies.iter().chain(ptr_eq.into_iter().flatten())
     }
 }
 
@@ -1126,14 +1370,14 @@ fn const_array_index(expr: &Expr) -> Option<usize> {
 /// binding out of the block it belongs to.
 #[cfg(test)]
 fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
-    split_locals_in_place(&mut decl, allow_extended, None);
+    split_locals_in_place(&mut decl, allow_extended, &mut SnapshotSink::Skip);
     decl
 }
 
 fn split_locals_in_place(
     decl: &mut Stmt,
     allow_extended: bool,
-    snapshot: Option<&mut Option<Stmt>>,
+    snapshot: &mut SnapshotSink,
 ) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
@@ -1192,15 +1436,7 @@ fn split_locals_in_place(
     if split.is_empty() {
         return false;
     }
-    if let Some(slot) = snapshot {
-        if slot.is_none() {
-            *slot = Some(Stmt::FunctionDecl {
-                name: name.clone(),
-                params: params.clone(),
-                body: body.clone(),
-            });
-        }
-    }
+    snapshot.capture_fn(name, params, body);
 
     SplitApplier(&split).visit_stmts_mut(body);
     true
@@ -1224,10 +1460,7 @@ fn split_shapes(
     uses: &BTreeMap<String, LocalUse>,
     allow_extended: bool,
 ) -> BTreeMap<String, RawShape> {
-    if !uses
-        .values()
-        .any(|u| !u.opaque && (!u.written.is_empty() || !u.written_array_lens.is_empty()))
-    {
+    if !uses.values().any(LocalUse::has_literal_writes) {
         return BTreeMap::new();
     }
     let mut buf_writes: Option<BufWriteSummary> = None;
@@ -1245,7 +1478,7 @@ fn split_shapes(
         .map(|name| (name.clone(), BTreeSet::new()))
         .collect();
     for (name, use_) in uses {
-        for peer in use_.copies.iter().chain(&use_.pointer_eq) {
+        for peer in use_.peers() {
             if !uses.contains_key(peer) {
                 continue;
             }
@@ -1270,33 +1503,28 @@ fn split_shapes(
                 }
             }
         }
-        if component.iter().any(|name| uses[name].opaque)
+        if component.iter().any(|name| uses[name].is_opaque())
             || component
                 .iter()
-                .any(|name| uses[name].stores_field && aliased.contains(name))
+                .any(|name| uses[name].stores_lane() && aliased.contains(name))
         {
             continue;
         }
         let has_object = component
             .iter()
-            .any(|name| uses[name].kind == Some(AggregateKind::Object));
-        let has_array = component
-            .iter()
-            .any(|name| uses[name].kind == Some(AggregateKind::Array));
+            .any(|name| uses[name].as_object().is_some());
+        let has_array = component.iter().any(|name| uses[name].as_array().is_some());
         if has_object && has_array {
             continue;
         }
         if has_array {
-            if component
-                .iter()
-                .any(|name| !uses[name].pointer_eq.is_empty())
-            {
-                continue;
-            }
             let mut agreed_len: Option<usize> = None;
             let mut mixed_len = false;
             for name in &component {
-                for &len in &uses[name].written_array_lens {
+                let Some(arr) = uses[name].as_array() else {
+                    continue;
+                };
+                for &len in &arr.written_lens {
                     match agreed_len {
                         None => agreed_len = Some(len),
                         Some(prev) if prev == len => {}
@@ -1316,15 +1544,18 @@ fn split_shapes(
             if mixed_len || len == 0 || len > MAX_ARRAY_LEN {
                 continue;
             }
-            if component
-                .iter()
-                .any(|name| uses[name].array_indices.iter().any(|&idx| idx >= len))
-            {
+            if component.iter().any(|name| {
+                uses[name]
+                    .as_array()
+                    .is_some_and(|arr| arr.indices.iter().any(|&idx| idx >= len))
+            }) {
                 continue;
             }
             let historical = component.len() == 1
                 && uses[&component[0]].copies.is_empty()
-                && !uses[&component[0]].self_update;
+                && uses[&component[0]]
+                    .as_array()
+                    .is_some_and(|arr| !arr.self_update);
             let extended_ok =
                 allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
             if !historical && !extended_ok {
@@ -1335,14 +1566,20 @@ fn split_shapes(
             }
             continue;
         }
-        if !component.iter().any(|name| !uses[name].written.is_empty()) {
+        if !component.iter().any(|name| {
+            uses[name]
+                .as_object()
+                .is_some_and(|obj| !obj.written.is_empty())
+        }) {
             continue;
         }
         let mut fields = BTreeSet::new();
         for name in &component {
-            let use_ = &uses[name];
-            fields.extend(use_.fields.iter().cloned());
-            for written in &use_.written {
+            let Some(obj) = uses[name].as_object() else {
+                continue;
+            };
+            fields.extend(obj.fields.iter().cloned());
+            for written in &obj.written {
                 fields.extend(written.iter().cloned());
             }
         }
@@ -1352,9 +1589,9 @@ fn split_shapes(
         let fields: Vec<String> = fields.into_iter().collect();
         let historical = component.len() == 1
             && uses[&component[0]].copies.is_empty()
-            && uses[&component[0]].pointer_eq.is_empty()
-            && !uses[&component[0]].self_update
-            && historical_shape(&uses[&component[0]]).is_some();
+            && uses[&component[0]].as_object().is_some_and(|obj| {
+                obj.pointer_eq.is_empty() && !obj.self_update && historical_shape(obj).is_some()
+            });
         if !historical
             && (!allow_extended
                 || !small_extended_shape(&component, &fields, uses, body, &mut buf_writes))
@@ -1368,11 +1605,11 @@ fn split_shapes(
     out
 }
 
-/// Whether `use_` satisfies the original local-splitting rule.
-fn historical_shape(use_: &LocalUse) -> Option<&[String]> {
-    let (first, rest) = use_.written.split_first()?;
+/// Whether `obj` satisfies the original local-splitting rule.
+fn historical_shape(obj: &ObjectLocalUse) -> Option<&[String]> {
+    let (first, rest) = obj.written.split_first()?;
     if rest.iter().any(|fields| fields != first)
-        || !use_.fields.iter().all(|field| first.contains(field))
+        || !obj.fields.iter().all(|field| first.contains(field))
         || first.iter().any(|field| !jsast::is_plain_ident(field))
     {
         return None;
@@ -1410,17 +1647,17 @@ impl BufWriteSummary {
                     self.summary.written_in_loop.insert(name.to_owned());
                 }
             }
-            fn note_lhs(&mut self, lhs: &Expr) {
+            fn note_lhs(&mut self, lhs: &AssignTarget) {
                 match lhs {
-                    Expr::Ident(n) => self.note_var_write(n),
-                    Expr::Member(obj, prop) => {
+                    AssignTarget::Ident(n) => self.note_var_write(n),
+                    AssignTarget::Member(obj, prop) => {
                         if let Expr::Ident(root) = obj.as_ref() {
                             self.summary
                                 .mutated_props
                                 .insert((root.clone(), prop.clone()));
                         }
                     }
-                    _ => {}
+                    AssignTarget::Index(..) => {}
                 }
             }
         }
@@ -1454,7 +1691,7 @@ impl BufWriteSummary {
                         self.visit_stmts(body);
                         self.loop_depth -= 1;
                     }
-                    Stmt::LoopForever(_, body) => {
+                    Stmt::LoopForever(body) => {
                         self.loop_depth += 1;
                         self.visit_stmts(body);
                         self.loop_depth -= 1;
@@ -1467,7 +1704,7 @@ impl BufWriteSummary {
                 match expr {
                     Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                         self.note_lhs(lhs);
-                        self.visit_expr(lhs);
+                        self.visit_assign_target(lhs);
                         self.visit_expr(rhs);
                     }
                     Expr::Arrow(_, _) => {}
@@ -1497,11 +1734,13 @@ fn pointer_eq_buffers_safe(
     let comp_set: BTreeSet<&str> = component.iter().map(String::as_str).collect();
     let mut external_buf: Option<(String, Option<String>)> = None;
     for name in component {
-        let use_ = &uses[name];
-        if use_.stores_buf {
+        let Some(obj) = uses[name].as_object() else {
+            continue;
+        };
+        if obj.field_store.stores_buf() {
             return false;
         }
-        for src in &use_.written_bufs {
+        for src in &obj.written_bufs {
             let key = match src {
                 BufSource::PeerBuf(peer) if comp_set.contains(peer.as_str()) => continue,
                 BufSource::PeerBuf(root) => (root.clone(), Some(crate::ptr::BUF.to_owned())),
@@ -1552,15 +1791,18 @@ fn small_extended_shape(
         // `__rt.ptr_eq` into `$b === $b && $o === $o && $s === $s` is sound only when no `$s` is
         // present and every non-component `$b` across the component provably comes from the exact
         // same immutable backing object.
-        let has_pointer_eq = component
-            .iter()
-            .any(|name| !uses[name].pointer_eq.is_empty());
+        let has_pointer_eq = component.iter().any(|name| {
+            uses[name]
+                .as_object()
+                .is_some_and(|obj| !obj.pointer_eq.is_empty())
+        });
         if has_pointer_eq {
             let written_has_sc = component.iter().any(|name| {
-                uses[name]
-                    .written
-                    .iter()
-                    .any(|w| w.iter().any(|f| f == crate::ptr::SCALE))
+                uses[name].as_object().is_some_and(|obj| {
+                    obj.written
+                        .iter()
+                        .any(|w| w.iter().any(|f| f == crate::ptr::SCALE))
+                })
             });
             if written_has_sc {
                 return false;
@@ -1578,12 +1820,15 @@ fn small_extended_shape(
 
     let tagged = fields.iter().any(|field| field == "TAG");
     component.iter().all(|name| {
-        uses[name].written.iter().all(|written| {
-            if tagged {
-                written.iter().any(|field| field == "TAG")
-            } else {
-                written.len() == fields.len() && fields.iter().all(|field| written.contains(field))
-            }
+        uses[name].as_object().is_none_or(|obj| {
+            obj.written.iter().all(|written| {
+                if tagged {
+                    written.iter().any(|field| field == "TAG")
+                } else {
+                    written.len() == fields.len()
+                        && fields.iter().all(|field| written.contains(field))
+                }
+            })
         })
     })
 }
@@ -1741,10 +1986,25 @@ fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
     finder.0
 }
 
+fn collect_target_reads<'a>(target: &'a AssignTarget, include_ident: bool, out: &mut AfterSet<'a>) {
+    match target {
+        AssignTarget::Ident(name) => {
+            if include_ident {
+                out.insert(name.as_str());
+            }
+        }
+        AssignTarget::Member(obj, _) => collect_expr_reads(obj, out),
+        AssignTarget::Index(obj, idx) => {
+            collect_expr_reads(obj, out);
+            collect_expr_reads(idx, out);
+        }
+    }
+}
+
 fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
     match expr {
         Expr::Ident(name) => out.insert(name.as_str()),
-        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => {
             collect_expr_reads(obj, out);
         }
         Expr::Index(obj, idx) | Expr::Binary(_, obj, idx) => {
@@ -1757,13 +2017,11 @@ fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
             collect_expr_reads(e, out);
         }
         Expr::Assign(target, value) => {
-            if !matches!(target.as_ref(), Expr::Ident(_)) {
-                collect_expr_reads(target, out);
-            }
+            collect_target_reads(target, false, out);
             collect_expr_reads(value, out);
         }
         Expr::CompoundAssign(_, target, value) => {
-            collect_expr_reads(target, out);
+            collect_target_reads(target, true, out);
             collect_expr_reads(value, out);
         }
         Expr::Object(fields) => {
@@ -1771,7 +2029,12 @@ fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
                 collect_expr_reads(v, out);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                collect_expr_reads(item.expr(), out);
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 collect_expr_reads(item, out);
             }
@@ -1779,7 +2042,7 @@ fn collect_expr_reads<'a>(expr: &'a Expr, out: &mut AfterSet<'a>) {
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             collect_expr_reads(callee, out);
             for arg in args {
-                collect_expr_reads(arg, out);
+                collect_expr_reads(arg.expr(), out);
             }
         }
         Expr::Arrow(_, body) => match body {
@@ -1829,17 +2092,17 @@ fn collect_stmt_reads<'a>(stmt: &'a Stmt, out: &mut AfterSet<'a>) {
         Stmt::Switch(disc, cases) => {
             collect_expr_reads(disc, out);
             for case in cases {
-                for test in &case.tests {
+                for test in case.tests() {
                     collect_expr_reads(test, out);
                 }
-                collect_stmts_reads(&case.body, out);
+                collect_stmts_reads(case.body(), out);
             }
         }
         Stmt::While(test, body) => {
             collect_expr_reads(test, out);
             collect_stmts_reads(body, out);
         }
-        Stmt::LoopForever(_, body) | Stmt::Block(body) | Stmt::FunctionDecl { body, .. } => {
+        Stmt::LoopForever(body) | Stmt::Block(body) | Stmt::FunctionDecl { body, .. } => {
             collect_stmts_reads(body, out);
         }
         Stmt::Labeled(_, inner) => collect_stmt_reads(inner, out),
@@ -1876,11 +2139,15 @@ fn collect_stmts_reads_excluding<'a>(stmts: &'a [Stmt], excluded: &str, out: &mu
     }
 }
 
-fn target_root_ident(mut target: &Expr) -> Option<&str> {
+fn target_root_ident(target: &AssignTarget) -> Option<&str> {
+    let mut expr = match target {
+        AssignTarget::Ident(name) => return Some(name),
+        AssignTarget::Member(obj, _) | AssignTarget::Index(obj, _) => obj.as_ref(),
+    };
     loop {
-        match target {
+        match expr {
             Expr::Ident(name) => return Some(name),
-            Expr::Member(obj, _) | Expr::Index(obj, _) => target = obj,
+            Expr::Member(obj, _) | Expr::Index(obj, _) => expr = obj,
             _ => return None,
         }
     }
@@ -1953,6 +2220,21 @@ fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     }
 }
 
+fn walk_try_catch_target<'a>(
+    target: &'a AssignTarget,
+    after: &mut AfterSet<'a>,
+    opaque: &mut BTreeSet<String>,
+) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member(obj, _) => walk_try_catch_expr(obj, after, opaque),
+        AssignTarget::Index(obj, idx) => {
+            walk_try_catch_expr(obj, after, opaque);
+            walk_try_catch_expr(idx, after, opaque);
+        }
+    }
+}
+
 fn walk_try_catch_expr<'a>(
     expr: &'a Expr,
     after: &mut AfterSet<'a>,
@@ -1965,15 +2247,15 @@ fn walk_try_catch_expr<'a>(
             walk_try_catch_block(body, after, opaque);
             let _ = after.rollback(mark);
         }
-        Expr::Arrow(_, ArrowBody::Expr(inner))
-        | Expr::Member(inner, _)
-        | Expr::Unary(_, inner)
-        | Expr::Spread(inner) => walk_try_catch_expr(inner, after, opaque),
-        Expr::Index(a, b)
-        | Expr::Binary(_, a, b)
-        | Expr::Assign(a, b)
-        | Expr::CompoundAssign(_, a, b) => {
+        Expr::Arrow(_, ArrowBody::Expr(inner)) | Expr::Member(inner, _) | Expr::Unary(_, inner) => {
+            walk_try_catch_expr(inner, after, opaque)
+        }
+        Expr::Index(a, b) | Expr::Binary(_, a, b) => {
             walk_try_catch_expr(a, after, opaque);
+            walk_try_catch_expr(b, after, opaque);
+        }
+        Expr::Assign(target, b) | Expr::CompoundAssign(_, target, b) => {
+            walk_try_catch_target(target, after, opaque);
             walk_try_catch_expr(b, after, opaque);
         }
         Expr::Cond(c, t, e) => {
@@ -1986,7 +2268,12 @@ fn walk_try_catch_expr<'a>(
                 walk_try_catch_expr(v, after, opaque);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                walk_try_catch_expr(item.expr(), after, opaque);
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 walk_try_catch_expr(item, after, opaque);
             }
@@ -1994,7 +2281,7 @@ fn walk_try_catch_expr<'a>(
         Expr::Call(callee, args) | Expr::New(callee, args) => {
             walk_try_catch_expr(callee, after, opaque);
             for arg in args {
-                walk_try_catch_expr(arg, after, opaque);
+                walk_try_catch_expr(arg.expr(), after, opaque);
             }
         }
         Expr::Num(_)
@@ -2059,8 +2346,8 @@ fn walk_try_catch_block<'a>(
             }
             Stmt::Switch(disc, cases) => {
                 for case in cases.iter().rev() {
-                    walk_try_catch_block(&case.body, after, opaque);
-                    for test in &case.tests {
+                    walk_try_catch_block(case.body(), after, opaque);
+                    for test in case.tests() {
                         walk_try_catch_expr(test, after, opaque);
                         collect_expr_reads(test, after);
                     }
@@ -2068,7 +2355,7 @@ fn walk_try_catch_block<'a>(
                 walk_try_catch_expr(disc, after, opaque);
                 collect_expr_reads(disc, after);
             }
-            Stmt::LoopForever(_, body) => {
+            Stmt::LoopForever(body) => {
                 collect_stmts_reads(body, after);
                 walk_try_catch_block(body, after, opaque);
             }
@@ -2126,7 +2413,7 @@ impl Visit for UseCollector<'_> {
         // Verbatim JavaScript may name anything, so nothing in this function can be split.
         if matches!(stmt, Stmt::Raw(_)) {
             for use_ in self.0.values_mut() {
-                use_.opaque = true;
+                use_.mark_opaque();
             }
             return;
         }
@@ -2137,7 +2424,7 @@ impl Visit for UseCollector<'_> {
         } = stmt
         {
             if let Some(use_) = self.0.get_mut(binding) {
-                use_.opaque = true;
+                use_.mark_opaque();
             }
             self.visit_stmts(body);
             self.visit_stmts(handler);
@@ -2150,15 +2437,16 @@ impl Visit for UseCollector<'_> {
         match expr {
             Expr::Ident(name) => {
                 if let Some(use_) = self.0.get_mut(name) {
-                    use_.opaque = true;
+                    use_.mark_opaque();
                 }
             }
             // One named field of an object local, which a split turns into one local of its own.
             Expr::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if let Some(use_) = self.0.get_mut(name) {
-                        use_.note_kind(AggregateKind::Object);
-                        use_.fields.insert(key.clone());
+                        if let Some(obj_use) = use_.as_object_mut() {
+                            obj_use.fields.insert(key.clone());
+                        }
                         return;
                     }
                 }
@@ -2169,30 +2457,34 @@ impl Visit for UseCollector<'_> {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if let Some(use_) = self.0.get_mut(name) {
                         if let Some(k) = const_array_index(idx) {
-                            use_.note_kind(AggregateKind::Array);
-                            use_.array_indices.insert(k);
+                            if let Some(arr_use) = use_.as_array_mut() {
+                                arr_use.indices.insert(k);
+                            }
                             return;
                         }
                     }
                 }
                 walk_expr(self, expr);
             }
-            Expr::Call(callee, args) if pointer_eq_args(callee, args).is_some() => {
-                let (left, right) = pointer_eq_args(callee, args).expect("matched above");
-                if self.0.contains_key(left) && self.0.contains_key(right) {
-                    for (name, peer) in [(left, right), (right, left)] {
-                        let use_ = self.0.get_mut(name).expect("checked above");
-                        use_.note_kind(AggregateKind::Object);
-                        use_.fields.extend(
-                            [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
-                                .into_iter()
-                                .map(str::to_owned),
-                        );
-                        use_.pointer_eq.insert(peer.to_owned());
+            Expr::Call(callee, args) => {
+                if let Some((left, right)) = pointer_eq_args(callee, args) {
+                    if self.0.contains_key(left) && self.0.contains_key(right) {
+                        for (name, peer) in [(left, right), (right, left)] {
+                            if let Some(use_) = self.0.get_mut(name) {
+                                if let Some(obj_use) = use_.as_object_mut() {
+                                    obj_use.fields.extend(
+                                        [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
+                                            .into_iter()
+                                            .map(str::to_owned),
+                                    );
+                                    obj_use.pointer_eq.insert(peer.to_owned());
+                                }
+                            }
+                        }
+                        return;
                     }
-                } else {
-                    walk_expr(self, expr);
                 }
+                walk_expr(self, expr);
             }
             // A previous split spells the field writes as a comma expression. Recognize a nested
             // whole-local assignment too, so a JIR-only bounded retry can peel the next product
@@ -2212,17 +2504,51 @@ impl Visit for UseCollector<'_> {
                 // A parameter of the same name shadows the local, so the body says nothing about it.
                 for param in params {
                     if let Some(use_) = self.0.get_mut(param) {
-                        use_.opaque = true;
+                        use_.mark_opaque();
                     }
                 }
                 walk_expr(self, expr);
             }
             Expr::Raw(_) => {
                 for use_ in self.0.values_mut() {
-                    use_.opaque = true;
+                    use_.mark_opaque();
                 }
             }
             _ => walk_expr(self, expr),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        match target {
+            AssignTarget::Ident(name) => {
+                if let Some(use_) = self.0.get_mut(name) {
+                    use_.mark_opaque();
+                }
+            }
+            AssignTarget::Member(obj, key) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(use_) = self.0.get_mut(name) {
+                        if let Some(obj_use) = use_.as_object_mut() {
+                            obj_use.fields.insert(key.clone());
+                        }
+                        return;
+                    }
+                }
+                self.visit_expr(obj);
+            }
+            AssignTarget::Index(obj, idx) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(use_) = self.0.get_mut(name) {
+                        if let Some(k) = const_array_index(idx) {
+                            if let Some(arr_use) = use_.as_array_mut() {
+                                arr_use.indices.insert(k);
+                            }
+                            return;
+                        }
+                    }
+                }
+                walk_assign_target(self, target);
+            }
         }
     }
 }
@@ -2231,7 +2557,7 @@ fn collect_stmts(stmts: &[Stmt], uses: &mut BTreeMap<String, LocalUse>) {
     UseCollector(uses).visit_stmts(stmts);
     for name in collect_try_catch_opaque(stmts) {
         if let Some(use_) = uses.get_mut(&name) {
-            use_.opaque = true;
+            use_.mark_opaque();
         }
     }
 }
@@ -2243,29 +2569,41 @@ fn collect_expr(expr: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
 /// Records that `target`, the left-hand side of an assignment, changes one field/element of a
 /// local in place. A store into a field's own object (`local.field.inner = ...` or
 /// `local[0][1] = ...`) is not one: every lane copy still names that inner object.
-fn note_field_store(target: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
-    let (object, is_buf) = match target {
-        Expr::Member(object, prop) => (object.as_ref(), prop == crate::ptr::BUF),
-        Expr::Index(object, _) => (object.as_ref(), false),
-        _ => return,
-    };
-    if let Expr::Ident(name) = object {
-        if let Some(use_) = uses.get_mut(name) {
-            use_.stores_field = true;
-            if is_buf {
-                use_.stores_buf = true;
+fn note_field_store(target: &AssignTarget, uses: &mut BTreeMap<String, LocalUse>) {
+    match target {
+        AssignTarget::Member(object, prop) => {
+            if let Expr::Ident(name) = object.as_ref() {
+                if let Some(use_) = uses.get_mut(name) {
+                    if let Some(obj) = use_.as_object_mut() {
+                        obj.field_store.record(prop == crate::ptr::BUF);
+                    }
+                }
             }
         }
+        AssignTarget::Index(object, idx) => {
+            if let Expr::Ident(name) = object.as_ref() {
+                if let Some(use_) = uses.get_mut(name) {
+                    if const_array_index(idx).is_some() {
+                        if let Some(arr) = use_.as_array_mut() {
+                            arr.stores_elem = true;
+                        }
+                    } else {
+                        use_.mark_opaque();
+                    }
+                }
+            }
+        }
+        AssignTarget::Ident(_) => {}
     }
 }
 
 /// Records an object/array construction or whole-local copy that a split can rewrite.
 fn collect_whole_assignment(
-    target: &Expr,
+    target: &AssignTarget,
     value: &Expr,
     uses: &mut BTreeMap<String, LocalUse>,
 ) -> bool {
-    let Expr::Ident(name) = target else {
+    let AssignTarget::Ident(name) = target else {
         return false;
     };
     if !uses.contains_key(name) {
@@ -2274,20 +2612,22 @@ fn collect_whole_assignment(
     match value {
         Expr::Object(entries) => {
             let mentions_self = entries.iter().any(|(_, value)| mentions(value, name));
-            let use_ = uses.get_mut(name).expect("checked above");
-            use_.note_kind(AggregateKind::Object);
-            if mentions_self
-                && !entries
-                    .iter()
-                    .all(|(field, value)| reads_only_own_field(value, name, field))
-            {
-                use_.opaque = true;
-            } else {
-                use_.self_update |= mentions_self;
-                use_.written
-                    .push(entries.iter().map(|(key, _)| key.clone()).collect());
-                if let Some((_, buf_val)) = entries.iter().find(|(key, _)| key == crate::ptr::BUF) {
-                    use_.written_bufs.push(classify_buf_source(buf_val));
+            if let Some(use_) = uses.get_mut(name) {
+                if mentions_self
+                    && !entries
+                        .iter()
+                        .all(|(field, value)| reads_only_own_field(value, name, field))
+                {
+                    use_.mark_opaque();
+                } else if let Some(obj) = use_.as_object_mut() {
+                    obj.self_update |= mentions_self;
+                    obj.written
+                        .push(entries.iter().map(|(key, _)| key.clone()).collect());
+                    if let Some((_, buf_val)) =
+                        entries.iter().find(|(key, _)| key == crate::ptr::BUF)
+                    {
+                        obj.written_bufs.push(classify_buf_source(buf_val));
+                    }
                 }
             }
             for (_, value) in entries {
@@ -2298,32 +2638,31 @@ fn collect_whole_assignment(
         Expr::Array(elems)
             if !elems.is_empty()
                 && elems.len() <= MAX_ARRAY_LEN
-                && !elems.iter().any(|elem| matches!(elem, Expr::Spread(_))) =>
+                && !elems.iter().any(ArgOrElem::is_spread) =>
         {
-            let mentions_self = elems.iter().any(|elem| mentions(elem, name));
-            let use_ = uses.get_mut(name).expect("checked above");
-            use_.note_kind(AggregateKind::Array);
-            if mentions_self
-                && !elems
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, elem)| reads_only_own_index(elem, name, idx))
-            {
-                use_.opaque = true;
-            } else {
-                use_.self_update |= mentions_self;
-                use_.written_array_lens.push(elems.len());
+            let mentions_self = elems.iter().any(|elem| mentions(elem.expr(), name));
+            if let Some(use_) = uses.get_mut(name) {
+                if mentions_self
+                    && !elems
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, elem)| reads_only_own_index(elem.expr(), name, idx))
+                {
+                    use_.mark_opaque();
+                } else if let Some(arr) = use_.as_array_mut() {
+                    arr.self_update |= mentions_self;
+                    arr.written_lens.push(elems.len());
+                }
             }
             for elem in elems {
-                collect_expr(elem, uses);
+                collect_expr(elem.expr(), uses);
             }
             true
         }
         Expr::Ident(source) if uses.contains_key(source) => {
-            uses.get_mut(name)
-                .expect("checked above")
-                .copies
-                .insert(source.clone());
+            if let Some(use_) = uses.get_mut(name) {
+                use_.copies.insert(source.clone());
+            }
             true
         }
         _ => false,
@@ -2417,14 +2756,14 @@ fn reads_only_own_index(expr: &Expr, name: &str, index: usize) -> bool {
 }
 
 /// The two local operands of a runtime pointer equality call.
-fn pointer_eq_args<'a>(callee: &'a Expr, args: &'a [Expr]) -> Option<(&'a str, &'a str)> {
+fn pointer_eq_args<'a>(callee: &'a Expr, args: &'a [ArgOrElem]) -> Option<(&'a str, &'a str)> {
     let Expr::Member(object, method) = callee else {
         return None;
     };
     if method != "ptr_eq" || !matches!(object.as_ref(), Expr::Ident(runtime) if runtime == "__rt") {
         return None;
     }
-    let [Expr::Ident(left), Expr::Ident(right)] = args else {
+    let [ArgOrElem::Value(Expr::Ident(left)), ArgOrElem::Value(Expr::Ident(right))] = args else {
         return None;
     };
     Some((left, right))
@@ -2448,6 +2787,18 @@ fn mentions(expr: &Expr, name: &str) -> bool {
                 return;
             }
             walk_expr(self, expr);
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.found {
+                return;
+            }
+            if let AssignTarget::Ident(candidate) = target {
+                if candidate == self.name {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_assign_target(self, target);
         }
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if self.found {
@@ -2573,6 +2924,37 @@ impl VisitMut for SplitApplier<'_> {
             _ => walk_expr_mut(self, expr),
         }
     }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        match target {
+            AssignTarget::Member(obj, key) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(SplitShape::Object(fields)) = self.0.get(name) {
+                        let scalar = fields
+                            .iter()
+                            .find(|(field, _)| *field == *key)
+                            .map(|(_, scalar)| scalar.clone())
+                            .expect("every field read was included in the split shape");
+                        *target = AssignTarget::ident(scalar);
+                        return;
+                    }
+                }
+                self.visit_expr_mut(obj);
+            }
+            AssignTarget::Index(obj, idx) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(SplitShape::Array(scalars)) = self.0.get(name) {
+                        let k = const_array_index(idx)
+                            .expect("every array index read was validated in split_shapes");
+                        *target = AssignTarget::ident(scalars[k].clone());
+                        return;
+                    }
+                }
+                walk_assign_target_mut(self, target);
+            }
+            AssignTarget::Ident(_) => {}
+        }
+    }
 }
 
 fn apply_expr(mut expr: Expr, split: &Split) -> Expr {
@@ -2593,8 +2975,8 @@ fn split_field_expr(name: &str, field: &str, split: &Split) -> Expr {
 }
 
 /// Rewrites `local = { ... }`, `local = [...]`, and `local = other` as lane assignments.
-fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> {
-    let Expr::Ident(name) = target else {
+fn split_assignment(target: &AssignTarget, value: &Expr, split: &Split) -> Option<Expr> {
+    let AssignTarget::Ident(name) = target else {
         return None;
     };
     let shape = split.get(name)?;
@@ -2608,13 +2990,16 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
                     .map(|(_, scalar)| scalar)
                     .expect("every written field was included in the split shape");
                 writes.push(jsast::assign(
-                    jsast::id(scalar.clone()),
+                    AssignTarget::ident(scalar.clone()),
                     apply_expr(value.clone(), split),
                 ));
             }
             for (field, scalar) in fields {
                 if !entries.iter().any(|(key, _)| key == field) {
-                    writes.push(jsast::assign(jsast::id(scalar.clone()), jsast::undefined()));
+                    writes.push(jsast::assign(
+                        AssignTarget::ident(scalar.clone()),
+                        jsast::undefined(),
+                    ));
                 }
             }
         }
@@ -2625,15 +3010,15 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
                 } else {
                     jsast::member(jsast::id(source.clone()), field.clone())
                 };
-                writes.push(jsast::assign(jsast::id(scalar.clone()), value));
+                writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), value));
             }
         }
         (SplitShape::Array(scalars), Expr::Array(elems)) => {
             debug_assert_eq!(scalars.len(), elems.len());
             for (scalar, elem) in scalars.iter().zip(elems) {
                 writes.push(jsast::assign(
-                    jsast::id(scalar.clone()),
-                    apply_expr(elem.clone(), split),
+                    AssignTarget::ident(scalar.clone()),
+                    apply_expr(elem.expr().clone(), split),
                 ));
             }
         }
@@ -2643,7 +3028,7 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
                     Some(SplitShape::Array(src_scalars)) => jsast::id(src_scalars[idx].clone()),
                     _ => jsast::index(jsast::id(source.clone()), jsast::num(idx as f64)),
                 };
-                writes.push(jsast::assign(jsast::id(scalar.clone()), value));
+                writes.push(jsast::assign(AssignTarget::ident(scalar.clone()), value));
             }
         }
         _ => return None,
@@ -2661,10 +3046,12 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
 
 fn is_single_slot_array_init(expr: &Expr) -> bool {
     match expr {
-        Expr::Array(elems) => elems.is_empty() || matches!(elems.as_slice(), [Expr::Undefined]),
+        Expr::Array(elems) => {
+            elems.is_empty() || matches!(elems.as_slice(), [ArgOrElem::Value(Expr::Undefined)])
+        }
         Expr::New(callee, args) => {
             matches!(callee.as_ref(), Expr::Ident(name) if name == "Array")
-                && matches!(args.as_slice(), [Expr::Num(n)] if *n == 1.0)
+                && matches!(args.as_slice(), [ArgOrElem::Value(Expr::Num(n))] if *n == 1.0)
         }
         _ => false,
     }
@@ -2679,7 +3066,9 @@ fn is_pure_literal_dag(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::Undefined => true,
-        Expr::Array(items) => items.iter().all(is_pure_literal_dag),
+        Expr::Array(items) => items
+            .iter()
+            .all(|item| item.as_value().is_some_and(is_pure_literal_dag)),
         Expr::Object(entries) => entries.iter().all(|(_, v)| is_pure_literal_dag(v)),
         _ => false,
     }
@@ -2696,7 +3085,7 @@ fn match_pod_init_slot_call(expr: &Expr) -> Option<&str> {
     if method != "pod_init_slot" || !matches!(ns.as_ref(), Expr::Ident(rt) if rt == "__rt") {
         return None;
     }
-    let [slot_arg, dag_arg] = args.as_slice() else {
+    let [ArgOrElem::Value(slot_arg), ArgOrElem::Value(dag_arg)] = args.as_slice() else {
         return None;
     };
     if !is_pure_literal_dag(dag_arg) {
@@ -2726,13 +3115,9 @@ fn match_pod_init_slot_call(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Matches `p.$b[p.$o]` and returns `p`.
-fn match_slot_deref(expr: &Expr) -> Option<&str> {
-    let Expr::Index(obj, idx) = expr else {
-        return None;
-    };
-    let (Expr::Member(b_root, b_prop), Expr::Member(o_root, o_prop)) = (obj.as_ref(), idx.as_ref())
-    else {
+/// Matches `p.$b[p.$o]` on an index pair `(obj, idx)` and returns `p`.
+fn match_slot_deref_parts<'a>(obj: &'a Expr, idx: &'a Expr) -> Option<&'a str> {
+    let (Expr::Member(b_root, b_prop), Expr::Member(o_root, o_prop)) = (obj, idx) else {
         return None;
     };
     if b_prop != crate::ptr::BUF || o_prop != crate::ptr::OFF {
@@ -2744,18 +3129,47 @@ fn match_slot_deref(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// Matches `p.$b[p.$o]` and returns `p`.
+fn match_slot_deref(expr: &Expr) -> Option<&str> {
+    let Expr::Index(obj, idx) = expr else {
+        return None;
+    };
+    match_slot_deref_parts(obj, idx)
+}
+
+/// Matches `p.$b[p.$o]` on an [`AssignTarget`] and returns `p`.
+fn match_slot_deref_target(target: &AssignTarget) -> Option<&str> {
+    let AssignTarget::Index(obj, idx) = target else {
+        return None;
+    };
+    match_slot_deref_parts(obj, idx)
+}
+
+/// Matches `arr[0]` on an index pair `(obj, idx)` and returns `arr`.
+fn match_index_zero_parts<'a>(obj: &'a Expr, idx: &'a Expr) -> Option<&'a str> {
+    if !matches!(idx, Expr::Num(n) if *n == 0.0) {
+        return None;
+    }
+    match obj {
+        Expr::Ident(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 /// Matches `arr[0]` and returns `arr`.
 fn match_index_zero(expr: &Expr) -> Option<&str> {
     let Expr::Index(obj, idx) = expr else {
         return None;
     };
-    if !matches!(idx.as_ref(), Expr::Num(n) if *n == 0.0) {
+    match_index_zero_parts(obj, idx)
+}
+
+/// Matches `arr[0]` on an [`AssignTarget`] and returns `arr`.
+fn match_index_zero_target(target: &AssignTarget) -> Option<&str> {
+    let AssignTarget::Index(obj, idx) = target else {
         return None;
-    }
-    match obj.as_ref() {
-        Expr::Ident(name) => Some(name.as_str()),
-        _ => None,
-    }
+    };
+    match_index_zero_parts(obj, idx)
 }
 
 fn is_definitely_defined(expr: &Expr) -> bool {
@@ -2773,11 +3187,16 @@ fn is_definitely_defined(expr: &Expr) -> bool {
     )
 }
 
-fn is_slot_expr_for(expr: &Expr, arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
-    if match_index_zero(expr) == Some(arr) {
+fn is_slot_target_for(
+    target: &AssignTarget,
+    arr: &str,
+    wrappers: &BTreeMap<String, String>,
+) -> bool {
+    if match_index_zero_target(target) == Some(arr) {
         return true;
     }
-    match_slot_deref(expr).is_some_and(|p| wrappers.get(p).map(String::as_str) == Some(arr))
+    match_slot_deref_target(target)
+        .is_some_and(|p| wrappers.get(p).map(String::as_str) == Some(arr))
 }
 
 fn expr_mentions_slot_family(expr: &Expr, arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
@@ -2798,6 +3217,18 @@ fn expr_mentions_slot_family(expr: &Expr, arr: &str, wrappers: &BTreeMap<String,
                 return;
             }
             walk_expr(self, expr);
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.found {
+                return;
+            }
+            if let AssignTarget::Ident(n) = target {
+                if n == self.arr || self.wrappers.get(n).map(String::as_str) == Some(self.arr) {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_assign_target(self, target);
         }
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if self.found {
@@ -2834,6 +3265,18 @@ fn stmt_mentions_slot_family(stmt: &Stmt, arr: &str, wrappers: &BTreeMap<String,
             }
             walk_expr(self, expr);
         }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.found {
+                return;
+            }
+            if let AssignTarget::Ident(n) = target {
+                if n == self.arr || self.wrappers.get(n).map(String::as_str) == Some(self.arr) {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_assign_target(self, target);
+        }
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if self.found {
                 return;
@@ -2858,14 +3301,14 @@ fn overwritten_before_read(tail: &[Stmt], arr: &str, wrappers: &BTreeMap<String,
         match stmt {
             Stmt::Comment(_) | Stmt::Loc(_) => continue,
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                if let Expr::Ident(p) = lhs.as_ref() {
+                if let AssignTarget::Ident(p) = lhs {
                     if wrappers.get(p).map(String::as_str) == Some(arr)
                         && match_pod_init_slot_call(rhs) == Some(arr)
                     {
                         continue;
                     }
                 }
-                if is_slot_expr_for(lhs, arr, wrappers) {
+                if is_slot_target_for(lhs, arr, wrappers) {
                     return !expr_mentions_slot_family(rhs, arr, wrappers);
                 }
                 if stmt_mentions_slot_family(stmt, arr, wrappers) {
@@ -2911,7 +3354,7 @@ fn verify_pod_inits_in_stmts(
     for (idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                if let Expr::Ident(p) = lhs.as_ref() {
+                if let AssignTarget::Ident(p) = lhs {
                     if let Some(arr) = wrappers.get(p) {
                         if candidates.contains(arr)
                             && !bad.contains(arr)
@@ -2930,7 +3373,7 @@ fn verify_pod_inits_in_stmts(
                     if bad.contains(arr) {
                         continue;
                     }
-                    if is_slot_expr_for(lhs, arr, wrappers) {
+                    if is_slot_target_for(lhs, arr, wrappers) {
                         if is_definitely_defined(rhs) {
                             defined.insert(arr.clone());
                         } else {
@@ -2956,17 +3399,17 @@ fn verify_pod_inits_in_stmts(
             }
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    verify_pod_inits_in_stmts(&c.body, candidates, wrappers, bad);
+                    verify_pod_inits_in_stmts(c.body(), candidates, wrappers, bad);
                 }
                 defined.retain(|arr| {
                     !cases.iter().any(|c| {
-                        c.body
+                        c.body()
                             .iter()
                             .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
                     })
                 });
             }
-            Stmt::While(_, body) | Stmt::LoopForever(_, body) => {
+            Stmt::While(_, body) | Stmt::LoopForever(body) => {
                 verify_pod_inits_in_stmts(body, candidates, wrappers, bad);
                 defined.retain(|arr| {
                     !body
@@ -3001,6 +3444,37 @@ fn verify_pod_inits_in_stmts(
     }
 }
 
+/// Lexical nesting position while scanning a function body.
+///
+/// Replaces correlated `(top_level: bool, in_closure: bool)` pairs so the impossible
+/// `(top_level: true, in_closure: true)` state is unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScanScope {
+    /// Directly in the outer function's top-level statement list.
+    TopLevel,
+    /// Inside a control-flow block or expression within the outer function (not a nested closure).
+    NestedBlock,
+    /// Inside a nested `function` declaration or arrow function.
+    Closure,
+}
+
+impl ScanScope {
+    const fn is_top_level(self) -> bool {
+        matches!(self, Self::TopLevel)
+    }
+
+    const fn is_closure(self) -> bool {
+        matches!(self, Self::Closure)
+    }
+
+    const fn enter_block(self) -> Self {
+        match self {
+            Self::TopLevel | Self::NestedBlock => Self::NestedBlock,
+            Self::Closure => Self::Closure,
+        }
+    }
+}
+
 /// Scalarizes non-escaping 1-element local slot arrays (`let bg = []` / `[void 0]` / `new Array(1)`)
 /// whose only uses are `bg[0]` and `tmp = __rt.pod_init_slot({$b: bg, $o: 0}, dag)` where `tmp` is
 /// only used as `tmp.$b[tmp.$o]` and every `pod_init_slot`'s zero-initialization is unobservable.
@@ -3013,8 +3487,7 @@ struct PodSlotScan<'a> {
     bad_wrappers: BTreeSet<String>,
     wrapper_target: BTreeMap<String, String>,
     has_pod_init: BTreeSet<String>,
-    in_closure: bool,
-    top_level: bool,
+    scope: ScanScope,
     saw_raw: bool,
 }
 
@@ -3036,22 +3509,22 @@ impl Visit for PodSlotScan<'_> {
                 self.saw_raw = true;
             }
             Stmt::Let(n, init) => {
-                if !self.top_level {
+                if !self.scope.is_top_level() {
                     self.mark_bad(n);
                 }
                 if let Some(init) = init {
-                    if !(self.top_level && self.arrs.contains(n)) {
+                    if !(self.scope.is_top_level() && self.arrs.contains(n)) {
                         self.visit_expr(init);
                     }
                 }
             }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
-                    if !self.top_level {
+                    if !self.scope.is_top_level() {
                         self.mark_bad(n);
                     }
                     if let Some(init) = init {
-                        if !(self.top_level && self.arrs.contains(n)) {
+                        if !(self.scope.is_top_level() && self.arrs.contains(n)) {
                             self.visit_expr(init);
                         }
                     }
@@ -3066,15 +3539,13 @@ impl Visit for PodSlotScan<'_> {
                 for p in params {
                     self.mark_bad(p);
                 }
-                let (prev_cl, prev_top) = (self.in_closure, self.top_level);
-                self.in_closure = true;
-                self.top_level = false;
+                let prev = self.scope;
+                self.scope = ScanScope::Closure;
                 self.visit_stmts(body);
-                self.in_closure = prev_cl;
-                self.top_level = prev_top;
+                self.scope = prev;
             }
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.in_closure => {
-                if let (Expr::Ident(p), Some(arr)) = (lhs.as_ref(), match_pod_init_slot_call(rhs)) {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.scope.is_closure() => {
+                if let (AssignTarget::Ident(p), Some(arr)) = (lhs, match_pod_init_slot_call(rhs)) {
                     if self.wrappers.contains(p) && self.arrs.contains(arr) {
                         match self.wrapper_target.get(p) {
                             None => {
@@ -3092,17 +3563,17 @@ impl Visit for PodSlotScan<'_> {
                         return;
                     }
                 }
-                let prev_top = self.top_level;
-                self.top_level = false;
-                self.visit_expr(lhs);
+                let prev = self.scope;
+                self.scope = prev.enter_block();
+                self.visit_assign_target(lhs);
                 self.visit_expr(rhs);
-                self.top_level = prev_top;
+                self.scope = prev;
             }
             _ => {
-                let prev_top = self.top_level;
-                self.top_level = false;
+                let prev = self.scope;
+                self.scope = prev.enter_block();
                 walk_stmt(self, stmt);
-                self.top_level = prev_top;
+                self.scope = prev;
             }
         }
     }
@@ -3115,7 +3586,7 @@ impl Visit for PodSlotScan<'_> {
             Expr::Ident(n) => {
                 self.mark_bad(n);
             }
-            Expr::Index(..) if !self.in_closure => {
+            Expr::Index(..) if !self.scope.is_closure() => {
                 if let Some(arr) = match_index_zero(expr) {
                     if self.arrs.contains(arr) {
                         return;
@@ -3132,14 +3603,32 @@ impl Visit for PodSlotScan<'_> {
                 for p in params {
                     self.mark_bad(p);
                 }
-                let (prev_cl, prev_top) = (self.in_closure, self.top_level);
-                self.in_closure = true;
-                self.top_level = false;
+                let prev = self.scope;
+                self.scope = ScanScope::Closure;
                 walk_expr(self, expr);
-                self.in_closure = prev_cl;
-                self.top_level = prev_top;
+                self.scope = prev;
             }
             _ => walk_expr(self, expr),
+        }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        match target {
+            AssignTarget::Ident(n) => self.mark_bad(n),
+            AssignTarget::Index(..) if !self.scope.is_closure() => {
+                if let Some(arr) = match_index_zero_target(target) {
+                    if self.arrs.contains(arr) {
+                        return;
+                    }
+                }
+                if let Some(p) = match_slot_deref_target(target) {
+                    if self.wrappers.contains(p) {
+                        return;
+                    }
+                }
+                walk_assign_target(self, target);
+            }
+            _ => walk_assign_target(self, target),
         }
     }
 }
@@ -3155,7 +3644,7 @@ impl PodSlotRewriter<'_> {
         let old = std::mem::take(stmts);
         for (idx, mut stmt) in old.iter().cloned().enumerate() {
             if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmt {
-                if let Expr::Ident(p) = lhs.as_ref() {
+                if let AssignTarget::Ident(p) = lhs {
                     if let Some(arr) = self.wrappers.get(p) {
                         if match_pod_init_slot_call(rhs) == Some(arr.as_str()) {
                             continue;
@@ -3163,7 +3652,7 @@ impl PodSlotRewriter<'_> {
                     }
                 }
                 if matches!(rhs.as_ref(), Expr::Undefined) {
-                    if let Some(arr) = match_index_zero(lhs) {
+                    if let Some(arr) = match_index_zero_target(lhs) {
                         if self.arr_to_scalar.contains_key(arr)
                             && overwritten_before_read(&old[idx + 1..], arr, self.wrappers)
                         {
@@ -3232,11 +3721,29 @@ impl VisitMut for PodSlotRewriter<'_> {
         }
         walk_expr_mut(self, expr);
     }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        if let Some(arr) = match_index_zero_target(target) {
+            if let Some(scalar) = self.arr_to_scalar.get(arr) {
+                *target = AssignTarget::ident(scalar.clone());
+                return;
+            }
+        }
+        if let Some(p) = match_slot_deref_target(target) {
+            if let Some(arr) = self.wrappers.get(p) {
+                if let Some(scalar) = self.arr_to_scalar.get(arr) {
+                    *target = AssignTarget::ident(scalar.clone());
+                    return;
+                }
+            }
+        }
+        walk_assign_target_mut(self, target);
+    }
 }
 
 /// (e.g. `d3-hierarchy` Fisher-Yates shuffle) and exposes the resulting scalar `bg$0` to subsequent
 /// `split_locals` rounds.
-fn scalarize_pod_init_slots_in_place(decl: &mut Stmt, snapshot: Option<&mut Option<Stmt>>) -> bool {
+fn scalarize_pod_init_slots_in_place(decl: &mut Stmt, snapshot: &mut SnapshotSink) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
     };
@@ -3285,8 +3792,7 @@ fn scalarize_pod_init_slots_in_place(decl: &mut Stmt, snapshot: Option<&mut Opti
         bad_wrappers: BTreeSet::new(),
         wrapper_target: BTreeMap::new(),
         has_pod_init: BTreeSet::new(),
-        in_closure: false,
-        top_level: true,
+        scope: ScanScope::TopLevel,
         saw_raw: false,
     };
     scan.visit_stmts(body);
@@ -3314,15 +3820,7 @@ fn scalarize_pod_init_slots_in_place(decl: &mut Stmt, snapshot: Option<&mut Opti
         return false;
     }
 
-    if let Some(slot) = snapshot {
-        if slot.is_none() {
-            *slot = Some(Stmt::FunctionDecl {
-                name: name.clone(),
-                params: params.clone(),
-                body: body.clone(),
-            });
-        }
-    }
+    snapshot.capture_fn(name, params, body);
 
     let mut allocated = identifiers(body);
     allocated.extend(params.iter().cloned());
@@ -3382,6 +3880,18 @@ fn stmt_mentions_ident(stmt: &Stmt, target: &str) -> bool {
             }
             walk_expr(self, expr);
         }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.found {
+                return;
+            }
+            if let AssignTarget::Ident(n) = target {
+                if n == self.target {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_assign_target(self, target);
+        }
         fn visit_stmt(&mut self, stmt: &Stmt) {
             if self.found {
                 return;
@@ -3416,23 +3926,56 @@ fn block_always_diverges(stmts: &[Stmt]) -> bool {
     false
 }
 
-type EnclosingBlockResult = (
-    (Vec<BlockStep>, usize, bool),
-    Option<(Vec<BlockStep>, usize)>,
-);
+struct BlockPos {
+    path: Vec<BlockStep>,
+    index: usize,
+}
+
+/// Result of locating the deepest enclosing block containing every non-declaration mention of a
+/// boxed-array local.
+enum EnclosingBlock {
+    /// Every mention lies inside a straight-line descendant block without crossing any loop.
+    StraightLine(BlockPos),
+    /// The deepest enclosing block lies inside at least one loop; `pre_loop` holds the outermost
+    /// non-root block immediately before entering the first loop, if one exists.
+    InLoop {
+        deepest: BlockPos,
+        pre_loop: Option<BlockPos>,
+    },
+}
+
+/// Action chosen for a prelude `let x = [];` boxed-array initializer.
+enum InitSink {
+    /// Zero non-declaration mentions: strip the dead `= []` initializer.
+    DropDeadInit,
+    /// Move the initializer into the chosen target block immediately before `index` (or fold with
+    /// an immediate `x[0] = v` store there).
+    MoveTo(BlockPos),
+}
 
 /// Finds the deepest enclosing `Vec<Stmt>` path containing every non-declaration mention of `var`.
-/// Returns `((deepest_path, first_use_idx, crossed_loop), pre_loop_fallback)`.
 fn find_deepest_enclosing_block(
     stmts: &[Stmt],
     var: &str,
     skip_top_decls: bool,
-) -> Option<EnclosingBlockResult> {
+) -> Option<EnclosingBlock> {
     let mut path = Vec::new();
     let mut cur = stmts;
     let mut crossed_loop = false;
-    let mut pre_loop: Option<(Vec<BlockStep>, usize)> = None;
+    let mut pre_loop: Option<BlockPos> = None;
     let mut top = skip_top_decls;
+    let finish =
+        |path: Vec<BlockStep>, index: usize, crossed_loop: bool, pre_loop: Option<BlockPos>| {
+            let pos = BlockPos { path, index };
+            if crossed_loop {
+                EnclosingBlock::InLoop {
+                    deepest: pos,
+                    pre_loop,
+                }
+            } else {
+                EnclosingBlock::StraightLine(pos)
+            }
+        };
     loop {
         let mut hit_indices = Vec::new();
         for (idx, stmt) in cur.iter().enumerate() {
@@ -3468,7 +4011,7 @@ fn find_deepest_enclosing_block(
         top = false;
         let &first_idx = hit_indices.first()?;
         if hit_indices.len() > 1 {
-            return Some(((path, first_idx, crossed_loop), pre_loop));
+            return Some(finish(path, first_idx, crossed_loop, pre_loop));
         }
         match &cur[first_idx] {
             Stmt::If(test, then_b, else_b) if !mentions(test, var) => {
@@ -3488,56 +4031,81 @@ fn find_deepest_enclosing_block(
                         continue;
                     }
                 }
-                return Some(((path, first_idx, crossed_loop), pre_loop));
+                return Some(finish(path, first_idx, crossed_loop, pre_loop));
             }
             Stmt::Switch(disc, cases)
                 if !mentions(disc, var)
-                    && cases
-                        .iter()
-                        .all(|c| c.tests.iter().all(|t| !mentions(t, var))) =>
+                    && cases.iter().all(|c| c.tests().all(|t| !mentions(t, var))) =>
             {
                 let matching: Vec<usize> = cases
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.body.iter().any(|s| stmt_mentions_ident(s, var)))
+                    .filter(|(_, c)| c.body().iter().any(|s| stmt_mentions_ident(s, var)))
                     .map(|(ci, _)| ci)
                     .collect();
                 if let [ci] = matching.as_slice() {
                     path.push(BlockStep::SwitchCase(first_idx, *ci));
-                    cur = &cases[*ci].body;
+                    cur = cases[*ci].body();
                     continue;
                 }
-                return Some(((path, first_idx, crossed_loop), pre_loop));
+                return Some(finish(path, first_idx, crossed_loop, pre_loop));
             }
             Stmt::Block(inner) => {
                 path.push(BlockStep::Block(first_idx));
                 cur = inner;
             }
-            Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
-                if let Stmt::Block(block) = inner.as_ref() {
+            Stmt::Labeled(_, inner) => match inner.as_ref() {
+                Stmt::Block(block) => {
                     path.push(BlockStep::LabeledBlock(first_idx));
                     cur = block;
-                    continue;
                 }
-                return Some(((path, first_idx, crossed_loop), pre_loop));
-            }
+                Stmt::LoopForever(body) => {
+                    if !crossed_loop && !path.is_empty() {
+                        pre_loop = Some(BlockPos {
+                            path: path.clone(),
+                            index: first_idx,
+                        });
+                    }
+                    path.push(BlockStep::LoopBody(first_idx));
+                    cur = body;
+                    crossed_loop = true;
+                }
+                Stmt::While(test, body) if !mentions(test, var) => {
+                    if !crossed_loop && !path.is_empty() {
+                        pre_loop = Some(BlockPos {
+                            path: path.clone(),
+                            index: first_idx,
+                        });
+                    }
+                    path.push(BlockStep::WhileBody(first_idx));
+                    cur = body;
+                    crossed_loop = true;
+                }
+                _ => return Some(finish(path, first_idx, crossed_loop, pre_loop)),
+            },
             Stmt::While(test, body) if !mentions(test, var) => {
                 if !crossed_loop && !path.is_empty() {
-                    pre_loop = Some((path.clone(), first_idx));
+                    pre_loop = Some(BlockPos {
+                        path: path.clone(),
+                        index: first_idx,
+                    });
                 }
                 path.push(BlockStep::WhileBody(first_idx));
                 cur = body;
                 crossed_loop = true;
             }
-            Stmt::LoopForever(_, body) => {
+            Stmt::LoopForever(body) => {
                 if !crossed_loop && !path.is_empty() {
-                    pre_loop = Some((path.clone(), first_idx));
+                    pre_loop = Some(BlockPos {
+                        path: path.clone(),
+                        index: first_idx,
+                    });
                 }
                 path.push(BlockStep::LoopBody(first_idx));
                 cur = body;
                 crossed_loop = true;
             }
-            _ => return Some(((path, first_idx, crossed_loop), pre_loop)),
+            _ => return Some(finish(path, first_idx, crossed_loop, pre_loop)),
         }
     }
 }
@@ -3562,7 +4130,7 @@ fn block_at_path_mut<'a>(root: &'a mut Vec<Stmt>, path: &[BlockStep]) -> Option<
                 let Stmt::Switch(_, cases) = cur.get_mut(idx)? else {
                     return None;
                 };
-                cur = &mut cases.get_mut(ci)?.body;
+                cur = cases.get_mut(ci)?.body_mut();
             }
             BlockStep::Block(idx) => {
                 let Stmt::Block(inner) = cur.get_mut(idx)? else {
@@ -3579,18 +4147,26 @@ fn block_at_path_mut<'a>(root: &'a mut Vec<Stmt>, path: &[BlockStep]) -> Option<
                 };
                 cur = block;
             }
-            BlockStep::WhileBody(idx) => {
-                let Stmt::While(_, body) = cur.get_mut(idx)? else {
-                    return None;
-                };
-                cur = body;
-            }
-            BlockStep::LoopBody(idx) => {
-                let Stmt::LoopForever(_, body) = cur.get_mut(idx)? else {
-                    return None;
-                };
-                cur = body;
-            }
+            BlockStep::WhileBody(idx) => match cur.get_mut(idx)? {
+                Stmt::While(_, body) => cur = body,
+                Stmt::Labeled(_, inner) => {
+                    let Stmt::While(_, body) = inner.as_mut() else {
+                        return None;
+                    };
+                    cur = body;
+                }
+                _ => return None,
+            },
+            BlockStep::LoopBody(idx) => match cur.get_mut(idx)? {
+                Stmt::LoopForever(body) => cur = body,
+                Stmt::Labeled(_, inner) => {
+                    let Stmt::LoopForever(body) = inner.as_mut() else {
+                        return None;
+                    };
+                    cur = body;
+                }
+                _ => return None,
+            },
         }
     }
     Some(cur)
@@ -3633,8 +4209,7 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
     struct SafetyScan<'a> {
         cands: &'a BTreeSet<String>,
         bad: BTreeSet<String>,
-        in_closure: bool,
-        top_level: bool,
+        scope: ScanScope,
         saw_raw: bool,
     }
     impl Visit for SafetyScan<'_> {
@@ -3642,22 +4217,22 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
             match stmt {
                 Stmt::Raw(_) => self.saw_raw = true,
                 Stmt::Let(n, init) => {
-                    if !self.top_level && self.cands.contains(n) {
+                    if !self.scope.is_top_level() && self.cands.contains(n) {
                         self.bad.insert(n.clone());
                     }
                     if let Some(init) = init {
-                        if !(self.top_level && self.cands.contains(n)) {
+                        if !(self.scope.is_top_level() && self.cands.contains(n)) {
                             self.visit_expr(init);
                         }
                     }
                 }
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
-                        if !self.top_level && self.cands.contains(n) {
+                        if !self.scope.is_top_level() && self.cands.contains(n) {
                             self.bad.insert(n.clone());
                         }
                         if let Some(init) = init {
-                            if !(self.top_level && self.cands.contains(n)) {
+                            if !(self.scope.is_top_level() && self.cands.contains(n)) {
                                 self.visit_expr(init);
                             }
                         }
@@ -3678,34 +4253,32 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
                             self.bad.insert(p.clone());
                         }
                     }
-                    let (pc, pt) = (self.in_closure, self.top_level);
-                    self.in_closure = true;
-                    self.top_level = false;
+                    let prev = self.scope;
+                    self.scope = ScanScope::Closure;
                     self.visit_stmts(body);
-                    self.in_closure = pc;
-                    self.top_level = pt;
+                    self.scope = prev;
                 }
                 _ => {
-                    let pt = self.top_level;
-                    self.top_level = false;
+                    let prev = self.scope;
+                    self.scope = prev.enter_block();
                     walk_stmt(self, stmt);
-                    self.top_level = pt;
+                    self.scope = prev;
                 }
             }
         }
         fn visit_expr(&mut self, expr: &Expr) {
             match expr {
                 Expr::Raw(_) => self.saw_raw = true,
-                Expr::Ident(n) if self.in_closure && self.cands.contains(n) => {
+                Expr::Ident(n) if self.scope.is_closure() && self.cands.contains(n) => {
                     self.bad.insert(n.clone());
                 }
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
+                    if let AssignTarget::Ident(n) = lhs {
                         if self.cands.contains(n) {
                             self.bad.insert(n.clone());
                         }
                     }
-                    self.visit_expr(lhs);
+                    self.visit_assign_target(lhs);
                     self.visit_expr(rhs);
                 }
                 Expr::Arrow(params, _) => {
@@ -3714,12 +4287,10 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
                             self.bad.insert(p.clone());
                         }
                     }
-                    let (pc, pt) = (self.in_closure, self.top_level);
-                    self.in_closure = true;
-                    self.top_level = false;
+                    let prev = self.scope;
+                    self.scope = ScanScope::Closure;
                     walk_expr(self, expr);
-                    self.in_closure = pc;
-                    self.top_level = pt;
+                    self.scope = prev;
                 }
                 _ => walk_expr(self, expr),
             }
@@ -3729,8 +4300,7 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
     let mut scan = SafetyScan {
         cands: &cand_set,
         bad: BTreeSet::new(),
-        in_closure: false,
-        top_level: true,
+        scope: ScanScope::TopLevel,
         saw_raw: false,
     };
     scan.visit_stmts(body);
@@ -3744,47 +4314,52 @@ fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
         if scan.bad.contains(&var) {
             continue;
         }
-        match find_deepest_enclosing_block(body, &var, true) {
-            None => {
-                // Zero non-declaration mentions: drop dead `= []` initializer.
+        let sink = match find_deepest_enclosing_block(body, &var, true) {
+            None => Some(InitSink::DropDeadInit),
+            Some(EnclosingBlock::InLoop { deepest, pre_loop }) => {
+                let diverges = block_at_path_mut(body, &deepest.path)
+                    .is_some_and(|target| block_always_diverges(&target[deepest.index..]));
+                if diverges {
+                    Some(InitSink::MoveTo(deepest))
+                } else {
+                    pre_loop.map(InitSink::MoveTo)
+                }
+            }
+            Some(EnclosingBlock::StraightLine(pos)) => {
+                (!pos.path.is_empty()).then_some(InitSink::MoveTo(pos))
+            }
+        };
+        let Some(sink) = sink else {
+            continue;
+        };
+        match sink {
+            InitSink::DropDeadInit => {
                 stripped_prelude.insert(var);
                 changed = true;
             }
-            Some(((path, first_idx, crossed_loop), pre_loop)) => {
-                let (sink_path, sink_idx) = if crossed_loop {
-                    let diverges = block_at_path_mut(body, &path)
-                        .is_some_and(|target| block_always_diverges(&target[first_idx..]));
-                    if diverges {
-                        (path, first_idx)
-                    } else if let Some((pl_path, pl_idx)) = pre_loop {
-                        (pl_path, pl_idx)
-                    } else {
-                        continue;
-                    }
-                } else {
-                    if path.is_empty() {
-                        continue;
-                    }
-                    (path, first_idx)
-                };
-                let Some(target) = block_at_path_mut(body, &sink_path) else {
+            InitSink::MoveTo(pos) => {
+                let Some(target) = block_at_path_mut(body, &pos.path) else {
                     continue;
                 };
                 let folded_first = matches!(
-                    target.get(sink_idx),
+                    target.get(pos.index),
                     Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs)))
-                        if match_index_zero(lhs) == Some(var.as_str()) && !mentions(rhs, &var)
+                        if match_index_zero_target(lhs) == Some(var.as_str()) && !mentions(rhs, &var)
                 );
                 if folded_first {
-                    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = target.get_mut(sink_idx) {
+                    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = target.get_mut(pos.index)
+                    {
                         let val = std::mem::replace(rhs.as_mut(), Expr::Undefined);
-                        **lhs = jsast::id(var.clone());
+                        *lhs = AssignTarget::ident(var.clone());
                         **rhs = jsast::array(vec![val]);
                     }
                 } else {
                     target.insert(
-                        sink_idx,
-                        jsast::assign_stmt(jsast::id(var.clone()), jsast::array(Vec::new())),
+                        pos.index,
+                        jsast::assign_stmt(
+                            AssignTarget::ident(var.clone()),
+                            jsast::array(Vec::new()),
+                        ),
                     );
                 }
                 stripped_prelude.insert(var);
@@ -3986,7 +4561,7 @@ mod tests {
 
     fn pair(target: &str, high: Expr, low: Expr) -> Stmt {
         jsast::assign_stmt(
-            jsast::id(target),
+            AssignTarget::ident(target),
             jsast::object(vec![("high".to_owned(), high), ("low".to_owned(), low)]),
         )
     }
@@ -4017,7 +4592,7 @@ mod tests {
             &[],
             vec![
                 Stmt::ExprStmt(Expr::Seq(vec![jsast::assign(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::object(vec![
                         ("high".to_owned(), jsast::id("a")),
                         ("low".to_owned(), jsast::id("b")),
@@ -4039,8 +4614,11 @@ mod tests {
             body: vec![
                 Stmt::Lets(vec![("v".to_owned(), None), ("alias".to_owned(), None)]),
                 pair("v", jsast::id("a"), jsast::id("b")),
-                jsast::assign_stmt(jsast::id("alias"), jsast::id("v")),
-                jsast::assign_stmt(jsast::member(jsast::id("alias"), "low"), jsast::id("c")),
+                jsast::assign_stmt(AssignTarget::ident("alias"), jsast::id("v")),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("alias"), "low"),
+                    jsast::id("c"),
+                ),
                 Stmt::Return(Some(jsast::member(jsast::id("alias"), "high"))),
             ],
         };
@@ -4061,9 +4639,9 @@ mod tests {
                     ("second".to_owned(), None),
                     ("third".to_owned(), None),
                 ]),
-                jsast::assign_stmt(jsast::id("first"), jsast::id("input")),
-                jsast::assign_stmt(jsast::id("second"), jsast::id("first")),
-                jsast::assign_stmt(jsast::id("third"), jsast::id("second")),
+                jsast::assign_stmt(AssignTarget::ident("first"), jsast::id("input")),
+                jsast::assign_stmt(AssignTarget::ident("second"), jsast::id("first")),
+                jsast::assign_stmt(AssignTarget::ident("third"), jsast::id("second")),
                 Stmt::Return(Some(jsast::id("third"))),
             ],
         };
@@ -4083,9 +4661,9 @@ mod tests {
             params: Vec::new(),
             body: vec![
                 Stmt::Lets(vec![("value".to_owned(), None), ("alias".to_owned(), None)]),
-                jsast::assign_stmt(jsast::id("value"), jsast::num(1.0)),
-                jsast::assign_stmt(jsast::id("alias"), jsast::id("value")),
-                jsast::assign_stmt(jsast::id("value"), jsast::num(2.0)),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::num(1.0)),
+                jsast::assign_stmt(AssignTarget::ident("alias"), jsast::id("value")),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::num(2.0)),
                 Stmt::Return(Some(jsast::id("alias"))),
             ],
         };
@@ -4103,21 +4681,18 @@ mod tests {
             params: vec!["input".to_owned()],
             body: vec![
                 Stmt::Lets(vec![("cursor".to_owned(), None), ("copy".to_owned(), None)]),
-                jsast::assign_stmt(jsast::id("cursor"), jsast::id("input")),
-                Stmt::LoopForever(
-                    None,
-                    vec![
-                        jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                        jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
-                        jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                        jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
-                        jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                        jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
-                        jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                        jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
-                        Stmt::Break(None),
-                    ],
-                ),
+                jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("input")),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                    jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
+                    jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                    jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
+                    jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                    jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
+                    jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                    jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
+                    Stmt::Break(None),
+                ]),
                 Stmt::Return(Some(jsast::id("copy"))),
             ],
         };
@@ -4136,15 +4711,12 @@ mod tests {
             params: vec!["input".to_owned()],
             body: vec![
                 Stmt::Lets(vec![("cursor".to_owned(), None), ("copy".to_owned(), None)]),
-                jsast::assign_stmt(jsast::id("cursor"), jsast::id("input")),
-                Stmt::LoopForever(
-                    None,
-                    vec![
-                        jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                        jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
-                        Stmt::Break(None),
-                    ],
-                ),
+                jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("input")),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                    jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
+                    Stmt::Break(None),
+                ]),
                 Stmt::Return(Some(jsast::id("copy"))),
             ],
         };
@@ -4167,12 +4739,12 @@ mod tests {
                     ("copy".to_owned(), None),
                 ]),
                 jsast::assign_stmt(
-                    jsast::id("anchor"),
+                    AssignTarget::ident("anchor"),
                     jsast::member(jsast::id("input"), "field"),
                 ),
-                jsast::assign_stmt(jsast::id("cursor"), jsast::id("anchor")),
-                jsast::assign_stmt(jsast::id("copy"), jsast::id("cursor")),
-                jsast::assign_stmt(jsast::id("cursor"), jsast::id("copy")),
+                jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("anchor")),
+                jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("cursor")),
+                jsast::assign_stmt(AssignTarget::ident("cursor"), jsast::id("copy")),
                 Stmt::Return(Some(jsast::id("copy"))),
             ],
         };
@@ -4191,9 +4763,9 @@ mod tests {
             params: vec!["left".to_owned(), "right".to_owned()],
             body: vec![
                 Stmt::Lets(vec![("value".to_owned(), None), ("copy".to_owned(), None)]),
-                jsast::assign_stmt(jsast::id("value"), jsast::id("left")),
-                jsast::assign_stmt(jsast::id("copy"), jsast::id("value")),
-                jsast::assign_stmt(jsast::id("value"), jsast::id("right")),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::id("left")),
+                jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("value")),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::id("right")),
                 Stmt::Return(Some(jsast::id("copy"))),
             ],
         };
@@ -4211,9 +4783,9 @@ mod tests {
             params: vec!["input".to_owned()],
             body: vec![
                 Stmt::Lets(vec![("value".to_owned(), None), ("copy".to_owned(), None)]),
-                jsast::assign_stmt(jsast::id("value"), jsast::id("input")),
-                jsast::assign_stmt(jsast::id("copy"), jsast::id("value")),
-                jsast::assign_stmt(jsast::id("value"), jsast::num(1.0)),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::id("input")),
+                jsast::assign_stmt(AssignTarget::ident("copy"), jsast::id("value")),
+                jsast::assign_stmt(AssignTarget::ident("value"), jsast::num(1.0)),
                 Stmt::Return(Some(jsast::id("copy"))),
             ],
         };
@@ -4229,7 +4801,7 @@ mod tests {
         let mutations = [
             jsast::call(jsast::id("mutate"), vec![jsast::id("alias")]),
             jsast::assign(
-                Expr::Index(
+                AssignTarget::Index(
                     Box::new(jsast::id("alias")),
                     Box::new(Expr::Str("high".to_owned())),
                 ),
@@ -4254,9 +4826,9 @@ mod tests {
                         ("snapshot".to_owned(), None),
                     ]),
                     pair("v", jsast::num(1.0), jsast::num(2.0)),
-                    jsast::assign_stmt(jsast::id("alias"), jsast::id("v")),
+                    jsast::assign_stmt(AssignTarget::ident("alias"), jsast::id("v")),
                     jsast::assign_stmt(
-                        jsast::id("snapshot"),
+                        AssignTarget::ident("snapshot"),
                         jsast::member(jsast::id("alias"), "high"),
                     ),
                     Stmt::ExprStmt(mutation),
@@ -4285,7 +4857,7 @@ mod tests {
                 body: vec![
                     Stmt::Lets(vec![("v".to_owned(), None), ("snapshot".to_owned(), None)]),
                     pair("v", jsast::id("input"), jsast::num(2.0)),
-                    jsast::assign_stmt(jsast::id("snapshot"), read),
+                    jsast::assign_stmt(AssignTarget::ident("snapshot"), read),
                     Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("input")])),
                     Stmt::Return(Some(jsast::id("snapshot"))),
                 ],
@@ -4311,11 +4883,14 @@ mod tests {
             body: vec![
                 Stmt::Lets(vec![("v".to_owned(), None), ("alias".to_owned(), None)]),
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::object(vec![("ptr".to_owned(), pointer(0))]),
                 ),
-                jsast::assign_stmt(jsast::id("alias"), jsast::member(jsast::id("v"), "ptr")),
-                jsast::assign_stmt(jsast::member(jsast::id("v"), "ptr"), pointer(1)),
+                jsast::assign_stmt(
+                    AssignTarget::ident("alias"),
+                    jsast::member(jsast::id("v"), "ptr"),
+                ),
+                jsast::assign_stmt(AssignTarget::member(jsast::id("v"), "ptr"), pointer(1)),
                 Stmt::Return(Some(jsast::member(jsast::id("alias"), "off"))),
             ],
         };
@@ -4331,7 +4906,7 @@ mod tests {
             &[],
             vec![
                 pair("v", jsast::num(0.0), jsast::num(1.0)),
-                jsast::assign_stmt(jsast::member(jsast::id("v"), "low"), jsast::num(2.0)),
+                jsast::assign_stmt(AssignTarget::member(jsast::id("v"), "low"), jsast::num(2.0)),
             ],
         );
         assert!(printed.contains("v$low = 2;"), "{printed}");
@@ -4357,14 +4932,14 @@ mod tests {
             &[],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::object(vec![
                         ("TAG".to_owned(), jsast::num(0.0)),
                         ("_0".to_owned(), jsast::id("a")),
                     ]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::object(vec![
                         ("TAG".to_owned(), jsast::num(1.0)),
                         ("_1".to_owned(), jsast::id("c")),
@@ -4408,7 +4983,7 @@ mod tests {
             &[],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::object(vec![
                         ("TAG".to_owned(), jsast::num(0.0)),
                         ("_0".to_owned(), jsast::id("a")),
@@ -4425,7 +5000,7 @@ mod tests {
     fn copied_pointer_records_and_pointer_equality_stay_in_lanes() {
         let ptr = |name: &str, off: Expr| {
             jsast::assign_stmt(
-                jsast::id(name),
+                AssignTarget::ident(name),
                 jsast::object(vec![
                     ("$b".to_owned(), jsast::id("bytes")),
                     ("$o".to_owned(), off),
@@ -4438,9 +5013,9 @@ mod tests {
             vec![
                 ptr("cursor", jsast::num(0.0)),
                 ptr("end", jsast::num(4.0)),
-                jsast::assign_stmt(jsast::id("snapshot"), jsast::id("cursor")),
+                jsast::assign_stmt(AssignTarget::ident("snapshot"), jsast::id("cursor")),
                 jsast::assign_stmt(
-                    jsast::id("cursor"),
+                    AssignTarget::ident("cursor"),
                     jsast::object(vec![
                         ("$b".to_owned(), jsast::member(jsast::id("snapshot"), "$b")),
                         (
@@ -4472,14 +5047,14 @@ mod tests {
             &[],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("cursor"),
+                    AssignTarget::ident("cursor"),
                     jsast::object(vec![
                         ("$b".to_owned(), jsast::id("bytes")),
                         ("$o".to_owned(), jsast::num(0.0)),
                     ]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("cursor"),
+                    AssignTarget::ident("cursor"),
                     jsast::object(vec![
                         ("$b".to_owned(), jsast::member(jsast::id("cursor"), "$b")),
                         (
@@ -4549,7 +5124,7 @@ mod tests {
             &[],
             vec![
                 pair("v", jsast::id("a"), jsast::id("b")),
-                jsast::assign_stmt(jsast::id("v$high"), jsast::num(1.0)),
+                jsast::assign_stmt(AssignTarget::ident("v$high"), jsast::num(1.0)),
                 Stmt::Return(Some(jsast::member(jsast::id("v"), "high"))),
             ],
         );
@@ -4566,7 +5141,7 @@ mod tests {
     fn store_through_alias(store: Expr) -> Stmt {
         let single = |value: &str| {
             jsast::assign_stmt(
-                jsast::id("a"),
+                AssignTarget::ident("a"),
                 jsast::object(vec![("f".to_owned(), jsast::id(value))]),
             )
         };
@@ -4576,8 +5151,8 @@ mod tests {
             body: vec![
                 Stmt::Lets(["a", "t", "s"].map(|name| (name.to_owned(), None)).to_vec()),
                 Stmt::If(jsast::id("c"), vec![single("x")], Some(vec![single("y")])),
-                jsast::assign_stmt(jsast::id("t"), jsast::id("a")),
-                jsast::assign_stmt(jsast::id("s"), jsast::id("t")),
+                jsast::assign_stmt(AssignTarget::ident("t"), jsast::id("a")),
+                jsast::assign_stmt(AssignTarget::ident("s"), jsast::id("t")),
                 Stmt::ExprStmt(store),
                 Stmt::Return(Some(jsast::member(jsast::id("a"), "f"))),
             ],
@@ -4586,15 +5161,11 @@ mod tests {
 
     #[test]
     fn a_store_through_a_second_name_reaches_the_object() {
-        let field = || jsast::member(jsast::id("s"), "f");
+        let field = || AssignTarget::member(jsast::id("s"), "f");
         for (store, spelled) in [
             (jsast::assign(field(), jsast::id("v")), "s.f = v;"),
             (
-                Expr::CompoundAssign(
-                    jsast::CompoundOp::Add,
-                    Box::new(field()),
-                    Box::new(jsast::id("v")),
-                ),
+                Expr::CompoundAssign(jsast::CompoundOp::Add, field(), Box::new(jsast::id("v"))),
                 "s.f += v;",
             ),
         ] {
@@ -4612,7 +5183,7 @@ mod tests {
 
     #[test]
     fn copies_without_a_store_are_still_split() {
-        let read = jsast::assign(jsast::id("v"), jsast::member(jsast::id("s"), "f"));
+        let read = jsast::assign(AssignTarget::ident("v"), jsast::member(jsast::id("s"), "f"));
         let printed =
             split_locals(forward_stable_aliases(store_through_alias(read)), true).to_string();
         assert!(printed.contains("t$f = a$f"), "{printed}");
@@ -4624,7 +5195,7 @@ mod tests {
     fn a_store_into_a_fields_own_object_does_not_block_the_split() {
         // `s.f.g = v` changes the object both lanes `a$f` and `s$f` name, not a lane.
         let store = jsast::assign(
-            jsast::member(jsast::member(jsast::id("s"), "f"), "g"),
+            AssignTarget::member(jsast::member(jsast::id("s"), "f"), "g"),
             jsast::id("v"),
         );
         let printed =
@@ -4638,7 +5209,7 @@ mod tests {
         // Pointer equality connects two records without naming one object twice.
         let ptr = |name: &str, off: f64| {
             jsast::assign_stmt(
-                jsast::id(name),
+                AssignTarget::ident(name),
                 jsast::object(vec![
                     ("$b".to_owned(), jsast::id("bytes")),
                     ("$o".to_owned(), jsast::num(off)),
@@ -4651,7 +5222,10 @@ mod tests {
             vec![
                 ptr("cursor", 0.0),
                 ptr("end", 4.0),
-                jsast::assign_stmt(jsast::member(jsast::id("cursor"), "$o"), jsast::num(4.0)),
+                jsast::assign_stmt(
+                    AssignTarget::member(jsast::id("cursor"), "$o"),
+                    jsast::num(4.0),
+                ),
                 Stmt::Return(Some(jsast::rt_call(
                     "ptr_eq",
                     vec![jsast::id("cursor"), jsast::id("end")],
@@ -4666,7 +5240,7 @@ mod tests {
     fn scaled_pointer_eq_keeps_rt_ptr_eq_call() {
         let mk_scaled = |name: &str, base: &str| {
             jsast::assign_stmt(
-                jsast::id(name),
+                AssignTarget::ident(name),
                 jsast::object(vec![
                     ("$b".to_owned(), jsast::member(jsast::id(base), "$b")),
                     (
@@ -4738,13 +5312,13 @@ mod tests {
             vec![
                 Stmt::Lets(vec![("pair".to_owned(), None), ("alias".to_owned(), None)]),
                 jsast::assign_stmt(
-                    jsast::id("pair"),
+                    AssignTarget::ident("pair"),
                     jsast::object(vec![
                         ("x".to_owned(), jsast::id("a")),
                         ("y".to_owned(), jsast::id("b")),
                     ]),
                 ),
-                jsast::assign_stmt(jsast::id("alias"), jsast::id("pair")),
+                jsast::assign_stmt(AssignTarget::ident("alias"), jsast::id("pair")),
                 jsast::ret(jsast::binary(
                     BinOp::Add,
                     jsast::member(jsast::id("alias"), "x"),
@@ -4775,7 +5349,7 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("t"),
+                    AssignTarget::ident("t"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::Return(Some(jsast::binary(
@@ -4796,11 +5370,11 @@ mod tests {
             vec![
                 Stmt::Lets(vec![("ar".to_owned(), None), ("aq".to_owned(), None)]),
                 jsast::assign_stmt(
-                    jsast::id("ar"),
+                    AssignTarget::ident("ar"),
                     jsast::array(vec![jsast::array(vec![jsast::id("a")])]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("aq"),
+                    AssignTarget::ident("aq"),
                     jsast::array(vec![
                         jsast::array(vec![jsast::array(vec![jsast::index(
                             jsast::index(jsast::id("ar"), jsast::num(0.0)),
@@ -4839,7 +5413,7 @@ mod tests {
             &["arr"],
             &[],
             vec![
-                jsast::assign_stmt(jsast::id("arr"), jsast::array(elems)),
+                jsast::assign_stmt(AssignTarget::ident("arr"), jsast::array(elems)),
                 Stmt::Return(Some(jsast::binary(
                     BinOp::Add,
                     jsast::index(jsast::id("arr"), jsast::num(0.0)),
@@ -4860,7 +5434,7 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::Return(Some(jsast::member(jsast::id("v"), "length"))),
@@ -4874,7 +5448,7 @@ mod tests {
             &["a", "b", "i"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::id("i")))),
@@ -4890,11 +5464,11 @@ mod tests {
                 Stmt::If(
                     jsast::id("c"),
                     vec![jsast::assign_stmt(
-                        jsast::id("v"),
+                        AssignTarget::ident("v"),
                         jsast::array(vec![jsast::id("a")]),
                     )],
                     Some(vec![jsast::assign_stmt(
-                        jsast::id("v"),
+                        AssignTarget::ident("v"),
                         jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                     )]),
                 ),
@@ -4910,8 +5484,8 @@ mod tests {
             &["xs"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
-                    jsast::array(vec![Expr::Spread(Box::new(jsast::id("xs")))]),
+                    AssignTarget::ident("v"),
+                    jsast::array_with_elems(vec![jsast::spread(jsast::id("xs"))]),
                 ),
                 Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
             ],
@@ -4924,11 +5498,11 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![
                         jsast::index(jsast::id("v"), jsast::num(1.0)),
                         jsast::index(jsast::id("v"), jsast::num(0.0)),
@@ -4945,12 +5519,12 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
-                jsast::assign_stmt(jsast::id("s"), jsast::id("v")),
+                jsast::assign_stmt(AssignTarget::ident("s"), jsast::id("v")),
                 jsast::assign_stmt(
-                    jsast::index(jsast::id("s"), jsast::num(0.0)),
+                    AssignTarget::index(jsast::id("s"), jsast::num(0.0)),
                     jsast::num(9.0),
                 ),
                 Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
@@ -4965,7 +5539,7 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(2.0)))),
@@ -4979,11 +5553,11 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![
                         jsast::binary(
                             BinOp::Add,
@@ -5026,24 +5600,24 @@ mod tests {
                                 vec![jsast::object(vec![("k".to_owned(), jsast::id("i"))])],
                             )),
                             jsast::assign_stmt(
-                                jsast::id("t"),
+                                AssignTarget::ident("t"),
                                 jsast::array(vec![
                                     jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("i")),
                                     jsast::binary(BinOp::Add, jsast::id("b"), jsast::id("i")),
                                 ]),
                             ),
-                            jsast::assign_stmt(jsast::id("u"), jsast::id("t")),
-                            jsast::assign_stmt(jsast::id("t"), jsast::id("u")),
+                            jsast::assign_stmt(AssignTarget::ident("u"), jsast::id("t")),
+                            jsast::assign_stmt(AssignTarget::ident("t"), jsast::id("u")),
                             jsast::assign_stmt(
-                                jsast::id("a"),
+                                AssignTarget::ident("a"),
                                 jsast::index(jsast::id("t"), jsast::num(0.0)),
                             ),
                             jsast::assign_stmt(
-                                jsast::id("b"),
+                                AssignTarget::ident("b"),
                                 jsast::index(jsast::id("t"), jsast::num(1.0)),
                             ),
                             jsast::assign_stmt(
-                                jsast::id("i"),
+                                AssignTarget::ident("i"),
                                 jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
                             ),
                         ],
@@ -5086,11 +5660,11 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("before"),
+                    AssignTarget::ident("before"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("across"),
+                    AssignTarget::ident("across"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::ExprStmt(jsast::call(
@@ -5100,20 +5674,23 @@ mod tests {
                 Stmt::TryCatch {
                     body: vec![
                         jsast::assign_stmt(
-                            jsast::id("inside"),
+                            AssignTarget::ident("inside"),
                             jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                         ),
                         Stmt::ExprStmt(jsast::call(
                             jsast::id("may_throw"),
                             vec![jsast::index(jsast::id("inside"), jsast::num(1.0))],
                         )),
-                        jsast::assign_stmt(jsast::id("ok"), jsast::num(1.0)),
+                        jsast::assign_stmt(AssignTarget::ident("ok"), jsast::num(1.0)),
                     ],
                     binding: "e".to_owned(),
-                    handler: vec![jsast::assign_stmt(jsast::id("ok"), jsast::num(0.0))],
+                    handler: vec![jsast::assign_stmt(
+                        AssignTarget::ident("ok"),
+                        jsast::num(0.0),
+                    )],
                 },
                 jsast::assign_stmt(
-                    jsast::id("after"),
+                    AssignTarget::ident("after"),
                     jsast::array(vec![
                         jsast::index(jsast::id("across"), jsast::num(0.0)),
                         jsast::id("ok"),
@@ -5133,12 +5710,12 @@ mod tests {
             &[],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
                 ),
                 Stmt::TryCatch {
                     body: vec![jsast::assign_stmt(
-                        jsast::id("v"),
+                        AssignTarget::ident("v"),
                         jsast::array(vec![
                             jsast::call(jsast::id("f"), vec![]),
                             jsast::call(jsast::id("g"), vec![]),
@@ -5161,12 +5738,12 @@ mod tests {
             &[],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
                 ),
                 Stmt::TryCatch {
                     body: vec![jsast::assign_stmt(
-                        jsast::id("v"),
+                        AssignTarget::ident("v"),
                         jsast::array(vec![
                             jsast::call(jsast::id("f"), vec![]),
                             jsast::call(jsast::id("g"), vec![]),
@@ -5189,7 +5766,7 @@ mod tests {
             &["cond"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("v"),
+                    AssignTarget::ident("v"),
                     jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
                 ),
                 Stmt::While(
@@ -5201,7 +5778,7 @@ mod tests {
                                 vec![jsast::index(jsast::id("v"), jsast::num(0.0))],
                             )),
                             jsast::assign_stmt(
-                                jsast::id("v"),
+                                AssignTarget::ident("v"),
                                 jsast::array(vec![
                                     jsast::call(jsast::id("f"), vec![]),
                                     jsast::call(jsast::id("g"), vec![]),
@@ -5232,20 +5809,20 @@ mod tests {
                         .to_vec(),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("cur"),
+                    AssignTarget::ident("cur"),
                     jsast::array(vec![
                         jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("x")),
                         jsast::boolean(false),
                     ]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("m"),
+                    AssignTarget::ident("m"),
                     jsast::array(vec![
                         jsast::assign(
-                            jsast::id("$t26"),
+                            AssignTarget::ident("$t26"),
                             jsast::imul(
                                 jsast::assign(
-                                    jsast::id("$t25"),
+                                    AssignTarget::ident("$t25"),
                                     jsast::index(jsast::id("cur"), jsast::num(0.0)),
                                 ),
                                 jsast::id("x"),
@@ -5281,7 +5858,7 @@ mod tests {
             &["a", "b"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("tmp"),
+                    AssignTarget::ident("tmp"),
                     jsast::array(vec![jsast::id("a"), jsast::id("b")]),
                 ),
                 Stmt::Return(Some(jsast::binary(
@@ -5306,14 +5883,14 @@ mod tests {
             &["a", "c"],
             vec![
                 jsast::assign_stmt(
-                    jsast::id("p"),
+                    AssignTarget::ident("p"),
                     jsast::object(vec![
                         ("$b".to_owned(), jsast::id("c")),
                         ("$o".to_owned(), jsast::num(0.0)),
                     ]),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("q"),
+                    AssignTarget::ident("q"),
                     jsast::object(vec![
                         ("$b".to_owned(), jsast::id("a")),
                         ("$o".to_owned(), jsast::num(1.0)),
@@ -5391,30 +5968,36 @@ mod tests {
                     ("Z".to_owned(), None),
                     ("T".to_owned(), None),
                 ]),
-                Stmt::LoopForever(
-                    None,
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::index(jsast::id("bg"), jsast::num(0.0)),
-                            Expr::Undefined,
-                        ),
-                        jsast::assign_stmt(
-                            jsast::id("bn"),
-                            jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
-                        ),
-                        jsast::assign_stmt(jsast::id("Y"), slot_of("C")),
-                        jsast::assign_stmt(slot_of("bn"), circle_copy("Y")),
-                        jsast::assign_stmt(jsast::id("Z"), slot_of("D")),
-                        jsast::assign_stmt(slot_of("C"), circle_copy("Z")),
-                        jsast::assign_stmt(
-                            jsast::id("bo"),
-                            jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
-                        ),
-                        jsast::assign_stmt(jsast::id("T"), slot_of("bo")),
-                        jsast::assign_stmt(slot_of("D"), circle_copy("T")),
-                        Stmt::Break(None),
-                    ],
-                ),
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(jsast::id("bg"), jsast::num(0.0)),
+                        Expr::Undefined,
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("bn"),
+                        jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
+                    ),
+                    jsast::assign_stmt(AssignTarget::ident("Y"), slot_of("C")),
+                    jsast::assign_stmt(
+                        AssignTarget::try_from_expr(slot_of("bn")).unwrap(),
+                        circle_copy("Y"),
+                    ),
+                    jsast::assign_stmt(AssignTarget::ident("Z"), slot_of("D")),
+                    jsast::assign_stmt(
+                        AssignTarget::try_from_expr(slot_of("C")).unwrap(),
+                        circle_copy("Z"),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("bo"),
+                        jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
+                    ),
+                    jsast::assign_stmt(AssignTarget::ident("T"), slot_of("bo")),
+                    jsast::assign_stmt(
+                        AssignTarget::try_from_expr(slot_of("D")).unwrap(),
+                        circle_copy("T"),
+                    ),
+                    Stmt::Break(None),
+                ]),
             ],
         };
         let optimized = optimize_jir_for_speed_tracked(
@@ -5456,16 +6039,16 @@ mod tests {
                     ("bn".to_owned(), None),
                 ]),
                 jsast::assign_stmt(
-                    jsast::index(jsast::id("bg"), jsast::num(0.0)),
+                    AssignTarget::index(jsast::id("bg"), jsast::num(0.0)),
                     Expr::Undefined,
                 ),
                 jsast::assign_stmt(
-                    jsast::id("bn"),
+                    AssignTarget::ident("bn"),
                     jsast::rt_call("pod_init_slot", vec![bg_slot, dag]),
                 ),
                 // Mutating a field reads the zero-initialized object first — MUST keep pod_init_slot!
                 jsast::assign_stmt(
-                    jsast::member(
+                    AssignTarget::member(
                         jsast::index(
                             jsast::member(jsast::id("bn"), crate::ptr::BUF),
                             jsast::member(jsast::id("bn"), crate::ptr::OFF),
@@ -5502,39 +6085,36 @@ mod tests {
                     ("dead".to_owned(), Some(jsast::array(vec![]))),
                     ("hot".to_owned(), Some(jsast::array(vec![]))),
                 ]),
-                Stmt::LoopForever(
-                    None,
-                    vec![
-                        jsast::if_(
-                            jsast::id("bad"),
-                            vec![
-                                jsast::assign_stmt(
-                                    jsast::index(jsast::id("cold"), jsast::num(0.0)),
-                                    jsast::id("v"),
-                                ),
-                                jsast::expr_stmt(jsast::call(
-                                    jsast::id("panic_fmt"),
-                                    vec![jsast::id("cold")],
-                                )),
-                                Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
-                            ],
-                        ),
-                        jsast::if_(
-                            jsast::id("v"),
-                            vec![
-                                jsast::assign_stmt(
-                                    jsast::index(jsast::id("hot"), jsast::num(0.0)),
-                                    jsast::id("v"),
-                                ),
-                                jsast::expr_stmt(jsast::call(
-                                    jsast::id("use_box"),
-                                    vec![jsast::id("hot")],
-                                )),
-                            ],
-                        ),
-                        Stmt::Break(None),
-                    ],
-                ),
+                Stmt::LoopForever(vec![
+                    jsast::if_(
+                        jsast::id("bad"),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::index(jsast::id("cold"), jsast::num(0.0)),
+                                jsast::id("v"),
+                            ),
+                            jsast::expr_stmt(jsast::call(
+                                jsast::id("panic_fmt"),
+                                vec![jsast::id("cold")],
+                            )),
+                            Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
+                        ],
+                    ),
+                    jsast::if_(
+                        jsast::id("v"),
+                        vec![
+                            jsast::assign_stmt(
+                                AssignTarget::index(jsast::id("hot"), jsast::num(0.0)),
+                                jsast::id("v"),
+                            ),
+                            jsast::expr_stmt(jsast::call(
+                                jsast::id("use_box"),
+                                vec![jsast::id("hot")],
+                            )),
+                        ],
+                    ),
+                    Stmt::Break(None),
+                ]),
             ],
         };
         let optimized = optimize_jir_for_speed_tracked(

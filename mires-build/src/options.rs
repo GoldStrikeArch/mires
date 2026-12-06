@@ -5,7 +5,8 @@ use std::{
 };
 
 pub use mires_config::{
-    DiscoverChunks, Modules as ModuleFormat, PanicFmt, PanicMode, Profile, RuntimeMode,
+    CfgSpec, DiscoverChunks, Edition, EntryRole, Modules as ModuleFormat, PanicFmt, PanicMode,
+    Profile, RuntimeMode, Sha256Hex,
 };
 
 use crate::{BuildError, Result};

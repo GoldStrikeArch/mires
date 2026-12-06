@@ -7,6 +7,7 @@
 //! raw pointer built by running it backwards (`borrow_view`/`raw_view`), and the write-through
 //! rules.
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
@@ -14,35 +15,99 @@ use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 
 use super::value::{self, field_expr, is_slot, is_slot_pointee};
-use super::{decline, JsCx, Res};
+use super::{decline, shim_call, JsCx, Res};
 
-/// Byte-aliasing access mode for a [`JsPlace::Slot`] dereference.
+/// Element access mode for a [`JsPlace::Slot`] dereference.
+///
+/// Replaces the `(indirect: bool, byte_access: SlotByteAccess)` product so the illegal
+/// `(indirect: true, byte_access: Unsigned | Signed)` state is unrepresentable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SlotByteAccess {
-    /// Regular slot element access (`pointer.buf[pointer.off]`).
-    None,
-    /// Aliasing unsigned byte read/write (`__rt.read_byte(p)` / `__rt.write_byte(p, v)`).
-    Unsigned,
-    /// Aliasing signed byte read/write (`__rt.read_byte(p, true)` / `__rt.write_byte(p, v)`).
-    Signed,
+pub enum SlotAccess {
+    /// Regular direct scalar element access (`pointer.$b[pointer.$o]`).
+    DirectScalar,
+    /// Aliasing 1-byte read/write (`__rt.read_byte(p[, true])` / `__rt.write_byte(p, v)`).
+    DirectByte { signed: bool },
+    /// Indirect aggregate element stored at `pointer.$b[pointer.$o]` (writes go through
+    /// `write_indirect`).
+    IndirectAggregate,
 }
 
-/// How a `str` place was reached by dereferencing its pointer.
+/// How a `str` place was reached by dereferencing its pointer or projecting a custom DST tail.
 ///
 /// Eliminates the invalid `(fat: false, from_mut: true)` combination: an immutable `&str` is a
-/// JavaScript string (`None`), while `&mut str` / `*mut str` (`FatMut`) and `*const str` /
-/// `NonNull<str>` / `Unique<str>` / `Box<str>` (`FatConst`) are live `{ buf, off, len }` UTF-8
-/// byte slices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StrPlaceKind {
-    /// Not a `FatSlice` `str` deref (either a non-`str` place or an immutable `&str` JS string).
-    None,
-    /// Dereferenced from an immutable `FatSlice` `str` pointer (`*const str`, `NonNull<str>`,
-    /// `Unique<str>`, `Box<str>`), which may alias a memoized `__rt.str_bytes`/`__rt.bstr_bytes`
-    /// view and must detach before mutating.
-    FatConst,
-    /// Dereferenced from a mutable `FatSlice` `str` pointer (`&mut str`, `*mut str`).
-    FatMut,
+/// JavaScript string (`Thin`), while `&mut str` / `*mut str` / `*const str` / `NonNull<str>` /
+/// `Unique<str>` / `Box<str>` / DST `str` tails (`Fat`) are live `{ $b, $o, $l }` UTF-8 byte
+/// slices.
+#[derive(Clone, Debug)]
+pub enum StrPlace {
+    /// Immutable thin `&str` (JS string) with its pointer/reference identity expression.
+    Thin { identity: Expr },
+    /// Live fat `{ $b, $o, $l }` `str` buffer dereferenced from `*const str` (`mutable: false`,
+    /// must detach memoized byte views before mutating) or `&mut str` / `*mut str` / DST `str`
+    /// tail (`mutable: true`).
+    Fat {
+        mutable: bool,
+        identity: Option<Expr>,
+    },
+}
+
+/// Field-projection metadata carried on [`PlaceMeta::Field`].
+#[derive(Clone, Debug)]
+pub struct FieldPlaceMeta {
+    /// Whether the final projection landed on a `heap.smi_u32_fields` struct field stored as
+    /// signed `Int32`.
+    pub smi_u32: bool,
+    /// Whether the last storage-selecting step was a non-transparent `Proj::Field` (as opposed to
+    /// an array/slice element or union aggregate step) so `&raw const s.agg` emits an owned field
+    /// slot `{ $b, $o, $f: 1 }` when `walk.ty` is indirect.
+    pub owned_slot: bool,
+    /// When the last non-transparent step projected a non-ZST, non-zero-offset field out of a
+    /// slot-pointed container (`&raw const (*ptr).data`), records `(parent_slot, key, offset)` so
+    /// [`JsCx::raw_view`] emits `__rt.field_ptr` and keeps the container recoverable across
+    /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
+    pub parent_slot: Option<(Expr, FieldKey, u64)>,
+}
+
+/// Exhaustive algebraic metadata describing how a walked place was reached.
+///
+/// Replaces the 6-field `(identity, object, str_kind, smi_u32, field_slot, field_parent_slot)`
+/// matrix so mutually exclusive states (e.g. `ObjectValue` + `FatIdentity`, `Str` + `Field`,
+/// `FatIdentity` + `Field`) are unrepresentable at compile time.
+#[derive(Clone, Debug, Default)]
+pub enum PlaceMeta {
+    /// Ordinary storage place (array/slice element, local cell, slot scalar, unit, SoA non-smi).
+    #[default]
+    Plain,
+    /// Aggregate held as an object *value* rather than as storage: the pointee of a reference to
+    /// an aggregate, or an SSA value root of one, before any step reaches into storage. Its raw
+    /// pointer is the object's `__rt.box` ([`JsCx::raw_view`]), never the slot of that expression.
+    ObjectValue,
+    /// Pointee of a non-`str` fat pointer (`dyn Trait`, `[T]`, or custom DST struct): carries the
+    /// pointer identity expression that `&*p` / `&raw *p` returns.
+    FatIdentity(Expr),
+    /// Dereferenced `str` place or custom DST `str` tail.
+    Str(StrPlace),
+    /// Non-object-slot `heap.smi_u32_fields` field (e.g. an SoA `u32` column).
+    SmiU32Field,
+    /// Place reached by a non-transparent `Proj::Field` step.
+    Field(FieldPlaceMeta),
+}
+
+impl PlaceMeta {
+    /// Returns `true` when this place is held as an aggregate value (`PlaceMeta::ObjectValue`).
+    #[must_use]
+    pub const fn is_object_value(&self) -> bool {
+        matches!(self, Self::ObjectValue)
+    }
+
+    /// Returns `true` when the final projection landed on a `heap.smi_u32_fields` `u32` field.
+    #[must_use]
+    pub const fn is_smi_u32(&self) -> bool {
+        matches!(
+            self,
+            Self::SmiU32Field | Self::Field(FieldPlaceMeta { smi_u32: true, .. })
+        )
+    }
 }
 
 /// Metadata carried from a `Proj::Deref` across transparent `Proj::Field` and `Proj::Downcast`
@@ -51,7 +116,6 @@ pub enum StrPlaceKind {
 enum DerefCarry {
     None,
     UnsizedTail { meta: Expr, raw: Option<Expr> },
-    Str(StrPlaceKind),
     RawByteSlice { signed: bool },
 }
 
@@ -69,11 +133,7 @@ pub enum JsPlace {
     /// projection actually dereferences it, so `&*p` / `&raw *p` / `addr_of!((*p).0)` return `p`
     /// intact without allocating a temp or stripping metadata, while actual reads/writes hoist
     /// non-duplicable `pointer` expressions once via `reread`.
-    Slot {
-        pointer: Expr,
-        indirect: bool,
-        byte_access: SlotByteAccess,
-    },
+    Slot { pointer: Expr, access: SlotAccess },
     /// One byte element indexed out of a raw `*const [u8]` / `*mut [u8]` / `*const [i8]` /
     /// `*mut [i8]` slice when whole-program analysis sees potential wide-to-byte aliasing.
     ByteAt { buf: Expr, off: Expr, signed: bool },
@@ -102,30 +162,16 @@ pub enum JsPlace {
 pub struct Walk {
     pub place: JsPlace,
     pub ty: TypeId,
-    /// The pointer a `&`-of-this-place is, when the place is the pointee of a fat pointer.
-    pub identity: Option<Expr>,
-    /// Whether the walk holds this place as an aggregate *value* rather than as storage: the
-    /// pointee of a reference to an aggregate, or an SSA value root of one, before any step
-    /// reaches into storage. A reference to an aggregate is the object itself, so the place's
-    /// expression is the reference value, spelled as wherever it was read from: `a.r`, `refs[i]`,
-    /// a boxed cell's `c[0]`, or an inline value's whole definition. Its raw pointer is the
-    /// object's `__rt.box` ([`JsCx::raw_view`]), never the slot of that expression, which would
-    /// be the address of the storage *holding* the reference.
-    pub object: bool,
-    /// Whether a `str` place was reached by dereferencing a `FatSlice` `str` pointer, and whether
-    /// that pointer was mutable.
-    pub str_kind: StrPlaceKind,
-    /// Whether the final projection landed on a `heap.smi_u32_fields` struct field stored as
-    /// signed `Int32`.
-    pub smi_u32: bool,
-    /// Whether the last storage-selecting step was a non-transparent `Proj::Field` (struct, tuple,
-    /// or enum field, as opposed to an array/slice element).
-    pub field_slot: bool,
-    /// When the last non-transparent step projected a non-ZST, non-zero-offset field out of a
-    /// slot-pointed container (`&raw const (*ptr).data`), records `(parent_slot, key, offset)` so
-    /// [`JsCx::raw_view`] can emit `__rt.field_ptr` and keep the container recoverable across
-    /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
-    pub field_parent_slot: Option<(Expr, FieldKey, u64)>,
+    /// Algebraic origin/representation metadata for this walked place.
+    pub meta: PlaceMeta,
+}
+
+impl Walk {
+    /// Returns `true` when the final projection landed on a `heap.smi_u32_fields` `u32` field.
+    #[must_use]
+    pub const fn is_smi_u32(&self) -> bool {
+        self.meta.is_smi_u32()
+    }
 }
 
 /// Mutable walk cursor threaded across projection steps in [`JsCx::walk_place`].
@@ -133,12 +179,8 @@ struct WalkState {
     current: JsPlace,
     ty: TypeId,
     variant: Option<u32>,
-    identity: Option<Expr>,
     carry: DerefCarry,
-    object: bool,
-    smi_u32: bool,
-    field_slot: bool,
-    field_parent_slot: Option<(Expr, FieldKey, u64)>,
+    meta: PlaceMeta,
 }
 
 impl<'a> JsCx<'a> {
@@ -157,7 +199,7 @@ impl<'a> JsCx<'a> {
     /// element (`JsPlace::SoaElem`). Used to unfold chained `&mut vec[i].sub` -> `&mut s.field`
     /// views in `walk_place` without materializing a forbidden sub-aggregate reference.
     fn is_inline_soa_view(&self, mut v: ValueId) -> bool {
-        if self.soa.is_none_or(|s| s.layouts.is_empty()) {
+        if self.soa.is_none_or(crate::plan::soa_vec::SoaPlan::is_empty) {
             return false;
         }
         for _ in 0..8 {
@@ -228,7 +270,7 @@ impl<'a> JsCx<'a> {
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
             return Ok(walk);
         }
-        let (current, ty, object, start_step) = match (root, path.first()) {
+        let (current, ty, meta, start_step) = match (root, path.first()) {
             (Root::Value(v), Some(Proj::Deref)) if self.state.has_soa_elem_or_sub(*v) => {
                 let pointee = value::pointee_of(self.table, self.ty_of(*v)?)
                     .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;
@@ -247,7 +289,7 @@ impl<'a> JsCx<'a> {
                     },
                     _ => unreachable!("checked has_soa_elem_or_sub"),
                 };
-                (place, pointee, false, 1usize)
+                (place, pointee, PlaceMeta::Plain, 1usize)
             }
             (Root::Value(v), Some(Proj::Deref)) if self.is_inline_soa_view(*v) => {
                 let Some(Op {
@@ -268,37 +310,35 @@ impl<'a> JsCx<'a> {
                     unreachable!("checked by is_inline_soa_view")
                 };
                 let inner = self.walk_place(inner_root, inner_path)?;
-                (inner.place, inner.ty, inner.object, 1usize)
+                let meta = if inner.meta.is_object_value() {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
+                (inner.place, inner.ty, meta, 1usize)
             }
             _ => {
                 let (current, ty) = self.root_place(root)?;
                 // An SSA value has no storage of its own: an aggregate one is held as the object.
-                let object = matches!(root, Root::Value(_)) && is_object(self.table, ty);
-                (current, ty, object, 0usize)
+                let meta = if matches!(root, Root::Value(_)) && is_object(self.table, ty) {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
+                (current, ty, meta, 0usize)
             }
         };
         let mut state = WalkState {
             current,
             ty,
             variant: None,
-            identity: None,
             carry: DerefCarry::None,
-            object,
-            smi_u32: false,
-            field_slot: false,
-            field_parent_slot: None,
+            meta,
         };
 
         for (step, proj) in path.iter().enumerate().skip(start_step) {
-            let prev_identity = state.identity.take();
-            state.smi_u32 = false;
+            let prev_meta = std::mem::take(&mut state.meta);
             let carried = std::mem::replace(&mut state.carry, DerefCarry::None);
-            // A downcast and a transparent field are the same place; every other step leaves it.
-            state.object &= matches!(proj, Proj::Downcast { .. } | Proj::Field { .. });
-            state.field_slot &= matches!(proj, Proj::Downcast { .. } | Proj::Field { .. });
-            if !matches!(proj, Proj::Downcast { .. } | Proj::Field { .. }) {
-                state.field_parent_slot = None;
-            }
 
             match proj {
                 Proj::Deref => self.step_deref(root, step, &mut state)?,
@@ -309,7 +349,7 @@ impl<'a> JsCx<'a> {
                     *field,
                     *field_ty,
                     carried,
-                    prev_identity,
+                    prev_meta,
                     step + 1 < path.len(),
                     &mut state,
                 )?,
@@ -330,23 +370,14 @@ impl<'a> JsCx<'a> {
                     self.step_subslice(*from, *to, *from_end, &mut state)?;
                 }
                 Proj::Downcast { variant: index } => {
-                    Self::step_downcast(*index, carried, &mut state);
+                    Self::step_downcast(*index, carried, prev_meta, &mut state);
                 }
             }
         }
-        let str_kind = match state.carry {
-            DerefCarry::Str(kind) => kind,
-            _ => StrPlaceKind::None,
-        };
         Ok(Walk {
             place: state.current,
             ty: state.ty,
-            identity: state.identity,
-            object: state.object,
-            str_kind,
-            smi_u32: state.smi_u32,
-            field_slot: state.field_slot,
-            field_parent_slot: state.field_parent_slot,
+            meta: state.meta,
         })
     }
 
@@ -364,8 +395,8 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         };
         let table = self.table;
-        let (base, off, index) = match bv.mode {
-            super::ByteViewMode::FullSlice => {
+        let (base, off, index) = match bv {
+            super::ByteView::FullSlice { .. } => {
                 let string = self.expr_of(*view)?;
                 let index = match step {
                     Proj::Index(index) => self.expr_of(*index)?,
@@ -383,7 +414,7 @@ impl<'a> JsCx<'a> {
                 };
                 (string, None, index)
             }
-            super::ByteViewMode::VarSlice => {
+            super::ByteView::VarSlice { .. } => {
                 let base = self.byte_view_base_expr(bv, *view)?;
                 let off = self.byte_view_off_expr(*view)?;
                 let index = match step {
@@ -405,7 +436,7 @@ impl<'a> JsCx<'a> {
                 };
                 (base, Some(off), index)
             }
-            super::ByteViewMode::ThinPtr => {
+            super::ByteView::ThinPtr { .. } => {
                 let Some(arr_len) = super::byte_view_analysis::is_immutable_byte_array_ptr(
                     table,
                     self.ty_of(*view)?,
@@ -445,12 +476,7 @@ impl<'a> JsCx<'a> {
         Ok(Some(Walk {
             place: JsPlace::Var(jsast::method_call(base, "charCodeAt", vec![total])),
             ty: element,
-            identity: None,
-            object: false,
-            str_kind: StrPlaceKind::None,
-            smi_u32: false,
-            field_slot: false,
-            field_parent_slot: None,
+            meta: PlaceMeta::Plain,
         }))
     }
 
@@ -496,7 +522,7 @@ impl<'a> JsCx<'a> {
                 elem_ty: pointee,
                 sub_path: Vec::new(),
             };
-            state.object = false;
+            state.meta = PlaceMeta::Plain;
             state.ty = pointee;
             state.variant = None;
             return Ok(());
@@ -505,32 +531,38 @@ impl<'a> JsCx<'a> {
         let shape = table.peeled(pointee);
         state.current = match value::kind(table, shape) {
             Some(TypeKind::Dynamic { .. }) => {
-                state.identity = Some(value.clone());
+                state.meta = PlaceMeta::FatIdentity(value.clone());
                 JsPlace::Deref(jsast::member(value, PTR))
             }
             Some(TypeKind::Slice(element)) => {
-                if self.byte_views.raw_byte_derefs && value::is_raw(table, state.ty) {
-                    if let Some(TypeKind::Integer { bits: 8, signed }) =
-                        value::kind(table, *element)
+                if self.byte_views.raw_byte_derefs() && value::is_raw(table, state.ty) {
+                    if let Some(TypeKind::Integer {
+                        width: rcgjs_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(table, *element)
                     {
                         state.carry = DerefCarry::RawByteSlice { signed: *signed };
                     }
                 }
-                state.identity = Some(value.clone());
+                state.meta = PlaceMeta::FatIdentity(value.clone());
                 JsPlace::Deref(value)
             }
             Some(TypeKind::Str) => {
-                let str_kind = if value::is_mutable_ptr(table, state.ty) {
-                    StrPlaceKind::FatMut
+                state.meta = PlaceMeta::Str(if value::is_mutable_ptr(table, state.ty) {
+                    StrPlace::Fat {
+                        mutable: true,
+                        identity: Some(value.clone()),
+                    }
                 } else if self.is_fat_str_ptr(state.ty) {
-                    StrPlaceKind::FatConst
+                    StrPlace::Fat {
+                        mutable: false,
+                        identity: Some(value.clone()),
+                    }
                 } else {
-                    StrPlaceKind::None
-                };
-                if str_kind != StrPlaceKind::None {
-                    state.carry = DerefCarry::Str(str_kind);
-                }
-                state.identity = Some(value.clone());
+                    StrPlace::Thin {
+                        identity: value.clone(),
+                    }
+                });
                 JsPlace::Deref(value)
             }
             _ if table.unsized_tail(shape).is_some() => {
@@ -540,7 +572,7 @@ impl<'a> JsCx<'a> {
                 } else {
                     (None, value)
                 };
-                state.identity = Some(value.clone());
+                state.meta = PlaceMeta::FatIdentity(value.clone());
                 state.carry = DerefCarry::UnsizedTail {
                     meta: jsast::member(value.clone(), META),
                     raw,
@@ -554,30 +586,36 @@ impl<'a> JsCx<'a> {
             // `&mut MaybeUninit<()>`, `Box<MaybeUninit<()>>`) has no storage; its address is
             // the pointer value itself, reading it is `undefined`, and writing it is a no-op.
             _ if table.is_zst(pointee) => JsPlace::Unit(value),
-            _ if is_slot(table, state.ty) => JsPlace::Slot {
-                pointer: value,
-                indirect: table.is_indirect(pointee)
+            _ if is_slot(table, state.ty) => {
+                let indirect = table.is_indirect(pointee)
                     || (table.crosses_transparent_union(pointee)
-                        && table.is_indirect(table.peeled(pointee))),
-                byte_access: if self.byte_views.raw_byte_derefs {
+                        && table.is_indirect(table.peeled(pointee)));
+                let access = if self.byte_views.raw_byte_derefs() {
                     match value::kind(table, shape) {
                         Some(TypeKind::Integer {
-                            bits: 8,
-                            signed: true,
-                        }) => SlotByteAccess::Signed,
-                        Some(TypeKind::Integer {
-                            bits: 8,
-                            signed: false,
-                        }) => SlotByteAccess::Unsigned,
-                        _ => SlotByteAccess::None,
+                            width: rcgjs_object::jir::types::IntWidth::W8,
+                            signed,
+                        }) => SlotAccess::DirectByte { signed: *signed },
+                        _ if indirect => SlotAccess::IndirectAggregate,
+                        _ => SlotAccess::DirectScalar,
                     }
+                } else if indirect {
+                    SlotAccess::IndirectAggregate
                 } else {
-                    SlotByteAccess::None
-                },
-            },
+                    SlotAccess::DirectScalar
+                };
+                JsPlace::Slot {
+                    pointer: value,
+                    access,
+                }
+            }
             // A reference to an aggregate: the pointee is the reference value.
             _ => {
-                state.object = is_object(table, pointee);
+                state.meta = if is_object(table, pointee) {
+                    PlaceMeta::ObjectValue
+                } else {
+                    PlaceMeta::Plain
+                };
                 JsPlace::Deref(value)
             }
         };
@@ -591,7 +629,7 @@ impl<'a> JsCx<'a> {
         field: u32,
         field_ty: TypeId,
         carried: DerefCarry,
-        prev_identity: Option<Expr>,
+        prev_meta: PlaceMeta,
         has_more: bool,
         state: &mut WalkState,
     ) -> Res<()> {
@@ -612,124 +650,59 @@ impl<'a> JsCx<'a> {
             table
                 .get(state.ty)
                 .and_then(|d| match &d.kind {
-                    TypeKind::Adt { variants, form, .. } => {
-                        let vi = if *form == rcgjs_object::jir::types::NominalForm::Enum {
-                            state.variant.unwrap_or(0) as usize
-                        } else {
-                            0
-                        };
-                        variants
-                            .get(vi)?
+                    TypeKind::Adt { kind, .. } => match kind {
+                        rcgjs_object::jir::types::AdtKind::Struct { fields, .. }
+                        | rcgjs_object::jir::types::AdtKind::Union { fields, .. } => {
+                            fields.get(field as usize).map(|f| f.offset)
+                        }
+                        rcgjs_object::jir::types::AdtKind::Enum { variants, .. } => variants
+                            .get(state.variant.unwrap_or(0) as usize)?
                             .fields
                             .get(field as usize)
-                            .map(|f| f.offset)
-                    }
+                            .map(|f| f.offset),
+                        rcgjs_object::jir::types::AdtKind::Opaque => None,
+                    },
                     _ => d.js.fields.get(field as usize).map(|f| f.offset),
                 })
                 .unwrap_or(field_offset)
         } else {
             field_offset
         };
-        state.object &= matches!(key, FieldKey::Transparent);
-        state.smi_u32 = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
-        if let JsPlace::SoaElem {
-            buf,
-            off,
-            elem_ty,
-            sub_path,
-        } = &state.current
-        {
-            let (buf, off, elem_ty, sub_path) =
-                (buf.clone(), off.clone(), *elem_ty, sub_path.clone());
-            if table.is_zst(field_ty) {
-                let preserve_zst_addr = self
-                    .heap
-                    .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
-                let parent_size = table
-                    .get(table.peeled(elem_ty))
-                    .and_then(|d| d.layout.size)
-                    .unwrap_or(0);
-                let mut total_offset = field_offset;
-                let mut cur_t = elem_ty;
-                for &fi in &sub_path {
-                    if let Some(fd) = table.field(cur_t, None, fi) {
-                        total_offset = total_offset.saturating_add(fd.offset);
-                        cur_t = fd.ty;
-                    }
-                }
-                let addr = if preserve_zst_addr && parent_size > 0 {
-                    self.zst_field_addr(ptr::slot(buf, off), parent_size, total_offset)
-                } else {
-                    jsast::undefined()
-                };
-                state.current = JsPlace::Unit(addr);
-            } else if let Some(layout) = self.soa_layout(elem_ty) {
-                let Some(child) = layout.aggregate_at(&sub_path).and_then(|a| a.child(field))
-                else {
-                    return Err(decline(
-                        OpClass::Place,
-                        format!("SoA field {field} missing from layout"),
-                    ));
-                };
-                match child.kind {
-                    crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
-                        let col = &layout.fields[col_idx];
-                        if col.scalar.is_bool() {
-                            state.current = JsPlace::SoaBool {
-                                buf,
-                                col: col.col_name.clone(),
-                                off,
-                            };
-                        } else {
-                            state.current = JsPlace::Var(jsast::index(
-                                jsast::member(buf, col.col_name.clone()),
-                                off,
-                            ));
-                        }
-                    }
-                    crate::plan::soa_vec::SoaChildKind::Nested(_) => {
-                        let mut next_path = sub_path;
-                        next_path.push(field);
-                        state.current = JsPlace::SoaElem {
-                            buf,
-                            off,
-                            elem_ty,
-                            sub_path: next_path,
-                        };
-                    }
-                }
-            } else {
-                return Err(decline(
-                    OpClass::Place,
-                    format!("SoA layout missing for field {field}"),
-                ));
-            }
-            state.ty = field_ty;
-            state.variant = None;
-            state.field_slot = false;
-            state.field_parent_slot = None;
-            return Ok(());
+        let is_smi = state.variant.is_none() && self.is_smi_u32_field(state.ty, field);
+        let was_transparent_object =
+            matches!(key, FieldKey::Transparent) && prev_meta.is_object_value();
+        if matches!(state.current, JsPlace::SoaElem { .. }) {
+            return self.step_soa_field(field, field_ty, field_offset, is_smi, state);
         }
         if matches!(state.current, JsPlace::Unit(_)) {
             // Still no storage, and still the same address.
-            state.field_slot = false;
-            state.field_parent_slot = None;
+            state.meta = if is_smi {
+                PlaceMeta::SmiU32Field
+            } else {
+                PlaceMeta::Plain
+            };
         } else if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
             state.carry = carried;
-            state.identity = prev_identity;
-        } else if !table.get(field_ty).is_some_and(|d| d.layout.sized) {
+            state.meta = match prev_meta {
+                PlaceMeta::Field(mut f) => {
+                    f.smi_u32 = is_smi;
+                    PlaceMeta::Field(f)
+                }
+                PlaceMeta::Plain | PlaceMeta::SmiU32Field if is_smi => PlaceMeta::SmiU32Field,
+                PlaceMeta::SmiU32Field => PlaceMeta::Plain,
+                other => other,
+            };
+        } else if !table.get(field_ty).is_some_and(|d| d.layout.is_sized()) {
             let (tail, raw_tail) = match carried {
                 DerefCarry::UnsizedTail { meta, raw } => (Some(meta), raw),
                 _ => (None, None),
             };
             let base = self.read_place(&state.current);
-            let (place, tail_carry, tail_identity) =
+            let (place, tail_carry, tail_meta) =
                 self.tail_place(base, key, field_ty, tail, raw_tail, has_more)?;
             state.current = place;
             state.carry = tail_carry;
-            state.identity = tail_identity;
-            state.field_slot = false;
-            state.field_parent_slot = None;
+            state.meta = tail_meta;
         } else if table.is_zst(field_ty) {
             // A zero-sized field inside a non-ZST container (such as `ArcInner<Zst>::data` at
             // byte offset 8, or `slab::Entry::<()>::Occupied(())` inside `Vec<Entry<()>>`) has
@@ -744,7 +717,7 @@ impl<'a> JsCx<'a> {
             let parent_ty = table.peeled(state.ty);
             let parent_size = table
                 .get(parent_ty)
-                .and_then(|d| d.layout.size)
+                .and_then(|d| d.layout.size())
                 .unwrap_or(0);
             let parent_slot = if parent_size > 0 {
                 match &state.current {
@@ -754,12 +727,14 @@ impl<'a> JsCx<'a> {
                         Some(ptr::slot(buf.clone(), off.clone()))
                     }
                     JsPlace::Deref(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
-                        Some(jsast::rt_call("box", vec![value.clone()]))
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
                     }
                     JsPlace::Var(value)
-                        if preserve_zst_addr && state.object && table.is_indirect(parent_ty) =>
+                        if preserve_zst_addr
+                            && was_transparent_object
+                            && table.is_indirect(parent_ty) =>
                     {
-                        Some(jsast::rt_call("box", vec![value.clone()]))
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
                     }
                     JsPlace::Var(Expr::Index(base, idx)) if preserve_zst_addr => {
                         Some(reborrowed(base, idx).cloned().unwrap_or_else(|| {
@@ -771,7 +746,7 @@ impl<'a> JsCx<'a> {
                         jsast::string(name.clone()),
                     )),
                     JsPlace::Var(value) if preserve_zst_addr && table.is_indirect(parent_ty) => {
-                        Some(jsast::rt_call("box", vec![value.clone()]))
+                        Some(shim_call(ShimHelper::Box, vec![value.clone()]))
                     }
                     _ => None,
                 }
@@ -781,8 +756,7 @@ impl<'a> JsCx<'a> {
             if let Some(slot) = parent_slot {
                 let addr = self.zst_field_addr(slot, parent_size, field_offset);
                 state.current = JsPlace::Unit(addr);
-                state.field_slot = false;
-                state.field_parent_slot = None;
+                state.meta = PlaceMeta::Plain;
             } else if !preserve_zst_addr
                 || matches!(
                     table.enum_repr(parent_ty),
@@ -794,16 +768,18 @@ impl<'a> JsCx<'a> {
                 )
             {
                 state.current = JsPlace::Unit(jsast::undefined());
-                state.field_slot = false;
-                state.field_parent_slot = None;
+                state.meta = PlaceMeta::Plain;
             } else {
                 let base = self.read_place(&state.current);
                 state.current = JsPlace::Var(field_expr(self.interns, base, key));
-                state.field_slot = true;
-                state.field_parent_slot = None;
+                state.meta = PlaceMeta::Field(FieldPlaceMeta {
+                    smi_u32: false,
+                    owned_slot: true,
+                    parent_slot: None,
+                });
             }
         } else {
-            state.field_parent_slot = match &state.current {
+            let parent_slot = match &state.current {
                 JsPlace::Slot { pointer, .. } if field_offset > 0 => {
                     Some((pointer.clone(), key, field_offset))
                 }
@@ -815,7 +791,7 @@ impl<'a> JsCx<'a> {
                 && matches!(
                     value::kind(table, table.peeled(state.ty)),
                     Some(TypeKind::Adt {
-                        form: rcgjs_object::jir::types::NominalForm::Union,
+                        kind: rcgjs_object::jir::types::AdtKind::Union { .. },
                         ..
                     })
                 );
@@ -831,23 +807,126 @@ impl<'a> JsCx<'a> {
                     FieldKey::Index(i) => jsast::string(format!("_{i}")),
                     FieldKey::Transparent => jsast::string(String::new()),
                 };
-                JsPlace::Var(jsast::rt_call(
-                    "union_field",
+                JsPlace::Var(shim_call(
+                    ShimHelper::UnionField,
                     vec![base, key_expr, Expr::Bool(is_arr)],
                 ))
             } else {
                 JsPlace::Var(field_expr(self.interns, base, key))
             };
-            state.field_slot = !is_union_agg_step;
+            let owned_slot = !is_union_agg_step;
+            state.meta = if owned_slot || is_smi || parent_slot.is_some() {
+                PlaceMeta::Field(FieldPlaceMeta {
+                    smi_u32: is_smi,
+                    owned_slot,
+                    parent_slot,
+                })
+            } else {
+                PlaceMeta::Plain
+            };
         }
         state.ty = field_ty;
         state.variant = None;
         Ok(())
     }
 
+    fn step_soa_field(
+        &mut self,
+        field: u32,
+        field_ty: TypeId,
+        field_offset: u64,
+        is_smi: bool,
+        state: &mut WalkState,
+    ) -> Res<()> {
+        let JsPlace::SoaElem {
+            buf,
+            off,
+            elem_ty,
+            sub_path,
+        } = &state.current
+        else {
+            unreachable!("step_soa_field called on non-SoaElem place");
+        };
+        let (buf, off, elem_ty, sub_path) = (buf.clone(), off.clone(), *elem_ty, sub_path.clone());
+        let table = self.table;
+        if table.is_zst(field_ty) {
+            let preserve_zst_addr = self
+                .heap
+                .is_none_or(|h| h.zst_field_needs_addr(table, field_ty));
+            let parent_size = table
+                .get(table.peeled(elem_ty))
+                .and_then(|d| d.layout.size())
+                .unwrap_or(0);
+            let mut total_offset = field_offset;
+            let mut cur_t = elem_ty;
+            for &fi in &sub_path {
+                if let Some(fd) = table.field(cur_t, None, fi) {
+                    total_offset = total_offset.saturating_add(fd.offset);
+                    cur_t = fd.ty;
+                }
+            }
+            let addr = if preserve_zst_addr && parent_size > 0 {
+                self.zst_field_addr(ptr::slot(buf, off), parent_size, total_offset)
+            } else {
+                jsast::undefined()
+            };
+            state.current = JsPlace::Unit(addr);
+        } else if let Some(layout) = self.soa_layout(elem_ty) {
+            let Some(child) = layout.aggregate_at(&sub_path).and_then(|a| a.child(field)) else {
+                return Err(decline(
+                    OpClass::Place,
+                    format!("SoA field {field} missing from layout"),
+                ));
+            };
+            match child.kind {
+                crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                    let col = &layout.fields[col_idx];
+                    if col.scalar.is_bool() {
+                        state.current = JsPlace::SoaBool {
+                            buf,
+                            col: col.col_name.clone(),
+                            off,
+                        };
+                    } else {
+                        state.current = JsPlace::Var(jsast::index(
+                            jsast::member(buf, col.col_name.clone()),
+                            off,
+                        ));
+                    }
+                }
+                crate::plan::soa_vec::SoaChildKind::Nested(_) => {
+                    let mut next_path = sub_path;
+                    next_path.push(field);
+                    state.current = JsPlace::SoaElem {
+                        buf,
+                        off,
+                        elem_ty,
+                        sub_path: next_path,
+                    };
+                }
+            }
+        } else {
+            return Err(decline(
+                OpClass::Place,
+                format!("SoA layout missing for field {field}"),
+            ));
+        }
+        state.ty = field_ty;
+        state.variant = None;
+        state.meta = if is_smi {
+            PlaceMeta::SmiU32Field
+        } else {
+            PlaceMeta::Plain
+        };
+        Ok(())
+    }
+
     /// Byte-offset address of a zero-sized field inside a `parent_size`-byte container slot.
     fn zst_field_addr(&mut self, pointer: Expr, parent_size: u64, field_offset: u64) -> Expr {
-        let scaled = jsast::rt_call("scale", vec![pointer, jsast::num(parent_size as f64)]);
+        let scaled = shim_call(
+            ShimHelper::Scale,
+            vec![pointer, jsast::num(parent_size as f64)],
+        );
         if field_offset == 0 {
             return scaled;
         }
@@ -1041,7 +1120,7 @@ impl<'a> JsCx<'a> {
                 };
                 let sub_len = end.saturating_sub(from);
                 let (setup, slot) =
-                    self.reread(jsast::rt_call("unwindow", vec![source]), &[BUF, OFF]);
+                    self.reread(shim_call(ShimHelper::Unwindow, vec![source]), &[BUF, OFF]);
                 let window = ptr::window_slot(
                     ptr::slot_buf(slot.clone()),
                     offset(ptr::slot_off(slot), jsast::num(from as f64)),
@@ -1061,9 +1140,25 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
-    fn step_downcast(variant: u32, carried: DerefCarry, state: &mut WalkState) {
+    fn step_downcast(
+        variant: u32,
+        carried: DerefCarry,
+        prev_meta: PlaceMeta,
+        state: &mut WalkState,
+    ) {
         state.variant = Some(variant);
         state.carry = carried;
+        state.meta = match prev_meta {
+            PlaceMeta::ObjectValue => PlaceMeta::ObjectValue,
+            PlaceMeta::Field(mut f) => {
+                f.smi_u32 = false;
+                PlaceMeta::Field(f)
+            }
+            PlaceMeta::Plain
+            | PlaceMeta::FatIdentity(_)
+            | PlaceMeta::Str(_)
+            | PlaceMeta::SmiU32Field => PlaceMeta::Plain,
+        };
     }
 
     /// Projects the `dyn Trait` unsized tail of a custom DST struct into its `{ $p, $m }` fat
@@ -1074,7 +1169,7 @@ impl<'a> JsCx<'a> {
         key: FieldKey,
         tail: Expr,
         raw_tail: Option<Expr>,
-    ) -> (JsPlace, DerefCarry, Option<Expr>) {
+    ) -> (JsPlace, DerefCarry, PlaceMeta) {
         let is_js_obj = |expr: &Expr| {
             jsast::binary(
                 BinOp::And,
@@ -1179,13 +1274,13 @@ impl<'a> JsCx<'a> {
                 vec![record, tail],
             )
         };
-        (JsPlace::Deref(dyn_expr), DerefCarry::None, None)
+        (JsPlace::Deref(dyn_expr), DerefCarry::None, PlaceMeta::Plain)
     }
 
     /// The place a struct's unsized tail is (`place.rs::tail_place`), along with any `DerefCarry`
-    /// and fat-pointer `identity` the tail's JS representation needs (such as
-    /// `DerefCarry::Str(StrPlaceKind::FatMut)` for a live `str` byte-buffer tail, or propagating
-    /// `DerefCarry::UnsizedTail` across arbitrarily nested custom DST structs).
+    /// and [`PlaceMeta`] the tail's JS representation needs (such as `PlaceMeta::Str(StrPlace::Fat)`
+    /// for a live `str` byte-buffer tail, or propagating `DerefCarry::UnsizedTail` across
+    /// arbitrarily nested custom DST structs).
     fn tail_place(
         &mut self,
         record: Expr,
@@ -1194,7 +1289,7 @@ impl<'a> JsCx<'a> {
         tail: Option<Expr>,
         raw_tail: Option<Expr>,
         has_more: bool,
-    ) -> Res<(JsPlace, DerefCarry, Option<Expr>)> {
+    ) -> Res<(JsPlace, DerefCarry, PlaceMeta)> {
         let Some(tail) = tail else {
             return Err(decline(
                 OpClass::Place,
@@ -1271,7 +1366,7 @@ impl<'a> JsCx<'a> {
                         meta: tail,
                         raw: inner_raw,
                     },
-                    None,
+                    PlaceMeta::Plain,
                 ));
             }
             let inner_fat = if let Some(raw_ptr) = raw_tail {
@@ -1306,7 +1401,7 @@ impl<'a> JsCx<'a> {
             return Ok((
                 JsPlace::Deref(inner_fat.clone()),
                 DerefCarry::None,
-                Some(inner_fat),
+                PlaceMeta::FatIdentity(inner_fat),
             ));
         }
         // A slice tail of ZST elements (e.g. `struct Fat<T: ?Sized> { ptr: T }` with `T = [Bar]`)
@@ -1330,7 +1425,11 @@ impl<'a> JsCx<'a> {
                 } else {
                     ptr::fat_slice(record, jsast::num(0), tail)
                 };
-                return Ok((JsPlace::Deref(zst_slice), DerefCarry::None, None));
+                return Ok((
+                    JsPlace::Deref(zst_slice),
+                    DerefCarry::None,
+                    PlaceMeta::Plain,
+                ));
             }
         }
         let is_str_tail = matches!(tail_kind, Some(TypeKind::Str));
@@ -1342,13 +1441,16 @@ impl<'a> JsCx<'a> {
                     self.type_display(tail_ty),
                 ))),
                 DerefCarry::None,
-                None,
+                PlaceMeta::Plain,
             ));
         }
-        let carry = if is_str_tail {
-            DerefCarry::Str(StrPlaceKind::FatMut)
+        let tail_meta = if is_str_tail {
+            PlaceMeta::Str(StrPlace::Fat {
+                mutable: true,
+                identity: None,
+            })
         } else {
-            DerefCarry::None
+            PlaceMeta::Plain
         };
         let key_name = value::key_name(self.interns, key).expect("tail field key");
         let heap = self.heap();
@@ -1382,7 +1484,7 @@ impl<'a> JsCx<'a> {
                     ),
                     vec![raw_ptr],
                 );
-                return Ok((JsPlace::Deref(slice), carry, None));
+                return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
             }
             let m_id = jsast::id("$m");
             let slice = jsast::call(
@@ -1392,20 +1494,23 @@ impl<'a> JsCx<'a> {
                 ),
                 vec![record, tail],
             );
-            return Ok((JsPlace::Deref(slice), carry, None));
+            return Ok((JsPlace::Deref(slice), DerefCarry::None, tail_meta));
         }
         let key_str = jsast::string(key_name);
         if let Some(raw_ptr) = raw_tail {
             return Ok((
-                JsPlace::Deref(jsast::rt_call("tail_slice_raw", vec![raw_ptr, key_str])),
-                carry,
-                None,
+                JsPlace::Deref(shim_call(ShimHelper::TailSliceRaw, vec![raw_ptr, key_str])),
+                DerefCarry::None,
+                tail_meta,
             ));
         }
         Ok((
-            JsPlace::Deref(jsast::rt_call("tail_slice", vec![record, key_str, tail])),
-            carry,
-            None,
+            JsPlace::Deref(shim_call(
+                ShimHelper::TailSlice,
+                vec![record, key_str, tail],
+            )),
+            DerefCarry::None,
+            tail_meta,
         ))
     }
 
@@ -1437,7 +1542,8 @@ impl<'a> JsCx<'a> {
     /// through `__rt.unwindow` into a hoisted temporary so `buf` and `off` come from the same
     /// record without double evaluation.
     fn unwindow_element(&mut self, pointer: Expr, index: Expr) -> Expr {
-        let (setup, slot) = self.reread(jsast::rt_call("unwindow", vec![pointer]), &[BUF, OFF]);
+        let (setup, slot) =
+            self.reread(shim_call(ShimHelper::Unwindow, vec![pointer]), &[BUF, OFF]);
         jsast::index(
             super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
             offset(ptr::slot_off(slot), index),
@@ -1531,25 +1637,25 @@ impl<'a> JsCx<'a> {
             JsPlace::Var(expr) | JsPlace::Deref(expr) => expr.clone(),
             JsPlace::Slot {
                 pointer,
-                byte_access: SlotByteAccess::Unsigned,
-                ..
-            } => jsast::rt_call("read_byte", vec![pointer.clone()]),
+                access: SlotAccess::DirectByte { signed: false },
+            } => shim_call(ShimHelper::ReadByte, vec![pointer.clone()]),
             JsPlace::Slot {
                 pointer,
-                byte_access: SlotByteAccess::Signed,
-                ..
-            } => jsast::rt_call("read_byte", vec![pointer.clone(), Expr::Bool(true)]),
+                access: SlotAccess::DirectByte { signed: true },
+            } => shim_call(
+                ShimHelper::ReadByte,
+                vec![pointer.clone(), Expr::Bool(true)],
+            ),
             JsPlace::Slot {
                 pointer,
-                byte_access: SlotByteAccess::None,
-                ..
+                access: SlotAccess::DirectScalar | SlotAccess::IndirectAggregate,
             } => self.slot_element_read_scalar(pointer.clone()),
             JsPlace::ByteAt { buf, off, signed } => {
                 let mut args = vec![buf.clone(), off.clone()];
                 if *signed {
                     args.push(Expr::Bool(true));
                 }
-                jsast::rt_call("read_byte_at", args)
+                shim_call(ShimHelper::ReadByteAt, args)
             }
             JsPlace::SoaElem {
                 buf,
@@ -1570,8 +1676,8 @@ impl<'a> JsCx<'a> {
                 jsast::member(buf.clone(), col.clone()),
                 off.clone(),
             )),
-            JsPlace::Array(pointer, width) => jsast::rt_call(
-                "read_array",
+            JsPlace::Array(pointer, width) => shim_call(
+                ShimHelper::ReadArray,
                 vec![pointer.clone(), jsast::num(*width as f64)],
             ),
             JsPlace::Unit(_) => jsast::undefined(),
@@ -1587,12 +1693,12 @@ impl<'a> JsCx<'a> {
                 ))])
             }
             JsPlace::Var(target) => {
-                if !is_lvalue(&target) {
+                let Ok(target) = jsast::AssignTarget::try_from_expr(target) else {
                     return Err(decline(
                         OpClass::Place,
                         "a write to a place whose expression is not assignable (an inlined value used as storage)",
                     ));
-                }
+                };
                 Ok(vec![jsast::assign_stmt(target, value)])
             }
             JsPlace::Deref(target) => match target {
@@ -1601,17 +1707,13 @@ impl<'a> JsCx<'a> {
             },
             JsPlace::Slot {
                 pointer,
-                byte_access: SlotByteAccess::Unsigned | SlotByteAccess::Signed,
-                ..
-            } => Ok(vec![jsast::expr_stmt(jsast::rt_call(
-                "write_byte",
+                access: SlotAccess::DirectByte { .. },
+            } => Ok(vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByte,
                 vec![pointer, value],
             ))]),
-            JsPlace::Slot {
-                pointer,
-                indirect,
-                byte_access: SlotByteAccess::None,
-            } => {
+            JsPlace::Slot { pointer, access } => {
+                let indirect = matches!(access, SlotAccess::IndirectAggregate);
                 if !indirect && self.opts.is_optimized() {
                     if let Some(stmts) = self.try_inline_unscale_scalar_write(ty, &pointer, &value)
                     {
@@ -1647,29 +1749,25 @@ impl<'a> JsCx<'a> {
                         stmts.push(jsast::expr_stmt(value::define_proto_prop(*obj, value)));
                         Ok(stmts)
                     } else {
-                        let target = Expr::Member(obj, key);
-                        if !is_lvalue(&target) {
-                            return Err(decline(
-                                OpClass::Place,
-                                "a write to a place whose expression is not assignable (an inlined value used as storage)",
-                            ));
-                        }
-                        stmts.push(jsast::assign_stmt(target, value));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::Member(obj, key),
+                            value,
+                        ));
                         Ok(stmts)
                     }
                 } else {
-                    if !is_lvalue(&target) {
+                    let Ok(target) = jsast::AssignTarget::try_from_expr(target) else {
                         return Err(decline(
                             OpClass::Place,
                             "a write to a place whose expression is not assignable (an inlined value used as storage)",
                         ));
-                    }
+                    };
                     stmts.push(jsast::assign_stmt(target, value));
                     Ok(stmts)
                 }
             }
-            JsPlace::ByteAt { buf, off, .. } => Ok(vec![jsast::expr_stmt(jsast::rt_call(
-                "write_byte_at",
+            JsPlace::ByteAt { buf, off, .. } => Ok(vec![jsast::expr_stmt(shim_call(
+                ShimHelper::WriteByteAt,
                 vec![buf, off, value],
             ))]),
             JsPlace::SoaElem {
@@ -1687,7 +1785,7 @@ impl<'a> JsCx<'a> {
                 self.soa_write_agg(layout, agg, buf, off, value)
             }
             JsPlace::SoaBool { buf, col, off } => Ok(vec![jsast::assign_stmt(
-                jsast::index(jsast::member(buf, col), off),
+                jsast::AssignTarget::index(jsast::member(buf, col), off),
                 super::soa::encode_bool(value),
             )]),
             JsPlace::Array(pointer, _) => {
@@ -1700,7 +1798,10 @@ impl<'a> JsCx<'a> {
                         }
                     }
                 }
-                Ok(vec![jsast::expr_stmt(jsast::rt_call("write_array", args))])
+                Ok(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::WriteArray,
+                    args,
+                ))])
             }
             // Nothing to store. A value with effects of its own is still evaluated.
             JsPlace::Unit(_) => Ok(match value {
@@ -1725,29 +1826,41 @@ impl<'a> JsCx<'a> {
         }
         let walk = self.walk_place(root, path)?;
         if value::is_str(self.table, walk.ty) {
-            let value = walk
-                .identity
-                .unwrap_or_else(|| self.read_place(&walk.place));
-            return Ok(match (walk.str_kind, mutable) {
-                (StrPlaceKind::FatMut, true) => {
+            return Ok(match (walk.meta, mutable) {
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: true,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
                     if self.needs_byte_slice_ref() {
-                        jsast::rt_call("byte_slice_ref", vec![value])
+                        shim_call(ShimHelper::ByteSliceRef, vec![value])
                     } else {
                         value
                     }
                 }
-                (StrPlaceKind::FatConst, true) => {
-                    let live = jsast::rt_call("detach_str_memo", vec![value]);
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: false,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    let live = shim_call(ShimHelper::DetachStrMemo, vec![value]);
                     if self.needs_byte_slice_ref() {
-                        jsast::rt_call("byte_slice_ref", vec![live])
+                        shim_call(ShimHelper::ByteSliceRef, vec![live])
                     } else {
                         live
                     }
                 }
-                (StrPlaceKind::FatConst | StrPlaceKind::FatMut, false) => {
-                    if self.fat_str {
+                (PlaceMeta::Str(StrPlace::Fat { identity, .. }), false) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    if self.is_fat_str() {
                         if self.needs_byte_slice_ref() {
-                            jsast::rt_call("byte_slice_ref", vec![value])
+                            shim_call(ShimHelper::ByteSliceRef, vec![value])
                         } else {
                             value
                         }
@@ -1755,21 +1868,32 @@ impl<'a> JsCx<'a> {
                         self.bytes_to_str(value)
                     }
                 }
-                (StrPlaceKind::None, false) => value,
-                (StrPlaceKind::None, true) => self.str_to_bytes_mut(value),
+                (PlaceMeta::Str(StrPlace::Thin { identity }), false) => identity,
+                (PlaceMeta::Str(StrPlace::Thin { identity }), true) => {
+                    self.str_to_bytes_mut(identity)
+                }
+                (PlaceMeta::FatIdentity(identity), false) => identity,
+                (PlaceMeta::FatIdentity(identity), true) => self.str_to_bytes_mut(identity),
+                (_, false) => self.read_place(&walk.place),
+                (_, true) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes_mut(value)
+                }
             });
         }
-        if let Some(identity) = walk.identity {
+        if let PlaceMeta::FatIdentity(identity) = walk.meta {
             if self.needs_byte_slice_ref() {
                 if let Some(TypeKind::Slice(element)) = value::kind(self.table, walk.ty) {
-                    if let Some(TypeKind::Integer { bits: 8, signed }) =
-                        value::kind(self.table, *element)
+                    if let Some(TypeKind::Integer {
+                        width: rcgjs_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(self.table, *element)
                     {
                         let mut args = vec![identity];
                         if *signed {
                             args.push(Expr::Bool(true));
                         }
-                        return Ok(jsast::rt_call("byte_slice_ref", args));
+                        return Ok(shim_call(ShimHelper::ByteSliceRef, args));
                     }
                 }
             }
@@ -1780,8 +1904,8 @@ impl<'a> JsCx<'a> {
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, walk.ty) {
                     return Ok(self.raw_array_to_ref(walk.ty, *element, *width, pointer.clone()));
                 }
-                return Ok(jsast::rt_call(
-                    "array_ref",
+                return Ok(shim_call(
+                    ShimHelper::ArrayRef,
                     vec![pointer.clone(), jsast::num(*width as f64)],
                 ));
             }
@@ -1811,14 +1935,16 @@ impl<'a> JsCx<'a> {
                 if let Some(TypeKind::Slice(element)) =
                     value::kind(self.table, self.table.peeled(walk.ty))
                 {
-                    if let Some(TypeKind::Integer { bits: 8, signed }) =
-                        value::kind(self.table, self.table.peeled(*element))
+                    if let Some(TypeKind::Integer {
+                        width: rcgjs_object::jir::types::IntWidth::W8,
+                        signed,
+                    }) = value::kind(self.table, self.table.peeled(*element))
                     {
                         let mut args = vec![value];
                         if *signed {
                             args.push(Expr::Bool(true));
                         }
-                        return Ok(jsast::rt_call("byte_slice_ref", args));
+                        return Ok(shim_call(ShimHelper::ByteSliceRef, args));
                     }
                 }
             }
@@ -2002,19 +2128,26 @@ impl<'a> JsCx<'a> {
         ) {
             return Ok(None);
         }
-        let parent_slot = if let Some(identity) = walk_prefix.identity {
-            self.ref_to_raw(agg_ty, identity)
-        } else if walk_prefix.object {
-            let obj = self.read_place(&walk_prefix.place);
-            self.ref_to_raw(agg_ty, obj)
-        } else {
-            self.slot_of(walk_prefix.place, agg_ty)?
+        let parent_slot = match walk_prefix.meta {
+            PlaceMeta::FatIdentity(identity)
+            | PlaceMeta::Str(
+                StrPlace::Thin { identity }
+                | StrPlace::Fat {
+                    identity: Some(identity),
+                    ..
+                },
+            ) => self.ref_to_raw(agg_ty, identity),
+            PlaceMeta::ObjectValue => {
+                let obj = self.read_place(&walk_prefix.place);
+                self.ref_to_raw(agg_ty, obj)
+            }
+            _ => self.slot_of(walk_prefix.place, agg_ty)?,
         };
         let mut args = vec![parent_slot, jsast::num(count as f64), dag];
         if elem_off > 0 {
             args.push(jsast::num(elem_off as f64));
         }
-        Ok(Some(jsast::rt_call("pod_elem_view", args)))
+        Ok(Some(shim_call(ShimHelper::PodElemView, args)))
     }
 
     /// `&raw const place` / `&raw mut place` (`place.rs::codegen_raw_ptr`).
@@ -2024,17 +2157,37 @@ impl<'a> JsCx<'a> {
         }
         let walk = self.walk_place(root, path)?;
         if value::is_str(self.table, walk.ty) {
-            let value = walk
-                .identity
-                .unwrap_or_else(|| self.read_place(&walk.place));
-            return Ok(match (walk.str_kind, mutable) {
-                (StrPlaceKind::FatConst, true) => jsast::rt_call("detach_str_memo", vec![value]),
-                (StrPlaceKind::FatConst | StrPlaceKind::FatMut, _) => value,
-                (StrPlaceKind::None, true) => self.str_to_bytes_mut(value),
-                (StrPlaceKind::None, false) => self.str_to_bytes(value),
+            return Ok(match (walk.meta, mutable) {
+                (
+                    PlaceMeta::Str(StrPlace::Fat {
+                        mutable: false,
+                        identity,
+                    }),
+                    true,
+                ) => {
+                    let value = identity.unwrap_or_else(|| self.read_place(&walk.place));
+                    shim_call(ShimHelper::DetachStrMemo, vec![value])
+                }
+                (PlaceMeta::Str(StrPlace::Fat { identity, .. }), _) => {
+                    identity.unwrap_or_else(|| self.read_place(&walk.place))
+                }
+                (PlaceMeta::Str(StrPlace::Thin { identity }), true) => {
+                    self.str_to_bytes_mut(identity)
+                }
+                (PlaceMeta::Str(StrPlace::Thin { identity }), false) => self.str_to_bytes(identity),
+                (PlaceMeta::FatIdentity(identity), true) => self.str_to_bytes_mut(identity),
+                (PlaceMeta::FatIdentity(identity), false) => self.str_to_bytes(identity),
+                (_, true) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes_mut(value)
+                }
+                (_, false) => {
+                    let value = self.read_place(&walk.place);
+                    self.str_to_bytes(value)
+                }
             });
         }
-        if let Some(identity) = walk.identity {
+        if let PlaceMeta::FatIdentity(identity) = walk.meta {
             return Ok(self.ref_to_raw(walk.ty, identity));
         }
         if let JsPlace::Unit(address) = walk.place {
@@ -2064,47 +2217,55 @@ impl<'a> JsCx<'a> {
                 if let Some(elem_size) = self
                     .table
                     .get(*element)
-                    .and_then(|d| d.layout.size)
+                    .and_then(|d| d.layout.size())
                     .filter(|&s| s > 0)
                 {
                     args.push(jsast::num(elem_size as f64));
                 }
             }
-            return Ok(jsast::rt_call("array_ref", args));
+            return Ok(shim_call(ShimHelper::ArrayRef, args));
         }
         if !is_slot_pointee(self.table, walk.ty) {
             return Ok(self.read_place(&walk.place));
         }
-        // An aggregate held as a value: its box, whatever expression the value was read with.
-        if walk.object {
-            return Ok(jsast::rt_call("box", vec![self.read_place(&walk.place)]));
-        }
-        if let Some((parent_slot, key, offset)) = walk.field_parent_slot {
-            let key_expr = match key {
-                FieldKey::Name(name) => jsast::string(self.interns.str(name).unwrap_or("")),
-                FieldKey::Index(index) => jsast::num(f64::from(index)),
-                FieldKey::Transparent => jsast::undefined(),
-            };
-            let indirect = self.table.is_indirect(walk.ty);
-            let mode = if indirect {
-                1.0
-            } else if value::size_of(self.table, walk.ty) == Some(1) {
-                2.0
-            } else {
-                0.0
-            };
-            return Ok(jsast::rt_call(
-                "field_ptr",
-                vec![
-                    parent_slot,
-                    key_expr,
-                    jsast::num(mode),
-                    jsast::num(offset as f64),
-                ],
-            ));
-        }
-        if walk.field_slot && self.table.is_indirect(walk.ty) {
-            match walk.place {
+        match walk.meta {
+            // An aggregate held as a value: its box, whatever expression the value was read with.
+            PlaceMeta::ObjectValue => {
+                return Ok(shim_call(
+                    ShimHelper::Box,
+                    vec![self.read_place(&walk.place)],
+                ));
+            }
+            PlaceMeta::Field(FieldPlaceMeta {
+                parent_slot: Some((parent_slot, key, offset)),
+                ..
+            }) => {
+                let key_expr = match key {
+                    FieldKey::Name(name) => jsast::string(self.interns.str(name).unwrap_or("")),
+                    FieldKey::Index(index) => jsast::num(f64::from(index)),
+                    FieldKey::Transparent => jsast::undefined(),
+                };
+                let indirect = self.table.is_indirect(walk.ty);
+                let mode = if indirect {
+                    1.0
+                } else if value::size_of(self.table, walk.ty) == Some(1) {
+                    2.0
+                } else {
+                    0.0
+                };
+                return Ok(shim_call(
+                    ShimHelper::FieldPtr,
+                    vec![
+                        parent_slot,
+                        key_expr,
+                        jsast::num(mode),
+                        jsast::num(offset as f64),
+                    ],
+                ));
+            }
+            PlaceMeta::Field(FieldPlaceMeta {
+                owned_slot: true, ..
+            }) if self.table.is_indirect(walk.ty) => match walk.place {
                 JsPlace::Var(Expr::Member(base, name)) => {
                     return Ok(ptr::owned_field_slot(*base, jsast::string(name)));
                 }
@@ -2112,7 +2273,8 @@ impl<'a> JsCx<'a> {
                     return Ok(ptr::owned_field_slot(*base, *key));
                 }
                 place => return self.slot_of(place, walk.ty),
-            }
+            },
+            _ => {}
         }
         self.slot_of(walk.place, walk.ty)
     }
@@ -2187,7 +2349,6 @@ impl<'a> JsCx<'a> {
                         | rcgjs_object::jir::semantic::StandardOperation::NativeVecAsSlice
                         | rcgjs_object::jir::semantic::StandardOperation::NativeVecAsMutSlice,
                 ),
-                host: None,
                 ..
             }
         );
@@ -2233,7 +2394,7 @@ impl<'a> JsCx<'a> {
             } else {
                 self.str_len(value)
             }),
-            _ if table.get(pointee).is_some_and(|d| d.layout.sized) => Ok(jsast::undefined()),
+            _ if table.get(pointee).is_some_and(|d| d.layout.is_sized()) => Ok(jsast::undefined()),
             _ if table.unsized_tail(pointee).is_some() => Ok(jsast::member(value, META)),
             _ => Err(decline(
                 OpClass::Rvalue,
@@ -2305,9 +2466,4 @@ pub fn offset(base: Expr, index: Expr) -> Expr {
         return base;
     }
     jsast::binary(BinOp::Add, base, index)
-}
-
-/// Whether an expression can stand on the left of `=`.
-pub fn is_lvalue(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ident(_) | Expr::Member(..) | Expr::Index(..))
 }

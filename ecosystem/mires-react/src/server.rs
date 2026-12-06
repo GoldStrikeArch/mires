@@ -5,6 +5,7 @@ use alloc::string::String;
 use mires::{js_bindings, JsString};
 
 use crate::element::Element;
+pub use crate::ssr::SsrHtml;
 
 js_bindings! {
     module = "react-dom/server";

@@ -7,7 +7,53 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::{normalized_emit_args_str, PanicFmt, PanicMode};
+use crate::{normalized_emit_args_str, PanicFmt, PanicMode, RustOptLevel, Sha256Hex};
+
+/// Target panic strategy paired with its optional custom JSON target specification.
+///
+/// Makes supplying a custom JSON target spec alongside [`PanicMode::Abort`] unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PanicTarget<'a> {
+    /// `-Cpanic=abort` targeting built-in `wasm32-unknown-unknown`.
+    Abort,
+    /// `-Cpanic=unwind` targeting `mires32-unwind.json` (or an explicit override path).
+    Unwind {
+        /// Optional explicit path to the unwind JSON target specification.
+        target_spec: Option<&'a Path>,
+    },
+}
+
+impl<'a> PanicTarget<'a> {
+    /// Underlying [`PanicMode`] for this target configuration.
+    #[must_use]
+    pub const fn panic_mode(self) -> PanicMode {
+        match self {
+            Self::Abort => PanicMode::Abort,
+            Self::Unwind { .. } => PanicMode::Unwind,
+        }
+    }
+
+    /// Rust target name under the sysroot (`"mires32-unwind"` or `"wasm32-unknown-unknown"`).
+    #[must_use]
+    pub const fn target_name(self) -> &'static str {
+        self.panic_mode().target_name()
+    }
+
+    /// Explicit unwind JSON target specification override, if any.
+    #[must_use]
+    pub const fn target_spec(self) -> Option<&'a Path> {
+        match self {
+            Self::Abort => None,
+            Self::Unwind { target_spec } => target_spec,
+        }
+    }
+
+    /// Whether this target builds with unwind panic support.
+    #[must_use]
+    pub const fn is_unwind(self) -> bool {
+        matches!(self, Self::Unwind { .. })
+    }
+}
 
 /// Inputs needed to compute a canonical sysroot cache key (matching `scripts/sysroot-cache.sh`).
 #[derive(Clone, Debug)]
@@ -18,38 +64,38 @@ pub struct SysrootKeyInput<'a> {
     pub dylib_path: &'a Path,
     /// Pinned Rust nightly channel string (e.g. `"nightly-2026-07-27"`).
     pub channel: &'a str,
-    /// Target panic strategy (`unwind` or `abort`).
-    pub panic: PanicMode,
+    /// Target panic strategy and optional unwind JSON target spec.
+    pub panic_target: PanicTarget<'a>,
     /// Panic message formatting mode (`full` or `minimal`).
     pub panic_fmt: PanicFmt,
-    /// Optional explicit path to the unwind JSON target specification.
-    pub target_spec: Option<&'a Path>,
     /// Raw whitespace-separated backend `-Cllvm-args` options.
     pub emit_args_raw: &'a str,
     /// Optional explicit rustc `-Copt-level` override for sysroot crates.
-    pub rust_opt_level: Option<&'a str>,
+    pub rust_opt_level: Option<RustOptLevel>,
 }
 
-/// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
+/// Compute the validated 64-character lowercase hex SHA-256 digest of `bytes`.
 #[must_use]
-pub fn sha256_bytes(bytes: &[u8]) -> String {
+pub fn sha256_bytes(bytes: &[u8]) -> Sha256Hex {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    let digest: [u8; 32] = hasher.finalize().into();
+    Sha256Hex::from_digest_bytes(&digest)
 }
 
-/// Compute the lowercase hexadecimal SHA-256 digest of a file on disk.
+/// Compute the validated 64-character lowercase hex SHA-256 digest of a file on disk.
 ///
 /// # Errors
 ///
 /// Returns an error description if the file cannot be opened or read.
-pub fn sha256_file(path: &Path) -> Result<String, String> {
+pub fn sha256_file(path: &Path) -> Result<Sha256Hex, String> {
     let mut file = File::open(path)
         .map_err(|err| format!("failed to open `{}` for hashing: {err}", path.display()))?;
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)
         .map_err(|err| format!("failed to read `{}` for hashing: {err}", path.display()))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(Sha256Hex::from_digest_bytes(&digest))
 }
 
 /// Recursively collect every `.rs` regular file under `dir` as `(relative_path, full_path)`
@@ -121,7 +167,7 @@ pub fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
 ///
 /// Returns an error description if `dir` cannot be read, a patch filename is non-UTF-8, or a
 /// patch file cannot be read for hashing.
-pub fn patches_digest(dir: &Path) -> Result<String, String> {
+pub fn patches_digest(dir: &Path) -> Result<Sha256Hex, String> {
     let patches = collect_sorted_patches(dir)?;
     if patches.is_empty() {
         return Ok(sha256_bytes(b"none\n"));
@@ -146,7 +192,7 @@ pub fn patches_digest(dir: &Path) -> Result<String, String> {
 ///
 /// Returns an error description if any manifest, source directory, or `.rs` file cannot be
 /// read.
-pub fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String, String> {
+pub fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<Sha256Hex, String> {
     let dir = sources_root.join(dir_name);
     let mut material = String::new();
     let mut found = false;
@@ -195,9 +241,9 @@ pub fn format_sysroot_key_material(
             input.dylib_path.display()
         ));
     }
-    let spec_path = match input.panic {
-        PanicMode::Unwind => {
-            let spec = input.target_spec.map(Path::to_path_buf).unwrap_or_else(|| {
+    let spec_path = match input.panic_target {
+        PanicTarget::Unwind { target_spec } => {
+            let spec = target_spec.map(Path::to_path_buf).unwrap_or_else(|| {
                 input
                     .sources_root
                     .join("targets")
@@ -211,15 +257,15 @@ pub fn format_sysroot_key_material(
             }
             Some(spec)
         }
-        PanicMode::Abort => None,
+        PanicTarget::Abort => None,
     };
 
     let backend_hash = sha256_file(input.dylib_path)?;
     let patches_hash = patches_digest(&input.sources_root.join("patches"))?;
     let mires_std_hash = mires_crate_digest(input.sources_root, "mires-std")?;
     let mires_test_hash = mires_crate_digest(input.sources_root, "mires-test")?;
-    let target = input.panic.target_name();
-    let rust_opt = input.rust_opt_level.unwrap_or("default");
+    let target = input.panic_target.target_name();
+    let rust_opt = input.rust_opt_level.map_or("default", RustOptLevel::as_str);
     let args = normalized_emit_args_str(input.emit_args_raw);
 
     let mut material = String::new();
@@ -250,7 +296,7 @@ pub fn format_sysroot_key_material(
     Ok(material)
 }
 
-/// Compute the 64-character hexadecimal SHA-256 sysroot cache key matching
+/// Compute the validated 64-character hexadecimal SHA-256 sysroot cache key matching
 /// `scripts/sysroot-cache.sh` byte-for-byte.
 ///
 /// # Errors
@@ -259,7 +305,7 @@ pub fn format_sysroot_key_material(
 pub fn compute_sysroot_key(
     input: &SysrootKeyInput<'_>,
     rustc_identity: &str,
-) -> Result<String, String> {
+) -> Result<Sha256Hex, String> {
     let material = format_sysroot_key_material(input, rustc_identity)?;
     Ok(sha256_bytes(material.as_bytes()))
 }

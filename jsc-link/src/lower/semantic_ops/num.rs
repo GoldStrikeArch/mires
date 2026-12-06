@@ -10,12 +10,14 @@
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr};
+use mires_jsast::ptr;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::StandardOperation;
-use rcgjs_object::jir::types::{FieldKey, NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, FieldKey, FloatWidth, TypeId, TypeKind, TypeTable};
 
 use crate::lower::js::value;
 use crate::lower::{LowerInput, LoweredItem};
@@ -36,7 +38,7 @@ pub(crate) fn lower_float_from_str(
     input: &LowerInput<'_>,
     is_f32: bool,
 ) -> Option<Result<LoweredItem, Decline>> {
-    let sig = &input.body.signature;
+    let sig = &input.body.as_fn()?.signature;
     if sig.abi.spread.is_some()
         || sig.abi.caller_location
         || sig.abi.parameters != 1
@@ -53,8 +55,12 @@ pub(crate) fn lower_float_from_str(
     let result_ty = sig.result;
     let result_desc = table.get(table.peeled(result_ty))?;
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind:
+            AdtKind::Enum {
+                variants,
+                result_ok_variant: Some(ok_idx),
+                ..
+            },
         ..
     } = &result_desc.kind
     else {
@@ -64,25 +70,22 @@ pub(crate) fn lower_float_from_str(
         return None;
     }
 
-    let mut ok_variant = None;
-    let mut err_variant = None;
-    for (idx, variant) in variants.iter().enumerate() {
-        if variant.result_ok {
-            ok_variant = Some((idx as u32, variant));
-        } else {
-            err_variant = Some((idx as u32, variant));
-        }
-    }
-    let (ok_idx, ok_var) = ok_variant?;
-    let (err_idx, err_var) = err_variant?;
+    let ok_idx = *ok_idx;
+    let err_idx = 1 - ok_idx;
+    let ok_var = variants.get(ok_idx as usize)?;
+    let err_var = variants.get(err_idx as usize)?;
     if ok_var.fields.len() != 1 || err_var.fields.len() != 1 {
         return None;
     }
 
-    let expected_bits = if is_f32 { 32 } else { 64 };
+    let expected_width = if is_f32 {
+        FloatWidth::F32
+    } else {
+        FloatWidth::F64
+    };
     if !matches!(
         table.get(table.peeled(ok_var.fields[0].ty)).map(|d| &d.kind),
-        Some(TypeKind::Float { bits }) if *bits == expected_bits
+        Some(TypeKind::Float(width)) if *width == expected_width
     ) {
         return None;
     }
@@ -100,7 +103,7 @@ pub(crate) fn lower_float_from_str(
         interns,
         err_var.fields[0].ty,
         &param_expr,
-        input.fat_str,
+        input.str_repr.is_fat(),
     )?;
 
     let ok_val = value::enum_value(
@@ -118,21 +121,25 @@ pub(crate) fn lower_float_from_str(
         vec![(err_key, err_payload)],
     )?;
 
-    let helper = if is_f32 { "parse_f32" } else { "parse_f64" };
-    let parse_arg = if input.fat_str {
+    let helper = if is_f32 {
+        ShimHelper::ParseF32
+    } else {
+        ShimHelper::ParseF64
+    };
+    let parse_arg = if input.str_repr.is_fat() {
         jsast::rt_call(
-            "bytes_str",
+            ShimHelper::BytesStr.name(),
             vec![
-                jsast::member(param_expr.clone(), mires_jsast::ptr::BUF),
-                jsast::member(param_expr.clone(), mires_jsast::ptr::OFF),
-                jsast::member(param_expr, mires_jsast::ptr::LEN),
+                ptr::slot_buf(param_expr.clone()),
+                ptr::slot_off(param_expr.clone()),
+                ptr::slot_len(param_expr),
             ],
         )
     } else {
         param_expr
     };
     let stmts = vec![
-        jsast::const_(parsed_name, jsast::rt_call(helper, vec![parse_arg])),
+        jsast::const_(parsed_name, jsast::rt_call(helper.name(), vec![parse_arg])),
         jsast::ret(jsast::cond(
             jsast::binary(BinOp::StrictEq, parsed_expr, jsast::undefined()),
             err_val,
@@ -181,25 +188,23 @@ fn build_parse_float_error(
 ) -> Option<Expr> {
     let err_desc = table.get(err_ty)?;
     let TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = &err_desc.kind
     else {
         return None;
     };
-    let [struct_var] = variants.as_slice() else {
-        return None;
-    };
-    let [kind_field] = struct_var.fields.as_slice() else {
+    let [kind_field] = fields.as_slice() else {
         return None;
     };
 
     let kind_ty = kind_field.ty;
     let kind_desc = table.get(table.peeled(kind_ty))?;
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants: kind_variants,
+        kind: AdtKind::Enum {
+            variants: kind_variants,
+            ..
+        },
         ..
     } = &kind_desc.kind
     else {
@@ -219,17 +224,13 @@ fn build_parse_float_error(
     }
     let empty_val = value::enum_value(table, interns, kind_ty, empty_idx?, Vec::new())?;
     let invalid_val = value::enum_value(table, interns, kind_ty, invalid_idx?, Vec::new())?;
-    let len_prop = if fat_str {
-        mires_jsast::ptr::LEN
+    let len_expr = if fat_str {
+        ptr::slot_len(src.clone())
     } else {
-        "length"
+        jsast::member(src.clone(), "length")
     };
     let kind_expr = jsast::cond(
-        jsast::binary(
-            BinOp::StrictEq,
-            jsast::member(src.clone(), len_prop),
-            jsast::num(0),
-        ),
+        jsast::binary(BinOp::StrictEq, len_expr, jsast::num(0)),
         empty_val,
         invalid_val,
     );

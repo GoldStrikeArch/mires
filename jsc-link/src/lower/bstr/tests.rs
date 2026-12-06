@@ -10,11 +10,13 @@ use super::opt::{
 };
 use super::*;
 
+use mires_jsast::ptr;
+
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, NominalForm, PointerForm, RepresentationCandidate, TypeDescriptor,
-    TypeId, TypeKind, TypeTable, VariantDescriptor,
+    FieldDescriptor, FieldKey, PointerForm, RepresentationCandidate, TypeDescriptor, TypeId,
+    TypeKind, TypeTable,
 };
 use crate::jsast::{self, Expr, Stmt};
 
@@ -61,22 +63,16 @@ fn leftovers_are_found_by_whole_name() {
 }
 
 fn make_desc(id: u128, kind: TypeKind, zst: bool) -> TypeDescriptor {
-    use crate::jir::types::{JsFacts, LayoutFacts, TypeMeta};
+    use crate::jir::types::{JsFacts, LayoutFacts};
     let mut d = TypeDescriptor {
         id: TypeId(id),
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(if zst { 0 } else { 8 }),
-            unsized_prefix: None,
-            align: Some(1),
-            sized: true,
-            zst,
-            one_zst: zst,
-            needs_drop: false,
-            has_own_drop: false,
+        layout: if zst {
+            LayoutFacts::zst()
+        } else {
+            LayoutFacts::sized(8, std::num::NonZeroU64::MIN)
         },
-        meta: TypeMeta::default(),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -86,7 +82,6 @@ fn make_desc(id: u128, kind: TypeKind, zst: bool) -> TypeDescriptor {
             peeled: TypeId(id),
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -131,16 +126,11 @@ fn reaches_str_walks_adt_args_closures_and_coroutines_while_excluding_string() {
         TypeKind::Adt {
             def,
             args: vec![ref_str_id],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: interns.intern_str("PhantomData"),
                 fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         true,
     );
@@ -151,20 +141,15 @@ fn reaches_str_walks_adt_args_closures_and_coroutines_while_excluding_string() {
         TypeKind::Adt {
             def,
             args: vec![u8_id],
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: interns.intern_str("String"),
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(interns.intern_str("buf")),
                     ty: u8_id,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         false,
     );
@@ -181,13 +166,17 @@ fn reaches_str_walks_adt_args_closures_and_coroutines_while_excluding_string() {
 
     let coro_d = make_desc(
         coro_id.0,
-        TypeKind::Coroutine {
+        TypeKind::Coroutine(rcgjs_object::jir::types::CoroutineDesc {
             def,
             upvars: Vec::new(),
-            saved_locals: vec![(0, ref_str_id)],
+            saved_locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                rcgjs_object::jir::types::SavedLocal {
+                    key: interns.intern_str("_s0"),
+                    ty: ref_str_id,
+                },
+            ]),
             states: Vec::new(),
-            variants: Vec::new(),
-        },
+        }),
         false,
     );
 
@@ -216,7 +205,7 @@ fn reaches_str_walks_adt_args_closures_and_coroutines_while_excluding_string() {
             u8_id.0,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             false,
         ),
@@ -283,20 +272,15 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
             TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_name,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(f_name),
                         ty: cur,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             false,
         );
@@ -315,7 +299,7 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
         u32_id.0,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         false,
     ));
@@ -346,8 +330,7 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
         TypeKind::Adt {
             def,
             args: Vec::new(),
-            form: NominalForm::Union,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Union {
                 name: interns.intern_str("U"),
                 fields: vec![
                     FieldDescriptor {
@@ -361,12 +344,8 @@ fn depth_cap_allows_64_and_refuses_65_and_refuses_raw_and_union() {
                         offset: 0,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         false,
     ));
@@ -517,13 +496,15 @@ fn mut_str_pointers_are_live_byte_slices_not_bstr() {
                 local_hash: 7,
             },
             args: vec![str_id],
-            form: NominalForm::Struct,
-            variants: Vec::new(),
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         false,
     );
-    box_str.meta.candidate = RepresentationCandidate::Box;
+    box_str.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Box;
     box_str.js.peeled = const_ptr_id;
     let tuple_box_id = TypeId(8);
     let tuple_box = make_desc(tuple_box_id.0, TypeKind::Tuple(vec![box_str_id]), false);
@@ -581,7 +562,7 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
     // 1. `($t0 = __rt.sfp(__rt.bstr_bytes(s), b), __rt.bstr_of($t0.$b, $t0.$o, $t0.$l))` -> `s.slice(0, b)`.
     let mut roundtrip = jsast::ret(Expr::Seq(vec![
         Expr::Assign(
-            Box::new(jsast::id("$t0")),
+            jsast::AssignTarget::ident("$t0"),
             Box::new(rt(
                 "sfp",
                 vec![rt("str_bytes", vec![jsast::id("s")]), jsast::id("b")],
@@ -590,9 +571,9 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
         rt(
             "bytes_str",
             vec![
-                Expr::Member(Box::new(jsast::id("$t0")), "$b".to_owned()),
-                Expr::Member(Box::new(jsast::id("$t0")), "$o".to_owned()),
-                Expr::Member(Box::new(jsast::id("$t0")), "$l".to_owned()),
+                ptr::slot_buf(jsast::id("$t0")),
+                ptr::slot_off(jsast::id("$t0")),
+                ptr::slot_len(jsast::id("$t0")),
             ],
         ),
     ]));
@@ -604,12 +585,15 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
     // 2. Read-only `let bv; bv = __rt.bstr_bytes(s); return bv.$b[bv.$o + i];` -> `bv = s; return bv.charCodeAt(i);`.
     let mut body = vec![
         Stmt::Let("bv".to_owned(), None),
-        jsast::assign_stmt(jsast::id("bv"), rt("bstr_bytes", vec![jsast::id("s")])),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("bv"),
+            rt("bstr_bytes", vec![jsast::id("s")]),
+        ),
         Stmt::Return(Some(Expr::Index(
-            Box::new(Expr::Member(Box::new(jsast::id("bv")), "$b".to_owned())),
+            Box::new(ptr::slot_buf(jsast::id("bv"))),
             Box::new(Expr::Binary(
                 jsast::BinOp::Add,
-                Box::new(Expr::Member(Box::new(jsast::id("bv")), "$o".to_owned())),
+                Box::new(ptr::slot_off(jsast::id("bv"))),
                 Box::new(jsast::id("i")),
             )),
         ))),
@@ -761,12 +745,12 @@ fn elide_known_ascii_bstr_out_tracks_scalar_and_native_string_objects() {
             Stmt::Let("s".to_owned(), Some(jsast::string(""))),
             jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::id("s"),
+                jsast::AssignTarget::ident("s"),
                 jsast::string("-"),
             )),
             jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::id("s"),
+                jsast::AssignTarget::ident("s"),
                 jsast::method_call(
                     jsast::id("String"),
                     "fromCharCode",
@@ -782,7 +766,7 @@ fn elide_known_ascii_bstr_out_tracks_scalar_and_native_string_objects() {
                 ),
             )),
             jsast::assign_stmt(
-                jsast::id("s"),
+                jsast::AssignTarget::ident("s"),
                 jsast::binary(
                     jsast::BinOp::Add,
                     jsast::id("s"),
@@ -830,12 +814,12 @@ fn elide_known_ascii_bstr_out_tracks_scalar_and_native_string_objects() {
             ),
             jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::member(jsast::id("o"), "s"),
+                jsast::AssignTarget::member(jsast::id("o"), "s"),
                 jsast::string("0."),
             )),
             jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::member(jsast::id("o"), "s"),
+                jsast::AssignTarget::member(jsast::id("o"), "s"),
                 jsast::method_call(
                     jsast::id("String"),
                     "fromCharCode",
@@ -862,7 +846,7 @@ fn elide_known_ascii_bstr_out_tracks_scalar_and_native_string_objects() {
             Stmt::Let("s".to_owned(), Some(jsast::string("a"))),
             jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
-                jsast::id("s"),
+                jsast::AssignTarget::ident("s"),
                 jsast::string("\u{00c3}\u{00a9}"),
             )),
             jsast::ret(rt("bstr_out", vec![jsast::id("s")])),
@@ -925,8 +909,8 @@ fn elide_known_ascii_bstr_out_tracks_scalar_and_native_string_objects() {
         body: vec![
             Stmt::Let("a".to_owned(), None),
             Stmt::Let("b".to_owned(), None),
-            jsast::assign_stmt(jsast::id("a"), jsast::id("b")),
-            jsast::assign_stmt(jsast::id("b"), jsast::id("a")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("a"), jsast::id("b")),
+            jsast::assign_stmt(jsast::AssignTarget::ident("b"), jsast::id("a")),
             jsast::ret(rt("bstr_out", vec![jsast::id("a")])),
         ],
     };
@@ -978,78 +962,67 @@ fn elide_proven_bstr_sub_folds_guarded_and_loop_invariant_slices_soundly() {
             Stmt::Let("d".to_owned(), Some(jsast::num(0))),
             Stmt::Let("c".to_owned(), Some(jsast::num(0))),
             Stmt::Let("out".to_owned(), Some(jsast::string(""))),
-            Stmt::LoopForever(
-                None,
-                vec![jsast::if_else(
-                    jsast::binary(
-                        jsast::BinOp::Lt,
-                        jsast::id("c"),
-                        jsast::member(jsast::id("a"), "length"),
-                    ),
-                    vec![
-                        jsast::if_(
-                            jsast::binary(
-                                jsast::BinOp::StrictEq,
-                                jsast::method_call(
-                                    jsast::id("a"),
-                                    "charCodeAt",
-                                    vec![jsast::id("c")],
-                                ),
-                                jsast::num(9),
-                            ),
-                            vec![
-                                jsast::if_(
-                                    jsast::binary(jsast::BinOp::Gt, jsast::id("c"), jsast::id("d")),
-                                    vec![
-                                        Stmt::Let(
-                                            "w".to_owned(),
-                                            Some(jsast::object_of(vec![
-                                                ("start", jsast::id("d")),
-                                                ("end", jsast::id("c")),
-                                            ])),
-                                        ),
-                                        jsast::expr_stmt(jsast::compound_assign(
-                                            jsast::CompoundOp::Add,
-                                            jsast::id("out"),
-                                            rt(
-                                                "bstr_sub",
-                                                vec![
-                                                    jsast::id("a"),
-                                                    jsast::member(jsast::id("w"), "start"),
-                                                    jsast::member(jsast::id("w"), "end"),
-                                                    jsast::id("fail"),
-                                                    jsast::id("loc"),
-                                                ],
-                                            ),
-                                        )),
-                                    ],
-                                ),
-                                jsast::assign_stmt(
-                                    jsast::id("d"),
-                                    jsast::binary(
-                                        jsast::BinOp::UShr,
-                                        jsast::binary(
-                                            jsast::BinOp::Add,
-                                            jsast::id("c"),
-                                            jsast::num(1),
-                                        ),
-                                        jsast::num(0),
+            Stmt::LoopForever(vec![jsast::if_else(
+                jsast::binary(
+                    jsast::BinOp::Lt,
+                    jsast::id("c"),
+                    jsast::member(jsast::id("a"), "length"),
+                ),
+                vec![
+                    jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(jsast::id("a"), "charCodeAt", vec![jsast::id("c")]),
+                            jsast::num(9),
+                        ),
+                        vec![
+                            jsast::if_(
+                                jsast::binary(jsast::BinOp::Gt, jsast::id("c"), jsast::id("d")),
+                                vec![
+                                    Stmt::Let(
+                                        "w".to_owned(),
+                                        Some(jsast::object_of(vec![
+                                            ("start", jsast::id("d")),
+                                            ("end", jsast::id("c")),
+                                        ])),
                                     ),
-                                ),
-                            ],
-                        ),
-                        jsast::assign_stmt(
-                            jsast::id("c"),
-                            jsast::binary(
-                                jsast::BinOp::UShr,
-                                jsast::binary(jsast::BinOp::Add, jsast::id("c"), jsast::num(1)),
-                                jsast::num(0),
+                                    jsast::expr_stmt(jsast::compound_assign(
+                                        jsast::CompoundOp::Add,
+                                        jsast::AssignTarget::ident("out"),
+                                        rt(
+                                            "bstr_sub",
+                                            vec![
+                                                jsast::id("a"),
+                                                jsast::member(jsast::id("w"), "start"),
+                                                jsast::member(jsast::id("w"), "end"),
+                                                jsast::id("fail"),
+                                                jsast::id("loc"),
+                                            ],
+                                        ),
+                                    )),
+                                ],
                             ),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("d"),
+                                jsast::binary(
+                                    jsast::BinOp::UShr,
+                                    jsast::binary(jsast::BinOp::Add, jsast::id("c"), jsast::num(1)),
+                                    jsast::num(0),
+                                ),
+                            ),
+                        ],
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("c"),
+                        jsast::binary(
+                            jsast::BinOp::UShr,
+                            jsast::binary(jsast::BinOp::Add, jsast::id("c"), jsast::num(1)),
+                            jsast::num(0),
                         ),
-                    ],
-                    vec![Stmt::Break(None)],
-                )],
-            ),
+                    ),
+                ],
+                vec![Stmt::Break(None)],
+            )]),
             jsast::ret(rt(
                 "bstr_sub_from",
                 vec![
@@ -1076,37 +1049,34 @@ fn elide_proven_bstr_sub_folds_guarded_and_loop_invariant_slices_soundly() {
                 "c".to_owned(),
                 Some(jsast::member(jsast::id("a"), "length")),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![jsast::if_else(
+            Stmt::LoopForever(vec![jsast::if_else(
+                jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Gt, jsast::id("c"), jsast::num(0)),
                     jsast::binary(
-                        jsast::BinOp::And,
-                        jsast::binary(jsast::BinOp::Gt, jsast::id("c"), jsast::num(0)),
-                        jsast::binary(
-                            jsast::BinOp::StrictEq,
-                            jsast::method_call(
-                                jsast::id("a"),
-                                "charCodeAt",
-                                vec![jsast::binary(
-                                    jsast::BinOp::UShr,
-                                    jsast::binary(jsast::BinOp::Sub, jsast::id("c"), jsast::num(1)),
-                                    jsast::num(0),
-                                )],
-                            ),
-                            jsast::num(32),
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(
+                            jsast::id("a"),
+                            "charCodeAt",
+                            vec![jsast::binary(
+                                jsast::BinOp::UShr,
+                                jsast::binary(jsast::BinOp::Sub, jsast::id("c"), jsast::num(1)),
+                                jsast::num(0),
+                            )],
                         ),
+                        jsast::num(32),
                     ),
-                    vec![jsast::assign_stmt(
-                        jsast::id("c"),
-                        jsast::binary(
-                            jsast::BinOp::UShr,
-                            jsast::binary(jsast::BinOp::Sub, jsast::id("c"), jsast::num(1)),
-                            jsast::num(0),
-                        ),
-                    )],
-                    vec![Stmt::Break(None)],
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("c"),
+                    jsast::binary(
+                        jsast::BinOp::UShr,
+                        jsast::binary(jsast::BinOp::Sub, jsast::id("c"), jsast::num(1)),
+                        jsast::num(0),
+                    ),
                 )],
-            ),
+                vec![Stmt::Break(None)],
+            )]),
             jsast::ret(rt(
                 "bstr_sub_to",
                 vec![
@@ -1289,10 +1259,10 @@ fn elide_ascii_in_recognizes_hoisted_ascii_statics_and_respects_shadowing() {
     statics.insert("$ms$h907f7b9b920376ec".to_owned());
     statics.insert("$ms$bare_ascii".to_owned());
 
-    let speed_opts = crate::opts::Opts {
-        optimizer: crate::opts::OptimizerMode::On,
+    let speed_opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         ..Default::default()
-    };
+    });
 
     // 1. Local initialized from hoisted static array `$ms$h907f7b9b920376ec[0]` (`"OrExpression"`):
     let mut f_hoisted_local = Stmt::FunctionDecl {
@@ -1410,14 +1380,14 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
     // 1. Positive: scalarized `str::as_bytes().iter()` loop reading `buf = v.$b; i = v.$o; end = i + v.$l`:
     let mut loop_body = vec![
         Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
-        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
-        Stmt::Let("i".to_owned(), Some(jsast::member(jsast::id("v"), "$o"))),
+        Stmt::Let("buf".to_owned(), Some(ptr::slot_buf(jsast::id("v")))),
+        Stmt::Let("i".to_owned(), Some(ptr::slot_off(jsast::id("v")))),
         Stmt::Let(
             "end".to_owned(),
             Some(jsast::u32_wrap(jsast::binary(
                 jsast::BinOp::Add,
                 jsast::id("i"),
-                jsast::member(jsast::id("v"), "$l"),
+                ptr::slot_len(jsast::id("v")),
             ))),
         ),
         Stmt::Let("acc".to_owned(), Some(jsast::num(0.0))),
@@ -1425,7 +1395,7 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
             jsast::binary(jsast::BinOp::StrictNe, jsast::id("i"), jsast::id("end")),
             vec![
                 jsast::assign_stmt(
-                    jsast::id("acc"),
+                    jsast::AssignTarget::ident("acc"),
                     jsast::binary(
                         jsast::BinOp::Add,
                         jsast::id("acc"),
@@ -1433,7 +1403,7 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
                     ),
                 ),
                 jsast::assign_stmt(
-                    jsast::id("i"),
+                    jsast::AssignTarget::ident("i"),
                     jsast::u32_wrap(jsast::binary(
                         jsast::BinOp::Add,
                         jsast::id("i"),
@@ -1456,9 +1426,9 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
     // 2. Negative: mutating `buf[0] = 65` must disqualify both `buf` and `v`.
     let mut mut_body = vec![
         Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
-        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        Stmt::Let("buf".to_owned(), Some(ptr::slot_buf(jsast::id("v")))),
         jsast::assign_stmt(
-            jsast::index(jsast::id("buf"), jsast::num(0.0)),
+            jsast::AssignTarget::index(jsast::id("buf"), jsast::num(0.0)),
             jsast::num(65.0),
         ),
         jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
@@ -1472,7 +1442,7 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
     // 3. Negative: escaping `buf` to a call must disqualify both `buf` and `v`.
     let mut esc_body = vec![
         Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
-        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        Stmt::Let("buf".to_owned(), Some(ptr::slot_buf(jsast::id("v")))),
         jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("buf")])),
         jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
     ];
@@ -1485,10 +1455,13 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
     // 4. Negative: mixing `buf` with another non-bstr buffer must disqualify both.
     let mut mix_body = vec![
         Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
-        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        Stmt::Let("buf".to_owned(), Some(ptr::slot_buf(jsast::id("v")))),
         jsast::if_(
             jsast::id("cond"),
-            vec![jsast::assign_stmt(jsast::id("buf"), jsast::id("other"))],
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident("buf"),
+                jsast::id("other"),
+            )],
         ),
         jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
     ];
@@ -1505,8 +1478,8 @@ fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations
         jsast::expr_stmt(jsast::call(
             jsast::id("sink"),
             vec![jsast::assign(
-                jsast::id("buf"),
-                jsast::member(jsast::id("v"), "$b"),
+                jsast::AssignTarget::ident("buf"),
+                ptr::slot_buf(jsast::id("v")),
             )],
         )),
         jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
@@ -1572,23 +1545,23 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
     // 4. `bstr_bytes` slice roundtrip with wrapped `(g.$o + d) >>> 0` offset folds to `.slice(d, d + len)`.
     let mut s_slice = jsast::ret(Expr::Seq(vec![
         jsast::assign(
-            jsast::id("$t1"),
+            jsast::AssignTarget::ident("$t1"),
             rt(
                 "sfp",
                 vec![
                     Expr::Seq(vec![
-                        jsast::assign(jsast::id("$t0"), rt("bstr_bytes", vec![jsast::id("s")])),
-                        jsast::object_of(vec![
-                            ("$b", jsast::member(jsast::id("$t0"), "$b")),
-                            (
-                                "$o",
-                                jsast::u32_wrap(jsast::binary(
-                                    jsast::BinOp::Add,
-                                    jsast::member(jsast::id("$t0"), "$o"),
-                                    jsast::id("d"),
-                                )),
-                            ),
-                        ]),
+                        jsast::assign(
+                            jsast::AssignTarget::ident("$t0"),
+                            rt("bstr_bytes", vec![jsast::id("s")]),
+                        ),
+                        ptr::slot(
+                            ptr::slot_buf(jsast::id("$t0")),
+                            jsast::u32_wrap(jsast::binary(
+                                jsast::BinOp::Add,
+                                ptr::slot_off(jsast::id("$t0")),
+                                jsast::id("d"),
+                            )),
+                        ),
                     ]),
                     jsast::id("n"),
                 ],
@@ -1597,9 +1570,9 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
         rt(
             "bstr_of",
             vec![
-                jsast::member(jsast::id("$t1"), "$b"),
-                jsast::member(jsast::id("$t1"), "$o"),
-                jsast::member(jsast::id("$t1"), "$l"),
+                ptr::slot_buf(jsast::id("$t1")),
+                ptr::slot_off(jsast::id("$t1")),
+                ptr::slot_len(jsast::id("$t1")),
             ],
         ),
     ]));
@@ -1616,8 +1589,8 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
         fast_direct_bytes: true,
         ..FatStrOptCtx::default()
     };
-    ctx.str_starts_with.insert("str_sw".to_owned());
-    ctx.encode_utf8.insert("enc_utf8".to_owned());
+    ctx.register_role("str_sw".to_owned(), FatStrFnRole::StrStartsWith);
+    ctx.register_role("enc_utf8".to_owned(), FatStrFnRole::EncodeUtf8);
     ctx.vtable_remaps
         .insert("vt_orig".to_owned(), "vt_orig$fstr".to_owned());
 
@@ -1638,9 +1611,9 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     vec![rt(
                         "bytes_str",
                         vec![
-                            jsast::member(jsast::id("s"), "$b"),
-                            jsast::member(jsast::id("s"), "$o"),
-                            jsast::member(jsast::id("s"), "$l"),
+                            ptr::slot_buf(jsast::id("s")),
+                            ptr::slot_off(jsast::id("s")),
+                            ptr::slot_len(jsast::id("s")),
                         ],
                     )],
                 )),
@@ -1653,12 +1626,8 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     vec![
                         jsast::cond(
                             jsast::binary(jsast::BinOp::StrictEq, jsast::id("an"), jsast::num(0)),
-                            jsast::object_of(vec![
-                                ("$b", jsast::id("k")),
-                                ("$o", jsast::num(0)),
-                                ("$l", jsast::num(11)),
-                            ]),
-                            jsast::object_of(vec![("$b", jsast::id("k")), ("$o", jsast::id("an"))]),
+                            ptr::fat_slice(jsast::id("k"), jsast::num(0), jsast::num(11)),
+                            ptr::slot(jsast::id("k"), jsast::id("an")),
                         ),
                         jsast::num(4),
                     ],
@@ -1670,14 +1639,8 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                 Some(rt(
                     "addr_diff",
                     vec![
-                        jsast::object_of(vec![
-                            ("$b", jsast::member(jsast::id("s"), "$b")),
-                            ("$o", jsast::id("an")),
-                        ]),
-                        jsast::object_of(vec![
-                            ("$b", jsast::member(jsast::id("s"), "$b")),
-                            ("$o", jsast::member(jsast::id("s"), "$o")),
-                        ]),
+                        ptr::slot(ptr::slot_buf(jsast::id("s")), jsast::id("an")),
+                        ptr::slot(ptr::slot_buf(jsast::id("s")), ptr::slot_off(jsast::id("s"))),
                     ],
                 )),
             ),
@@ -1685,7 +1648,7 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
             Stmt::Let(
                 "buf".to_owned(),
                 Some(jsast::method_call(
-                    Expr::New(Box::new(jsast::id("Array")), vec![jsast::num(4)]),
+                    jsast::new(jsast::id("Array"), vec![jsast::num(4)]),
                     "fill",
                     vec![jsast::num(0)],
                 )),
@@ -1696,11 +1659,7 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
                     jsast::id("enc_utf8"),
                     vec![
                         jsast::num(34),
-                        jsast::object_of(vec![
-                            ("$b", jsast::id("buf")),
-                            ("$o", jsast::num(0)),
-                            ("$l", jsast::num(4)),
-                        ]),
+                        ptr::fat_slice(jsast::id("buf"), jsast::num(0), jsast::num(4)),
                     ],
                 )),
             ),
@@ -1748,8 +1707,8 @@ fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
 #[test]
 fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
     let mut ctx = FatStrOptCtx::default();
-    ctx.nstr_as_str.insert("as_str".to_owned());
-    ctx.nstr_push_str.insert("push_str".to_owned());
+    ctx.register_role("as_str".to_owned(), FatStrFnRole::NstrAsStr);
+    ctx.register_role("push_str".to_owned(), FatStrFnRole::NstrPushStr);
 
     let mut decl = Stmt::FunctionDecl {
         name: "append".to_owned(),
@@ -1792,5 +1751,34 @@ fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
     assert_eq!(
         jsast::stmt_to_string(&map_stmts[0]).trim(),
         "return __rt.bstr_of(b, o, l);"
+    );
+}
+
+#[test]
+fn typed_str_carriers_emit_canonical_conversions() {
+    let host = HostStrExpr::from_host(jsast::id("h"));
+    assert_eq!(
+        jsast::stmt_to_string(&jsast::ret(host.encode_to_bytes().into_expr())).trim(),
+        "return __rt.bstr_in(h);"
+    );
+    let host_fat = HostStrExpr::from_host(jsast::id("h"));
+    assert_eq!(
+        jsast::stmt_to_string(&jsast::ret(host_fat.encode_to_fat_slice().into_expr())).trim(),
+        "return __rt.str_bytes(h);"
+    );
+    let bstr = ByteStrExpr::from_bytes(jsast::id("b"));
+    assert_eq!(
+        jsast::stmt_to_string(&jsast::ret(bstr.decode_to_host().into_expr())).trim(),
+        "return __rt.bstr_out(b);"
+    );
+    let slice = FatStrSliceExpr::from_slice(jsast::id("s"));
+    assert_eq!(
+        jsast::stmt_to_string(&jsast::ret(slice.into_byte_str().into_expr())).trim(),
+        "return s.$l === 0 ? \"\" : __rt.bstr_of(s.$b, s.$o, s.$l);"
+    );
+    let slice_host = FatStrSliceExpr::from_slice(jsast::id("s"));
+    assert_eq!(
+        jsast::stmt_to_string(&jsast::ret(slice_host.decode_to_host().into_expr())).trim(),
+        "return __rt.fstr_out(s);"
     );
 }

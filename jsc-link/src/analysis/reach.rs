@@ -282,7 +282,10 @@ impl InterceptedOpPolicy {
             | S::F64SpecToString
             | S::IntToString
             | S::BoolToString
-            | S::CharToString => OpInterception::Ordinary,
+            | S::CharToString
+            | S::TypeIdEq
+            | S::TypeIdPartialEq
+            | S::TypeIdPartialNe => OpInterception::Ordinary,
         }
     }
 
@@ -372,7 +375,7 @@ impl InterceptedOpPolicy {
 
 /// Extracts the [`StandardOperation`] tag from `item`'s decoded JIR body, if any.
 pub(crate) fn item_standard_op(item: &LinkItem) -> Option<StandardOperation> {
-    match item.jir.body.as_ref()?.semantic {
+    match item.jir.body()?.semantic()? {
         BodySemantic::Standard(op) => Some(op),
         _ => None,
     }
@@ -414,8 +417,8 @@ pub(crate) fn root_seeds(
     table
         .iter()
         .filter_map(|(name, item)| {
-            let is_seed = item.linkage.root
-                || (include_exported && item.linkage.exported)
+            let is_seed = item.linkage.is_root()
+                || (include_exported && item.linkage.is_exported())
                 || extra_roots.iter().any(|r| r == name.as_str());
             is_seed.then(|| name.clone())
         })

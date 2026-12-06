@@ -3,12 +3,14 @@
 //!
 //! Consumer-only runtime crate decoupled from `jsc-link`, `mires-jir-ssa`, and `structurizer`:
 //!
-//! * [`rt_helper`] — single canonical vocabulary of `__rt.*` runtime helpers and their
-//!   [`rt_helper::EffectMask`] metadata.
+//! * [`rt_helper`] — single-source typed registry of [`rt_helper::ShimHelper`],
+//!   [`rt_helper::SysrootOp`], [`rt_helper::MathHelper`], [`rt_helper::RtSymbol`], backwards-
+//!   compatible [`rt_helper::RtHelper`], and [`rt_helper::EffectMask`] metadata.
 //! * [`runtime_shim`] — embedded `runtime/shim.js` source, parsed-once [`runtime_shim::ShimIndex`],
-//!   transitive helper dependency closure, and `__rt` member discovery.
+//!   typed [`runtime_shim::ShimMemberId`], validated transitive closure, and `__rt` member
+//!   discovery.
 //! * [`runtime_emit`] — pure-Rust runtime shim trimmer, minifier, and manifest-driven emitter
-//!   (`Script`, `EsmModule`, `InlinePrelude`, and direct lexical inline preludes).
+//!   ([`runtime_emit::ShimMode`], [`runtime_emit::LexicalFormat`], [`runtime_emit::RuntimeEmitError`]).
 
 pub mod rt_helper;
 pub mod runtime_emit;

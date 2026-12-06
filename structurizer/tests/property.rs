@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 
 use structurizer::{
-    structure, Block, BlockId, Cfg, Label, Options, Payload, Region, Scrut, Term, Test,
+    structure, Block, BlockId, CaseId, Cfg, DispatchStats, Label, Options, Payload, Region, Scrut,
+    SelId, SwitchArm, Term, Test, TmpId,
 };
 
 /// The statements of a block, which are just its number.
@@ -229,7 +230,8 @@ enum Flow {
 struct Interp<'a> {
     oracle: Oracle<'a>,
     trace: Vec<u32>,
-    tmps: HashMap<u32, u128>,
+    tmps: HashMap<TmpId, u128>,
+    sels: HashMap<SelId, CaseId>,
     steps: u32,
 }
 
@@ -237,7 +239,7 @@ impl<'a> Interp<'a> {
     fn eval(&mut self, s: &Scrut<Cond>) -> u128 {
         match s {
             Scrut::Payload(b) => self.oracle.decide(*b),
-            Scrut::Tmp(t) => self.tmps.get(&t.0).copied().unwrap_or(0),
+            Scrut::Tmp(t) => self.tmps.get(t).copied().unwrap_or(0),
         }
     }
 
@@ -247,15 +249,15 @@ impl<'a> Interp<'a> {
             Test::Eq(n) => v == n,
             Test::Lt(n) => n < v,
             Test::Le(n) => n <= v,
-            Test::InRange { lo, len } => v >= lo && v - lo < len,
+            Test::InRange(range) => range.contains(v),
         }
     }
 
     /// Runs the arms of a switch from `start` on, falling through into each
     /// other until one of them leaves.
-    fn arms(&mut self, arms: &[(Vec<u128>, Region<Stmts, Cond>)], start: usize) -> Flow {
-        for (_, body) in &arms[start.min(arms.len())..] {
-            match self.exec(body) {
+    fn arms(&mut self, arms: &[SwitchArm<Stmts, Cond>], start: usize) -> Flow {
+        for arm in &arms[start.min(arms.len())..] {
+            match self.exec(&arm.body) {
                 Flow::Fall => continue,
                 f => return f,
             }
@@ -300,7 +302,7 @@ impl<'a> Interp<'a> {
             },
             Region::LetTmp { tmp, value } => {
                 let v = self.oracle.decide(*value);
-                self.tmps.insert(tmp.0, v);
+                self.tmps.insert(*tmp, v);
                 Flow::Fall
             }
             Region::If {
@@ -325,7 +327,7 @@ impl<'a> Interp<'a> {
                 let v = self.eval(scrut);
                 let start = arms
                     .iter()
-                    .position(|(vs, _)| vs.contains(&v))
+                    .position(|arm| arm.values.contains(v))
                     .unwrap_or(arms.len());
                 let f = match self.arms(arms, start) {
                     Flow::Fall => self.exec(default),
@@ -345,8 +347,8 @@ impl<'a> Interp<'a> {
             } => loop {
                 // Both backends print the switch with a `default` guard after its last case, so a
                 // selector naming no case, and a last case that falls off its end, run the guard.
-                let v = self.tmps.get(&sel.0).copied().unwrap_or(0);
-                let Some(start) = cases.iter().position(|(c, _)| u128::from(*c) == v) else {
+                let v = self.sels.get(sel).copied().unwrap_or(CaseId::ENTRY);
+                let Some(start) = cases.iter().position(|(c, _)| *c == v) else {
                     return Flow::Done(Outcome::BadBlock);
                 };
                 let mut f = Flow::Fall;
@@ -376,8 +378,8 @@ impl<'a> Interp<'a> {
                     return Flow::Done(Outcome::OutOfSteps);
                 }
             },
-            Region::SetSel(t, c) => {
-                self.tmps.insert(t.0, u128::from(*c));
+            Region::SetSel { sel, case } => {
+                self.sels.insert(*sel, *case);
                 Flow::Fall
             }
             Region::Break(l) => Flow::Break(*l),
@@ -395,6 +397,7 @@ fn walk_region(spec: &Spec, region: &Region<Stmts, Cond>, script: &[u64]) -> (Ve
         oracle: Oracle::new(spec, script),
         trace: Vec::new(),
         tmps: HashMap::new(),
+        sels: HashMap::new(),
         steps: 0,
     };
     let outcome = match interp.exec(region) {
@@ -455,12 +458,11 @@ fn a_region_visits_the_same_blocks_as_the_graph_it_came_from() {
                     Err(e) => panic!("graph {graphs} under {name}: {e}"),
                 };
                 irreducible += u64::from(out.stats.irreducible);
-                dispatches += u64::from(out.stats.dispatch_fallbacks);
+                dispatches += u64::from(out.stats.dispatch.count());
                 if out.stats.irreducible && !opts.force_dispatch {
-                    if out.stats.whole_body_dispatch {
-                        whole_body += 1;
-                    } else {
-                        scoped += 1;
+                    match out.stats.dispatch {
+                        DispatchStats::WholeBody => whole_body += 1,
+                        DispatchStats::Scoped(_) | DispatchStats::None => scoped += 1,
                     }
                 }
                 for script in &scripts {

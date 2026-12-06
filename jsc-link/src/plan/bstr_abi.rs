@@ -27,19 +27,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId};
+use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::OriginId;
-use rcgjs_object::jir::semantic::{BodySemantic, Callee, DefinitionId, ItemId, TypeId};
-use rcgjs_object::jir::types::{TypeKind, TypeTable};
+use rcgjs_object::jir::semantic::{BodySemantic, DefinitionId, ItemId, TypeId};
+use rcgjs_object::jir::types::{IntWidth, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::lower::js::byte_view_analysis::{analyze_with, is_immutable_byte_slice_pub};
 use crate::lower::js::{ByteView, ByteViewMode};
-use crate::opts::{OptimizerMode, Opts};
-use crate::plan::abi_flat::{AbiPlan, ByteStrParam, FlatParam, FlatSig};
+use crate::opts::Opts;
+use crate::plan::abi_flat::{ByteStrParam, FlatParam, FlatReturnMode, FlatSig, PlannedAbi};
 use crate::plan::names::NamePool;
 
 /// Read-only program inputs handed to [`augment_plan`].
@@ -53,7 +53,87 @@ pub(crate) struct BstrAugmentCx<'a, F> {
     pub fat_str: bool,
 }
 
-type ParamSiteSet = BTreeSet<(ItemId, usize)>;
+/// Which `ByteStrParam` modes a `(callee, param_idx)` parameter safely accepts in the callee body,
+/// replacing parallel `(safe_sub, safe_full)` sets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ByteStrSafety {
+    FullOnly,
+    SubOnly,
+    Both,
+}
+
+impl ByteStrSafety {
+    #[inline]
+    const fn supports_sub(self) -> bool {
+        matches!(self, Self::SubOnly | Self::Both)
+    }
+
+    #[inline]
+    const fn supports_full(self) -> bool {
+        matches!(self, Self::FullOnly | Self::Both)
+    }
+
+    #[inline]
+    const fn preferred_accept(self) -> ByteStrParam {
+        match self {
+            Self::SubOnly | Self::Both => ByteStrParam::Sub,
+            Self::FullOnly => ByteStrParam::Full,
+        }
+    }
+
+    #[inline]
+    const fn without(self, mode: ByteStrParam) -> Option<Self> {
+        match (self, mode) {
+            (Self::Both, ByteStrParam::Sub) => Some(Self::FullOnly),
+            (Self::Both, ByteStrParam::Full) => Some(Self::SubOnly),
+            (Self::SubOnly, ByteStrParam::Sub) | (Self::FullOnly, ByteStrParam::Full) => None,
+            (other, _) => Some(other),
+        }
+    }
+
+    #[inline]
+    const fn select_for_view(self, mode: ByteViewMode) -> Option<ByteStrParam> {
+        match mode {
+            ByteViewMode::FullSlice => Some(if self.supports_full() {
+                ByteStrParam::Full
+            } else {
+                ByteStrParam::Sub
+            }),
+            ByteViewMode::VarSlice => Some(if self.supports_sub() {
+                ByteStrParam::Sub
+            } else {
+                ByteStrParam::Full
+            }),
+            ByteViewMode::ThinPtr => None,
+        }
+    }
+}
+
+type SafetyMap = BTreeMap<(ItemId, usize), ByteStrSafety>;
+
+/// How a candidate callee may be specialized in place vs cloned, replacing the correlated
+/// `(abi_clone: Option<JsName>, in_place_eligible: bool)` pair.
+enum CandidatePlacement {
+    /// Cannot specialize in place (exported, ineligible, or pinned by a tracked caller).
+    CloneOnly,
+    /// Internal unpinned callee whose canonical body may be replaced directly in place.
+    InPlaceCanonical,
+    /// Callee already has a private `abi_flat` clone that may be specialized in place while
+    /// retaining its canonical body.
+    InPlaceAbiClone,
+}
+
+impl CandidatePlacement {
+    #[inline]
+    const fn in_place_eligible(&self) -> bool {
+        matches!(self, Self::InPlaceCanonical | Self::InPlaceAbiClone)
+    }
+
+    #[inline]
+    const fn replaces_canonical_when_in_place(&self) -> bool {
+        matches!(self, Self::InPlaceCanonical)
+    }
+}
 
 struct Candidate<'a> {
     name: JsName,
@@ -62,8 +142,7 @@ struct Candidate<'a> {
     interns: &'a Interns,
     usize_ty: TypeId,
     byte_slice_params: Vec<(usize, TypeId)>,
-    abi_clone: Option<JsName>,
-    in_place_eligible: bool,
+    placement: CandidatePlacement,
 }
 
 struct ProbedFunc {
@@ -79,13 +158,18 @@ struct CallSiteKey {
     op_idx: usize,
 }
 
-type SiteRecord = (JsName, CallSiteKey, bool);
+struct DirectCallSite {
+    caller_name: JsName,
+    site: CallSiteKey,
+    tracked_caller: bool,
+}
+
 type SelectedMap = BTreeMap<ItemId, BTreeMap<usize, ByteStrParam>>;
 
 struct ConsistencySolution {
     selected: SelectedMap,
     in_place_set: BTreeSet<ItemId>,
-    all_sites_by_callee: BTreeMap<ItemId, Vec<SiteRecord>>,
+    all_sites_by_callee: BTreeMap<ItemId, Vec<DirectCallSite>>,
     canon_matches: BTreeMap<(JsName, CallSiteKey), ItemId>,
     clone_matches: BTreeMap<(ItemId, CallSiteKey), ItemId>,
 }
@@ -95,7 +179,7 @@ struct ConsistencySolution {
 pub(crate) fn augment_plan<F: std::borrow::Borrow<Func>>(
     cx: BstrAugmentCx<'_, F>,
     pool: &mut NamePool,
-    plan: &mut AbiPlan,
+    plan: &mut PlannedAbi,
 ) {
     if !cx.opts.is_optimized()
         || cx.fat_str
@@ -111,12 +195,12 @@ pub(crate) fn augment_plan<F: std::borrow::Borrow<Func>>(
     }
     planner.probe_funcs();
 
-    let (safe_sub, safe_full) = planner.solve_callee_safety_gfp();
-    if safe_sub.is_empty() && safe_full.is_empty() {
+    let safety = planner.solve_callee_safety_gfp();
+    if safety.is_empty() {
         return;
     }
 
-    let selected = planner.solve_demand_lfp(&safe_sub, &safe_full);
+    let selected = planner.solve_demand_lfp(&safety);
     if selected.is_empty() {
         return;
     }
@@ -139,7 +223,7 @@ struct BstrPlanner<'a, F> {
 }
 
 impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
-    fn new(cx: BstrAugmentCx<'a, F>, plan: &AbiPlan) -> Self {
+    fn new(cx: BstrAugmentCx<'a, F>, plan: &PlannedAbi) -> Self {
         let mut planner = Self {
             cx,
             name_to_item: BTreeMap::new(),
@@ -153,7 +237,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
     }
 
     /// 1. Collect all lowered candidate callees that take at least one immutable `&[u8]` param.
-    fn collect_candidates(&mut self, plan: &AbiPlan) {
+    fn collect_candidates(&mut self, plan: &PlannedAbi) {
         self.interns_map = self
             .cx
             .table
@@ -189,13 +273,13 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
             let Some(interns) = link_item.jir.interns() else {
                 continue;
             };
-            let semantic = link_item.jir.body.as_ref().map(|b| b.semantic);
+            let semantic = link_item.jir.body().and_then(|b| b.semantic());
             if !bstr_semantic_allowed(semantic) {
                 continue;
             }
             let types = &interns.types;
             let byte_slice_params: Vec<(usize, TypeId)> = func
-                .params
+                .params()
                 .iter()
                 .enumerate()
                 .filter_map(|(pos, &param)| {
@@ -211,11 +295,17 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 continue;
             };
 
-            let abi_clone = self.abi_clone_by_source.get(name).cloned();
-            let in_place_eligible = !self.cx.pinned_by_tracked_caller.contains(&func.item)
-                && (abi_clone.is_some()
-                    || (link_item.linkage == Linkage::internal()
-                        && !self.cx.ineligible.contains(&func.item)));
+            let placement = if self.cx.pinned_by_tracked_caller.contains(&func.item) {
+                CandidatePlacement::CloneOnly
+            } else if self.abi_clone_by_source.contains_key(name) {
+                CandidatePlacement::InPlaceAbiClone
+            } else if link_item.linkage == Linkage::internal()
+                && !self.cx.ineligible.contains(&func.item)
+            {
+                CandidatePlacement::InPlaceCanonical
+            } else {
+                CandidatePlacement::CloneOnly
+            };
 
             self.cands.insert(
                 func.item,
@@ -226,8 +316,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                     interns,
                     usize_ty,
                     byte_slice_params,
-                    abi_clone,
-                    in_place_eligible,
+                    placement,
                 },
             );
         }
@@ -237,7 +326,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
     /// stamping each direct call to a candidate with its original `(block, op_idx)` in `op.origin`.
     fn probe_funcs(&mut self) {
         let mut probe_opts = self.cx.opts.clone();
-        probe_opts.optimizer = OptimizerMode::On;
+        probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &Func = func.borrow();
@@ -250,10 +339,10 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                     matches!(
                         &op.kind,
                         OpKind::Call {
-                            callee: Callee::Direct { item, .. },
-                            host: None,
+                            callee: RCallee::Direct { item, .. },
+                            semantic,
                             ..
-                        } if self.cands.contains_key(item)
+                        } if !semantic.is_host() && self.cands.contains_key(item)
                     )
                 })
             });
@@ -290,37 +379,33 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
         }
     }
 
-    /// 2. Phase 1: Greatest fixpoint for callee safety (`safe_sub` and `safe_full`).
-    fn solve_callee_safety_gfp(&self) -> (ParamSiteSet, ParamSiteSet) {
-        let mut safe_sub: BTreeSet<(ItemId, usize)> = BTreeSet::new();
-        let mut safe_full: BTreeSet<(ItemId, usize)> = BTreeSet::new();
+    /// 2. Phase 1: Greatest fixpoint for callee safety (`ByteStrSafety`).
+    fn solve_callee_safety_gfp(&self) -> SafetyMap {
+        let mut safety: SafetyMap = BTreeMap::new();
         for cand in self.cands.values() {
             for &(pos, _) in &cand.byte_slice_params {
-                safe_sub.insert((cand.item, pos));
-                safe_full.insert((cand.item, pos));
+                safety.insert((cand.item, pos), ByteStrSafety::Both);
             }
         }
 
         loop {
             let mut changed = false;
-            let snap_sub = safe_sub.clone();
-            let snap_full = safe_full.clone();
+            let snap = safety.clone();
             let accepts = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
                 let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    host: None,
+                    callee: RCallee::Direct { item, .. },
+                    semantic,
                     ..
                 } = &op.kind
                 else {
                     return None;
                 };
-                if snap_sub.contains(&(*item, arg_idx)) {
-                    Some(ByteStrParam::Sub)
-                } else if snap_full.contains(&(*item, arg_idx)) {
-                    Some(ByteStrParam::Full)
-                } else {
-                    None
+                if semantic.is_host() {
+                    return None;
                 }
+                snap.get(&(*item, arg_idx))
+                    .copied()
+                    .map(ByteStrSafety::preferred_accept)
             };
 
             for cand in self.cands.values() {
@@ -328,24 +413,19 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 let cand_scratch = &cand_probed.scratch;
                 let cand_plan = Some(&cand_probed.probe_plan);
 
-                for (mode, expected, snap, target) in [
-                    (
-                        ByteStrParam::Sub,
-                        ByteViewMode::VarSlice,
-                        &snap_sub,
-                        &mut safe_sub,
-                    ),
-                    (
-                        ByteStrParam::Full,
-                        ByteViewMode::FullSlice,
-                        &snap_full,
-                        &mut safe_full,
-                    ),
+                for (mode, expected) in [
+                    (ByteStrParam::Sub, ByteViewMode::VarSlice),
+                    (ByteStrParam::Full, ByteViewMode::FullSlice),
                 ] {
                     let seeds: Vec<(usize, ByteStrParam)> = cand
                         .byte_slice_params
                         .iter()
-                        .filter(|&&(pos, _)| snap.contains(&(cand.item, pos)))
+                        .filter(|&&(pos, _)| {
+                            snap.get(&(cand.item, pos)).is_some_and(|s| match mode {
+                                ByteStrParam::Sub => s.supports_sub(),
+                                ByteStrParam::Full => s.supports_full(),
+                            })
+                        })
                         .map(|&(pos, _)| (pos, mode))
                         .collect();
                     if seeds.is_empty() {
@@ -361,10 +441,20 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                         &accepts,
                     );
                     for &(pos, _) in &seeds {
-                        let param = cand_scratch.params[pos];
-                        if views.get(&param).map(|v| v.mode) != Some(expected) {
-                            target.remove(&(cand.item, pos));
-                            changed = true;
+                        let param = cand_scratch.params()[pos];
+                        if views.get(&param).map(|v| v.mode()) != Some(expected) {
+                            let key = (cand.item, pos);
+                            if let Some(&cur) = safety.get(&key) {
+                                match cur.without(mode) {
+                                    Some(next) => {
+                                        safety.insert(key, next);
+                                    }
+                                    None => {
+                                        safety.remove(&key);
+                                    }
+                                }
+                                changed = true;
+                            }
                         }
                     }
                 }
@@ -373,32 +463,28 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 break;
             }
         }
-        (safe_sub, safe_full)
+        safety
     }
 
     /// 3. Phase 2: Least fixpoint for caller provenance & mode (`Full` vs `Sub`).
-    fn solve_demand_lfp(
-        &self,
-        safe_sub: &BTreeSet<(ItemId, usize)>,
-        safe_full: &BTreeSet<(ItemId, usize)>,
-    ) -> SelectedMap {
+    fn solve_demand_lfp(&self, safety: &SafetyMap) -> SelectedMap {
         let mut demand: BTreeMap<(ItemId, usize), ByteStrParam> = BTreeMap::new();
         let accepts_safe = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
             let OpKind::Call {
-                callee: Callee::Direct { item, .. },
-                host: None,
+                callee: RCallee::Direct { item, .. },
+                semantic,
                 ..
             } = &op.kind
             else {
                 return None;
             };
-            if safe_sub.contains(&(*item, arg_idx)) {
-                Some(ByteStrParam::Sub)
-            } else if safe_full.contains(&(*item, arg_idx)) {
-                Some(ByteStrParam::Full)
-            } else {
-                None
+            if semantic.is_host() {
+                return None;
             }
+            safety
+                .get(&(*item, arg_idx))
+                .copied()
+                .map(ByteStrSafety::preferred_accept)
         };
 
         loop {
@@ -411,7 +497,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 let Some(&caller_interns) = self.interns_map.get(caller_name) else {
                     continue;
                 };
-                let caller_seeds: Vec<(usize, ByteStrParam)> = (0..caller_func.params.len())
+                let caller_seeds: Vec<(usize, ByteStrParam)> = (0..caller_func.params().len())
                     .filter_map(|pos| {
                         demand
                             .get(&(caller_func.item, pos))
@@ -433,15 +519,15 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 for block in &caller_func.blocks {
                     for op in block.all_ops() {
                         let OpKind::Call {
-                            callee: Callee::Direct { item: callee, .. },
-                            host: None,
+                            callee: RCallee::Direct { item: callee, .. },
+                            semantic,
                             args,
                             ..
                         } = &op.kind
                         else {
                             continue;
                         };
-                        if !self.cands.contains_key(callee) {
+                        if semantic.is_host() || !self.cands.contains_key(callee) {
                             continue;
                         }
                         for (arg_idx, &arg) in args.iter().enumerate() {
@@ -449,32 +535,17 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                                 continue;
                             };
                             let key = (*callee, arg_idx);
-                            let desired = match bv.mode {
-                                ByteViewMode::FullSlice => {
-                                    if safe_full.contains(&key) {
-                                        ByteStrParam::Full
-                                    } else if safe_sub.contains(&key) {
-                                        ByteStrParam::Sub
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                ByteViewMode::VarSlice => {
-                                    if safe_sub.contains(&key) {
-                                        ByteStrParam::Sub
-                                    } else if safe_full.contains(&key) {
-                                        ByteStrParam::Full
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                ByteViewMode::ThinPtr => continue,
+                            let Some(&param_safety) = safety.get(&key) else {
+                                continue;
+                            };
+                            let Some(desired) = param_safety.select_for_view(bv.mode()) else {
+                                continue;
                             };
                             match demand.get_mut(&key) {
                                 Some(cur) => {
                                     let joined = cur.join(desired);
                                     let next = if joined == ByteStrParam::Sub
-                                        && !safe_sub.contains(&key)
+                                        && !param_safety.supports_sub()
                                     {
                                         ByteStrParam::Full
                                     } else {
@@ -519,13 +590,16 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
             let sel_snap = selected.clone();
             let accepts_sel = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
                 let OpKind::Call {
-                    callee: Callee::Direct { item, .. },
-                    host: None,
+                    callee: RCallee::Direct { item, .. },
+                    semantic,
                     ..
                 } = &op.kind
                 else {
                     return None;
                 };
+                if semantic.is_host() {
+                    return None;
+                }
                 sel_snap.get(item)?.get(&arg_idx).copied()
             };
 
@@ -546,12 +620,12 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                     &accepts_sel,
                 );
                 for &(pos, mode) in &seeds {
-                    let param = cand_scratch.params[pos];
+                    let param = cand_scratch.params()[pos];
                     let expected = match mode {
                         ByteStrParam::Full => ByteViewMode::FullSlice,
                         ByteStrParam::Sub => ByteViewMode::VarSlice,
                     };
-                    if views.get(&param).map(|v| v.mode) != Some(expected) {
+                    if views.get(&param).map(|v| v.mode()) != Some(expected) {
                         to_remove_params.push((item, pos));
                     }
                 }
@@ -669,29 +743,32 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
         }
     }
 
-    fn collect_all_direct_sites(&self) -> BTreeMap<ItemId, Vec<SiteRecord>> {
-        let mut all_sites_by_callee: BTreeMap<ItemId, Vec<SiteRecord>> = BTreeMap::new();
+    fn collect_all_direct_sites(&self) -> BTreeMap<ItemId, Vec<DirectCallSite>> {
+        let mut all_sites_by_callee: BTreeMap<ItemId, Vec<DirectCallSite>> = BTreeMap::new();
         for (caller_name, res) in self.cx.funcs {
             let Ok(caller_func) = res else { continue };
             let caller_func: &Func = caller_func.borrow();
-            let tracked = caller_func.sig.abi.caller_location;
-            for block in &caller_func.blocks {
+            let tracked_caller = caller_func.sig.abi.caller_location;
+            for (block_id, block) in caller_func.blocks.iter_enumerated() {
                 for (op_idx, op) in block.all_ops().enumerate() {
                     if let OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        host: None,
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
                         ..
                     } = &op.kind
                     {
-                        if self.cands.contains_key(item) {
-                            all_sites_by_callee.entry(*item).or_default().push((
-                                caller_name.clone(),
-                                CallSiteKey {
-                                    block: block.id,
-                                    op_idx,
-                                },
-                                tracked,
-                            ));
+                        if !semantic.is_host() && self.cands.contains_key(item) {
+                            all_sites_by_callee
+                                .entry(*item)
+                                .or_default()
+                                .push(DirectCallSite {
+                                    caller_name: caller_name.clone(),
+                                    site: CallSiteKey {
+                                        block: block_id,
+                                        op_idx,
+                                    },
+                                    tracked_caller,
+                                });
                         }
                     }
                 }
@@ -703,14 +780,14 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
     fn solve_in_place_gfp(
         &self,
         selected: &SelectedMap,
-        all_sites_by_callee: &BTreeMap<ItemId, Vec<SiteRecord>>,
+        all_sites_by_callee: &BTreeMap<ItemId, Vec<DirectCallSite>>,
         matched_by_callee_canon: &BTreeMap<ItemId, BTreeSet<(JsName, CallSiteKey)>>,
         matched_by_callee_spec: &BTreeMap<ItemId, BTreeSet<(ItemId, CallSiteKey)>>,
     ) -> BTreeSet<ItemId> {
         let mut in_place_set: BTreeSet<ItemId> = selected
             .keys()
             .copied()
-            .filter(|id| self.cands[id].in_place_eligible)
+            .filter(|id| self.cands[id].placement.in_place_eligible())
             .collect();
         loop {
             let before = in_place_set.len();
@@ -722,27 +799,28 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 if sites.is_empty() {
                     return false;
                 }
-                sites.iter().all(|(caller_name, site, tracked)| {
-                    if *tracked {
+                sites.iter().all(|call_site| {
+                    if call_site.tracked_caller {
                         return false;
                     }
-                    let caller_item = self.name_to_item.get(caller_name).copied();
+                    let caller_item = self.name_to_item.get(&call_site.caller_name).copied();
                     // A caller replaces its canonical body iff it is in-place AND did NOT keep a
                     // canonical copy for `abi_flat`.
                     if let Some(cid) = caller_item.filter(|id| {
-                        snap_in_place.contains(id) && self.cands[id].abi_clone.is_none()
+                        snap_in_place.contains(id)
+                            && self.cands[id].placement.replaces_canonical_when_in_place()
                     }) {
                         matched_by_callee_spec
                             .get(&callee)
-                            .is_some_and(|s| s.contains(&(cid, *site)))
+                            .is_some_and(|s| s.contains(&(cid, call_site.site)))
                     } else {
-                        let canon_ok = matched_by_callee_canon
-                            .get(&callee)
-                            .is_some_and(|s| s.contains(&(caller_name.clone(), *site)));
+                        let canon_ok = matched_by_callee_canon.get(&callee).is_some_and(|s| {
+                            s.contains(&(call_site.caller_name.clone(), call_site.site))
+                        });
                         let spec_ok = match caller_item {
                             Some(cid) if selected.contains_key(&cid) => matched_by_callee_spec
                                 .get(&callee)
-                                .is_some_and(|s| s.contains(&(cid, *site))),
+                                .is_some_and(|s| s.contains(&(cid, call_site.site))),
                             _ => true,
                         };
                         canon_ok && spec_ok
@@ -762,7 +840,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
         &self,
         solution: ConsistencySolution,
         pool: &mut NamePool,
-        plan: &mut AbiPlan,
+        plan: &mut PlannedAbi,
     ) {
         let ConsistencySolution {
             selected,
@@ -785,18 +863,14 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
         // Register in-place and cloned callees.
         for (&callee, params) in &selected {
             let cand = &self.cands[&callee];
-            let mut sig = plan
-                .flat_map()
-                .get(&callee)
-                .cloned()
-                .unwrap_or_else(|| FlatSig {
-                    params: vec![None; cand.func.params.len()],
-                    result: None,
-                    spill: 0,
-                    returns_out_field: false,
-                });
+            let mut sig = plan.flat_map().get(&callee).cloned().unwrap_or_else(|| {
+                FlatSig::from_parts(
+                    vec![None; cand.func.params().len()],
+                    FlatReturnMode::Canonical,
+                )
+            });
             for (&pos, &mode) in params {
-                let param_ty = cand.func.values[cand.func.params[pos]].ty;
+                let param_ty = cand.func.values[cand.func.params()[pos]].ty;
                 sig.params[pos] = Some(FlatParam::byte_str_param(param_ty, cand.usize_ty, mode));
             }
 
@@ -828,7 +902,8 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
         // ByteStr clones).
         for &callee in &in_place_set {
             if let Some(sites) = all_sites_by_callee.get(&callee) {
-                for (caller_name, _, _) in sites {
+                for call_site in sites {
+                    let caller_name = &call_site.caller_name;
                     plan.add_in_place_caller(callee, caller_name.clone());
                     if let Some(abi_clone) = self.abi_clone_by_source.get(caller_name) {
                         plan.add_in_place_caller(callee, abi_clone.clone());
@@ -849,7 +924,8 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
             };
             let caller_item = self.name_to_item.get(caller_name).copied();
             let replaced_canonical = caller_item.is_some_and(|id| {
-                in_place_set.contains(&id) && self.cands[&id].abi_clone.is_none()
+                in_place_set.contains(&id)
+                    && self.cands[&id].placement.replaces_canonical_when_in_place()
             });
             if replaced_canonical {
                 continue;
@@ -911,29 +987,29 @@ fn stamp_candidate_call_sites(
     cands: &BTreeMap<ItemId, Candidate<'_>>,
 ) -> Vec<(CallSiteKey, ItemId)> {
     let mut orig_sites = Vec::new();
-    for block in &mut scratch.blocks {
-        let block_id = block.id;
-        for (op_idx, op) in block.all_ops_mut().enumerate() {
+    for (block_id, block) in scratch.blocks.iter_enumerated_mut() {
+        for (op_idx, mut op) in block.all_ops_mut().enumerate() {
             if let OpKind::Call {
-                callee: Callee::Direct { item, .. },
-                host: None,
+                callee: RCallee::Direct { item, .. },
+                semantic,
                 ..
             } = &op.kind
             {
-                if cands.contains_key(item) {
+                let item = *item;
+                if !semantic.is_host() && cands.contains_key(&item) {
                     let site_idx = orig_sites.len() as u32;
                     orig_sites.push((
                         CallSiteKey {
                             block: block_id,
                             op_idx,
                         },
-                        *item,
+                        item,
                     ));
-                    op.origin = OriginId(site_idx);
+                    *op.origin_mut() = OriginId(site_idx);
                     continue;
                 }
             }
-            op.origin = OriginId(u32::MAX);
+            *op.origin_mut() = OriginId(u32::MAX);
         }
     }
     orig_sites
@@ -953,14 +1029,17 @@ fn collect_matched_sites(
     for block in &probed_caller.scratch.blocks {
         for op in block.all_ops() {
             let OpKind::Call {
-                callee: Callee::Direct { item: callee, .. },
-                host: None,
+                callee: RCallee::Direct { item: callee, .. },
+                semantic,
                 args,
                 ..
             } = &op.kind
             else {
                 continue;
             };
+            if semantic.is_host() {
+                continue;
+            }
             let Some(req_params) = selected.get(callee) else {
                 continue;
             };
@@ -975,7 +1054,7 @@ fn collect_matched_sites(
                 args.get(pos)
                     .and_then(|arg| views.get(arg))
                     .is_some_and(|bv| {
-                        matches!(bv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice)
+                        matches!(bv.mode(), ByteViewMode::FullSlice | ByteViewMode::VarSlice)
                     })
             });
             site_ok[sidx] = Some(site_ok[sidx].unwrap_or(true) && all_match);
@@ -993,7 +1072,7 @@ fn bstr_semantic_allowed(semantic: Option<BodySemantic>) -> bool {
     !matches!(
         semantic,
         Some(
-            BodySemantic::DropGlue(_)
+            BodySemantic::DropGlue { .. }
                 | BodySemantic::PanicImpl
                 | BodySemantic::JsExport
                 | BodySemantic::JsExportOut
@@ -1023,7 +1102,7 @@ fn find_usize_ty(table: &TypeTable) -> Option<TypeId> {
             d.kind,
             TypeKind::Integer {
                 signed: false,
-                bits: 32
+                width: IntWidth::W32,
             }
         )
         .then_some(d.id)

@@ -1,11 +1,15 @@
 //! Mires toolchain resolution and cached sysroot management (100% pure Rust, zero `bash`).
 
+use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::{PanicFmt, PanicMode, Profile, SysrootCliOptions};
+use mires_config::{PanicTarget, Sha256Hex};
+use serde::{Deserialize, Serialize};
+
+use crate::cli::{PanicFmt, PanicMode, Profile, ProfileSelection, SysrootCliOptions};
 use crate::error::{MiresError, Result};
 use crate::metadata;
 use crate::sysroot_build::{self, SysrootBuildRequest};
@@ -14,18 +18,88 @@ use crate::toolchain::{
     ToolchainManifest, ToolchainSource, DEFAULT_PINNED_CHANNEL,
 };
 
+/// Canonical Cargo/`rustc` target specification replacing separate
+/// `(target_arg, target_name, is_json_target)` triples.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum TargetSpec {
+    /// Built-in rustc target triple (e.g. `wasm32-unknown-unknown`).
+    Builtin { name: String },
+    /// Custom JSON target specification file on disk (e.g. `mires32-unwind.json`).
+    Json { spec_path: PathBuf, name: String },
+}
+
+impl TargetSpec {
+    /// Short target name used in sysroot/target directories and `CARGO_TARGET_*_RUSTFLAGS`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Builtin { name } | Self::Json { name, .. } => name.as_str(),
+        }
+    }
+
+    /// Value passed to `--target <ARG>`.
+    #[must_use]
+    pub fn rustc_arg(&self) -> Cow<'_, str> {
+        match self {
+            Self::Builtin { name } => Cow::Borrowed(name.as_str()),
+            Self::Json { spec_path, .. } => spec_path.to_string_lossy(),
+        }
+    }
+
+    /// Returns `true` when this target requires `-Zjson-target-spec` / `-Zunstable-options`.
+    #[must_use]
+    pub const fn is_json(&self) -> bool {
+        matches!(self, Self::Json { .. })
+    }
+
+    /// Convert to [`PanicTarget`] for sysroot cache key computation and sysroot builds.
+    #[must_use]
+    pub fn panic_target(&self) -> PanicTarget<'_> {
+        match self {
+            Self::Builtin { .. } => PanicTarget::Abort,
+            Self::Json { spec_path, .. } => PanicTarget::Unwind {
+                target_spec: Some(spec_path.as_path()),
+            },
+        }
+    }
+
+    /// Returns `true` when `candidate` from a `rustc --target` argument refers to this target.
+    #[must_use]
+    pub fn matches_target_arg(&self, candidate: &str) -> bool {
+        let expected_name = self.name();
+        if candidate == expected_name || candidate == self.rustc_arg().as_ref() {
+            return true;
+        }
+        if candidate.ends_with(".json") {
+            let stem = Path::new(candidate).file_stem().and_then(|s| s.to_str());
+            if stem == Some(expected_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when the target fields are non-empty.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Builtin { name } => !name.is_empty(),
+            Self::Json { spec_path, name } => !spec_path.as_os_str().is_empty() && !name.is_empty(),
+        }
+    }
+}
+
 /// Resolved toolchain binaries, pinned nightly channel, target, and sysroot directory.
 #[derive(Clone, Debug)]
 pub struct ToolchainInfo {
     pub channel: String,
     pub dylib_path: PathBuf,
-    pub dylib_sha256: String,
+    pub dylib_sha256: Sha256Hex,
     pub jsc_link_path: PathBuf,
-    pub jsc_link_sha256: String,
+    pub jsc_link_sha256: Sha256Hex,
     pub sysroot_dir: PathBuf,
-    pub target_arg: String,
-    pub target_name: String,
-    pub is_json_target: bool,
+    pub target: TargetSpec,
 }
 
 /// Request parameters for ensuring a matching sysroot exists.
@@ -41,35 +115,20 @@ pub struct SysrootRequest<'a> {
 
 /// Execute `cargo mires sysroot [--clean]`.
 pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
-    let meta = if opts.profile.is_none() || opts.panic.is_none() || opts.panic_fmt.is_none() {
-        metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())
+    let needs_meta = !matches!(opts.profile, Some(ProfileSelection::Explicit { .. }))
+        || opts.panic.is_none()
+        || opts.panic_fmt.is_none();
+    let meta = if needs_meta {
+        metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())?
     } else {
         None
     };
 
-    let meta_profile = meta
-        .as_ref()
-        .and_then(|m| m.profile.as_deref())
-        .and_then(Profile::parse);
-    let meta_panic = meta
-        .as_ref()
-        .and_then(|m| m.panic.as_deref())
-        .and_then(PanicMode::parse);
-    let meta_panic_fmt = meta
-        .as_ref()
-        .and_then(|m| m.panic_fmt.as_deref())
-        .and_then(PanicFmt::parse);
+    let meta_profile = meta.as_ref().and_then(|m| m.profile);
+    let meta_panic = meta.as_ref().and_then(|m| m.panic);
+    let meta_panic_fmt = meta.as_ref().and_then(|m| m.panic_fmt);
 
-    let profile = if let Some(explicit) = opts.profile {
-        explicit
-    } else if opts.release {
-        match meta_profile {
-            Some(p) if p.is_release() => p,
-            _ => Profile::ReleaseSpeed,
-        }
-    } else {
-        meta_profile.unwrap_or(Profile::Dev)
-    };
+    let (profile, _) = ProfileSelection::resolve_with_metadata(opts.profile, meta_profile);
     let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
     let panic_fmt = opts
         .panic_fmt
@@ -113,28 +172,25 @@ fn ensure_from_source_checkout(
     let dylib_sha256 = sha256_file(&dylib_path)?;
     let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
     let spec_path = checkout_root.join("targets/mires32-unwind.json");
-    let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
+    let target = resolve_target(&spec_path, req.panic)?;
 
     let emit_args = format!("js-profile={}", req.profile.as_str());
-    let sysroot_dir = sysroot_build::build_sysroot_native_with_panic_fmt(
-        &SysrootBuildRequest {
-            sources_root: checkout_root,
-            cache_root: &checkout_root.join("build"),
-            sysroots_dir: &checkout_root.join("build/sysroots"),
-            dylib_path: &dylib_path,
-            dylib_sha256: &dylib_sha256,
-            channel: &channel,
-            target_spec: is_json_target.then_some(spec_path.as_path()),
-            panic: req.panic,
-            emit_args_raw: &emit_args,
-            rust_opt_level: None,
-            clean: req.clean,
-            verbose: req.verbose,
-        },
-        req.panic_fmt,
-    )?;
+    let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
+        sources_root: checkout_root,
+        cache_root: &checkout_root.join("build"),
+        sysroots_dir: &checkout_root.join("build/sysroots"),
+        dylib_path: &dylib_path,
+        dylib_sha256: &dylib_sha256,
+        channel: &channel,
+        panic_target: target.panic_target(),
+        panic_fmt: req.panic_fmt,
+        emit_args_raw: &emit_args,
+        rust_opt_level: None,
+        clean: req.clean,
+        verbose: req.verbose,
+    })?;
 
-    if !sysroot_build::sysroot_has_core_libs(&sysroot_dir, &target_name) {
+    if !sysroot_build::sysroot_has_core_libs(&sysroot_dir, target.name()) {
         return Err(MiresError::Toolchain(format!(
             "sysroot build completed but expected libraries are missing under `{}`",
             sysroot_dir.display()
@@ -148,9 +204,7 @@ fn ensure_from_source_checkout(
         jsc_link_path,
         jsc_link_sha256,
         sysroot_dir,
-        target_arg,
-        target_name,
-        is_json_target,
+        target,
     })
 }
 
@@ -161,7 +215,7 @@ fn ensure_from_installed_bundle(
 ) -> Result<ToolchainInfo> {
     ensure_rustup_channel(&manifest.channel, false, req.verbose)?;
 
-    let dylib_path = bundle_root.join(&manifest.dylib);
+    let dylib_path = manifest.dylib.join_onto(bundle_root);
     if !dylib_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` is missing backend `{}`",
@@ -172,7 +226,7 @@ fn ensure_from_installed_bundle(
     let jsc_link_path = env::var_os("JSC_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| bundle_root.join(&manifest.jsc_link));
+        .unwrap_or_else(|| manifest.jsc_link.join_onto(bundle_root));
     if !jsc_link_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` is missing linker `{}`",
@@ -183,8 +237,8 @@ fn ensure_from_installed_bundle(
 
     let dylib_sha256 = sha256_file(&dylib_path)?;
     let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
-    let spec_path = bundle_root.join(&manifest.target_spec);
-    let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
+    let spec_path = manifest.target_spec.join_onto(bundle_root);
+    let target = resolve_target(&spec_path, req.panic)?;
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
     let explicit_key = mires_config::prebuilt_sysroot_key(req.profile, req.panic, req.panic_fmt);
@@ -204,13 +258,13 @@ fn ensure_from_installed_bundle(
         None
     };
     if let Some((matched_key, rel)) = lookup_entry {
-        let candidate = bundle_root.join(rel);
+        let candidate = rel.join_onto(bundle_root);
         let stamp_ok = fs::read_to_string(candidate.join(".panic-fmt"))
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .is_none_or(|recorded| recorded == req.panic_fmt.as_str());
-        if stamp_ok && sysroot_build::sysroot_has_core_libs(&candidate, &target_name) {
+        if stamp_ok && sysroot_build::sysroot_has_core_libs(&candidate, target.name()) {
             if req.verbose {
                 eprintln!(
                     "cargo-mires: using prebuilt sysroot `{matched_key}` at {}",
@@ -224,9 +278,7 @@ fn ensure_from_installed_bundle(
                 jsc_link_path,
                 jsc_link_sha256,
                 sysroot_dir: candidate,
-                target_arg,
-                target_name,
-                is_json_target,
+                target,
             });
         }
     }
@@ -250,23 +302,20 @@ fn ensure_from_installed_bundle(
     }
 
     let emit_args = format!("js-profile={}", req.profile.as_str());
-    let sysroot_dir = sysroot_build::build_sysroot_native_with_panic_fmt(
-        &SysrootBuildRequest {
-            sources_root: bundle_root,
-            cache_root: bundle_root,
-            sysroots_dir: &bundle_root.join("sysroots"),
-            dylib_path: &dylib_path,
-            dylib_sha256: &dylib_sha256,
-            channel: &manifest.channel,
-            target_spec: is_json_target.then_some(spec_path.as_path()),
-            panic: req.panic,
-            emit_args_raw: &emit_args,
-            rust_opt_level: None,
-            clean: req.clean,
-            verbose: req.verbose,
-        },
-        req.panic_fmt,
-    )?;
+    let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
+        sources_root: bundle_root,
+        cache_root: bundle_root,
+        sysroots_dir: &bundle_root.join("sysroots"),
+        dylib_path: &dylib_path,
+        dylib_sha256: &dylib_sha256,
+        channel: &manifest.channel,
+        panic_target: target.panic_target(),
+        panic_fmt: req.panic_fmt,
+        emit_args_raw: &emit_args,
+        rust_opt_level: None,
+        clean: req.clean,
+        verbose: req.verbose,
+    })?;
 
     Ok(ToolchainInfo {
         channel: manifest.channel.clone(),
@@ -275,9 +324,7 @@ fn ensure_from_installed_bundle(
         jsc_link_path,
         jsc_link_sha256,
         sysroot_dir,
-        target_arg,
-        target_name,
-        is_json_target,
+        target,
     })
 }
 
@@ -293,7 +340,7 @@ pub fn locate_mires_root(cli_override: Option<&Path>) -> Result<PathBuf> {
     toolchain::resolve_toolchain_source(cli_override).map(|source| source.root().to_path_buf())
 }
 
-fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<(String, String, bool)> {
+fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<TargetSpec> {
     match panic {
         PanicMode::Unwind => {
             if !spec_path.is_file() {
@@ -303,17 +350,14 @@ fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<(String, String,
                 )));
             }
             let canonical = fs::canonicalize(spec_path).unwrap_or_else(|_| spec_path.to_path_buf());
-            Ok((
-                canonical.to_string_lossy().into_owned(),
-                panic.target_name().to_owned(),
-                true,
-            ))
+            Ok(TargetSpec::Json {
+                spec_path: canonical,
+                name: panic.target_name().to_owned(),
+            })
         }
-        PanicMode::Abort => Ok((
-            panic.target_name().to_owned(),
-            panic.target_name().to_owned(),
-            false,
-        )),
+        PanicMode::Abort => Ok(TargetSpec::Builtin {
+            name: panic.target_name().to_owned(),
+        }),
     }
 }
 
@@ -330,7 +374,7 @@ pub fn parse_pinned_channel(toml_text: &str) -> String {
 }
 
 /// Compute lowercase hex SHA-256 of a file on disk.
-pub fn sha256_file(path: &Path) -> Result<String> {
+pub fn sha256_file(path: &Path) -> Result<Sha256Hex> {
     mires_config::sha256_file(path).map_err(MiresError::Toolchain)
 }
 
@@ -410,16 +454,19 @@ profile = \"minimal\"
         .find(|cand| !cand.is_empty() && toolchain::rustc_channel_is_installed(cand))
         .unwrap_or_else(|| read_pinned_channel(&checkout_root));
         let mut prebuilt = BTreeMap::new();
-        prebuilt.insert("dev:unwind".to_owned(), "sysroots/dev-unwind".to_owned());
+        prebuilt.insert(
+            "dev:unwind".to_owned(),
+            mires_config::SafeRelPath::parse("sysroots/dev-unwind").unwrap(),
+        );
         let manifest = ToolchainManifest {
             schema: 1,
             version: "0.0.0-test".to_owned(),
             host: "test-host".to_owned(),
             channel,
-            dylib: "lib/librustc_codegen_mires.dylib".to_owned(),
+            dylib: mires_config::SafeRelPath::parse("lib/librustc_codegen_mires.dylib").unwrap(),
             dylib_sha256: sha256_file(&dylib_path).unwrap(),
-            jsc_link: "bin/jsc-link".to_owned(),
-            target_spec: "targets/mires32-unwind.json".to_owned(),
+            jsc_link: mires_config::SafeRelPath::parse("bin/jsc-link").unwrap(),
+            target_spec: mires_config::SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
             has_sysroot_sources: false,
         };

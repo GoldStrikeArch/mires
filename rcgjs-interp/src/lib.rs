@@ -1,7 +1,6 @@
 //! Two interpreters over one abstract heap: one evaluates a JIR-S [`rcgjs_object::jir::semantic::Body`], the
 //! other a JIR-R [`mires_jir_ssa::repr::Func`], with the same [`Value`] model, the same [`Trap`]s, and the
-//! same trace [`Event`]s, so a lowering from one to the other is testable as `run_body(..) ==
-//! run_func(..)`.
+//! same trace [`Event`]s, so a lowering from one to the other is testable via [`Canon::canonical_outcome`].
 //!
 //! Scope: the pure, scalar, aggregate, enum, reference, slice, and cell subset. Integer ops have
 //! Rust's exact wrapping and overflow-reporting semantics; `f32` arithmetic rounds after every op;
@@ -31,13 +30,49 @@ use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::semantic::{DirectItemRef, TypeId};
 use rcgjs_object::jir::types::TypeTable;
 
+/// Which MIR `Assert` failure stopped execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssertKind {
+    BoundsCheck,
+    Overflow,
+    OverflowNeg,
+    DivisionByZero,
+    RemainderByZero,
+    ResumedAfterReturn,
+    ResumedAfterPanic,
+    ResumedAfterDrop,
+    MisalignedPointer,
+    NullPointer,
+    NullReference,
+    InvalidEnum,
+}
+
+impl fmt::Display for AssertKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BoundsCheck => "bounds check",
+            Self::Overflow => "arithmetic overflow",
+            Self::OverflowNeg => "negation overflow",
+            Self::DivisionByZero => "division by zero",
+            Self::RemainderByZero => "remainder by zero",
+            Self::ResumedAfterReturn => "resumed after return",
+            Self::ResumedAfterPanic => "resumed after panic",
+            Self::ResumedAfterDrop => "resumed after drop",
+            Self::MisalignedPointer => "misaligned pointer",
+            Self::NullPointer => "null pointer",
+            Self::NullReference => "null reference",
+            Self::InvalidEnum => "invalid enum",
+        })
+    }
+}
+
 /// Why an evaluation stopped without returning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trap {
     /// A construct outside the interpreter's subset.
     Unsupported(&'static str),
-    /// A failed `Assert` (the message kind).
-    Assert(&'static str),
+    /// A failed `Assert` (the typed assertion kind).
+    Assert(AssertKind),
     /// `Unreachable` was executed.
     Unreachable,
     /// The body unwound (`UnwindResume`, `UnwindTerminate`, `Throw`).
@@ -84,7 +119,19 @@ pub enum Event {
 }
 
 /// What an evaluation observed, including effects before a trap.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Intentionally does not implement `PartialEq` so two independent runs (which carry run-local
+/// [`HeapId`]s and raw `NaN`s) cannot be compared without canonicalizing through [`Canon`] into
+/// [`CanonicalOutcome`]:
+///
+/// ```compile_fail
+/// use rcgjs_interp::{Outcome, Value};
+///
+/// let a = Outcome { ret: Ok(Value::Unit), trace: Vec::new(), pointees: Vec::new() };
+/// let b = Outcome { ret: Ok(Value::Unit), trace: Vec::new(), pointees: Vec::new() };
+/// let _ = a == b;
+/// ```
+#[derive(Clone, Debug)]
 pub struct Outcome {
     pub ret: Result<Value, Trap>,
     pub trace: Vec<Event>,
@@ -108,7 +155,7 @@ pub fn pointee_snapshots(args: &[Value], heap: &Heap) -> Vec<Value> {
         })
         .map(|location| {
             heap.read(location)
-                .unwrap_or(Value::Opaque("unreadable pointee"))
+                .unwrap_or(Value::opaque(OpaqueKind::UnreadablePointee))
         })
         .collect()
 }
@@ -129,6 +176,39 @@ pub struct Canon {
     ids: BTreeMap<HeapId, u32>,
 }
 
+/// An [`Outcome`] whose run-local [`HeapId`]s and `NaN`s have been canonicalized by [`Canon`]
+/// so two independent runs can be compared reliably for semantic equivalence.
+#[derive(Clone, Debug)]
+pub struct CanonicalOutcome(Outcome);
+
+impl PartialEq for CanonicalOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ret == other.0.ret
+            && self.0.trace == other.0.trace
+            && self.0.pointees == other.0.pointees
+    }
+}
+
+impl CanonicalOutcome {
+    /// Borrows the underlying canonicalized [`Outcome`].
+    pub fn as_outcome(&self) -> &Outcome {
+        &self.0
+    }
+
+    /// Consumes this proof wrapper and returns the underlying [`Outcome`].
+    pub fn into_outcome(self) -> Outcome {
+        self.0
+    }
+}
+
+impl std::ops::Deref for CanonicalOutcome {
+    type Target = Outcome;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Canon {
     pub fn new() -> Self {
         Self::default()
@@ -136,7 +216,8 @@ impl Canon {
 
     pub fn value(&mut self, value: &Value) -> Value {
         match value {
-            Value::Float { value, .. } if value.is_nan() => Value::Opaque("NaN"),
+            Value::Float(FloatVal::F32(v)) if v.is_nan() => Value::Opaque(OpaqueKind::Nan32),
+            Value::Float(FloatVal::F64(v)) if v.is_nan() => Value::Opaque(OpaqueKind::Nan64),
             Value::Ptr(location) => Value::Ptr(self.location(location)),
             Value::Slice { buf, off, len } => Value::Slice {
                 buf: self.location(buf),
@@ -185,9 +266,10 @@ impl Canon {
             .map_err(Clone::clone)
     }
 
-    /// The whole outcome, result first and then the trace in program order.
-    pub fn outcome(&mut self, outcome: &Outcome) -> Outcome {
-        Outcome {
+    /// Canonicalizes `outcome`, returning a [`CanonicalOutcome`] proof wrapper suitable for
+    /// cross-run equivalence comparison.
+    pub fn canonical_outcome(&mut self, outcome: &Outcome) -> CanonicalOutcome {
+        CanonicalOutcome(Outcome {
             ret: self.result(&outcome.ret),
             trace: outcome
                 .trace
@@ -199,7 +281,26 @@ impl Canon {
                 .iter()
                 .map(|pointee| self.value(pointee))
                 .collect(),
-        }
+        })
+    }
+
+    /// Canonicalizes `outcome` per observation (`ret`, each trace event, and each pointee
+    /// independently) for cross-model comparisons (JIR-S vs JIR-R) where storage allocation order
+    /// differs across loop iterations while aliasing within any single observation still matches.
+    pub fn canonical_outcome_per_observation(outcome: &Outcome) -> CanonicalOutcome {
+        CanonicalOutcome(Outcome {
+            ret: Self::new().result(&outcome.ret),
+            trace: outcome
+                .trace
+                .iter()
+                .map(|event| Self::new().event(event))
+                .collect(),
+            pointees: outcome
+                .pointees
+                .iter()
+                .map(|pointee| Self::new().value(pointee))
+                .collect(),
+        })
     }
 
     fn location(&mut self, location: &Location) -> Location {
@@ -251,6 +352,31 @@ impl Budget {
     }
 }
 
+/// Whether [`compare_funcs_resolved`] keeps or omits `Event::Call` entries whose callees were
+/// executed directly from a callee map.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResolvedCallTrace {
+    /// Preserve `Event::Call` entries for resolved callees in the compared event trace.
+    Keep,
+    /// Omit `Event::Call` entries resolved from a callee map (for passes such as inlining that
+    /// eliminate the call boundary while preserving all inner effects and outcomes).
+    Ignore,
+}
+
+/// How direct/indirect callees are resolved during [`compare_funcs_resolved`].
+#[derive(Clone, Copy)]
+pub enum CalleeResolution<'a> {
+    /// Delegate every call to [`Hooks::call`] without interpreting callee bodies.
+    HookOnly,
+    /// Resolve callees from `before` and/or `after` maps, choosing whether resolved calls remain
+    /// in the compared event trace.
+    WithMaps {
+        before: Option<&'a BTreeMap<StrId, &'a Func>>,
+        after: Option<&'a BTreeMap<StrId, &'a Func>>,
+        trace: ResolvedCallTrace,
+    },
+}
+
 /// Evaluates `before` and `after` over each input constructed by `cases`, comparing canonicalized
 /// return/unwind outcomes, observable call/drop traces, and final pointee heap snapshots.
 ///
@@ -267,73 +393,79 @@ pub fn compare_funcs<F>(
 where
     F: Fn(&mut Heap) -> Vec<Value>,
 {
-    compare_funcs_with_callees(
-        before, after, table, interns, hooks, None, None, false, cases,
+    compare_funcs_resolved(
+        before,
+        after,
+        table,
+        interns,
+        hooks,
+        CalleeResolution::HookOnly,
+        cases,
     )
 }
 
 /// A boxed input-case builder allocating any heap arguments and returning call arguments.
 pub type InputCase = Box<dyn Fn(&mut Heap) -> Vec<Value>>;
 
-/// Translation-validation comparator with optional callee maps for interprocedural passes
-/// (`inline`, `devirtualize`, `projection`, `prune_drops`, `prune_invoke`).
-///
-/// When `ignore_resolved_call_events` is `true`, `Event::Call` entries whose `link_name` was
-/// resolved in the corresponding callee map are filtered out so inlining (which removes the
-/// call boundary while preserving all inner side effects, drops, heap mutations, and return/unwind
-/// outcomes) validates cleanly.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "translation validator accepts before/after funcs, optional callee tables, and comparison options"
-)]
-pub fn compare_funcs_with_callees<F>(
+/// Translation-validation comparator parameterized by [`CalleeResolution`] for interprocedural
+/// passes (`inline`, `devirtualize`, `projection`, `prune_drops`, `prune_invoke`).
+pub fn compare_funcs_resolved<F>(
     before: &Func,
     after: &Func,
     table: &TypeTable,
     interns: &Interns,
     hooks: &Hooks<'_>,
-    before_callees: Option<&BTreeMap<StrId, &Func>>,
-    after_callees: Option<&BTreeMap<StrId, &Func>>,
-    ignore_resolved_call_events: bool,
+    resolution: CalleeResolution<'_>,
     cases: &[F],
 ) -> Result<(), String>
 where
     F: Fn(&mut Heap) -> Vec<Value>,
 {
-    let run_one =
-        |func: &Func, callees: Option<&BTreeMap<StrId, &Func>>, make_args: &F| -> Outcome {
-            let mut heap = Heap::new();
-            let args = make_args(&mut heap);
-            let tracked: Vec<Value> = args
-                .iter()
-                .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
-                .cloned()
-                .collect();
-            let (ret, mut trace) = {
-                let mut interp = ReprInterpreter::new(func, table, interns, hooks, &mut heap);
-                if let Some(map) = callees {
-                    interp = interp.with_callees(map);
-                }
-                let ret = interp.run(args);
-                (ret, interp.trace)
-            };
-            if ignore_resolved_call_events {
-                if let Some(map) = callees {
-                    trace.retain(|ev| {
-                    !matches!(ev, Event::Call { callee, .. } if map.contains_key(&callee.link_name))
-                });
-                }
+    let (before_callees, after_callees, ignore_resolved_call_events) = match resolution {
+        CalleeResolution::HookOnly => (None, None, false),
+        CalleeResolution::WithMaps {
+            before,
+            after,
+            trace,
+        } => (before, after, trace == ResolvedCallTrace::Ignore),
+    };
+    let run_one = |func: &Func,
+                   callees: Option<&BTreeMap<StrId, &Func>>,
+                   make_args: &F|
+     -> Outcome {
+        let mut heap = Heap::new();
+        let args = make_args(&mut heap);
+        let tracked: Vec<Value> = args
+            .iter()
+            .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
+            .cloned()
+            .collect();
+        let (ret, mut trace) = {
+            let mut interp = ReprInterpreter::new(func, table, interns, hooks, &mut heap);
+            if let Some(map) = callees {
+                interp = interp.with_callees(map);
             }
-            Outcome {
-                ret,
-                trace,
-                pointees: pointee_snapshots(&tracked, &heap),
-            }
+            let ret = interp.run(args);
+            (ret, interp.trace)
         };
+        if ignore_resolved_call_events {
+            if let Some(map) = callees {
+                trace.retain(|ev| {
+                        !matches!(ev, Event::Call { callee, .. } if map.contains_key(&callee.link_name))
+                    });
+            }
+        }
+        Outcome {
+            ret,
+            trace,
+            pointees: pointee_snapshots(&tracked, &heap),
+        }
+    };
 
     for (idx, make_args) in cases.iter().enumerate() {
-        let out_before = Canon::new().outcome(&run_one(before, before_callees, make_args));
-        let out_after = Canon::new().outcome(&run_one(after, after_callees, make_args));
+        let out_before =
+            Canon::new().canonical_outcome(&run_one(before, before_callees, make_args));
+        let out_after = Canon::new().canonical_outcome(&run_one(after, after_callees, make_args));
         if matches!(out_before.ret, Err(Trap::Unsupported(_)))
             || matches!(out_after.ret, Err(Trap::Unsupported(_)))
         {

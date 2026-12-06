@@ -1,13 +1,14 @@
 //! Shared intra-procedural SSA + cell-alias + block-parameter monotone dataflow solver.
 //!
 //! Precomputes reachable blocks in reverse postorder (RPO), block-parameter copy edges
-//! `(arg, param)`, and transitive `BorrowView`/`RawView` aliases (`cell_alias` and `val_alias`)
-//! once per [`Func`] in [`SsaFlowGraph`], then iterates [`solve_ssa_dataflow`] to exact
-//! least-fixpoint convergence over any finite-height [`Lattice`].
+//! `(arg, param)`, and transitive `BorrowView`/`RawView` root aliases once per [`Func`] in
+//! [`SsaFlowGraph`], then iterates [`solve_ssa_dataflow`] to exact least-fixpoint convergence over
+//! any finite-height [`Lattice`].
 
 use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::graph::Lattice;
 
@@ -23,12 +24,9 @@ pub struct SsaFlowGraph {
     edge_ranges: Vec<(usize, usize)>,
     /// Flattened `(arg, param)` block-parameter copy edges across reachable CFG edges.
     edges: Vec<(ValueId, ValueId)>,
-    /// Direct cell alias of each SSA pointer value (`BorrowView`/`RawView` of `Root::Cell`),
-    /// closed transitively through `Copy`/`Move`.
-    cell_alias: Vec<Option<CellId>>,
-    /// Direct base-value alias of each SSA pointer value (`BorrowView`/`RawView` of `Root::Value`),
-    /// closed transitively through `Copy`/`Move`.
-    val_alias: Vec<Option<ValueId>>,
+    /// Direct borrow/raw-view [`Root`] alias of each SSA pointer value (`Root::Cell` or
+    /// `Root::Value`), closed transitively through `Copy`/`Move`.
+    alias: IndexVec<ValueId, Option<Root>>,
 }
 
 impl SsaFlowGraph {
@@ -54,55 +52,27 @@ impl SsaFlowGraph {
             edge_ranges.push((start, edges.len()));
         }
 
-        let n = func.values.len();
-        let mut cell_alias: Vec<Option<CellId>> = vec![None; n];
-        let mut val_alias: Vec<Option<ValueId>> = vec![None; n];
+        let mut alias: IndexVec<ValueId, Option<Root>> =
+            IndexVec::from_elem(None, func.values.len());
 
         for &b_idx in &rpo_blocks {
             for op in func.blocks[b_idx].all_ops() {
                 let Some(res) = op.result else { continue };
-                let r = res.0 as usize;
-                match &op.kind {
-                    OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(c),
-                        ..
-                    } => {
-                        cell_alias[r] = Some(*c);
-                    }
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(v),
-                        ..
-                    } => {
-                        val_alias[r] = Some(*v);
-                    }
-                    _ => {}
+                if let OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } = &op.kind {
+                    alias[res] = Some(*root);
                 }
             }
         }
 
-        // Close cell/value aliases through `Copy`/`Move` to exact convergence.
+        // Close root aliases through `Copy`/`Move` to exact convergence.
         loop {
             let mut changed = false;
             for &b_idx in &rpo_blocks {
                 for op in func.blocks[b_idx].all_ops() {
                     let Some(res) = op.result else { continue };
                     if let OpKind::Copy(v) | OpKind::Move(v) = &op.kind {
-                        let r = res.0 as usize;
-                        let vi = v.0 as usize;
-                        if cell_alias[r].is_none() && cell_alias[vi].is_some() {
-                            cell_alias[r] = cell_alias[vi];
-                            changed = true;
-                        }
-                        if val_alias[r].is_none() && val_alias[vi].is_some() {
-                            val_alias[r] = val_alias[vi];
+                        if alias[res].is_none() && alias[*v].is_some() {
+                            alias[res] = alias[*v];
                             changed = true;
                         }
                     }
@@ -117,8 +87,7 @@ impl SsaFlowGraph {
             rpo_blocks,
             edge_ranges,
             edges,
-            cell_alias,
-            val_alias,
+            alias,
         }
     }
 
@@ -127,42 +96,49 @@ impl SsaFlowGraph {
         &self.rpo_blocks
     }
 
-    /// Cell aliased by pointer value `v`, if known.
-    pub fn cell_alias(&self, v: ValueId) -> Option<CellId> {
-        self.cell_alias.get(v.0 as usize).copied().flatten()
+    /// Direct borrow/raw-view [`Root`] aliased by pointer value `v`, if known.
+    pub fn alias(&self, v: ValueId) -> Option<Root> {
+        self.alias.get(v).copied().flatten()
     }
 
-    /// Base SSA value aliased by pointer value `v`, if known.
-    pub fn val_alias(&self, v: ValueId) -> Option<ValueId> {
-        self.val_alias.get(v.0 as usize).copied().flatten()
+    /// Cell aliased by pointer value `v`, if known.
+    #[cfg(test)]
+    pub fn cell_alias(&self, v: ValueId) -> Option<CellId> {
+        match self.alias(v) {
+            Some(Root::Cell(c)) => Some(c),
+            _ => None,
+        }
     }
 }
 
 /// Per-value and per-cell lattice states maintained by [`solve_ssa_dataflow`].
+///
+/// Backing tables are private so every mutation flows through [`Self::join_val`],
+/// [`Self::join_cell`], or [`Self::join_root`] and updates the fixpoint `changed` flag.
 #[derive(Clone, Debug)]
 pub struct DataflowState<L: Lattice> {
-    pub values: Vec<L>,
-    pub cells: Vec<L>,
+    values: IndexVec<ValueId, L>,
+    cells: IndexVec<CellId, L>,
     changed: bool,
 }
 
 impl<L: Lattice> DataflowState<L> {
     fn new(value_count: usize, cell_count: usize) -> Self {
         Self {
-            values: vec![L::bottom(); value_count],
-            cells: vec![L::bottom(); cell_count],
+            values: IndexVec::from_elem(L::bottom(), value_count),
+            cells: IndexVec::from_elem(L::bottom(), cell_count),
             changed: false,
         }
     }
 
     /// Current lattice state of SSA value `v`.
     pub fn val(&self, v: ValueId) -> &L {
-        &self.values[v.0 as usize]
+        &self.values[v]
     }
 
     /// Current lattice state of cell `c`.
     pub fn cell(&self, c: CellId) -> &L {
-        &self.cells[c.0 as usize]
+        &self.cells[c]
     }
 
     /// Current lattice state of a borrow/raw view [`Root`].
@@ -175,20 +151,29 @@ impl<L: Lattice> DataflowState<L> {
 
     /// Joins `incoming` into SSA value `v` monotonically, returning `true` iff it changed.
     pub fn join_val(&mut self, v: ValueId, incoming: &L) -> bool {
-        let did_change = self.values[v.0 as usize].join(incoming);
+        let did_change = self.values[v].join(incoming);
         self.changed |= did_change;
         did_change
     }
 
     /// Joins `incoming` into cell `c` monotonically, returning `true` iff it changed.
     pub fn join_cell(&mut self, c: CellId, incoming: &L) -> bool {
-        let did_change = self.cells[c.0 as usize].join(incoming);
+        let did_change = self.cells[c].join(incoming);
         self.changed |= did_change;
         did_change
     }
 
+    /// Joins `incoming` into a borrow/raw view [`Root`] monotonically, returning `true` iff it
+    /// changed.
+    pub fn join_root(&mut self, root: Root, incoming: &L) -> bool {
+        match root {
+            Root::Cell(c) => self.join_cell(c, incoming),
+            Root::Value(v) => self.join_val(v, incoming),
+        }
+    }
+
     /// Consumes the state and returns the converged per-value lattice table.
-    pub fn into_values(self) -> Vec<L> {
+    pub fn into_values(self) -> IndexVec<ValueId, L> {
         self.values
     }
 }
@@ -251,11 +236,8 @@ pub fn solve_ssa_dataflow<L: Lattice, T: ValueTransfer<L>>(
                     OpKind::StoreThrough { ptr, v } => {
                         let sv = transfer.store_value(state.val(*v));
                         if sv != bottom {
-                            if let Some(cell) = graph.cell_alias(*ptr) {
-                                state.join_cell(cell, &sv);
-                            }
-                            if let Some(base) = graph.val_alias(*ptr) {
-                                state.join_val(base, &sv);
+                            if let Some(root) = graph.alias(*ptr) {
+                                state.join_root(root, &sv);
                             }
                         }
                     }
@@ -278,7 +260,7 @@ pub fn solve_ssa_dataflow<L: Lattice, T: ValueTransfer<L>>(
 
             let (start, end) = graph.edge_ranges[pos];
             for &(arg, param) in &graph.edges[start..end] {
-                let incoming = state.values[arg.0 as usize].clone();
+                let incoming = state.val(arg).clone();
                 if incoming != bottom {
                     state.join_val(param, &incoming);
                 }
@@ -294,19 +276,19 @@ pub fn solve_ssa_dataflow<L: Lattice, T: ValueTransfer<L>>(
 
 fn term_target_at(term: &RTerm, index: usize) -> Option<RBlockId> {
     match term {
-        RTerm::Goto(t, _) => (index == 0).then_some(*t),
+        RTerm::Goto(t) => (index == 0).then_some(t.block),
         RTerm::Switch { cases, default, .. } => {
             if index < cases.len() {
-                Some(cases[index].1)
+                Some(cases[index].target.block)
             } else if index == cases.len() {
-                Some(default.0)
+                Some(default.block)
             } else {
                 None
             }
         }
         RTerm::Invoke { normal, unwind, .. } => match index {
-            0 => Some(normal.0),
-            1 => Some(unwind.0),
+            0 => Some(normal.block),
+            1 => Some(unwind.block),
             _ => None,
         },
         RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => None,
@@ -315,16 +297,16 @@ fn term_target_at(term: &RTerm, index: usize) -> Option<RBlockId> {
 
 fn for_each_term_edge(term: &RTerm, mut f: impl FnMut(RBlockId, &[ValueId])) {
     match term {
-        RTerm::Goto(t, args) => f(*t, args),
+        RTerm::Goto(t) => f(t.block, &t.args),
         RTerm::Switch { cases, default, .. } => {
-            for (_, t, args) in cases {
-                f(*t, args);
+            for case in cases {
+                f(case.target.block, &case.target.args);
             }
-            f(default.0, &default.1);
+            f(default.block, &default.args);
         }
         RTerm::Invoke { normal, unwind, .. } => {
-            f(normal.0, &normal.1);
-            f(unwind.0, &unwind.1);
+            f(normal.block, &normal.args);
+            f(unwind.block, &unwind.args);
         }
         RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
     }
@@ -332,26 +314,22 @@ fn for_each_term_edge(term: &RTerm, mut f: impl FnMut(RBlockId, &[ValueId])) {
 
 fn compute_rpo(func: &Func, reached: &BTreeSet<RBlockId>) -> Vec<RBlockId> {
     let n_blocks = func.blocks.len();
-    let mut visited = vec![false; n_blocks];
+    let mut visited: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
     let mut postorder = Vec::with_capacity(reached.len().min(n_blocks));
 
-    if let Some(entry_block) = func.blocks.first() {
+    if !func.blocks.is_empty() {
         let entry_idx = RBlockId(0);
-        if reached.contains(&entry_block.id) {
-            visited[0] = true;
+        if reached.contains(&entry_idx) {
+            visited[entry_idx] = true;
             let mut stack: Vec<(RBlockId, usize)> = vec![(entry_idx, 0)];
             while let Some((b_idx, edge_pos)) = stack.last_mut() {
                 if let Some(target) = term_target_at(&func.blocks[*b_idx].term, *edge_pos) {
                     *edge_pos += 1;
-                    let ti = target.0 as usize;
-                    if ti < n_blocks
-                        && !visited[ti]
-                        && func
-                            .blocks
-                            .get(target)
-                            .is_some_and(|tb| reached.contains(&tb.id))
+                    if visited.get(target) == Some(&false)
+                        && func.blocks.get(target).is_some()
+                        && reached.contains(&target)
                     {
-                        visited[ti] = true;
+                        visited[target] = true;
                         stack.push((target, 0));
                     }
                 } else {
@@ -364,8 +342,8 @@ fn compute_rpo(func: &Func, reached: &BTreeSet<RBlockId>) -> Vec<RBlockId> {
 
     postorder.reverse();
     // Append any remaining blocks marked reached (e.g. disconnected blocks in synthetic tests).
-    for (b_idx, block) in func.blocks.iter_enumerated() {
-        if !visited[b_idx.0 as usize] && reached.contains(&block.id) {
+    for b_idx in func.blocks.indices() {
+        if !visited[b_idx] && reached.contains(&b_idx) {
             postorder.push(b_idx);
         }
     }
@@ -376,7 +354,7 @@ fn compute_rpo(func: &Func, reached: &BTreeSet<RBlockId>) -> Vec<RBlockId> {
 mod tests {
     use super::*;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::FuncBuilder;
+    use crate::jir::repr::{BlockTarget, FuncBuilder};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId};
 
     const U32: TypeId = TypeId(1);
@@ -414,7 +392,10 @@ mod tests {
             all_blocks.insert(next);
             let np = b.block_param(next, U32, O);
             let copied = b.op(next, OpKind::Copy(np), U32, O);
-            b.terminate(cur_block, RTerm::Goto(next, vec![cur_val]));
+            b.terminate(
+                cur_block,
+                RTerm::Goto(BlockTarget::new(next, vec![cur_val])),
+            );
             cur_block = next;
             cur_val = copied;
         }
@@ -448,7 +429,7 @@ mod tests {
         let graph = SsaFlowGraph::build(&func, &all_blocks);
         let mut transfer = CopyBoolTransfer { seed_val: p0 };
         let values = solve_ssa_dataflow(&func, &graph, &mut transfer).into_values();
-        assert!(values[cur_val.0 as usize]);
+        assert!(values[cur_val]);
     }
 
     #[test]

@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::semantic::{BinaryOp, Callee, CastKind, DropGlue};
+use rcgjs_object::jir::semantic::{BinaryOp, CastKind, DropGlue};
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 
@@ -197,11 +197,11 @@ fn check_identity_free_param(
                     }
                     | OpKind::Discriminant(_) => {}
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        host: None,
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic,
                         args,
                         ..
-                    } => {
+                    } if !semantic.is_host() => {
                         let Some(callee_str) = f.interns.str(*link_name) else {
                             return false;
                         };
@@ -252,7 +252,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
                 && funcs
                     .get(*name)
                     .and_then(|r| r.as_ref().ok())
-                    .is_some_and(|f| !f.borrow().params.is_empty())
+                    .is_some_and(|f| !f.borrow().params().is_empty())
         })
         .collect();
     if candidates.is_empty() {
@@ -263,7 +263,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
         let item = &table[name];
         let func: &Func = funcs[name].as_ref().expect("filtered Ok func").borrow();
         let interns = item.jir.interns().expect("filtered interns");
-        let n_params = func.params.len().min(64);
+        let n_params = func.params().len().min(64);
         let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
         let mut cell_uses: Vec<Vec<&mires_jir_ssa::repr::Op>> = vec![Vec::new(); func.cells.len()];
         let push_edge =
@@ -294,7 +294,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
                 }
             }
             match &block.term {
-                RTerm::Goto(target, args) => push_edge(&mut val_uses, *target, args),
+                RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
                 RTerm::Switch {
                     scrut,
                     cases,
@@ -302,15 +302,15 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
                     ..
                 } => {
                     val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
-                    for (_, target, args) in cases {
-                        push_edge(&mut val_uses, *target, args);
+                    for case in cases {
+                        push_edge(&mut val_uses, case.target.block, &case.target.args);
                     }
-                    push_edge(&mut val_uses, default.0, &default.1);
+                    push_edge(&mut val_uses, default.block, &default.args);
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
                     // `op` is already visited via `block.all_ops()` above.
-                    push_edge(&mut val_uses, normal.0, &normal.1);
-                    push_edge(&mut val_uses, unwind.0, &unwind.1);
+                    push_edge(&mut val_uses, normal.block, &normal.args);
+                    push_edge(&mut val_uses, unwind.block, &unwind.args);
                 }
                 RTerm::Return(Some(v)) => {
                     val_uses[v.0 as usize].push(IdFreeUse::Return);
@@ -369,13 +369,13 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
                     }
                     let mut next_id = cur_id;
                     let mut next_ret = cur_ret;
-                    let n_params = f.func.params.len().min(64);
+                    let n_params = f.func.params().len().min(64);
                     for i in 0..n_params {
                         let bit = 1u64 << i;
                         if (cur_ret & bit) != 0
                             && !check_identity_free_param(
                                 f,
-                                f.func.params[i],
+                                f.func.params()[i],
                                 id_ref,
                                 ret_ref,
                                 true,
@@ -386,7 +386,7 @@ pub(super) fn compute_identity_free_array_params<F: std::borrow::Borrow<Func> + 
                         } else if (cur_id & bit) != 0
                             && !check_identity_free_param(
                                 f,
-                                f.func.params[i],
+                                f.func.params()[i],
                                 id_ref,
                                 ret_ref,
                                 false,

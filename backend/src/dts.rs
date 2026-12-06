@@ -32,7 +32,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
 use rcgjs_object::dts::{DtsParam, DtsTypeDecl};
-use rcgjs_object::jir::types::{BoundaryKind, EnumRepr};
+use rcgjs_object::jir::types::{BoundaryKind, WireEnumRepr};
 
 use crate::jir::classify::classify_boundary;
 use crate::value::{jir_enum_repr, TAG};
@@ -1026,15 +1026,25 @@ fn opaque_handle(tcx: TyCtxt<'_>, def_id: DefId) -> Option<OpaqueTs> {
     }
 }
 
+/// Rendering mode for struct/enum fields, variant names, and discriminant tags in `.d.ts`.
+#[derive(Clone, Copy)]
+enum DtsRenderMode<'a> {
+    /// Raw internal Rust-to-JS value model (never applies `#[js_export]` wire schemas).
+    Raw,
+    /// Marshaled `#[js_export]` boundary surface with its optional unified export schema.
+    JsExport {
+        schema: Option<&'a ExportSchemaWire>,
+    },
+}
+
 /// Context shared when rendering the fields of a struct or enum variant into TypeScript object
 /// members.
 struct VariantFieldsCtx<'a, 'tcx> {
     def_id: DefId,
     is_enum: bool,
     args: ty::GenericArgsRef<'tcx>,
-    schema: Option<&'a ExportSchemaWire>,
     depth: u32,
-    is_js_export: bool,
+    mode: DtsRenderMode<'a>,
 }
 
 /// Renders all visible fields of `variant` for `.d.ts`, honoring unified `ExportSchemaWire`
@@ -1050,45 +1060,48 @@ fn render_variant_fields<'tcx>(
     let mut members = Vec::with_capacity(variant.fields.len());
     for (field_idx, field) in variant.fields.iter_enumerated() {
         let rust_field = field.name.as_str();
-        if ctx.is_js_export {
-            let flags = ctx.schema.map_or(ExportFieldFlags::default(), |schema| {
-                schema.field_flags(variant_opt, rust_field)
-            });
-            if flags.skip {
-                continue;
+        match ctx.mode {
+            DtsRenderMode::JsExport { schema } => {
+                let flags = schema.map_or(ExportFieldFlags::NONE, |schema| {
+                    schema.field_flags(variant_opt, rust_field)
+                });
+                if flags.is_skip() {
+                    continue;
+                }
+                let rust_field_ty = tcx
+                    .normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
+                let default_key = crate::naming::Namer::field_name(variant, field_idx);
+                let (is_option, ty_ts) = if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
+                    (true, ts_type(state, inner, ctx.depth + 1, true))
+                } else {
+                    (false, ts_type(state, rust_field_ty, ctx.depth + 1, true))
+                };
+                if let Some(member) = schema_field_member(
+                    schema,
+                    variant_opt,
+                    rust_field,
+                    &default_key,
+                    is_option,
+                    &ty_ts,
+                ) {
+                    members.push(member);
+                }
             }
-            let rust_field_ty =
-                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
-            let default_key = crate::naming::Namer::field_name(variant, field_idx);
-            let (is_option, ty_ts) = if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
-                (true, ts_type(state, inner, ctx.depth + 1, true))
-            } else {
-                (false, ts_type(state, rust_field_ty, ctx.depth + 1, true))
-            };
-            if let Some(member) = schema_field_member(
-                ctx.schema,
-                variant_opt,
-                rust_field,
-                &default_key,
-                is_option,
-                &ty_ts,
-            ) {
-                members.push(member);
+            DtsRenderMode::Raw => {
+                let rust_field_ty = tcx
+                    .normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
+                let field_name = crate::naming::raw_internal_field_rename(
+                    tcx,
+                    ctx.def_id,
+                    ctx.is_enum,
+                    variant,
+                    field_idx,
+                )
+                .map(|renamed| format_ts_prop_key(&renamed))
+                .unwrap_or_else(|| rust_field.to_owned());
+                let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1, false);
+                members.push(format!("{field_name}: {field_ty}"));
             }
-        } else {
-            let rust_field_ty =
-                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
-            let field_name = crate::naming::raw_internal_field_rename(
-                tcx,
-                ctx.def_id,
-                ctx.is_enum,
-                variant,
-                field_idx,
-            )
-            .map(|renamed| format_ts_prop_key(&renamed))
-            .unwrap_or_else(|| rust_field.to_owned());
-            let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1, false);
-            members.push(format!("{field_name}: {field_ty}"));
         }
     }
     members
@@ -1104,17 +1117,17 @@ fn schema_field_member(
     is_option: bool,
     ty_ts: &str,
 ) -> Option<String> {
-    let flags = schema.map_or(ExportFieldFlags::default(), |s| {
+    let flags = schema.map_or(ExportFieldFlags::NONE, |s| {
         s.field_flags(variant, rust_field)
     });
-    if flags.skip {
+    if flags.is_skip() {
         return None;
     }
     let key = schema
         .and_then(|s| s.field_js_name(variant, rust_field))
         .unwrap_or(default_key);
     let formatted_key = format_ts_prop_key(key);
-    if is_option || flags.default {
+    if is_option || flags.is_default() {
         Some(format!("{formatted_key}?: {ty_ts}"))
     } else {
         Some(format!("{formatted_key}: {ty_ts}"))
@@ -1153,13 +1166,19 @@ fn ts_struct<'tcx>(
     let schema = is_js_export
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
+    let mode = if is_js_export {
+        DtsRenderMode::JsExport {
+            schema: schema.as_ref(),
+        }
+    } else {
+        DtsRenderMode::Raw
+    };
     let ctx = VariantFieldsCtx {
         def_id: def.did(),
         is_enum: false,
         args,
-        schema: schema.as_ref(),
         depth,
-        is_js_export,
+        mode,
     };
     let members = render_variant_fields(state, &ctx, variant);
     state.types.insert(
@@ -1220,17 +1239,13 @@ fn object(members: &[String]) -> String {
 
 /// Resolves the TypeScript discriminant literal name for an enum variant, honoring
 /// `ExportSchemaWire::variant_js_name` on `#[js_export]` boundaries.
-fn resolve_enum_variant_name<'a>(
-    schema: Option<&'a ExportSchemaWire>,
-    rust_variant: &'a str,
-    is_js_export: bool,
-) -> &'a str {
-    if is_js_export {
-        if let Some(renamed) = schema.and_then(|s| s.variant_js_name(rust_variant)) {
-            return renamed;
+fn resolve_enum_variant_name<'a>(mode: DtsRenderMode<'a>, rust_variant: &'a str) -> &'a str {
+    match mode {
+        DtsRenderMode::JsExport { schema: Some(s) } => {
+            s.variant_js_name(rust_variant).unwrap_or(rust_variant)
         }
+        DtsRenderMode::JsExport { schema: None } | DtsRenderMode::Raw => rust_variant,
     }
-    rust_variant
 }
 
 /// An enum, as whatever its runtime representation is.
@@ -1249,14 +1264,10 @@ fn ts_enum<'tcx>(
     let fieldless = match repr {
         // A `repr(int)` fieldless enum IS its discriminant, which is what makes a transmute to
         // that integer a move with no shape change. There is no narrower type for it.
-        EnumRepr::Number { .. } => return "number".to_owned(),
+        WireEnumRepr::Number { .. } => return "number".to_owned(),
         // A coroutine's states have no names to spell, so its tag is an index.
-        EnumRepr::State => return format!("{{ {TAG}: number }}"),
-        EnumRepr::Tag { fieldless } => fieldless,
-        // Link-time-only specialized representations are never returned by `jir_enum_repr`.
-        EnumRepr::NullNiche { .. } | EnumRepr::IntTag { .. } | EnumRepr::SentinelNiche { .. } => {
-            return "unknown".to_owned();
-        }
+        WireEnumRepr::State => return format!("{{ {TAG}: number }}"),
+        WireEnumRepr::Tag { fieldless } => fieldless,
     };
     if def.variants().is_empty() {
         return "never".to_owned();
@@ -1277,31 +1288,32 @@ fn ts_enum<'tcx>(
     let schema = is_js_export
         .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
-    let custom_tag = schema
-        .as_ref()
-        .and_then(|s| s.tag.as_deref())
-        .filter(|tag| !tag.is_empty() && *tag != TAG);
+    let mode = if is_js_export {
+        DtsRenderMode::JsExport {
+            schema: schema.as_ref(),
+        }
+    } else {
+        DtsRenderMode::Raw
+    };
     let ctx = VariantFieldsCtx {
         def_id: def.did(),
         is_enum: true,
         args,
-        schema: schema.as_ref(),
         depth,
-        is_js_export,
+        mode,
     };
     let arms: Vec<String> = def
         .variants()
         .iter()
         .map(|variant| {
-            let variant_js =
-                resolve_enum_variant_name(schema.as_ref(), variant.name.as_str(), is_js_export);
+            let variant_js = resolve_enum_variant_name(mode, variant.name.as_str());
             // A wholly fieldless enum is the bare string; a mixed one keeps the object form even
             // for its empty variants, because such a value has to have an identity to write
             // through.
             if fieldless {
                 return quote_ts_string(variant_js);
             }
-            let mut members = vec![format_enum_tag_member(custom_tag, variant_js, is_js_export)];
+            let mut members = vec![format_enum_tag_member(mode, variant_js)];
             members.extend(render_variant_fields(state, &ctx, variant));
             object(&members)
         })
@@ -1318,20 +1330,15 @@ fn ts_enum<'tcx>(
 
 /// Formats the discriminant property member of a tagged enum variant for `.d.mts`.
 ///
-/// On `#[js_export]` boundaries (`is_js_export == true`), a custom `#[js_export(tag = "..")]` /
-/// `#[js(tag = "..")]` key overrides `"TAG"`; raw exports (`is_js_export == false`) always keep
-/// `"TAG"`.
-fn format_enum_tag_member(
-    custom_tag: Option<&str>,
-    variant_name: &str,
-    is_js_export: bool,
-) -> String {
-    let tag_prop = if is_js_export {
-        custom_tag
+/// On `#[js_export]` boundaries, a custom `#[js_export(tag = "..")]` / `#[js(tag = "..")]` key
+/// overrides `"TAG"`; raw exports always keep `"TAG"`.
+fn format_enum_tag_member(mode: DtsRenderMode<'_>, variant_name: &str) -> String {
+    let tag_prop = match mode {
+        DtsRenderMode::JsExport { schema: Some(s) } => s
+            .tag()
             .filter(|tag| !tag.is_empty() && *tag != TAG)
-            .unwrap_or(TAG)
-    } else {
-        TAG
+            .unwrap_or(TAG),
+        DtsRenderMode::JsExport { schema: None } | DtsRenderMode::Raw => TAG,
     };
     format!(
         "{}: {}",
@@ -1543,30 +1550,57 @@ mod tests {
 
     #[test]
     fn custom_enum_tag_applies_only_to_js_exports() {
+        let with_tag =
+            |tag: &str| ExportSchemaWire::for_enum(Some(tag.to_owned()), Vec::new(), Vec::new());
+        let kind_schema = with_tag("kind");
+        let type_schema = with_tag("type");
+        let empty_schema = with_tag("");
+        let default_schema = with_tag("TAG");
+
         assert_eq!(
-            format_enum_tag_member(Some("kind"), "Submitted", true),
+            format_enum_tag_member(
+                DtsRenderMode::JsExport {
+                    schema: Some(&kind_schema),
+                },
+                "Submitted",
+            ),
             "kind: \"Submitted\""
         );
         assert_eq!(
-            format_enum_tag_member(Some("type"), "Cancelled", true),
+            format_enum_tag_member(
+                DtsRenderMode::JsExport {
+                    schema: Some(&type_schema),
+                },
+                "Cancelled",
+            ),
             "type: \"Cancelled\""
         );
         // Default / absent / empty / "TAG" fall back to `"TAG"`.
         assert_eq!(
-            format_enum_tag_member(None, "Submitted", true),
+            format_enum_tag_member(DtsRenderMode::JsExport { schema: None }, "Submitted"),
             "TAG: \"Submitted\""
         );
         assert_eq!(
-            format_enum_tag_member(Some(""), "Submitted", true),
+            format_enum_tag_member(
+                DtsRenderMode::JsExport {
+                    schema: Some(&empty_schema),
+                },
+                "Submitted",
+            ),
             "TAG: \"Submitted\""
         );
         assert_eq!(
-            format_enum_tag_member(Some("TAG"), "Submitted", true),
+            format_enum_tag_member(
+                DtsRenderMode::JsExport {
+                    schema: Some(&default_schema),
+                },
+                "Submitted",
+            ),
             "TAG: \"Submitted\""
         );
-        // Raw exports always keep `"TAG"`, ignoring custom tag metadata.
+        // Raw exports always keep `"TAG"`, and cannot carry a schema at all.
         assert_eq!(
-            format_enum_tag_member(Some("kind"), "Submitted", false),
+            format_enum_tag_member(DtsRenderMode::Raw, "Submitted"),
             "TAG: \"Submitted\""
         );
     }
@@ -1613,61 +1647,59 @@ mod tests {
     fn export_schema_controls_skip_default_variant_renames_and_quoted_keys() {
         use mires_marker_abi::export::{ExportFieldWire, ExportVariantWire};
 
-        let schema = ExportSchemaWire {
-            tag: Some("event-type".to_owned()),
-            variants: vec![ExportVariantWire {
+        let struct_schema = ExportSchemaWire::for_struct(vec![
+            ExportFieldWire {
+                rust_field: "internal".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Skip,
+            },
+            ExportFieldWire {
+                rust_field: "view_width".to_owned(),
+                js_name: Some("view-width".to_owned()),
+                flags: ExportFieldFlags::NONE,
+            },
+            ExportFieldWire {
+                rust_field: "kebab_key".to_owned(),
+                js_name: Some("kebab-key".to_owned()),
+                flags: ExportFieldFlags::Include {
+                    default: true,
+                    skip_if_none: false,
+                },
+            },
+            ExportFieldWire {
+                rust_field: "label".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Include {
+                    default: false,
+                    skip_if_none: true,
+                },
+            },
+        ]);
+        let enum_schema = ExportSchemaWire::for_enum(
+            Some("event-type".to_owned()),
+            vec![ExportVariantWire {
                 rust_variant: "ResizeView".to_owned(),
                 js_name: "resize-view".to_owned(),
             }],
-            fields: vec![
-                ExportFieldWire {
-                    variant: None,
-                    rust_field: "internal".to_owned(),
-                    js_name: None,
-                    flags: ExportFieldFlags {
-                        skip: true,
-                        default: false,
-                        skip_if_none: false,
-                    },
-                },
-                ExportFieldWire {
-                    variant: None,
-                    rust_field: "view_width".to_owned(),
-                    js_name: Some("view-width".to_owned()),
-                    flags: ExportFieldFlags::default(),
-                },
-                ExportFieldWire {
-                    variant: None,
-                    rust_field: "kebab_key".to_owned(),
-                    js_name: Some("kebab-key".to_owned()),
-                    flags: ExportFieldFlags {
-                        skip: false,
-                        default: true,
-                        skip_if_none: false,
-                    },
-                },
-                ExportFieldWire {
-                    variant: None,
-                    rust_field: "label".to_owned(),
-                    js_name: None,
-                    flags: ExportFieldFlags {
-                        skip: false,
-                        default: false,
-                        skip_if_none: true,
-                    },
-                },
-            ],
-        };
+            Vec::new(),
+        );
 
         // Skipped field is omitted.
         assert_eq!(
-            schema_field_member(Some(&schema), None, "internal", "internal", false, "number"),
+            schema_field_member(
+                Some(&struct_schema),
+                None,
+                "internal",
+                "internal",
+                false,
+                "number"
+            ),
             None
         );
         // Non-ident key is JSON-quoted.
         assert_eq!(
             schema_field_member(
-                Some(&schema),
+                Some(&struct_schema),
                 None,
                 "view_width",
                 "view_width",
@@ -1679,7 +1711,7 @@ mod tests {
         // `default` marks non-Option field optional with quoted key.
         assert_eq!(
             schema_field_member(
-                Some(&schema),
+                Some(&struct_schema),
                 None,
                 "kebab_key",
                 "kebab_key",
@@ -1690,18 +1722,21 @@ mod tests {
         );
         // `Option<T>` (including with `skip_if_none`) renders optional.
         assert_eq!(
-            schema_field_member(Some(&schema), None, "label", "label", true, "string"),
+            schema_field_member(Some(&struct_schema), None, "label", "label", true, "string"),
             Some("label?: string".to_owned())
         );
         // Enum variant rename and custom non-identifier tag key.
-        let variant_js = resolve_enum_variant_name(Some(&schema), "ResizeView", true);
+        let export_mode = DtsRenderMode::JsExport {
+            schema: Some(&enum_schema),
+        };
+        let variant_js = resolve_enum_variant_name(export_mode, "ResizeView");
         assert_eq!(variant_js, "resize-view");
         assert_eq!(
-            resolve_enum_variant_name(Some(&schema), "ResizeView", false),
+            resolve_enum_variant_name(DtsRenderMode::Raw, "ResizeView"),
             "ResizeView"
         );
         assert_eq!(
-            format_enum_tag_member(schema.tag.as_deref(), variant_js, true),
+            format_enum_tag_member(export_mode, variant_js),
             "\"event-type\": \"resize-view\""
         );
     }

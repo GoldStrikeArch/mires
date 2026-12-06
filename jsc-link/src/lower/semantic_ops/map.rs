@@ -19,12 +19,14 @@
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::repr::Carrier;
 use crate::jir::semantic::{BodySemantic, StandardOperation};
 use crate::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, NominalAbi, PinnedBoundary,
     RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
@@ -96,8 +98,13 @@ pub(crate) struct MapRewriteOpts {
 pub(crate) struct CollectionRewrite {
     pub parameters: Vec<String>,
     pub statements: Vec<Stmt>,
-    pub runtime_helpers: BTreeSet<&'static str>,
+    pub runtime_helpers: BTreeSet<ShimHelper>,
     pub item_references: BTreeSet<JsName>,
+}
+
+fn emit_rt_call(helpers: &mut BTreeSet<ShimHelper>, helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    helpers.insert(helper);
+    jsast::rt_call(helper.name(), args)
 }
 
 fn receiver() -> Expr {
@@ -110,13 +117,7 @@ fn receiver() -> Expr {
 fn receiver_access(cx: &LowerCx<'_>) -> Result<(Expr, bool), SemanticDecline> {
     let arg0_ty = slot_type(cx.sig, SignatureSlot::Argument(0))?;
     if crate::lower::js::value::is_slot(cx.table, arg0_ty) {
-        Ok((
-            jsast::index(
-                jsast::member(jsast::id("$native0"), mires_jsast::ptr::BUF),
-                jsast::member(jsast::id("$native0"), mires_jsast::ptr::OFF),
-            ),
-            false,
-        ))
+        Ok((ptr::slot_element(jsast::id("$native0")), false))
     } else {
         Ok((receiver(), true))
     }
@@ -129,19 +130,19 @@ pub(crate) fn collection_kind_of(
 ) -> Option<(NativeCollectionKind, TypeId)> {
     // Check unpeeled first because `mires_js::HashMap` is `#[repr(transparent)]` over `RawMap`.
     if let Some(raw_desc) = table.get(ty) {
-        if raw_desc.meta.boundary_kind == BoundaryKind::HostHashMap {
+        if raw_desc.boundary_kind() == BoundaryKind::HostHashMap {
             return Some((NativeCollectionKind::HostHashMap, ty));
         }
     }
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.meta.candidate == RepresentationCandidate::BTreeMap {
+    if desc.candidate() == RepresentationCandidate::BTreeMap {
         Some((NativeCollectionKind::BTreeMap, peeled))
-    } else if desc.meta.boundary_kind == BoundaryKind::StdHashMap {
+    } else if desc.boundary_kind() == BoundaryKind::StdHashMap {
         Some((NativeCollectionKind::StdHashMap, peeled))
-    } else if desc.meta.boundary_kind == BoundaryKind::StdHashSet {
+    } else if desc.boundary_kind() == BoundaryKind::StdHashSet {
         Some((NativeCollectionKind::StdHashSet, peeled))
-    } else if desc.meta.boundary_kind == BoundaryKind::HostHashMap {
+    } else if desc.boundary_kind() == BoundaryKind::HostHashMap {
         Some((NativeCollectionKind::HostHashMap, peeled))
     } else {
         None
@@ -178,14 +179,13 @@ pub(crate) fn is_default_random_state(
     let Some(desc) = table.get(peeled) else {
         return false;
     };
-    if !desc.layout.sized || desc.layout.needs_drop {
+    if !desc.layout.is_sized() || desc.layout.needs_drop() {
         return false;
     }
     let TypeKind::Adt {
         def,
-        form: NominalForm::Struct,
         args,
-        variants,
+        kind: AdtKind::Struct { name, .. },
         ..
     } = &desc.kind
     else {
@@ -194,10 +194,7 @@ pub(crate) fn is_default_random_state(
     if def.crate_id != map_crate_id || !args.is_empty() {
         return false;
     }
-    let [variant] = variants.as_slice() else {
-        return false;
-    };
-    interns.str(variant.name) == Some("RandomState")
+    interns.str(*name) == Some("RandomState")
 }
 
 /// True when a direct value of Rust type `raw_ty` is provably never represented as JS `undefined`
@@ -210,13 +207,16 @@ pub(crate) fn value_is_provably_non_undefined(
     let Some(raw_desc) = table.get(raw_ty) else {
         return false;
     };
-    if !raw_desc.layout.sized || raw_desc.layout.zst || raw_desc.js.crosses_transparent_union {
+    if !raw_desc.layout.is_sized()
+        || raw_desc.layout.is_zst()
+        || raw_desc.js.crosses_transparent_union
+    {
         return false;
     }
     if matches!(
         raw_desc.kind,
         TypeKind::Adt {
-            form: NominalForm::Union,
+            kind: AdtKind::Union { .. },
             ..
         }
     ) {
@@ -226,11 +226,11 @@ pub(crate) fn value_is_provably_non_undefined(
     let Some(desc) = table.get(peeled) else {
         return false;
     };
-    if !desc.layout.sized || desc.layout.zst || desc.js.transparent.is_some() {
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.js.transparent.is_some() {
         return false;
     }
     match desc.kind {
-        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float { .. } => true,
+        TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_) => true,
         TypeKind::Reference {
             pointee,
             mutable: false,
@@ -238,10 +238,10 @@ pub(crate) fn value_is_provably_non_undefined(
             .get(table.peeled(pointee))
             .is_some_and(|p| p.kind == TypeKind::Str),
         TypeKind::Adt {
-            form: NominalForm::Enum,
+            kind: AdtKind::Enum { .. },
             ..
         } => matches!(
-            desc.js.enum_repr,
+            table.enum_repr(peeled),
             Some(
                 EnumRepr::Number { .. }
                     | EnumRepr::Tag { fieldless: true }
@@ -304,8 +304,8 @@ struct BaselineStringLayout {
 impl BaselineStringLayout {
     fn of(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Self> {
         let desc = table.get(ty)?;
-        if desc.meta.candidate != RepresentationCandidate::String
-            || desc.meta.allocator != AllocatorIdentity::Global
+        if desc.candidate() != RepresentationCandidate::String
+            || desc.allocator() != AllocatorIdentity::Global
         {
             return None;
         }
@@ -315,7 +315,7 @@ impl BaselineStringLayout {
             TypeKind::Adt { args, .. } => args.first().is_some_and(|e| table.byte_element(*e)),
             _ => false,
         };
-        if vector.meta.candidate != RepresentationCandidate::Vec || !element_is_byte {
+        if vector.candidate() != RepresentationCandidate::Vec || !element_is_byte {
             return None;
         }
         let mut len = None;
@@ -350,14 +350,8 @@ fn struct_fields(
     interns: &Interns,
     ty: TypeId,
 ) -> Option<Vec<(String, TypeId)>> {
-    let TypeKind::Adt { variants, .. } = &table.get(ty)?.kind else {
-        return None;
-    };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    variant
-        .fields
+    let fields = table.struct_fields(ty)?;
+    fields
         .iter()
         .map(|field| {
             let key = match field.key {
@@ -457,8 +451,8 @@ enum KeyLowering {
 
 fn native_vec_string_field(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<String> {
     let desc = table.get(ty)?;
-    if desc.meta.candidate != RepresentationCandidate::String
-        || desc.meta.allocator != AllocatorIdentity::Global
+    if desc.candidate() != RepresentationCandidate::String
+        || desc.allocator() != AllocatorIdentity::Global
     {
         return None;
     }
@@ -468,8 +462,8 @@ fn native_vec_string_field(table: &TypeTable, interns: &Interns, ty: TypeId) -> 
         TypeKind::Adt { args, .. } => args.first().is_some_and(|e| table.byte_element(*e)),
         _ => false,
     };
-    if vector.meta.candidate == RepresentationCandidate::Vec
-        && vector.meta.allocator == AllocatorIdentity::Global
+    if vector.candidate() == RepresentationCandidate::Vec
+        && vector.allocator() == AllocatorIdentity::Global
         && element_is_byte
     {
         Some(vec_key)
@@ -479,12 +473,12 @@ fn native_vec_string_field(table: &TypeTable, interns: &Interns, ty: TypeId) -> 
 }
 
 fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
-    if !desc.layout.sized || desc.layout.zst {
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
         return None;
     }
     match desc.kind {
         TypeKind::Bool | TypeKind::Char => Some(KeyKind::Primitive),
-        TypeKind::Integer { bits, .. } if bits <= 64 => Some(KeyKind::Primitive),
+        TypeKind::Integer { width, .. } if width.bits() <= 64 => Some(KeyKind::Primitive),
         TypeKind::Reference {
             pointee,
             mutable: false,
@@ -494,9 +488,9 @@ fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
         {
             Some(KeyKind::StrRef)
         }
-        _ if desc.meta.candidate == RepresentationCandidate::String
-            && desc.meta.allocator == AllocatorIdentity::Global
-            && !desc.layout.has_own_drop =>
+        _ if desc.candidate() == RepresentationCandidate::String
+            && desc.allocator() == AllocatorIdentity::Global
+            && !desc.layout.has_own_drop() =>
         {
             Some(KeyKind::OwnedString)
         }
@@ -519,10 +513,10 @@ fn validate_collection_desc<'a>(
     map_ty: TypeId,
 ) -> Result<ValidatedCollection<'a>, SemanticDecline> {
     let map_desc = type_get(cx.table, map_ty)?;
-    if map_desc.meta.abi != NominalAbi::Rust
-        || map_desc.meta.boundary != PinnedBoundary::None
-        || !map_desc.layout.sized
-        || map_desc.layout.zst
+    if map_desc.abi() != NominalAbi::Rust
+        || map_desc.boundary() != PinnedBoundary::None
+        || !map_desc.layout.is_sized()
+        || map_desc.layout.is_zst()
     {
         return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
     }
@@ -531,14 +525,14 @@ fn validate_collection_desc<'a>(
     };
     match kind {
         NativeCollectionKind::BTreeMap => {
-            if map_desc.meta.candidate != RepresentationCandidate::BTreeMap
-                || map_desc.meta.allocator != AllocatorIdentity::Global
+            if map_desc.candidate() != RepresentationCandidate::BTreeMap
+                || map_desc.allocator() != AllocatorIdentity::Global
             {
                 return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
             }
         }
         NativeCollectionKind::StdHashMap => {
-            if map_desc.meta.boundary_kind != BoundaryKind::StdHashMap
+            if map_desc.boundary_kind() != BoundaryKind::StdHashMap
                 || args.len() != 3
                 || !is_default_random_state(cx.table, cx.interns, def.crate_id, args[2])
             {
@@ -546,7 +540,7 @@ fn validate_collection_desc<'a>(
             }
         }
         NativeCollectionKind::StdHashSet => {
-            if map_desc.meta.boundary_kind != BoundaryKind::StdHashSet
+            if map_desc.boundary_kind() != BoundaryKind::StdHashSet
                 || args.len() != 2
                 || !is_default_random_state(cx.table, cx.interns, def.crate_id, args[1])
             {
@@ -554,7 +548,7 @@ fn validate_collection_desc<'a>(
             }
         }
         NativeCollectionKind::HostHashMap => {
-            if map_desc.meta.boundary_kind != BoundaryKind::HostHashMap || args.len() != 2 {
+            if map_desc.boundary_kind() != BoundaryKind::HostHashMap || args.len() != 2 {
                 return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
             }
         }
@@ -578,10 +572,10 @@ fn validate_collection_desc<'a>(
         return Err(SemanticDecline::UnknownElementLayout);
     };
     let v_desc = type_get(cx.table, cx.table.peeled(raw_v_ty))?;
-    if !v_desc.layout.sized || v_desc.layout.zst {
+    if !v_desc.layout.is_sized() || v_desc.layout.is_zst() {
         return Err(SemanticDecline::ZeroSizedElement);
     }
-    if v_desc.layout.size.is_none() || v_desc.layout.align.is_none() {
+    if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {
         return Err(SemanticDecline::UnknownElementLayout);
     }
     let drop_ty = required_value_drop_ty(cx.table, cx.interns, kind, map_ty)?;
@@ -600,7 +594,7 @@ fn collection_ty_from_sig(
     let raw = match op {
         MapOp::New | MapOp::WithCapacity => cx.sig.result,
         MapOp::Drop => {
-            if let BodySemantic::DropGlue(dropped) = cx.semantic {
+            if let BodySemantic::DropGlue { ty: dropped, .. } = cx.semantic {
                 dropped
             } else {
                 slot_type(cx.sig, SignatureSlot::Argument(0))?
@@ -637,10 +631,10 @@ fn validate_kv<'a>(
         return Err(SemanticDecline::WrongArgumentType(1));
     };
     let v_desc = type_get(cx.table, cx.table.peeled(raw_v_ty))?;
-    if !v_desc.layout.sized || v_desc.layout.zst {
+    if !v_desc.layout.is_sized() || v_desc.layout.is_zst() {
         return Err(SemanticDecline::ZeroSizedElement);
     }
-    if v_desc.layout.size.is_none() || v_desc.layout.align.is_none() {
+    if v_desc.layout.size().is_none() || v_desc.layout.align().is_none() {
         return Err(SemanticDecline::UnknownElementLayout);
     }
     if !super::drop::element_drop_is_trivially_nonthrowing(cx.table, cx.interns, raw_v_ty) {
@@ -659,7 +653,7 @@ struct BTreeMapKv<'a> {
 
 fn map_kv_full<'a>(cx: &LowerCx<'a>) -> Result<BTreeMapKv<'a>, SemanticDecline> {
     let mut map_ty = match cx.semantic {
-        BodySemantic::DropGlue(dropped) => dropped,
+        BodySemantic::DropGlue { ty: dropped, .. } => dropped,
         BodySemantic::Standard(StandardOperation::BTreeMapNew) => cx.sig.result,
         BodySemantic::Standard(op) if op.is_btree_map_direct_op() => cx
             .sig
@@ -669,6 +663,7 @@ fn map_kv_full<'a>(cx: &LowerCx<'a>) -> Result<BTreeMapKv<'a>, SemanticDecline> 
             .ok_or(SemanticDecline::WrongArgumentType(0))?,
         BodySemantic::Standard(op) => return Err(SemanticDecline::UnsupportedOperation(op)),
         BodySemantic::Ordinary
+        | BodySemantic::StdContainerDrop
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
@@ -683,12 +678,12 @@ fn map_kv_full<'a>(cx: &LowerCx<'a>) -> Result<BTreeMapKv<'a>, SemanticDecline> 
         map_ty = pointee;
     }
     let map_desc = type_get(cx.table, cx.table.peeled(map_ty))?;
-    if map_desc.meta.candidate != RepresentationCandidate::BTreeMap
-        || map_desc.meta.abi != NominalAbi::Rust
-        || map_desc.meta.allocator != AllocatorIdentity::Global
-        || map_desc.meta.boundary != PinnedBoundary::None
-        || !map_desc.layout.sized
-        || map_desc.layout.zst
+    if map_desc.candidate() != RepresentationCandidate::BTreeMap
+        || map_desc.abi() != NominalAbi::Rust
+        || map_desc.allocator() != AllocatorIdentity::Global
+        || map_desc.boundary() != PinnedBoundary::None
+        || !map_desc.layout.is_sized()
+        || map_desc.layout.is_zst()
     {
         return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
     }
@@ -746,12 +741,12 @@ fn iter_kv<'a>(cx: &LowerCx<'a>, recv: IterReceiver) -> Result<BTreeMapKv<'a>, S
         }
     };
     let iter_desc = type_get(cx.table, cx.table.peeled(raw_ty))?;
-    if !iter_desc.layout.sized || iter_desc.layout.zst {
+    if !iter_desc.layout.is_sized() || iter_desc.layout.is_zst() {
         return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
     }
     let TypeKind::Adt {
-        form: NominalForm::Struct,
         args,
+        kind: AdtKind::Struct { .. },
         ..
     } = &iter_desc.kind
     else {
@@ -809,8 +804,8 @@ fn classify_clone_val(
         return Some(CloneValKind::DirectCopy);
     }
     if v_desc.js.is_indirect
-        && v_desc.meta.candidate == RepresentationCandidate::String
-        && v_desc.meta.allocator == AllocatorIdentity::Global
+        && v_desc.candidate() == RepresentationCandidate::String
+        && v_desc.allocator() == AllocatorIdentity::Global
         && cx.native_string_enabled
         && cfg.bstr
         && !cx.fat_str
@@ -927,59 +922,45 @@ fn lookup_key_lowering(
     }
 }
 
-fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Option<Stmt>, Expr) {
+fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<ShimHelper>) -> (Option<Stmt>, Expr) {
     let arg = jsast::id("$native1");
     match lowering {
         KeyLowering::Direct => (None, arg),
-        KeyLowering::SlotDeref => (
+        KeyLowering::SlotDeref => (None, ptr::slot_element(arg)),
+        KeyLowering::FatStrRef => (
             None,
-            jsast::index(
-                jsast::member(arg.clone(), mires_jsast::ptr::BUF),
-                jsast::member(arg, mires_jsast::ptr::OFF),
+            emit_rt_call(
+                helpers,
+                ShimHelper::BytesStr,
+                vec![
+                    ptr::slot_buf(arg.clone()),
+                    ptr::slot_off(arg.clone()),
+                    ptr::slot_len(arg),
+                ],
             ),
         ),
-        KeyLowering::FatStrRef => {
-            helpers.insert("bytes_str");
-            (
-                None,
-                jsast::rt_call(
-                    "bytes_str",
-                    vec![
-                        jsast::member(arg.clone(), mires_jsast::ptr::BUF),
-                        jsast::member(arg.clone(), mires_jsast::ptr::OFF),
-                        jsast::member(arg, mires_jsast::ptr::LEN),
-                    ],
-                ),
-            )
-        }
         KeyLowering::FatStrSlotDeref => {
-            helpers.insert("bytes_str");
-            let setup = jsast::const_(
-                "$nms",
-                jsast::index(
-                    jsast::member(arg.clone(), mires_jsast::ptr::BUF),
-                    jsast::member(arg, mires_jsast::ptr::OFF),
-                ),
-            );
+            let setup = jsast::const_("$nms", ptr::slot_element(arg));
             let s = jsast::id("$nms");
-            let expr = jsast::rt_call(
-                "bytes_str",
+            let expr = emit_rt_call(
+                helpers,
+                ShimHelper::BytesStr,
                 vec![
-                    jsast::member(s.clone(), mires_jsast::ptr::BUF),
-                    jsast::member(s.clone(), mires_jsast::ptr::OFF),
-                    jsast::member(s, mires_jsast::ptr::LEN),
+                    ptr::slot_buf(s.clone()),
+                    ptr::slot_off(s.clone()),
+                    ptr::slot_len(s),
                 ],
             );
             (Some(setup), expr)
         }
         KeyLowering::NativeString => (None, jsast::member(arg, "s")),
         KeyLowering::NativeVecString(vec_key) => {
-            helpers.insert("bytes_str");
             let vec_expr = jsast::member(arg, vec_key.clone());
             (
                 None,
-                jsast::rt_call(
-                    "bytes_str",
+                emit_rt_call(
+                    helpers,
+                    ShimHelper::BytesStr,
                     vec![
                         jsast::member(vec_expr.clone(), "buf"),
                         jsast::num(0),
@@ -989,16 +970,16 @@ fn emit_key(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -> (Op
             )
         }
         KeyLowering::BaselineString(layout) => {
-            helpers.insert("bytes_str");
             let ptr_expr = layout.member(arg.clone(), &layout.ptr);
             let len_expr = layout.member(arg, &layout.len);
             (
                 None,
-                jsast::rt_call(
-                    "bytes_str",
+                emit_rt_call(
+                    helpers,
+                    ShimHelper::BytesStr,
                     vec![
-                        jsast::member(ptr_expr.clone(), mires_jsast::ptr::BUF),
-                        jsast::member(ptr_expr, mires_jsast::ptr::OFF),
+                        ptr::slot_buf(ptr_expr.clone()),
+                        ptr::slot_off(ptr_expr),
                         len_expr,
                     ],
                 ),
@@ -1033,7 +1014,7 @@ fn option_layout_for(
 ) -> Result<(u32, u32, String), SemanticDecline> {
     let result = type_get(cx.table, cx.table.peeled(opt_ty))?;
     if !matches!(
-        result.js.enum_repr,
+        cx.table.enum_repr(result.id),
         Some(
             EnumRepr::Tag { fieldless: false }
                 | EnumRepr::IntTag { fieldless: false }
@@ -1044,8 +1025,7 @@ fn option_layout_for(
         return Err(SemanticDecline::WrongReturnType);
     }
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &result.kind
     else {
@@ -1187,12 +1167,12 @@ fn check_iter_struct_return(
     v_id: TypeId,
 ) -> Result<(), SemanticDecline> {
     let res = type_get(cx.table, cx.table.peeled(cx.sig.result))?;
-    if !res.layout.sized || res.layout.zst {
+    if !res.layout.is_sized() || res.layout.is_zst() {
         return Err(SemanticDecline::WrongReturnType);
     }
     let TypeKind::Adt {
-        form: NominalForm::Struct,
         args,
+        kind: AdtKind::Struct { .. },
         ..
     } = &res.kind
     else {
@@ -1292,10 +1272,9 @@ fn emit_drop_values_loop(
     unboxed: bool,
     glue: &JsName,
     clear_map: bool,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Vec<Stmt> {
-    helpers.insert("js_abort");
     refs.insert(glue.clone());
     let mut stmts = Vec::new();
     let map_expr = bind_receiver(recv, recv_is_ident, &mut stmts);
@@ -1340,7 +1319,7 @@ fn emit_drop_values_loop(
             vec![
                 jsast::const_("$nmv", jsast::index(jsast::id("$nma"), jsast::id("$nmi"))),
                 jsast::assign_stmt(
-                    jsast::id("$nmi"),
+                    jsast::AssignTarget::ident("$nmi"),
                     jsast::binary(BinOp::Add, jsast::id("$nmi"), jsast::num(1)),
                 ),
                 jsast::expr_stmt(jsast::call(jsast::id(glue.as_str()), vec![glue_arg])),
@@ -1354,8 +1333,9 @@ fn emit_drop_values_loop(
             Stmt::TryCatch {
                 body: vec![make_loop()],
                 binding: "$nme2".to_owned(),
-                handler: vec![jsast::expr_stmt(jsast::rt_call(
-                    "js_abort",
+                handler: vec![jsast::expr_stmt(emit_rt_call(
+                    helpers,
+                    ShimHelper::JsAbort,
                     vec![jsast::string("panic in a destructor during cleanup")],
                 ))],
             },
@@ -1432,7 +1412,7 @@ pub(crate) fn rewrite_collection_with_config(
     }
 
     let (map_ty, recv_mut) = collection_ty_from_sig(cx, op)?;
-    if let BodySemantic::DropGlue(dropped) = cx.semantic {
+    if let BodySemantic::DropGlue { ty: dropped, .. } = cx.semantic {
         let arg0 = slot_type(cx.sig, SignatureSlot::Argument(0))?;
         let arg0_target = match type_get(cx.table, arg0)?.kind {
             TypeKind::Reference { pointee, mutable } => {
@@ -1514,7 +1494,7 @@ fn emit_collection_op(
     opts: MapRewriteOpts,
     cfg: MapLowerConfig,
     validated: &ValidatedCollection<'_>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let is_set = kind == NativeCollectionKind::StdHashSet;
@@ -1546,7 +1526,6 @@ fn emit_collection_op(
         MapOp::New => Ok(vec![jsast::ret(jsast::new(jsast::id(ctor_name), vec![]))]),
         MapOp::WithCapacity => {
             check_usize_ty(cx.table, slot_type(cx.sig, SignatureSlot::Argument(0))?)?;
-            helpers.insert("js_abort");
             Ok(vec![
                 jsast::if_(
                     jsast::binary(
@@ -1554,8 +1533,9 @@ fn emit_collection_op(
                         jsast::id("$native0"),
                         jsast::num(HASH_MAX_ITEMS_32),
                     ),
-                    vec![jsast::expr_stmt(jsast::rt_call(
-                        "js_abort",
+                    vec![jsast::expr_stmt(emit_rt_call(
+                        helpers,
+                        ShimHelper::JsAbort,
                         vec![jsast::string("capacity overflow")],
                     ))],
                 ),
@@ -1590,7 +1570,6 @@ fn emit_collection_op(
         MapOp::Reserve => {
             super::legality_unit_return(cx)?;
             check_usize_ty(cx.table, slot_type(cx.sig, SignatureSlot::Argument(1))?)?;
-            helpers.insert("js_abort");
             let (recv, _) = receiver_access(cx)?;
             Ok(vec![
                 jsast::if_(
@@ -1603,8 +1582,9 @@ fn emit_collection_op(
                         ),
                         jsast::num(HASH_MAX_ITEMS_32),
                     ),
-                    vec![jsast::expr_stmt(jsast::rt_call(
-                        "js_abort",
+                    vec![jsast::expr_stmt(emit_rt_call(
+                        helpers,
+                        ShimHelper::JsAbort,
                         vec![jsast::string("capacity overflow")],
                     ))],
                 ),
@@ -1791,7 +1771,7 @@ fn emit_collection_op(
                     unused_result_cond(),
                     vec![
                         jsast::assign_stmt(
-                            jsast::index(jsast::id("$nmp"), jsast::num(0)),
+                            jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
                             jsast::id("$native2"),
                         ),
                         jsast::ret_void(),
@@ -1802,7 +1782,7 @@ fn emit_collection_op(
                     jsast::index(jsast::id("$nmp"), jsast::num(0)),
                 ));
                 stmts.push(jsast::assign_stmt(
-                    jsast::index(jsast::id("$nmp"), jsast::num(0)),
+                    jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
                     jsast::id("$native2"),
                 ));
                 stmts.push(jsast::ret(some_expr(
@@ -1869,7 +1849,7 @@ fn emit_collection_op(
                     jsast::index(jsast::id("$nmp"), jsast::num(0)),
                 ));
                 stmts.push(jsast::assign_stmt(
-                    jsast::index(jsast::id("$nmp"), jsast::num(0)),
+                    jsast::AssignTarget::index(jsast::id("$nmp"), jsast::num(0)),
                     jsast::id("$native2"),
                 ));
                 stmts.push(jsast::ret(some_expr(
@@ -2189,7 +2169,7 @@ fn emit_btree_registry_op(
     op: MapOp,
     cfg: MapLowerConfig,
     unboxed_values: bool,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let (map_ty, _) = collection_ty_from_sig(cx, op)?;
@@ -2209,7 +2189,7 @@ fn emit_btree_registry_op(
 pub(super) fn btree_map_new(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2225,7 +2205,7 @@ pub(super) fn btree_map_new(
 pub(super) fn btree_map_len(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2241,7 +2221,7 @@ pub(super) fn btree_map_len(
 pub(super) fn btree_map_is_empty(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2257,12 +2237,12 @@ pub(super) fn btree_map_is_empty(
 pub(super) fn btree_map_clear(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let op = if matches!(
         cx.semantic,
-        BodySemantic::DropGlue(_) | BodySemantic::Standard(StandardOperation::BTreeMapDrop)
+        BodySemantic::DropGlue { .. } | BodySemantic::Standard(StandardOperation::BTreeMapDrop)
     ) {
         MapOp::Drop
     } else {
@@ -2274,7 +2254,7 @@ pub(super) fn btree_map_clear(
 pub(super) fn btree_map_contains_key(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2290,7 +2270,7 @@ pub(super) fn btree_map_contains_key(
 pub(super) fn btree_map_get(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let op = if matches!(
@@ -2307,7 +2287,7 @@ pub(super) fn btree_map_get(
 pub(super) fn btree_map_insert(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2323,7 +2303,7 @@ pub(super) fn btree_map_insert(
 pub(super) fn btree_map_remove(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     emit_btree_registry_op(
@@ -2498,13 +2478,13 @@ fn emit_iter_step(
                 jsast::binary(BinOp::Sub, jsast::member(receiver(), "e"), jsast::num(1)),
             ));
             stmts.push(jsast::assign_stmt(
-                jsast::member(receiver(), "e"),
+                jsast::AssignTarget::member(receiver(), "e"),
                 jsast::id("$ni"),
             ));
         } else {
             stmts.push(jsast::const_("$ni", jsast::member(receiver(), "i")));
             stmts.push(jsast::assign_stmt(
-                jsast::member(receiver(), "i"),
+                jsast::AssignTarget::member(receiver(), "i"),
                 jsast::binary(BinOp::Add, jsast::id("$ni"), jsast::num(1)),
             ));
         }
@@ -2517,7 +2497,7 @@ fn emit_iter_step(
     if reverse {
         stmts.push(jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Sub,
-            jsast::member(receiver(), "e"),
+            jsast::AssignTarget::member(receiver(), "e"),
             jsast::num(1),
         )));
         stmts.push(jsast::const_(
@@ -2537,7 +2517,7 @@ fn emit_iter_step(
         ));
         stmts.push(jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Add,
-            jsast::member(receiver(), "i"),
+            jsast::AssignTarget::member(receiver(), "i"),
             jsast::num(1),
         )));
     }
@@ -2700,7 +2680,7 @@ pub(super) fn lower_with_opts(
     op: StandardOperation,
     cfg: MapLowerConfig,
     unboxed_values: bool,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     match op {
@@ -2791,7 +2771,7 @@ pub(super) fn lower_with_opts(
 pub(super) fn lower_default(
     cx: &LowerCx<'_>,
     _carrier: Option<Carrier>,
-    helpers: &mut BTreeSet<&'static str>,
+    helpers: &mut BTreeSet<ShimHelper>,
     refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let BodySemantic::Standard(op) = cx.semantic else {
@@ -2804,35 +2784,19 @@ pub(super) fn lower_default(
 mod tests {
     use super::*;
     use crate::jir::semantic::{AbiSignature, DefinitionId, Signature};
-    use crate::jir::types::{
-        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeMeta, VariantDescriptor,
-    };
+    use crate::jir::types::{FieldDescriptor, IntFacts, JsFacts, LayoutFacts, VariantDescriptor};
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect,
@@ -2841,13 +2805,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: false,
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -2873,7 +2835,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -2886,21 +2848,16 @@ mod tests {
                         crate_id: 2,
                         local_hash: 11,
                     },
-                    form: NominalForm::Struct,
                     args: Vec::new(),
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: fx,
                         fields: vec![FieldDescriptor {
                             key: FieldKey::Name(fx),
                             ty: u32_ty,
                             offset: 0,
                         }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 4,
                 true,
@@ -2910,7 +2867,7 @@ mod tests {
                 3,
                 TypeKind::Integer {
                     signed: false,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
                 4,
                 false,
@@ -2923,16 +2880,18 @@ mod tests {
                     crate_id: 1,
                     local_hash: 99,
                 },
-                form: NominalForm::Struct,
                 args: vec![u32_ty, val_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             24,
             true,
         );
-        map_desc.meta.candidate = RepresentationCandidate::BTreeMap;
-        map_desc.meta.allocator = AllocatorIdentity::Global;
+        map_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
+        map_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.types.insert(map_desc);
 
         let mut mut_ref = mk_desc(
@@ -2954,36 +2913,35 @@ mod tests {
                     crate_id: 1,
                     local_hash: 77,
                 },
-                form: NominalForm::Enum,
                 args: vec![val_ty],
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_name,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: val_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: val_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
         );
-        opt_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        opt_desc.js.enum_repr =
+            Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(opt_desc);
 
         let mut kref = mk_desc(
@@ -3022,7 +2980,13 @@ mod tests {
                 BodySemantic::Standard(StandardOperation::BTreeMapDrop),
                 false,
             ),
-            (BodySemantic::DropGlue(TypeId(4)), false),
+            (
+                BodySemantic::DropGlue {
+                    ty: TypeId(4),
+                    loop_bound: crate::jir::semantic::DropGlueLoop::General,
+                },
+                false,
+            ),
         ] {
             let cx = LowerCx {
                 semantic,
@@ -3180,40 +3144,44 @@ mod tests {
                     crate_id: 1,
                     local_hash: 78,
                 },
-                form: NominalForm::Enum,
                 args: vec![imm_val_ref],
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_name,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: imm_val_ref,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: imm_val_ref,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             false,
         );
-        opt_ref_desc.js.enum_repr = Some(EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        });
+        opt_ref_desc.js.enum_repr =
+            Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        let opt_ref_id = opt_ref_desc.id;
         interns.types.insert(opt_ref_desc);
+        interns.types.set_specialized_enum_repr(
+            opt_ref_id,
+            rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
 
         // Also define a StdHashMap<u32, u32, RandomState> (TypeId 20) and StdHashSet<u32, RandomState> (TypeId 22).
         let rs_name = interns.intern_str("RandomState");
@@ -3224,17 +3192,12 @@ mod tests {
                     crate_id: 3,
                     local_hash: 1,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: rs_name,
                     fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
             true,
@@ -3246,16 +3209,18 @@ mod tests {
                     crate_id: 3,
                     local_hash: 2,
                 },
-                form: NominalForm::Struct,
                 args: vec![u32_ty, val_ty, TypeId(19)],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             24,
             true,
         );
-        hm_desc.meta.boundary = PinnedBoundary::None;
-        hm_desc.meta.boundary_kind = BoundaryKind::StdHashMap;
+        hm_desc.adt_meta_mut().unwrap().boundary = PinnedBoundary::None;
+        hm_desc.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashMap;
         interns.types.insert(hm_desc);
         let hm_mut_ref = TypeId(21);
         let mut hm_mut_ref_desc = mk_desc(
@@ -3289,15 +3254,17 @@ mod tests {
                     crate_id: 3,
                     local_hash: 3,
                 },
-                form: NominalForm::Struct,
                 args: vec![u32_ty, TypeId(19)],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             24,
             true,
         );
-        hs_desc.meta.boundary_kind = BoundaryKind::StdHashSet;
+        hs_desc.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::StdHashSet;
         interns.types.insert(hs_desc);
         let hs_mut_ref = TypeId(23);
         let mut hs_mut_ref_desc = mk_desc(
@@ -3332,15 +3299,17 @@ mod tests {
                     crate_id: 4,
                     local_hash: 4,
                 },
-                form: NominalForm::Struct,
                 args: vec![u32_ty, val_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             false,
         );
-        host_hm.meta.boundary_kind = BoundaryKind::HostHashMap;
+        host_hm.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::HostHashMap;
         interns.types.insert(host_hm);
         let host_hm_mut_ref = TypeId(25);
         let mut host_hm_mut_ref_desc = mk_desc(
@@ -3683,37 +3652,77 @@ console.log("NATIVE_MAP_SET_NODE_OK");
                     crate_id: 1,
                     local_hash: id as u64,
                 },
-                form: NominalForm::Enum,
                 args: vec![payload],
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_name,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: payload,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: payload,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
         );
-        opt.js.enum_repr = Some(repr);
+        let (wire_repr, spec_repr) = match repr {
+            EnumRepr::Number { width, signed } => (
+                rcgjs_object::jir::types::WireEnumRepr::Number { width, signed },
+                None,
+            ),
+            EnumRepr::Tag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                None,
+            ),
+            EnumRepr::State => (rcgjs_object::jir::types::WireEnumRepr::State, None),
+            EnumRepr::IntTag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless }),
+            ),
+            EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                }),
+            ),
+            EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(
+                    rcgjs_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+                        none_variant,
+                        some_variant,
+                        some_field,
+                    },
+                ),
+            ),
+        };
+        opt.js.enum_repr = Some(wire_repr);
         interns.types.insert(opt);
+        if let Some(spec) = spec_repr {
+            interns.types.set_specialized_enum_repr(TypeId(id), spec);
+        }
         TypeId(id)
     }
 
@@ -3738,10 +3747,12 @@ console.log("NATIVE_MAP_SET_NODE_OK");
                     crate_id: 1,
                     local_hash: hash,
                 },
-                form: NominalForm::Struct,
                 args: vec![k_ty, v_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
             true,
@@ -3759,7 +3770,7 @@ console.log("NATIVE_MAP_SET_NODE_OK");
         let str_ref = TypeId(5);
         let key_ty = key_desc.id;
         let val_ty = val_desc.id;
-        let is_string_key = key_desc.meta.candidate == RepresentationCandidate::String;
+        let is_string_key = key_desc.candidate() == RepresentationCandidate::String;
 
         interns
             .types
@@ -3768,16 +3779,14 @@ console.log("NATIVE_MAP_SET_NODE_OK");
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
         ));
         interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
         let mut str_d = mk_desc(4, TypeKind::Str, 0, false);
-        str_d.layout.sized = false;
-        str_d.layout.size = None;
-        str_d.layout.zst = false;
+        str_d.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(str_d);
         interns.types.insert(mk_desc(
             5,
@@ -3804,16 +3813,18 @@ console.log("NATIVE_MAP_SET_NODE_OK");
                     crate_id: 1,
                     local_hash: 150,
                 },
-                form: NominalForm::Struct,
                 args: vec![key_ty, val_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             24,
             true,
         );
-        map_desc.meta.candidate = RepresentationCandidate::BTreeMap;
-        map_desc.meta.allocator = AllocatorIdentity::Global;
+        map_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
+        map_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.types.insert(map_desc);
         let map_ref = mk_ref_desc(&mut interns, 16, map_ty, false);
         let map_mut_ref = mk_ref_desc(&mut interns, 17, map_ty, true);
@@ -4117,23 +4128,25 @@ console.log("NATIVE_MAP_SET_NODE_OK");
                     crate_id: 1,
                     local_hash: 100,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        str_desc.meta.candidate = RepresentationCandidate::String;
-        str_desc.meta.allocator = AllocatorIdentity::Global;
-        str_desc.layout.needs_drop = true;
+        str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        str_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        str_desc.layout.drop = rcgjs_object::jir::types::DropKind::Structural;
 
         let u64_desc = mk_desc(
             11,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             false,
@@ -4251,17 +4264,26 @@ assert.strictEqual(m_len(m), 3);
 
     #[test]
     fn ordered_btree_map_i32_and_i64_end_to_end_in_node() {
-        for (bits, is_bigint) in [(32u32, false), (64u32, true)] {
+        for (width, is_bigint) in [
+            (rcgjs_object::jir::types::IntWidth::W32, false),
+            (rcgjs_object::jir::types::IntWidth::W64, true),
+        ] {
             let k_desc = mk_desc(
                 10,
-                TypeKind::Integer { signed: true, bits },
-                u64::from(bits / 8),
+                TypeKind::Integer {
+                    signed: true,
+                    width,
+                },
+                u64::from(width.bytes()),
                 false,
             );
             let v_desc = mk_desc(
                 11,
-                TypeKind::Integer { signed: true, bits },
-                u64::from(bits / 8),
+                TypeKind::Integer {
+                    signed: true,
+                    width,
+                },
+                u64::from(width.bytes()),
                 false,
             );
             let f = build_ordered_fixture(k_desc, v_desc);
@@ -4403,21 +4425,23 @@ const k2 = k_next_back(ki); assert.strictEqual(k2.$b[k2.$o], 100);
                     crate_id: 1,
                     local_hash: 100,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        str_desc.meta.candidate = RepresentationCandidate::String;
-        str_desc.meta.allocator = AllocatorIdentity::Global;
+        str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        str_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         let u64_desc = mk_desc(
             11,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             false,

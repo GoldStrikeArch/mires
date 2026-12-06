@@ -34,13 +34,13 @@ mod typed_heap;
 #[cfg(test)]
 mod tests;
 
-use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{Op, OpKind, Proj, RCallee, Root, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::semantic::{CallSemantic, Callee, DropGlue, ItemId, StandardOperation};
+use rcgjs_object::jir::semantic::{CallSemantic, DropGlue, ItemId, StandardOperation};
 
 use super::ptr::sequenced;
 use super::{decline, emit, host, intrinsics, value, JsCx, Res, CALLER_LOCATION_PARAM};
@@ -129,16 +129,13 @@ impl JsCx<'_> {
     fn lower_call(&mut self, op: &Op) -> Res<Lowered> {
         let OpKind::Call {
             callee,
-            function,
             args,
             track_caller,
             semantic,
-            host,
         } = &op.kind
         else {
             return Err(decline(OpClass::Call, "not a call"));
         };
-        let _ = host;
 
         if let Some(lowered) =
             self.try_lower_special_call(op, callee, args, *track_caller, semantic)?
@@ -146,8 +143,8 @@ impl JsCx<'_> {
             return Ok(lowered);
         }
 
-        let physical = match (callee, self.abi) {
-            (Callee::Direct { item, .. }, Some(abi)) => abi.call_signature(*item),
+        let physical = match (callee, self.abi_plan()) {
+            (RCallee::Direct { item, .. }, Some(abi)) => abi.call_signature(*item),
             _ => None,
         };
 
@@ -155,7 +152,7 @@ impl JsCx<'_> {
         // `__rt.scale`) directly before `__rt.dealloc`, since `dealloc` unwraps views directly.
         let unwrapped_args_buf;
         let effective_args: &[ValueId] = match callee {
-            Callee::Runtime { member, .. }
+            RCallee::Runtime { member, .. }
                 if self.interns.str(*member) == Some("dealloc") && !args.is_empty() =>
             {
                 let unwrapped = self.unwrap_dealloc_ptr(args[0]);
@@ -183,7 +180,7 @@ impl JsCx<'_> {
             && physical.is_none()
             && !track_caller.is_tracked()
         {
-            if let Callee::Direct { item, .. } = callee {
+            if let RCallee::Direct { item, .. } = callee {
                 let expected_arity = match semantic {
                     CallSemantic::Standard(StandardOperation::BTreeMapInsert) => Some(3),
                     CallSemantic::Standard(StandardOperation::BTreeMapRemove) => Some(2),
@@ -195,9 +192,10 @@ impl JsCx<'_> {
                             && !self.is_inline(r)
                             && self.virtual_sentinel(r).is_none()
                     });
-                    let callee_ok = self.items.get(item).is_some_and(|entry| {
-                        entry.abi_known && !entry.caller_location && entry.params == arity
-                    });
+                    let callee_ok = self
+                        .items
+                        .get(item)
+                        .is_some_and(|entry| entry.params == Some(arity) && !entry.caller_location);
                     if result_unused && callee_ok && arguments.len() == arity {
                         arguments.push(jsast::num(1));
                     }
@@ -206,47 +204,33 @@ impl JsCx<'_> {
         }
 
         match callee {
-            Callee::Direct { item, link_name } => {
+            RCallee::Direct { item, link_name } => {
                 self.emit_direct_call(op, *item, *link_name, arguments, physical)
             }
-            Callee::Foreign { symbol, .. } => Ok(Lowered::value(jsast::call(
+            RCallee::Foreign { symbol, .. } => Ok(Lowered::value(jsast::call(
                 jsast::id(self.link_name(*symbol)?),
                 arguments,
             ))),
-            Callee::Runtime { member, .. } => {
+            RCallee::Runtime { member, .. } => {
                 self.emit_runtime_call(op, *member, effective_args, arguments)
             }
-            Callee::Indirect { .. } => {
-                let Some(function) = function else {
-                    return Err(decline(
-                        OpClass::Call,
-                        "an indirect call with no function value",
-                    ));
-                };
-                Ok(Lowered::value(jsast::call(
-                    self.expr_of(*function)?,
-                    arguments,
-                )))
-            }
-            Callee::Virtual { slot, .. } => {
+            RCallee::Indirect { function, .. } => Ok(Lowered::value(jsast::call(
+                self.expr_of(*function)?,
+                arguments,
+            ))),
+            RCallee::Virtual { slot, .. } => {
                 self.emit_virtual_call(*slot, arguments, owned_virtual_receiver)
             }
-            // `ssa.rs` turns a `Callee::Intrinsic` into an `OpKind::Intrinsic`; a `Call` carrying
-            // one is a body this lowering does not understand.
-            Callee::Intrinsic { .. } => Err(decline(
-                OpClass::Call,
-                "an intrinsic callee on a `Call` op rather than an `Intrinsic` op",
-            )),
-            Callee::Nop => unreachable!("handled above"),
+            RCallee::Nop => unreachable!("handled above"),
         }
     }
 
     /// Tries all call-site lowering interceptors (host markers, native Vec/String/SoA/typed-heap,
-    /// `js-str=bytes` str ops, format kernel, `Callee::Nop`, and slice search/reverse).
+    /// `js-str=bytes` str ops, format kernel, `RCallee::Nop`, and slice search/reverse).
     fn try_lower_special_call(
         &mut self,
         op: &Op,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
         track_caller: CallerLocation,
         semantic: &CallSemantic,
@@ -273,7 +257,7 @@ impl JsCx<'_> {
             return Ok(Some(lowered));
         }
 
-        if matches!(callee, Callee::Nop) {
+        if matches!(callee, RCallee::Nop) {
             // `drop_in_place::<T>` for a `T` with empty glue: the arguments are place reads with
             // no effect, so the whole call is nothing.
             return Ok(Some(Lowered::Done(Vec::new())));
@@ -298,7 +282,7 @@ impl JsCx<'_> {
     fn try_lower_standard_semantic_call(
         &mut self,
         op: &Op,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
         track_caller: CallerLocation,
         semantic: &CallSemantic,
@@ -306,9 +290,9 @@ impl JsCx<'_> {
         let CallSemantic::Standard(operation) = semantic else {
             return Ok(None);
         };
-        if let Callee::Direct { item, .. } = callee {
+        if let RCallee::Direct { item, .. } = callee {
             if self
-                .abi
+                .abi_plan()
                 .and_then(|abi| abi.call_signature(*item))
                 .and_then(|sig| sig.result.as_ref())
                 .is_some_and(|result| {
@@ -348,7 +332,7 @@ impl JsCx<'_> {
         }
 
         // Phase 5 fast `core::str` comparison/search hooks when optimized.
-        if !self.fat_str && operation.is_fast_str_op() && self.opts.is_optimized() {
+        if !self.is_fat_str() && operation.is_fast_str_op() && self.opts.is_optimized() {
             if let Some(lowered) = self.lower_fast_str_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
@@ -411,7 +395,7 @@ impl JsCx<'_> {
 
     fn lower_call_arguments(
         &mut self,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
         track_caller: CallerLocation,
         physical: Option<&crate::plan::abi_flat::FlatSig>,
@@ -453,7 +437,7 @@ impl JsCx<'_> {
                 }
                 continue;
             }
-            let value = if position == 0 && matches!(callee, Callee::Virtual { .. }) {
+            let value = if position == 0 && matches!(callee, RCallee::Virtual { .. }) {
                 let (value, owned) = self.virtual_receiver(*arg)?;
                 owned_virtual_receiver = owned;
                 value
@@ -561,7 +545,7 @@ impl JsCx<'_> {
         if tagged.is_none() && recursive.is_none() && !i64_pair {
             return Ok(Lowered::value(call));
         }
-        let spills = self.spills;
+        let spills = self.spills();
         if i64_pair {
             if op.result.is_none() {
                 return Ok(Lowered::Done(vec![jsast::expr_stmt(call)]));
@@ -591,7 +575,7 @@ impl JsCx<'_> {
             for index in 1..fields {
                 if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
                     stmts.push(jsast::assign_stmt(
-                        jsast::id(emit::spill_name_of(spills, index)),
+                        jsast::AssignTarget::ident(emit::spill_name_of(spills, index)),
                         jsast::undefined(),
                     ));
                 }
@@ -608,11 +592,14 @@ impl JsCx<'_> {
         let mut prelude = vec![bind];
         let payloads: Vec<Expr> = (1..fields)
             .map(|index| {
-                let spill = jsast::id(emit::spill_name_of(spills, index));
-                let (bind, payload) = self.temp(spill.clone());
+                let spill_name = emit::spill_name_of(spills, index);
+                let (bind, payload) = self.temp(jsast::id(spill_name.clone()));
                 prelude.push(bind);
                 if may_hold_obj.get(index as usize).copied().unwrap_or(false) {
-                    prelude.push(jsast::assign_stmt(spill, jsast::undefined()));
+                    prelude.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(spill_name),
+                        jsast::undefined(),
+                    ));
                 }
                 payload
             })
@@ -704,7 +691,7 @@ impl JsCx<'_> {
         let (setup, receiver) = self.reread(receiver.clone(), &[ptr::META, ptr::PTR]);
         let data = jsast::member(receiver.clone(), ptr::PTR);
         let data = if owned_virtual_receiver {
-            jsast::rt_call("unref", vec![data])
+            super::shim_call(jsc_runtime::rt_helper::ShimHelper::Unref, vec![data])
         } else {
             data
         };
@@ -752,7 +739,7 @@ impl JsCx<'_> {
     /// against the argument list so a disagreement declines rather than mis-shapes the call.
     fn caller_location_argument(
         &mut self,
-        callee: &Callee,
+        callee: &RCallee,
         args: usize,
         track_caller: CallerLocation,
     ) -> Res<Option<Expr>> {
@@ -786,8 +773,8 @@ impl JsCx<'_> {
         // (v1 sets `tracks_caller` only on the resolved `FnDef` path).
         let item =
             match callee {
-                Callee::Direct { item, .. } => *item,
-                Callee::Foreign { .. } | Callee::Runtime { .. } | Callee::Indirect { .. } => {
+                RCallee::Direct { item, .. } => *item,
+                RCallee::Foreign { .. } | RCallee::Runtime { .. } | RCallee::Indirect { .. } => {
                     return Ok(None)
                 }
                 _ => return Err(decline(
@@ -814,20 +801,19 @@ impl JsCx<'_> {
             // `ReferenceError` either way.
             return Ok(true);
         };
-        // A missing ABI is distinct from a known zero-argument function. Never infer
-        // caller-location forwarding from the default parameter count.
-        if !entry.abi_known {
+        // A missing ABI (`None`) is distinct from a known zero-argument function (`Some(0)`).
+        // Never infer caller-location forwarding from a default parameter count.
+        let Some(params) = entry.params else {
             return Err(decline(
                 OpClass::Call,
                 "a call inside a `#[track_caller]` body whose callee records no parameter shape",
             ));
-        }
-        if entry.params != args + usize::from(entry.caller_location) {
+        };
+        if params != args + usize::from(entry.caller_location) {
             return Err(decline(
                 OpClass::Call,
                 format!(
-                    "a call passing {args} arguments to a callee that takes {} parameters",
-                    entry.params
+                    "a call passing {args} arguments to a callee that takes {params} parameters"
                 ),
             ));
         }
@@ -898,7 +884,9 @@ impl JsCx<'_> {
                 }
                 Ok(Lowered::Done(stmts))
             }
-            DropGlue::Direct { item, link_name } => {
+            DropGlue::Direct(target) => {
+                let item = target.item;
+                let link_name = target.link_name;
                 // Guard bare `core::option::Option<T>` (`NullNiche`) drops with `if (val !== null)`
                 // so `None` skips both slot-box allocation and the `drop_in_place` call.
                 let null_niche_guard = if self.opts.is_optimized() && path.is_empty() {
@@ -912,10 +900,11 @@ impl JsCx<'_> {
                         _ => None,
                     };
                     root_check.and_then(|(ty, expr)| {
-                        let desc = self.table.get(self.table.peeled(ty))?;
-                        (desc.meta.boundary_kind == rcgjs_object::jir::types::BoundaryKind::Option
+                        let peeled = self.table.peeled(ty);
+                        let desc = self.table.get(peeled)?;
+                        (desc.boundary_kind() == rcgjs_object::jir::types::BoundaryKind::Option
                             && matches!(
-                                desc.js.enum_repr,
+                                self.table.enum_repr(peeled),
                                 Some(rcgjs_object::jir::types::EnumRepr::NullNiche { .. })
                             ))
                         .then_some(expr)

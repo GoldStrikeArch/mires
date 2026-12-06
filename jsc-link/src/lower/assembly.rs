@@ -20,6 +20,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::jir::semantic::{
     BlockId, BlockTable, Body, LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue,
     StatementKind, Terminator, Unwind,
@@ -33,17 +35,19 @@ pub struct Assembly {
     pub entry: BTreeSet<LocalId>,
     /// Locals that need one right after statement `(block, index)`: its `StorageLive`, or the
     /// statement that moved it out.
-    pub after_statement: BTreeMap<(u32, usize), Vec<LocalId>>,
+    pub after_statement: BTreeMap<(BlockId, usize), Vec<LocalId>>,
     /// Locals that need one on the return edge of the call that ends block `block`, which moved
     /// them out.
-    pub after_call: BTreeMap<u32, Vec<LocalId>>,
+    pub after_call: BTreeMap<BlockId, Vec<LocalId>>,
 }
 
 impl Assembly {
     pub fn of(body: &Body, table: &TypeTable) -> Assembly {
-        let Some((locals, blocks)) = body.as_function() else {
+        let Some(fn_body) = body.as_fn() else {
             return Assembly::default();
         };
+        let locals = &fn_body.locals;
+        let blocks = &fn_body.blocks;
         let written: BTreeSet<LocalId> = written_in_place(blocks)
             .into_iter()
             .filter(|local| {
@@ -55,19 +59,13 @@ impl Assembly {
         if written.is_empty() {
             return Assembly::default();
         }
-        let block_count = blocks.len();
-        let mut need_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); block_count];
+        let mut need_in: IndexVec<BlockId, BTreeSet<LocalId>> =
+            IndexVec::from_elem(BTreeSet::new(), blocks.len());
         let mut changed = true;
         while changed {
             changed = false;
-            for block in (0..block_count).rev() {
-                let need = block_need(
-                    blocks,
-                    BlockId(block as u32),
-                    &need_in,
-                    &written,
-                    &mut |_, _| {},
-                );
+            for block in need_in.indices().rev() {
+                let need = block_need(blocks, block, &need_in, &written, &mut |_, _| {});
                 if need != need_in[block] {
                     need_in[block] = need;
                     changed = true;
@@ -75,27 +73,23 @@ impl Assembly {
             }
         }
         let mut assembly = Assembly::default();
-        for block in 0..block_count {
+        for block in need_in.indices() {
             block_need(
                 blocks,
-                BlockId(block as u32),
+                block,
                 &need_in,
                 &written,
                 &mut |point, local| match point {
                     Point::Statement(index) => assembly
                         .after_statement
-                        .entry((block as u32, index))
+                        .entry((block, index))
                         .or_default()
                         .push(local),
-                    Point::Call => assembly
-                        .after_call
-                        .entry(block as u32)
-                        .or_default()
-                        .push(local),
+                    Point::Call => assembly.after_call.entry(block).or_default().push(local),
                 },
             );
         }
-        if let Some(entry) = need_in.first() {
+        if let Some(entry) = need_in.get(BlockId(0)) {
             for local in entry {
                 let is_arg = locals
                     .get(*local)
@@ -205,13 +199,12 @@ fn write_effect(need: &mut BTreeSet<LocalId>, place: &Place, written: &BTreeSet<
 fn block_need(
     blocks: &BlockTable,
     block: BlockId,
-    need_in: &[BTreeSet<LocalId>],
+    need_in: &IndexVec<BlockId, BTreeSet<LocalId>>,
     written: &BTreeSet<LocalId>,
     event: &mut dyn FnMut(Point, LocalId),
 ) -> BTreeSet<LocalId> {
     let data = &blocks[block];
-    let successor =
-        |id: crate::jir::semantic::BlockId| need_in.get(id.0 as usize).cloned().unwrap_or_default();
+    let successor = |id: BlockId| need_in.get(id).cloned().unwrap_or_default();
     let mut need = BTreeSet::new();
     match &data.terminator {
         Terminator::Call(call) => {

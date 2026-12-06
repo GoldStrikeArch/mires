@@ -107,7 +107,7 @@ fn report(label: &str, bytes: &[u8], summary: bool) -> bool {
     }
 }
 
-fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) {
+fn report_20(label: &str, bytes: &[u8], object: &object::RawObject, summary: bool) {
     let text_len = bytes.len() as u64 - member_len(bytes);
     let mut section_len: BTreeMap<u16, u64> = BTreeMap::new();
     for entry in &object.sections {
@@ -118,7 +118,7 @@ fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) 
     let with_body = object
         .summaries
         .iter()
-        .filter(|item| item.body.is_some())
+        .filter(|item| item.has_body())
         .count();
     let blobs = object.blobs.len();
     let bodies_ulen: u64 = object.blobs.iter().map(|blob| blob.ulen).sum();
@@ -126,13 +126,13 @@ fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) 
     let origins_ulen: u64 = object
         .summaries
         .iter()
-        .filter_map(|item| item.origin)
+        .filter_map(|item| item.origin_blob())
         .map(|blob| blob.ulen)
         .sum();
     let origins_clen: u64 = object
         .summaries
         .iter()
-        .filter_map(|item| item.origin)
+        .filter_map(|item| item.origin_blob())
         .map(|blob| blob.clen)
         .sum();
     if summary {
@@ -172,7 +172,7 @@ fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) 
     let available = object
         .summaries
         .iter()
-        .filter(|item| item.availability.is_available())
+        .filter(|item| item.is_available())
         .count();
     p("items_available", available.to_string());
     p("blobs", blobs.to_string());
@@ -202,10 +202,10 @@ fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) 
     );
     let mut classes: BTreeMap<&'static str, usize> = BTreeMap::new();
     for item in &object.summaries {
-        for name in item.class.names() {
+        for name in item.class().names() {
             *classes.entry(name).or_default() += 1;
         }
-        if item.class == ItemClass::empty() && item.body.is_some() {
+        if item.class() == ItemClass::empty() && item.has_body() {
             *classes.entry("(none)").or_default() += 1;
         }
     }
@@ -214,7 +214,7 @@ fn report_20(label: &str, bytes: &[u8], object: &object::Object, summary: bool) 
     }
     let mut declines: BTreeMap<String, usize> = BTreeMap::new();
     for item in &object.summaries {
-        if let rcgjs_object::jir::summary::Availability::Unavailable(decline) = &item.availability {
+        if let Some(decline) = item.decline() {
             *declines.entry(decline.code().to_owned()).or_default() += 1;
         }
     }

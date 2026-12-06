@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use super::build::is_plain_ident;
 use super::print::{expr_to_string, stmt_to_string};
 
 /// Precedence levels, from loosest to tightest binding.
@@ -241,6 +242,185 @@ pub enum ArrowBody {
     Block(Vec<Stmt>),
 }
 
+/// A valid JavaScript assignment target (left-hand side of `=` or `op=`).
+///
+/// Restricting assignment targets to identifiers, member accesses, and computed index accesses
+/// makes invalid JavaScript such as `(a + b) = 1` unrepresentable at compile time:
+///
+/// ```compile_fail
+/// use mires_jsast::jsast::{self, BinOp};
+///
+/// let invalid_lhs = jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"));
+/// let _ = jsast::assign(invalid_lhs, jsast::num(1));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssignTarget {
+    /// A variable identifier (`name`).
+    Ident(String),
+    /// A property access (`obj.name` or `obj["name"]`).
+    Member(Box<Expr>, String),
+    /// A computed element/property access (`obj[index]`).
+    Index(Box<Expr>, Box<Expr>),
+}
+
+impl AssignTarget {
+    /// An identifier assignment target (`name`).
+    pub fn ident(name: impl Into<String>) -> Self {
+        Self::Ident(name.into())
+    }
+
+    /// A property assignment target (`obj.name` or `obj["name"]`).
+    pub fn member(obj: Expr, name: impl Into<String>) -> Self {
+        Self::Member(Box::new(obj), name.into())
+    }
+
+    /// A computed index assignment target (`obj[index]`), canonicalized to `obj.name` when
+    /// `index` is a plain identifier string literal (matching [`super::index`]).
+    pub fn index(obj: Expr, index: Expr) -> Self {
+        if let Expr::Str(name) = &index {
+            if is_plain_ident(name) {
+                return Self::Member(Box::new(obj), name.clone());
+            }
+        }
+        Self::Index(Box::new(obj), Box::new(index))
+    }
+
+    /// Converts an expression into an assignment target if it is a valid lvalue (`Ident`,
+    /// `Member`, or `Index`), returning the original expression in `Err` otherwise.
+    pub fn try_from_expr(expr: Expr) -> Result<Self, Expr> {
+        match expr {
+            Expr::Ident(name) => Ok(Self::Ident(name)),
+            Expr::Member(obj, name) => Ok(Self::Member(obj, name)),
+            Expr::Index(obj, idx) => Ok(Self::Index(obj, idx)),
+            other => Err(other),
+        }
+    }
+
+    /// Converts this target into the equivalent expression.
+    pub fn into_expr(self) -> Expr {
+        match self {
+            Self::Ident(name) => Expr::Ident(name),
+            Self::Member(obj, name) => Expr::Member(obj, name),
+            Self::Index(obj, idx) => Expr::Index(obj, idx),
+        }
+    }
+
+    /// Clones this target as the equivalent expression.
+    pub fn to_expr(&self) -> Expr {
+        match self {
+            Self::Ident(name) => Expr::Ident(name.clone()),
+            Self::Member(obj, name) => Expr::Member(obj.clone(), name.clone()),
+            Self::Index(obj, idx) => Expr::Index(obj.clone(), idx.clone()),
+        }
+    }
+
+    /// Returns the identifier name if this target is [`AssignTarget::Ident`].
+    pub fn as_ident(&self) -> Option<&str> {
+        match self {
+            Self::Ident(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the identifier name if this target is [`AssignTarget::Ident`].
+    pub fn as_ident_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Self::Ident(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<Expr> for AssignTarget {
+    type Error = Expr;
+
+    fn try_from(expr: Expr) -> Result<Self, Expr> {
+        Self::try_from_expr(expr)
+    }
+}
+
+impl From<AssignTarget> for Expr {
+    fn from(target: AssignTarget) -> Expr {
+        target.into_expr()
+    }
+}
+
+/// An argument in a call or `new` expression, or an element in an array literal.
+///
+/// Keeping `...expr` out of [`Expr`] makes spread syntax in illegal expression positions
+/// (such as `(...x) + 1` or `return ...x`) unrepresentable at compile time:
+///
+/// ```compile_fail
+/// use mires_jsast::jsast::{self, BinOp};
+///
+/// let _ = jsast::binary(BinOp::Add, jsast::spread(jsast::id("x")), jsast::num(1));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArgOrElem {
+    /// An ordinary value expression (`expr`).
+    Value(Expr),
+    /// A spread argument or element (`...expr`).
+    Spread(Expr),
+}
+
+impl ArgOrElem {
+    /// Borrows the underlying expression regardless of whether it is spread.
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Value(expr) | Self::Spread(expr) => expr,
+        }
+    }
+
+    /// Mutably borrows the underlying expression regardless of whether it is spread.
+    pub fn expr_mut(&mut self) -> &mut Expr {
+        match self {
+            Self::Value(expr) | Self::Spread(expr) => expr,
+        }
+    }
+
+    /// Borrows the inner expression if this is a plain [`ArgOrElem::Value`] (not a spread).
+    pub fn as_value(&self) -> Option<&Expr> {
+        match self {
+            Self::Value(expr) => Some(expr),
+            Self::Spread(_) => None,
+        }
+    }
+
+    /// Mutably borrows the inner expression if this is a plain [`ArgOrElem::Value`].
+    pub fn as_value_mut(&mut self) -> Option<&mut Expr> {
+        match self {
+            Self::Value(expr) => Some(expr),
+            Self::Spread(_) => None,
+        }
+    }
+
+    /// Consumes `self` and returns the inner expression if this is [`ArgOrElem::Value`].
+    pub fn into_value(self) -> Option<Expr> {
+        match self {
+            Self::Value(expr) => Some(expr),
+            Self::Spread(_) => None,
+        }
+    }
+
+    /// Consumes `self` and returns the underlying expression regardless of spread.
+    pub fn into_expr(self) -> Expr {
+        match self {
+            Self::Value(expr) | Self::Spread(expr) => expr,
+        }
+    }
+
+    /// Returns `true` if this is [`ArgOrElem::Spread`].
+    pub const fn is_spread(&self) -> bool {
+        matches!(self, Self::Spread(_))
+    }
+}
+
+impl From<Expr> for ArgOrElem {
+    fn from(expr: Expr) -> Self {
+        Self::Value(expr)
+    }
+}
+
 /// A JavaScript expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
@@ -266,25 +446,23 @@ pub enum Expr {
     /// `obj[index]`.
     Index(Box<Expr>, Box<Expr>),
     /// `callee(args...)`.
-    Call(Box<Expr>, Vec<Expr>),
+    Call(Box<Expr>, Vec<ArgOrElem>),
     /// `new callee(args...)`.
-    New(Box<Expr>, Vec<Expr>),
+    New(Box<Expr>, Vec<ArgOrElem>),
     /// A prefix operator application.
     Unary(UnOp, Box<Expr>),
     /// An infix operator application.
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// `target = value`.
-    Assign(Box<Expr>, Box<Expr>),
+    Assign(AssignTarget, Box<Expr>),
     /// `target op= value`.
-    CompoundAssign(CompoundOp, Box<Expr>, Box<Expr>),
+    CompoundAssign(CompoundOp, AssignTarget, Box<Expr>),
     /// `test ? consequent : alternate`.
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     /// An object literal. Keys are quoted only when they are not plain identifiers.
     Object(Vec<(String, Expr)>),
     /// An array literal.
-    Array(Vec<Expr>),
-    /// Spread element (`...expr`) inside call/new argument lists or array literals.
-    Spread(Box<Expr>),
+    Array(Vec<ArgOrElem>),
     /// An arrow function.
     Arrow(Vec<String>, ArrowBody),
     /// A comma expression.
@@ -323,9 +501,7 @@ impl Expr {
             Expr::Member(..) | Expr::Index(..) | Expr::Call(..) | Expr::New(..) => PREC_CALL,
             Expr::Unary(..) => PREC_UNARY,
             Expr::Binary(op, ..) => op.prec(),
-            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Arrow(..) | Expr::Spread(..) => {
-                PREC_ASSIGN
-            }
+            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Arrow(..) => PREC_ASSIGN,
             Expr::Cond(..) => PREC_COND,
             Expr::Seq(_) => PREC_SEQ,
             Expr::Raw(_) => PREC_SEQ,
@@ -349,13 +525,106 @@ impl fmt::Display for Expr {
     }
 }
 
-/// One `case` group of a [`Stmt::Switch`].
+/// One clause of a [`Stmt::Switch`]: either one or more `case` labels sharing a body, or the
+/// `default:` clause.
+///
+/// Separating `Cases` (with an explicit leading `first` label) from `Default` makes empty `case`
+/// lists and the empty-`Vec` default sentinel unrepresentable at compile time:
+///
+/// ```compile_fail
+/// use mires_jsast::jsast::SwitchCase;
+///
+/// let _ = SwitchCase::Cases { rest: Vec::new(), body: Vec::new() };
+/// ```
 #[derive(Clone, Debug, PartialEq)]
-pub struct SwitchCase {
-    /// The case labels. An empty list is the `default` group.
-    pub tests: Vec<Expr>,
-    /// The statements of the group, printed without an enclosing block.
-    pub body: Vec<Stmt>,
+pub enum SwitchCase {
+    /// One or more `case` labels sharing a body (`case first: case rest[0]: ... body`).
+    Cases {
+        first: Expr,
+        rest: Vec<Expr>,
+        /// The statements of the group, printed without an enclosing block.
+        body: Vec<Stmt>,
+    },
+    /// The `default:` clause.
+    Default {
+        /// The statements of the group, printed without an enclosing block.
+        body: Vec<Stmt>,
+    },
+}
+
+impl SwitchCase {
+    /// Constructs a single-label `case test: body` clause.
+    pub fn single(test: Expr, body: Vec<Stmt>) -> Self {
+        Self::Cases {
+            first: test,
+            rest: Vec::new(),
+            body,
+        }
+    }
+
+    /// Constructs a multi-label `case` clause from an explicit first label and any additional
+    /// fallthrough labels sharing `body`.
+    pub fn cases(first: Expr, rest: Vec<Expr>, body: Vec<Stmt>) -> Self {
+        Self::Cases { first, rest, body }
+    }
+
+    /// Constructs a `default:` clause.
+    pub fn default(body: Vec<Stmt>) -> Self {
+        Self::Default { body }
+    }
+
+    /// Returns `true` if this is the `default:` clause.
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Default { .. })
+    }
+
+    /// Borrows the statements in this clause's body.
+    pub fn body(&self) -> &[Stmt] {
+        match self {
+            Self::Cases { body, .. } | Self::Default { body } => body,
+        }
+    }
+
+    /// Mutably borrows the statements in this clause's body.
+    pub fn body_mut(&mut self) -> &mut Vec<Stmt> {
+        match self {
+            Self::Cases { body, .. } | Self::Default { body } => body,
+        }
+    }
+
+    /// Consumes this clause and returns its body statements.
+    pub fn into_body(self) -> Vec<Stmt> {
+        match self {
+            Self::Cases { body, .. } | Self::Default { body } => body,
+        }
+    }
+
+    /// Iterates over all `case` label expressions (empty for [`SwitchCase::Default`]).
+    pub fn tests(&self) -> impl Iterator<Item = &Expr> {
+        let (first, rest) = match self {
+            Self::Cases { first, rest, .. } => (Some(first), rest.as_slice()),
+            Self::Default { .. } => (None, &[][..]),
+        };
+        first.into_iter().chain(rest.iter())
+    }
+
+    /// Mutably iterates over all `case` label expressions (empty for [`SwitchCase::Default`]).
+    pub fn tests_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+        let (first, rest) = match self {
+            Self::Cases { first, rest, .. } => (Some(first), rest.as_mut_slice()),
+            Self::Default { .. } => (None, &mut [][..]),
+        };
+        first.into_iter().chain(rest.iter_mut())
+    }
+
+    /// Number of `case` labels (`0` for [`SwitchCase::Default`], at least `1` for
+    /// [`SwitchCase::Cases`]).
+    pub fn test_count(&self) -> usize {
+        match self {
+            Self::Cases { rest, .. } => 1 + rest.len(),
+            Self::Default { .. } => 0,
+        }
+    }
 }
 
 pub use rcgjs_object::ident::Loc;
@@ -397,8 +666,8 @@ pub enum Stmt {
     Switch(Expr, Vec<SwitchCase>),
     /// `label: stmt`.
     Labeled(String, Box<Stmt>),
-    /// `label: for (;;) { .. }`, the trampoline loop.
-    LoopForever(Option<String>, Vec<Stmt>),
+    /// `for (;;) { .. }`, the trampoline loop. Labeled loops wrap this in [`Stmt::Labeled`].
+    LoopForever(Vec<Stmt>),
     /// `while (test) { .. }`.
     While(Expr, Vec<Stmt>),
     /// `continue;` or `continue label;`.
@@ -470,8 +739,8 @@ impl Stmt {
     /// Views `LoopForever`, `While`, and `Labeled(_, LoopForever | While)` uniformly.
     pub fn as_loop(&self) -> Option<LoopRef<'_>> {
         match self {
-            Stmt::LoopForever(label, body) => Some(LoopRef {
-                label: label.as_deref(),
+            Stmt::LoopForever(body) => Some(LoopRef {
+                label: None,
                 cond: None,
                 body,
             }),
@@ -481,8 +750,8 @@ impl Stmt {
                 body,
             }),
             Stmt::Labeled(label, inner) => match inner.as_ref() {
-                Stmt::LoopForever(inner_label, body) => Some(LoopRef {
-                    label: inner_label.as_deref().or(Some(label.as_str())),
+                Stmt::LoopForever(body) => Some(LoopRef {
+                    label: Some(label.as_str()),
                     cond: None,
                     body,
                 }),
@@ -500,8 +769,8 @@ impl Stmt {
     /// Mutably views `LoopForever`, `While`, and `Labeled(_, LoopForever | While)` uniformly.
     pub fn as_loop_mut(&mut self) -> Option<LoopMut<'_>> {
         match self {
-            Stmt::LoopForever(label, body) => Some(LoopMut {
-                label: label.as_deref(),
+            Stmt::LoopForever(body) => Some(LoopMut {
+                label: None,
                 cond: None,
                 body,
             }),
@@ -511,8 +780,8 @@ impl Stmt {
                 body,
             }),
             Stmt::Labeled(label, inner) => match inner.as_mut() {
-                Stmt::LoopForever(inner_label, body) => Some(LoopMut {
-                    label: inner_label.as_deref().or(Some(label.as_str())),
+                Stmt::LoopForever(body) => Some(LoopMut {
+                    label: Some(label.as_str()),
                     cond: None,
                     body,
                 }),

@@ -36,7 +36,7 @@ pub(super) fn dedup(
             table.insert(item.name.clone(), item);
             continue;
         };
-        match (existing.jir.summary.as_ref(), item.jir.summary.as_ref()) {
+        match (existing.jir.summary(), item.jir.summary()) {
             (Some(left), Some(right)) => {
                 let decision = crate::jir::summary::merge_duplicates(left, right);
                 apply_duplicate(dcx, existing, item, decision, conflicts);
@@ -62,9 +62,9 @@ fn declined_cleanup(item: &LinkItem) -> bool {
 
 /// Whether a copy's JIR body has cleanup edges, by its summary.
 fn cleanup_body(item: &LinkItem) -> bool {
-    item.jir.summary.as_ref().is_some_and(|summary| {
+    item.jir.summary().is_some_and(|summary| {
         summary
-            .class
+            .class()
             .contains(crate::jir::summary::ItemClass::UNWIND)
     })
 }
@@ -143,27 +143,20 @@ fn duplicate_conflict(existing: &LinkItem, item: &LinkItem) -> ConflictRecord {
     let entry = |item: &LinkItem| conflict::ConflictEntry {
         origin: item.crate_name.clone(),
         path: item.debug_path.clone(),
-        blob: item
-            .jir
-            .summary
-            .as_ref()
-            .and_then(|summary| summary.body_hash),
-        normalized: item
-            .jir
-            .summary
-            .as_ref()
-            .and_then(|summary| summary.semantic_hash),
+        hashes: item.jir.summary().and_then(|summary| {
+            conflict::BodyHashes::from_options(summary.body_hash(), summary.semantic_hash())
+        }),
     };
     let entries = vec![entry(existing), entry(item)];
     let name = existing.name.as_str().to_owned();
     let normalized = |item: &LinkItem| {
         let mut jir = item.jir.clone();
         jir.decode().ok()?;
-        let body = jir.body.as_ref()?;
+        let body = jir.body()?;
         let interns = jir.interns()?;
         Some((
             crate::jir::summary::NormalizedBody::of(body, interns),
-            jir.origins.clone(),
+            jir.origins().cloned(),
         ))
     };
     match (normalized(existing), normalized(item)) {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use test_node::Node;
 
-use mires_jsast::jsast::{self as js, ArrowBody, Expr, Loc, Stmt, Style};
+use mires_jsast::jsast::{self as js, ArrowBody, AssignTarget, Expr, Loc, Stmt, Style};
 use mires_jsast::{minify, optimizer, sroa};
 use rcgjs_object::opts::{EcmaTarget, OptimizerMode};
 
@@ -21,7 +21,7 @@ fn fixture() -> Vec<Stmt> {
     let cleanup = catching(
         vec![
             js::assign_stmt(
-                js::id("state"),
+                AssignTarget::ident("state"),
                 js::array(vec![
                     invoke("step", vec![js::num(1)]),
                     invoke("step", vec![js::num(2)]),
@@ -61,7 +61,7 @@ fn fixture() -> Vec<Stmt> {
                     vec![js::throw(js::id("argument"))],
                     "caught",
                     vec![js::assign_stmt(
-                        js::id("saved"),
+                        AssignTarget::ident("saved"),
                         Expr::Arrow(vec![], ArrowBody::Expr(Box::new(js::id("caught")))),
                     )],
                 ),
@@ -80,7 +80,7 @@ fn fixture() -> Vec<Stmt> {
                         vec![
                             js::expr_stmt(js::compound_assign(
                                 js::CompoundOp::Add,
-                                js::id("count"),
+                                AssignTarget::ident("count"),
                                 js::num(1),
                             )),
                             catching(

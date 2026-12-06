@@ -3,13 +3,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
+};
 
 use super::super::ast_util::{
     any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, expr_has_side_effect, expr_mentions_ident, rt_call, rt_member,
-    scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut,
-    visit_local_writes_stmts, LocalWrite,
+    count_ident_reads_stmts, expr_has_side_effect, expr_mentions_ident, rt_shim_call,
+    rt_shim_member, scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts,
+    visit_local_blocks_mut, visit_local_writes_stmts, LocalWrite,
 };
 use super::fold::{fold_stmt_list, SimpleLit};
 
@@ -33,8 +36,8 @@ fn prop_local_lits_in_single_block(
     let mut i = 0;
     while i < stmts.len() {
         // Handle both standalone `x = lit;` and comma-sequence `a = lit1, b = lit2;`
-        if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmts[i] {
-            if let (Expr::Ident(name), Some(lit)) = (lhs.as_ref(), SimpleLit::from_expr(rhs)) {
+        if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) = &stmts[i] {
+            if let Some(lit) = SimpleLit::from_expr(rhs) {
                 if let Some(&total_reads) = single_write_reads.get(name) {
                     if is_lit_worth_inlining(&lit, total_reads)
                         && count_ident_reads_stmts(&stmts[i + 1..], name) == total_reads
@@ -53,10 +56,8 @@ fn prop_local_lits_in_single_block(
             // `stmts[i + 1..]` (and none in earlier/later elements of the same `Seq`).
             let mut extracted: Vec<(usize, String, SimpleLit)> = Vec::new();
             for (k, item) in items.iter().enumerate() {
-                if let Expr::Assign(lhs, rhs) = item {
-                    if let (Expr::Ident(name), Some(lit)) =
-                        (lhs.as_ref(), SimpleLit::from_expr(rhs))
-                    {
+                if let Expr::Assign(AssignTarget::Ident(name), rhs) = item {
+                    if let Some(lit) = SimpleLit::from_expr(rhs) {
                         if let Some(&total_reads) = single_write_reads.get(name) {
                             let seq_reads: usize = items
                                 .iter()
@@ -182,10 +183,13 @@ fn is_fresh_read_array_or_literal(expr: &Expr, window_locals: &HashSet<String>) 
         Expr::Array(_) => true,
         Expr::Seq(items) => matches!(items.last(), Some(Expr::Array(_))),
         Expr::Call(callee, args) => {
-            args.len() == 2
-                && rt_member(callee) == Some("read_array")
-                && (is_window_slot_expr(&args[0])
-                    || matches!(&args[0], Expr::Ident(id) if window_locals.contains(id)))
+            rt_shim_member(callee) == Some(ShimHelper::ReadArray)
+                && matches!(
+                    args.as_slice(),
+                    [ArgOrElem::Value(arg0), ArgOrElem::Value(_)]
+                        if is_window_slot_expr(arg0)
+                            || matches!(arg0, Expr::Ident(id) if window_locals.contains(id))
+                )
         }
         _ => false,
     }
@@ -197,7 +201,7 @@ fn is_fresh_read_array_or_literal(expr: &Expr, window_locals: &HashSet<String>) 
 fn collect_window_slot_locals(body: &[Stmt], local_names: &HashSet<String>) -> HashSet<String> {
     let has_read_array = any_local_expr_in_stmts(
         body,
-        |e| matches!(e, Expr::Call(c, _) if rt_member(c) == Some("read_array")),
+        |e| matches!(e, Expr::Call(c, _) if rt_shim_member(c) == Some(ShimHelper::ReadArray)),
     );
     if !has_read_array || local_names.is_empty() {
         return HashSet::new();
@@ -208,7 +212,7 @@ fn collect_window_slot_locals(body: &[Stmt], local_names: &HashSet<String>) -> H
     }
     let mut candidates: HashSet<String> = HashSet::new();
     visit_local_writes_stmts(body, |name, kind, ctx| {
-        if ctx.in_closure {
+        if !ctx.scope.is_direct() {
             return;
         }
         let Some(u) = rw.usage.get(name) else {
@@ -242,15 +246,21 @@ fn collect_window_slot_locals(body: &[Stmt], local_names: &HashSet<String>) -> H
         fn visit_expr(&mut self, expr: &Expr) {
             match expr {
                 Expr::Call(callee, args)
-                    if args.len() == 2
-                        && rt_member(callee) == Some("read_array")
-                        && matches!(&args[0], Expr::Ident(id) if self.candidates.contains(id)) =>
+                    if rt_shim_member(callee) == Some(ShimHelper::ReadArray) =>
                 {
-                    self.visit_expr(&args[1]);
+                    if let [ArgOrElem::Value(Expr::Ident(id)), ArgOrElem::Value(arg1)] =
+                        args.as_slice()
+                    {
+                        if self.candidates.contains(id) {
+                            self.visit_expr(arg1);
+                            return;
+                        }
+                    }
+                    jsast::walk_expr(self, expr);
                 }
                 Expr::Assign(lhs, rhs) => {
-                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
-                        self.visit_expr(lhs);
+                    if !matches!(lhs, AssignTarget::Ident(_)) {
+                        self.visit_assign_target(lhs);
                     }
                     self.visit_expr(rhs);
                 }
@@ -303,7 +313,11 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
         Expr::Object(entries) => entries
             .iter()
             .all(|(_, value)| indexed_reads_in_order(value, param, reads)),
-        Expr::Array(items) | Expr::Seq(items) => items
+        Expr::Array(items) => items.iter().all(|item| {
+            item.as_value()
+                .is_some_and(|e| indexed_reads_in_order(e, param, reads))
+        }),
+        Expr::Seq(items) => items
             .iter()
             .all(|item| indexed_reads_in_order(item, param, reads)),
         Expr::Call(..)
@@ -312,7 +326,6 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
         | Expr::CompoundAssign(..)
         | Expr::Cond(..)
         | Expr::Arrow(..)
-        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }
@@ -341,7 +354,12 @@ fn subst_indexed_param(expr: &mut Expr, param: &str, replacements: &mut [Option<
                 subst_indexed_param(value, param, replacements);
             }
         }
-        Expr::Array(items) | Expr::Seq(items) => {
+        Expr::Array(items) => {
+            for item in items {
+                subst_indexed_param(item.expr_mut(), param, replacements);
+            }
+        }
+        Expr::Seq(items) => {
             for item in items {
                 subst_indexed_param(item, param, replacements);
             }
@@ -354,7 +372,7 @@ fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
     let Expr::Call(callee, args) = expr else {
         return false;
     };
-    let [arg] = args.as_slice() else {
+    let [ArgOrElem::Value(arg)] = args.as_slice() else {
         return false;
     };
     let Expr::Arrow(params, ArrowBody::Expr(body)) = callee.as_ref() else {
@@ -364,9 +382,11 @@ fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
         return false;
     };
     let items_len = match arg {
-        Expr::Array(items) => items.len(),
+        Expr::Array(items) if items.iter().all(|it| it.as_value().is_some()) => items.len(),
         Expr::Seq(seq_items) => match seq_items.last() {
-            Some(Expr::Array(items)) => items.len(),
+            Some(Expr::Array(items)) if items.iter().all(|it| it.as_value().is_some()) => {
+                items.len()
+            }
             _ => return false,
         },
         _ => return false,
@@ -387,7 +407,9 @@ fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
         unreachable!()
     };
     let param = params.into_iter().next().expect("1 param");
-    let arg = args.pop().expect("1 arg");
+    let Some(ArgOrElem::Value(arg)) = args.pop() else {
+        unreachable!()
+    };
     let (mut prefix, items) = match arg {
         Expr::Array(items) => (Vec::new(), items),
         Expr::Seq(mut seq_items) => {
@@ -398,7 +420,13 @@ fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
         }
         _ => unreachable!(),
     };
-    let mut replacements: Vec<Option<Expr>> = items.into_iter().map(Some).collect();
+    let mut replacements: Vec<Option<Expr>> = items
+        .into_iter()
+        .map(|it| match it {
+            ArgOrElem::Value(e) => Some(e),
+            ArgOrElem::Spread(_) => unreachable!(),
+        })
+        .collect();
     subst_indexed_param(&mut body, &param, &mut replacements);
     *expr = if prefix.is_empty() {
         *body
@@ -496,7 +524,7 @@ fn visit_in_loop_blocks_mut(
     for stmt in stmts.iter_mut() {
         match stmt {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::While(_, b) | Stmt::LoopForever(_, b) => visit_in_loop_blocks_mut(b, true, f),
+            Stmt::While(_, b) | Stmt::LoopForever(b) => visit_in_loop_blocks_mut(b, true, f),
             Stmt::If(_, tb, eb) => {
                 visit_in_loop_blocks_mut(tb, in_loop, f);
                 if let Some(e) = eb {
@@ -511,7 +539,7 @@ fn visit_in_loop_blocks_mut(
             }
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    visit_in_loop_blocks_mut(&mut c.body, in_loop, f);
+                    visit_in_loop_blocks_mut(c.body_mut(), in_loop, f);
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
@@ -537,29 +565,25 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
             let mut i = 0usize;
             while i < stmts.len() {
                 match &mut stmts[i] {
-                    Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                        if let Expr::Ident(name) = lhs.as_ref() {
-                            if local_names.contains(name)
-                                && read_counts.get(name).copied().unwrap_or(0) == 0
-                                && is_trivially_pure_rhs(rhs)
-                            {
-                                stmts.remove(i);
-                                removed_any = true;
-                                continue;
-                            }
+                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                        if local_names.contains(name)
+                            && read_counts.get(name).copied().unwrap_or(0) == 0
+                            && is_trivially_pure_rhs(rhs)
+                        {
+                            stmts.remove(i);
+                            removed_any = true;
+                            continue;
                         }
                     }
                     Stmt::ExprStmt(Expr::Seq(arms)) => {
                         let before = arms.len();
                         arms.retain(|arm| {
-                            if let Expr::Assign(lhs, rhs) = arm {
-                                if let Expr::Ident(name) = lhs.as_ref() {
-                                    if local_names.contains(name)
-                                        && read_counts.get(name).copied().unwrap_or(0) == 0
-                                        && is_trivially_pure_rhs(rhs)
-                                    {
-                                        return false;
-                                    }
+                            if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
+                                if local_names.contains(name)
+                                    && read_counts.get(name).copied().unwrap_or(0) == 0
+                                    && is_trivially_pure_rhs(rhs)
+                                {
+                                    return false;
                                 }
                             }
                             true
@@ -596,8 +620,8 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
         let mut i = 0usize;
         while i + 1 < stmts.len() {
             let matched = match &stmts[i] {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match (lhs.as_ref(), rhs.as_ref()) {
-                    (Expr::Ident(dst), Expr::Ident(src))
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) => match rhs.as_ref() {
+                    Expr::Ident(src)
                         if dst != src
                             && local_names.contains(dst)
                             && local_names.contains(src)
@@ -676,21 +700,22 @@ pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
                 return;
             }
             if let Expr::Cond(cond, then_e, else_e) = expr {
-                if let Some(("array_ref", fb_args)) = rt_call(else_e) {
-                    if let Some(Expr::Num(len_f)) = fb_args.get(1) {
+                if let Some((ShimHelper::ArrayRef, fb_args)) = rt_shim_call(else_e) {
+                    if let Some(ArgOrElem::Value(Expr::Num(len_f))) = fb_args.get(1) {
                         if len_f.is_finite() && *len_f >= 1.0 && len_f.fract() == 0.0 {
                             let len_val = *len_f;
                             if let Expr::Call(callee, sub_args) = then_e.as_ref() {
-                                if sub_args.len() == 2 {
+                                if let [ArgOrElem::Value(off_expr), ArgOrElem::Value(end_expr)] =
+                                    sub_args.as_slice()
+                                {
                                     if let Expr::Member(buf_expr, prop) = callee.as_ref() {
-                                        let off_expr = &sub_args[0];
                                         let end_matches = matches!(
-                                            &sub_args[1],
+                                            end_expr,
                                             Expr::Binary(BinOp::Add, l, r)
                                                 if l.as_ref() == off_expr
                                                     && matches!(r.as_ref(), Expr::Num(n) if *n == len_val)
                                         ) || (matches!(off_expr, Expr::Num(n) if *n == 0.0)
-                                            && matches!(&sub_args[1], Expr::Num(n) if *n == len_val));
+                                            && matches!(end_expr, Expr::Num(n) if *n == len_val));
                                         if prop == "subarray"
                                             && end_matches
                                             && is_pure_slot_atom(buf_expr)
@@ -780,23 +805,23 @@ fn match_unwindow_seq_temp(expr: &Expr) -> Option<&str> {
     if items.len() != 2 {
         return None;
     }
-    let Expr::Assign(lhs, rhs) = &items[0] else {
-        return None;
-    };
-    let Expr::Ident(t) = lhs.as_ref() else {
+    let Expr::Assign(AssignTarget::Ident(t), rhs) = &items[0] else {
         return None;
     };
     if !is_unwindow_member(&items[1], t, mires_jsast::ptr::BUF) {
         return None;
     }
-    let ("unwindow", args) = rt_call(rhs)? else {
+    let (ShimHelper::Unwindow, args) = rt_shim_call(rhs)? else {
         return None;
     };
-    if args.is_empty()
-        || args.len() > 2
-        || expr_mentions_ident(&args[0], t)
-        || (args.len() == 2 && (expr_has_side_effect(&args[1]) || expr_mentions_ident(&args[1], t)))
-    {
+    let valid_args = match args {
+        [ArgOrElem::Value(a0)] => !expr_mentions_ident(a0, t),
+        [ArgOrElem::Value(a0), ArgOrElem::Value(a1)] => {
+            !expr_mentions_ident(a0, t) && !expr_has_side_effect(a1) && !expr_mentions_ident(a1, t)
+        }
+        _ => false,
+    };
+    if !valid_args {
         return None;
     }
     Some(t.as_str())
@@ -813,7 +838,7 @@ fn rewrite_unwindow_seq_fast(seq_expr: &mut Expr, expected_t: &str) {
     let Expr::Call(callee, mut call_args) = orig_rhs else {
         unreachable!()
     };
-    if let Expr::Ident(p_name) = &call_args[0] {
+    if let ArgOrElem::Value(Expr::Ident(p_name)) = &call_args[0] {
         let p_name = p_name.clone();
         let fallback = Expr::Call(callee, call_args);
         *rhs.as_mut() = jsast::cond(
@@ -822,11 +847,15 @@ fn rewrite_unwindow_seq_fast(seq_expr: &mut Expr, expected_t: &str) {
             fallback,
         );
     } else {
-        let arg0 = std::mem::replace(&mut call_args[0], jsast::id(expected_t));
+        let ArgOrElem::Value(arg0) =
+            std::mem::replace(&mut call_args[0], ArgOrElem::Value(jsast::id(expected_t)))
+        else {
+            unreachable!()
+        };
         let fallback = Expr::Call(callee, call_args);
-        let init_assign = jsast::assign(jsast::id(expected_t), arg0);
+        let init_assign = jsast::assign(jsast::AssignTarget::ident(expected_t), arg0);
         let check_assign = jsast::assign(
-            jsast::id(expected_t),
+            jsast::AssignTarget::ident(expected_t),
             jsast::cond(
                 build_unwindow_fast_check(expected_t),
                 jsast::id(expected_t),
@@ -847,7 +876,7 @@ fn rewrite_unwindow_seq_fast(seq_expr: &mut Expr, expected_t: &str) {
 pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
     let has_unwindow = any_local_expr_in_stmts(
         body,
-        |e| matches!(e, Expr::Call(c, _) if rt_member(c) == Some("unwindow")),
+        |e| matches!(e, Expr::Call(c, _) if rt_shim_member(c) == Some(ShimHelper::Unwindow)),
     );
     if !has_unwindow
         || any_local_stmt(body, |s| matches!(s, Stmt::Raw(_)))
@@ -862,10 +891,11 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
     }
     impl Rewriter<'_> {
         fn rewrite_pair_assigns(&self, first: &mut Expr, second: &Expr) {
-            let (Expr::Assign(lhs1, rhs1), Expr::Assign(lhs2, rhs2)) = (first, second) else {
-                return;
-            };
-            let (Expr::Ident(d1), Expr::Ident(d2)) = (lhs1.as_ref(), lhs2.as_ref()) else {
+            let (
+                Expr::Assign(AssignTarget::Ident(d1), rhs1),
+                Expr::Assign(AssignTarget::Ident(d2), rhs2),
+            ) = (first, second)
+            else {
                 return;
             };
             let Some(t) = match_unwindow_seq_temp(rhs1).map(str::to_owned) else {
@@ -902,7 +932,7 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                         self.rewrite_stmt_slice(eb);
                     }
                 }
-                Stmt::Block(b) | Stmt::LoopForever(_, b) => self.rewrite_stmt_slice(b),
+                Stmt::Block(b) | Stmt::LoopForever(b) => self.rewrite_stmt_slice(b),
                 Stmt::While(c, b) => {
                     self.visit_expr_mut(c);
                     self.rewrite_stmt_slice(b);
@@ -910,10 +940,10 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                 Stmt::Switch(d, cases) => {
                     self.visit_expr_mut(d);
                     for c in cases {
-                        for t in &mut c.tests {
+                        for t in c.tests_mut() {
                             self.visit_expr_mut(t);
                         }
-                        self.rewrite_stmt_slice(&mut c.body);
+                        self.rewrite_stmt_slice(c.body_mut());
                     }
                 }
                 Stmt::TryCatch { body, handler, .. } => {
@@ -922,6 +952,18 @@ pub(super) fn inline_unwindow_fast_path(body: &mut [Stmt]) {
                 }
                 _ => jsast::walk_stmt_mut(self, stmt),
             }
+        }
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            if let AssignTarget::Index(base, key) = target {
+                if let Some(t) = match_unwindow_seq_temp(base).map(str::to_owned) {
+                    if self.reads.get(&t).copied() == Some(2)
+                        && key_starts_with_unwindow_off(key, &t)
+                    {
+                        rewrite_unwindow_seq_fast(base, &t);
+                    }
+                }
+            }
+            jsast::walk_assign_target_mut(self, target);
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if matches!(expr, Expr::Arrow(..)) {

@@ -1,20 +1,23 @@
 use super::*;
+use crate::jir::repr::{BlockTarget, RCallee, SwitchCase, ThrowingOpKind};
 use test_node::Node;
 
 const RUNTIME: &str = include_str!("../../../../../runtime/shim.js");
 
-fn call(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> OpKind {
-    OpKind::Call {
-        callee: Callee::Direct {
+fn call_throwing(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> ThrowingOpKind {
+    ThrowingOpKind::Call {
+        callee: RCallee::Direct {
             item: item(2),
             link_name: interns.intern_str(name),
         },
-        function: None,
         args,
         track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
-        host: None,
     }
+}
+
+fn call(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> OpKind {
+    OpKind::from(call_throwing(interns, name, args))
 }
 
 fn fixture(interns: &mut Interns) -> Func {
@@ -59,31 +62,31 @@ fn fixture(interns: &mut Interns) -> Func {
     let before = b.op(entry, call(interns, "before", vec![x]), I32, NO_ORIGIN);
     let a = b.invoke_op(
         entry,
-        call(interns, "$invoke0", vec![one, before]),
+        call_throwing(interns, "$invoke0", vec![one, before]),
         I32,
         NO_ORIGIN,
-        (first, vec![before]),
-        (cleanup, vec![one]),
+        BlockTarget::new(first, vec![before]),
+        BlockTarget::new(cleanup, vec![one]),
     );
     b.effect(first, OpKind::CellStore { cell: state, v: a }, NO_ORIGIN);
     let result = b.invoke_op(
         first,
-        call(interns, "$invoke0", vec![two, carry]),
+        call_throwing(interns, "$invoke0", vec![two, carry]),
         I32,
         NO_ORIGIN,
-        (second, vec![]),
-        (cleanup, vec![two]),
+        BlockTarget::bare(second),
+        BlockTarget::new(cleanup, vec![two]),
     );
     b.terminate(second, RTerm::Return(Some(result)));
     let loaded = b.op(cleanup, OpKind::CellLoad(state), I32, NO_ORIGIN);
     b.invoke_effect(
         cleanup,
-        call(interns, "$exception", vec![phase, loaded]),
+        call_throwing(interns, "$exception", vec![phase, loaded]),
         NO_ORIGIN,
-        (cleaned, vec![]),
-        (outer, vec![]),
+        BlockTarget::bare(cleaned),
+        BlockTarget::bare(outer),
     );
-    b.terminate(cleaned, RTerm::Goto(outer, vec![]));
+    b.terminate(cleaned, RTerm::Goto(BlockTarget::bare(outer)));
     b.effect(outer, call(interns, "$caught", vec![]), NO_ORIGIN);
     b.terminate(outer, RTerm::Throw(None));
     b.finish()
@@ -107,29 +110,25 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .to_string()
         .contains("not dominated"));
     let mut bad = func.clone();
-    bad.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(1), vec![func.params[0]]);
+    bad.blocks[RBlockId(2)].term =
+        RTerm::Goto(BlockTarget::new(RBlockId(1), vec![func.params()[0]]));
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("must be private"));
     let mut bad = func.clone();
-    bad.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(5), vec![]);
+    bad.blocks[RBlockId(2)].term = RTerm::Goto(BlockTarget::bare(RBlockId(5)));
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("no pending exception"));
-    let mut bad = func.clone();
-    bad.blocks[RBlockId(0)].invoke_op_mut().unwrap().kind = OpKind::Copy(func.params[0]);
-    assert!(bad
-        .verify(&interns.types)
-        .unwrap_err()
-        .to_string()
-        .contains("call, drop, or assert"));
+    // Non-throwing ops inside `RTerm::Invoke` are unrepresentable at compile time via
+    // `InvokeOp` / `ThrowingOpKind` (covered by `compile_fail` doctests in `mires-jir-ssa`).
     let mut bad = func.clone();
     if let RTerm::Invoke { normal, .. } = &mut bad.blocks[RBlockId(0)].term {
-        normal.1[0] = result;
+        normal.args[0] = result;
     }
     assert!(bad
         .verify(&interns.types)
@@ -138,7 +137,7 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .contains("not dominated"));
     let mut bad = func.clone();
     if let RTerm::Invoke { unwind, .. } = &mut bad.blocks[RBlockId(0)].term {
-        unwind.1.clear();
+        unwind.args.clear();
     }
     assert!(bad
         .verify(&interns.types)
@@ -214,10 +213,14 @@ fn check_emission(
         for mode in [OptimizerMode::Off, OptimizerMode::On] {
             for rename in [false, true] {
                 for style in [jsast::Style::Readable, jsast::Style::Compact] {
-                    let opts = Opts {
-                        optimizer: mode,
-                        ..Opts::default()
-                    };
+                    let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+                        optimizer: if mode == OptimizerMode::On {
+                            rcgjs_object::opts::OptimizerConfig::on()
+                        } else {
+                            rcgjs_object::opts::OptimizerConfig::default()
+                        },
+                        ..rcgjs_object::opts::LinkOpts::default()
+                    });
                     let mut optimized = func.clone();
                     crate::opt::optimize(
                         &mut optimized,
@@ -263,7 +266,8 @@ fn check_emission(
                                     &block.term
                                 {
                                     assert!(
-                                        !normal.1.contains(&value) && !unwind.1.contains(&value),
+                                        !normal.args.contains(&value)
+                                            && !unwind.args.contains(&value),
                                         "inlined value {value:?} must not be used on Invoke edge"
                                     );
                                 }
@@ -308,13 +312,10 @@ fn check_emission(
                             }
                         }
                     }
-                    for name in plan
-                        .invoke_names
-                        .values()
-                        .chain(plan.exception_name.iter())
-                        .chain(plan.catch_name.iter())
-                    {
-                        assert!(!interns.strings.contains(name));
+                    if let Some(invoke) = &plan.invoke {
+                        for name in invoke.all_names() {
+                            assert!(!interns.strings.contains(name));
+                        }
                     }
                     let structured =
                         crate::lower::structure::structure(func, &plan, &interns.types, dispatch)
@@ -330,15 +331,12 @@ fn check_emission(
                         items: super::super::host::EMPTY_ITEMS,
                         drop_glue: super::super::host::EMPTY_DROP_GLUE,
                         vtables: &super::super::unsize::EMPTY_VTABLES,
-                        spills: &[],
-                        abi: None,
-                        final_lowering: false,
+                        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                        bigints: None,
                         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                         heap: None,
                         nested_clone: crate::lower::NestedClone::default(),
-                        fat_str: false,
+                        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                         track_panic_unwind: false,
                     };
                     let lowered = function::lower(&input, func, &plan, structured.region).unwrap();
@@ -393,7 +391,7 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
     let zero = constant(0);
     let one = constant(1);
     let three = constant(3);
-    b.terminate(entry, RTerm::Goto(header, vec![zero]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
     let next = b.op(
         header,
         OpKind::Binary {
@@ -415,17 +413,17 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
     );
     b.invoke_effect(
         header,
-        OpKind::Drop {
+        ThrowingOpKind::Drop {
             root: Root::Cell(state),
             path: vec![],
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item(2),
                 link_name: interns.intern_str("drop_value"),
-            },
+            }),
         },
         NO_ORIGIN,
-        (normal, vec![]),
-        (cleanup, vec![]),
+        BlockTarget::bare(normal),
+        BlockTarget::bare(cleanup),
     );
     let more = b.op(
         normal,
@@ -443,8 +441,8 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
         RTerm::Switch {
             scrut: more,
             scrut_ty: BOOL,
-            cases: vec![(1, header, vec![next])],
-            default: (done, vec![]),
+            cases: vec![SwitchCase::new(1, BlockTarget::new(header, vec![next]))],
+            default: BlockTarget::bare(done),
         },
     );
     b.terminate(done, RTerm::Return(Some(next)));
@@ -495,7 +493,7 @@ for (thrown of [undefined, Symbol('drop')]) for (failAt of [0, 1, 2, 3]) {
 
 #[test]
 fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
-    use rcgjs_interp::{run_func, Event, Hooks, Trap, Value};
+    use rcgjs_interp::{run_func, Event, Hooks, IntWidth, Trap, Value};
     use rcgjs_object::opts::OptimizerMode;
     let mut interns = world();
     let func = fixture(&mut interns);
@@ -504,14 +502,14 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
     let normal_hook = |callee: &rcgjs_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
         let name = interns.str(callee.link_name).unwrap_or("");
         match name {
-            "before" => Ok(Value::int(
+            "before" => Ok(Value::from_int(
                 (args[0].as_int().unwrap() + 1) as u32 as u128,
-                32,
+                IntWidth::W32,
                 true,
             )),
-            "$invoke0" => Ok(Value::int(
+            "$invoke0" => Ok(Value::from_int(
                 (args[0].as_int().unwrap() * 10 + args[1].as_int().unwrap()) as u32 as u128,
-                32,
+                IntWidth::W32,
                 true,
             )),
             other => Err(Trap::Hook(format!("unexpected normal callee {other}"))),
@@ -522,22 +520,27 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         &func,
         &interns.types,
         &interns,
-        vec![Value::int(40, 32, true)],
+        vec![Value::from_int(40, IntWidth::W32, true)],
         &normal_hooks,
     );
-    assert_eq!(normal_outcome.ret, Ok(Value::int(61, 32, true)));
+    assert_eq!(
+        normal_outcome.ret,
+        Ok(Value::from_int(61, IntWidth::W32, true))
+    );
 
     // Unwind execution path: second `$invoke0` unwinds, running `cleanup` (`$exception(2, 51)`)
     // and `outer` (`$caught()`) before `Throw(None)` rethrows `Trap::Unwind`.
     let unwind_hook = |callee: &rcgjs_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
         let name = interns.str(callee.link_name).unwrap_or("");
         match name {
-            "before" => Ok(Value::int(
+            "before" => Ok(Value::from_int(
                 (args[0].as_int().unwrap() + 1) as u32 as u128,
-                32,
+                IntWidth::W32,
                 true,
             )),
-            "$invoke0" if args[0].as_int() == Some(1) => Ok(Value::int(51, 32, true)),
+            "$invoke0" if args[0].as_int() == Some(1) => {
+                Ok(Value::from_int(51, IntWidth::W32, true))
+            }
             "$invoke0" => Err(Trap::Unwind),
             "$exception" => {
                 assert_eq!(args[0].as_int(), Some(2));
@@ -553,7 +556,7 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         &func,
         &interns.types,
         &interns,
-        vec![Value::int(40, 32, true)],
+        vec![Value::from_int(40, IntWidth::W32, true)],
         &unwind_hooks,
     );
     assert_eq!(unwind_outcome.ret, Err(Trap::Unwind));
@@ -570,10 +573,14 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         vec!["before", "$invoke0", "$invoke0", "$exception", "$caught"]
     );
     for optimizer in [OptimizerMode::Off, OptimizerMode::On] {
-        let opts = Opts {
-            optimizer,
-            ..Opts::default()
-        };
+        let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+            optimizer: if optimizer == OptimizerMode::On {
+                rcgjs_object::opts::OptimizerConfig::on()
+            } else {
+                rcgjs_object::opts::OptimizerConfig::default()
+            },
+            ..rcgjs_object::opts::LinkOpts::default()
+        });
         let mut candidate = func.clone();
         let result = crate::opt::optimize(
             &mut candidate,
@@ -657,21 +664,16 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
     }
     let mut call = |name: &str, args, destination, target, unwind| {
         Terminator::Call(Call {
-            function: Operand {
-                ty: I32,
-                kind: OperandKind::Constant(Constant::ZeroSized),
-            },
-            callee: Callee::Direct {
+            callee: Callee::Direct(DirectItemRef {
                 item: item(2),
                 link_name: interns.intern_str(name),
-            },
+            }),
             semantic: CallSemantic::Ordinary,
             arguments: args,
             destination,
             target,
             unwind,
             track_caller: CallerLocation::None,
-            host: None,
         })
     };
     let step = call(
@@ -702,10 +704,10 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
             unwind: Unwind::Cleanup(BlockId(6)),
             replace: false,
             async_drop: None,
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item(2),
                 link_name: interns.intern_str("drop_value"),
-            },
+            }),
         }
     } else {
         cleanup
@@ -754,48 +756,44 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
         (vec![], outer),
         (vec![], Terminator::UnwindResume),
     ];
-    Body {
+    Body::Function(FnBody {
         item: item(1),
-        kind: BodyKind::Function {
-            locals: IndexVec::from(
-                [
-                    I32,
-                    BOOL,
-                    REF_I32,
-                    if shape == 4 { POINT } else { I32 },
-                    I32,
-                    BOOL,
-                    REF_I32,
-                    UNIT,
-                ]
-                .into_iter()
+        locals: IndexVec::from(
+            [
+                I32,
+                BOOL,
+                REF_I32,
+                if shape == 4 { POINT } else { I32 },
+                I32,
+                BOOL,
+                REF_I32,
+                UNIT,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| Local {
+                ty,
+                role: match index {
+                    0 => LocalRole::Return,
+                    1 | 2 => LocalRole::Argument,
+                    _ => LocalRole::Temporary,
+                },
+            })
+            .collect::<Vec<_>>(),
+        ),
+        blocks: IndexVec::from(
+            data.into_iter()
                 .enumerate()
-                .map(|(index, ty)| Local {
-                    id: LocalId(index as u32),
-                    ty,
-                    role: match index {
-                        0 => LocalRole::Return,
-                        1 | 2 => LocalRole::Argument,
-                        _ => LocalRole::Temporary,
-                    },
+                .map(|(index, (statements, terminator))| BasicBlock {
+                    cleanup: index >= 4,
+                    statements,
+                    terminator,
                 })
                 .collect::<Vec<_>>(),
-            ),
-            blocks: IndexVec::from(
-                data.into_iter()
-                    .enumerate()
-                    .map(|(index, (statements, terminator))| BasicBlock {
-                        id: BlockId(index as u32),
-                        cleanup: index >= 4,
-                        statements,
-                        terminator,
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-        },
+        ),
         semantic: BodySemantic::Ordinary,
         signature: signature(vec![BOOL, REF_I32], I32),
-    }
+    })
 }
 
 #[test]
@@ -853,10 +851,10 @@ console.log(checks);
         let RTerm::Invoke { normal, .. } = &func.blocks[RBlockId(2)].term else {
             unreachable!()
         };
-        assert_ne!(normal.0, RBlockId(1));
+        assert_ne!(normal.block, RBlockId(1));
         assert!(matches!(
-            func.blocks[normal.0].term,
-            RTerm::Goto(RBlockId(1), _)
+            func.blocks[normal.block].term,
+            RTerm::Goto(ref t) if t.block == RBlockId(1)
         ));
         check_emission(
             &interns,
@@ -894,10 +892,10 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
     let Terminator::Call(mut make) = body.function_blocks()[2].terminator.clone() else {
         unreachable!()
     };
-    make.callee = Callee::Direct {
+    make.callee = Callee::Direct(DirectItemRef {
         item: item(2),
         link_name: interns.intern_str("make"),
-    };
+    });
     make.arguments.clear();
     make.target = Some(BlockId(1));
     make.unwind = Unwind::Cleanup(BlockId(3));
@@ -914,16 +912,16 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
         unwind: Unwind::Continue,
         replace: false,
         async_drop: None,
-        glue: DropGlue::Direct {
+        glue: DropGlue::Direct(DirectItemRef {
             item: item(2),
             link_name: match &body.function_blocks()[4].terminator {
                 Terminator::Drop {
-                    glue: DropGlue::Direct { link_name, .. },
+                    glue: DropGlue::Direct(target),
                     ..
-                } => *link_name,
+                } => target.link_name,
                 _ => unreachable!(),
             },
-        },
+        }),
     };
     let data = vec![
         (
@@ -951,7 +949,6 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
         data.into_iter()
             .enumerate()
             .map(|(index, (statements, terminator))| BasicBlock {
-                id: BlockId(index as u32),
                 cleanup: (3..6).contains(&index),
                 statements,
                 terminator,
@@ -993,12 +990,17 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
     use rcgjs_object::jir::semantic::{Rvalue, Statement, StatementKind};
     let mut interns = world();
     let mut point = interns.types.get(POINT).unwrap().clone();
-    let TypeKind::Adt { variants, .. } = &mut point.kind else {
+    let TypeKind::Adt {
+        kind: rcgjs_object::jir::types::AdtKind::Struct { fields, .. },
+        ..
+    } = &mut point.kind
+    else {
         unreachable!()
     };
-    variants[0].fields[0].ty = UNIT;
+    fields[0].ty = UNIT;
     point.js.fields[0].ty = UNIT;
-    point.layout.size = Some(4);
+    point.layout =
+        rcgjs_object::jir::types::LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
     interns.types.replace(point);
     let mut body = semantic_fixture(&mut interns, 0);
     let Terminator::Call(mut step) = body.function_blocks()[2].terminator.clone() else {
@@ -1019,10 +1021,10 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
         ty: I32,
     };
     let mut cleanup = step.clone();
-    cleanup.callee = Callee::Direct {
+    cleanup.callee = Callee::Direct(DirectItemRef {
         item: item(2),
         link_name: interns.intern_str("cleanup"),
-    };
+    });
     cleanup.target = Some(BlockId(3));
     cleanup.unwind = Unwind::Continue;
     cleanup.destination = Place {
@@ -1030,18 +1032,13 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
         projection: vec![],
         ty: UNIT,
     };
-    cleanup.function = Operand {
-        ty: I32,
-        kind: OperandKind::Constant(Constant::ZeroSized),
-    };
-    body.signature = signature(vec![REF_POINT], UNIT);
-    let (body_locals, body_blocks) = body.as_function_mut().unwrap();
-    *body_locals = IndexVec::from(
+    let fn_body = body.as_fn_mut().unwrap();
+    fn_body.signature = signature(vec![REF_POINT], UNIT);
+    fn_body.locals = IndexVec::from(
         [UNIT, REF_POINT, UNIT, I32]
             .into_iter()
             .enumerate()
             .map(|(index, ty)| Local {
-                id: LocalId(index as u32),
                 ty,
                 role: match index {
                     0 => LocalRole::Return,
@@ -1051,7 +1048,7 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
             })
             .collect::<Vec<_>>(),
     );
-    *body_blocks = IndexVec::from(
+    fn_body.blocks = IndexVec::from(
         [
             Terminator::Call(step),
             Terminator::Return,
@@ -1061,14 +1058,13 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
         .into_iter()
         .enumerate()
         .map(|(index, terminator)| BasicBlock {
-            id: BlockId(index as u32),
             cleanup: index >= 2,
             statements: vec![],
             terminator,
         })
         .collect::<Vec<_>>(),
     );
-    body_blocks[BlockId(1)].statements.push(Statement {
+    fn_body.blocks[BlockId(1)].statements.push(Statement {
         kind: StatementKind::Assign {
             destination: zero_destination,
             value: Rvalue::Use(Operand {
@@ -1165,7 +1161,7 @@ fn synthetic_success_writes_retain_the_call_origin_and_in_cleanup_termination_de
         terminators: (0..body.function_blocks().len())
             .map(|index| OriginId(index as u32))
             .collect(),
-        locals: vec![OriginId(0); body.function_locals().len()],
+        locals: IndexVec::from(vec![OriginId(0); body.function_locals().len()]),
         item_path: interns.intern_str("entry"),
         root: None,
     };
@@ -1173,7 +1169,7 @@ fn synthetic_success_writes_retain_the_call_origin_and_in_cleanup_termination_de
     let RTerm::Invoke { normal, .. } = func.blocks[RBlockId(2)].term.clone() else {
         unreachable!()
     };
-    let operations = &func.blocks[normal.0].plain_ops;
+    let operations = &func.blocks[normal.block].plain_ops;
     assert!(operations
         .iter()
         .any(|op| matches!(op.kind, OpKind::CellStore { .. })));
@@ -1261,7 +1257,7 @@ fn goto_chain_in_invoke_function_never_fuses_across_blocks() {
         I32,
         NO_ORIGIN,
     );
-    b.terminate(entry, RTerm::Goto(mid, Vec::new()));
+    b.terminate(entry, RTerm::Goto(BlockTarget::bare(mid)));
 
     let arg = b.op(
         mid,
@@ -1276,11 +1272,11 @@ fn goto_chain_in_invoke_function_never_fuses_across_blocks() {
     );
     let call_res = b.invoke_op(
         mid,
-        call(&mut interns, "step", vec![arg]),
+        call_throwing(&mut interns, "step", vec![arg]),
         I32,
         NO_ORIGIN,
-        (after, Vec::new()),
-        (cleanup, Vec::new()),
+        BlockTarget::bare(after),
+        BlockTarget::bare(cleanup),
     );
     b.terminate(after, RTerm::Return(Some(call_res)));
     b.effect(cleanup, call(&mut interns, "cleanup", vec![x]), NO_ORIGIN);

@@ -199,19 +199,88 @@ fn source_contents(by_name: &BTreeMap<String, String>, sources: &[String]) -> Ve
         .collect()
 }
 
+/// A single VLQ-encodable source-map segment on a generated line (Source Map v3 / ECMA-426).
+///
+/// Source Map v3 allows only 1-field (unmapped generated column), 4-field (mapped source
+/// position), or 5-field (mapped source position + original identifier name) segments; invalid
+/// combinations such as a symbol name without a source coordinate are unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncodedSegment {
+    /// 1-field segment carrying only a 0-based generated column with no source attribution.
+    GeneratedOnly {
+        /// 0-based column in the generated line.
+        gen_col: u32,
+    },
+    /// 4- or 5-field segment mapping a generated column to an original source coordinate (and
+    /// optional interned original identifier name).
+    Mapped {
+        /// 0-based column in the generated line.
+        gen_col: u32,
+        /// Index into the map's `sources` table (`0` is the blackboxed generated source).
+        source: u32,
+        /// 0-based line in the original source.
+        src_line: u32,
+        /// 0-based column in the original source.
+        src_col: u32,
+        /// Optional index into the map's `names` table.
+        name: Option<u32>,
+    },
+}
+
+impl EncodedSegment {
+    /// Segment attributed to the blackboxed `<rustc_codegen_js generated>` source at 0:0.
+    #[must_use]
+    pub const fn generated_glue(gen_col: u32) -> Self {
+        Self::Mapped {
+            gen_col,
+            source: 0,
+            src_line: 0,
+            src_col: 0,
+            name: None,
+        }
+    }
+
+    /// Converts an interned [`MapSegment`] (whose `src_line` is already 0-based) into a mapped
+    /// [`EncodedSegment`].
+    #[must_use]
+    pub const fn from_map_segment(segment: &MapSegment) -> Self {
+        Self::Mapped {
+            gen_col: segment.col,
+            source: segment.source,
+            src_line: segment.src_line,
+            src_col: segment.src_col,
+            name: segment.name,
+        }
+    }
+
+    /// Returns this segment anchored at a different generated column on the current line.
+    #[must_use]
+    pub const fn at_col(self, gen_col: u32) -> Self {
+        match self {
+            Self::GeneratedOnly { .. } => Self::GeneratedOnly { gen_col },
+            Self::Mapped {
+                source,
+                src_line,
+                src_col,
+                name,
+                ..
+            } => Self::Mapped {
+                gen_col,
+                source,
+                src_line,
+                src_col,
+                name,
+            },
+        }
+    }
+}
+
 /// VLQ-encodes the segments, giving every generated line a mapping at column 0.
 fn encode(program: &str, segments: &[MapSegment], starts: &[u32]) -> String {
     let total = line_count(program);
     let boundaries: std::collections::HashSet<u32> = starts.iter().copied().collect();
 
-    let generated = MapSegment {
-        line: 0,
-        col: 0,
-        source: 0,
-        src_line: 0,
-        src_col: 0,
-        name: None,
-    };
+    let generated = EncodedSegment::generated_glue(0);
 
     let mut out = String::new();
     let mut next = 0usize;
@@ -242,23 +311,18 @@ fn encode(program: &str, segments: &[MapSegment], starts: &[u32]) -> String {
         // a mapping needs no filler: everything before its first column already resolves to the
         // mapping before it, and the indentation is not somewhere a debugger stops.
         if on_line.is_empty() {
-            let filler = MapSegment {
-                line,
-                col: 0,
-                ..carry
-            };
-            cursor.write_segment(&mut out, &filler);
+            cursor.write_segment(&mut out, carry.at_col(0));
             wrote = true;
         }
         for segment in on_line {
             if wrote {
                 out.push(',');
             }
-            cursor.write_segment(&mut out, segment);
+            cursor.write_segment(&mut out, EncodedSegment::from_map_segment(segment));
             wrote = true;
         }
         if let Some(last) = on_line.last() {
-            carry = *last;
+            carry = EncodedSegment::from_map_segment(last);
         }
     }
 
@@ -280,23 +344,38 @@ impl VlqCursor {
         self.col = 0;
     }
 
-    fn write_segment(&mut self, out: &mut String, segment: &MapSegment) {
-        let col = i64::from(segment.col);
-        let source = i64::from(segment.source);
-        let src_line = i64::from(segment.src_line);
-        let src_col = i64::from(segment.src_col);
-        vlq(out, col - self.col);
-        vlq(out, source - self.source);
-        vlq(out, src_line - self.src_line);
-        vlq(out, src_col - self.src_col);
-        self.col = col;
-        self.source = source;
-        self.src_line = src_line;
-        self.src_col = src_col;
-        if let Some(name) = segment.name {
-            let name = i64::from(name);
-            vlq(out, name - self.name);
-            self.name = name;
+    fn write_segment(&mut self, out: &mut String, segment: EncodedSegment) {
+        match segment {
+            EncodedSegment::GeneratedOnly { gen_col } => {
+                let col = i64::from(gen_col);
+                vlq(out, col - self.col);
+                self.col = col;
+            }
+            EncodedSegment::Mapped {
+                gen_col,
+                source,
+                src_line,
+                src_col,
+                name,
+            } => {
+                let col = i64::from(gen_col);
+                let source = i64::from(source);
+                let src_line = i64::from(src_line);
+                let src_col = i64::from(src_col);
+                vlq(out, col - self.col);
+                vlq(out, source - self.source);
+                vlq(out, src_line - self.src_line);
+                vlq(out, src_col - self.src_col);
+                self.col = col;
+                self.source = source;
+                self.src_line = src_line;
+                self.src_col = src_col;
+                if let Some(name) = name {
+                    let name = i64::from(name);
+                    vlq(out, name - self.name);
+                    self.name = name;
+                }
+            }
         }
     }
 }
@@ -426,6 +505,42 @@ mod tests {
         assert_eq!(decode_vlq(lines[1]), vec![0, 0, 0, 0]);
         // The boundary: back to the generated source, which is index 0 and line 0.
         assert_eq!(decode_vlq(lines[2]), vec![0, -1, -9, 0]);
+    }
+
+    #[test]
+    fn encoded_segment_emits_1_4_and_5_field_vlq_deltas() {
+        let mut cursor = VlqCursor::default();
+        let mut seg1 = String::new();
+        cursor.write_segment(&mut seg1, EncodedSegment::GeneratedOnly { gen_col: 4 });
+        assert_eq!(decode_vlq(&seg1), vec![4]);
+
+        let mut seg2 = String::new();
+        cursor.write_segment(
+            &mut seg2,
+            EncodedSegment::Mapped {
+                gen_col: 10,
+                source: 2,
+                src_line: 7,
+                src_col: 3,
+                name: None,
+            },
+        );
+        // Column delta is 10 - 4 = 6; source/line/col start from 0 because GeneratedOnly left
+        // those cursors untouched.
+        assert_eq!(decode_vlq(&seg2), vec![6, 2, 7, 3]);
+
+        let mut seg3 = String::new();
+        cursor.write_segment(
+            &mut seg3,
+            EncodedSegment::Mapped {
+                gen_col: 15,
+                source: 2,
+                src_line: 9,
+                src_col: 1,
+                name: Some(5),
+            },
+        );
+        assert_eq!(decode_vlq(&seg3), vec![5, 0, 2, -2, 5]);
     }
 
     #[test]

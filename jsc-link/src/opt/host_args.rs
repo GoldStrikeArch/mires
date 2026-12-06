@@ -12,8 +12,8 @@ use std::hash::{Hash, Hasher};
 
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{Carrier, Func, OpKind, Root, ValueId};
-use crate::jir::semantic::{Callee, CastKind, ConstTree, HostPayload};
+use crate::jir::repr::{Carrier, Func, OpKind, RCallee, Root, ThrowingOpKind, ValueId};
+use crate::jir::semantic::{CastKind, ConstTree, HostPayload};
 use crate::jir::types::{PinnedBoundary, TypeKind};
 use crate::jir::TypeTable;
 use mires_jsast::host::HostOperation;
@@ -107,10 +107,12 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                 continue;
             };
             let OpKind::Call {
-                callee: Callee::Direct { .. },
-                function: None,
+                callee: RCallee::Direct { .. },
                 track_caller: CallerLocation::None | CallerLocation::NotTracked,
-                host: Some(payload @ HostPayload::Marker { section, .. }),
+                semantic:
+                    rcgjs_object::jir::semantic::CallSemantic::Host(
+                        payload @ HostPayload::Marker { section, .. },
+                    ),
                 args,
                 ..
             } = &op.kind
@@ -169,9 +171,9 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                 };
                 if !matches!(table.get(*slice_ty).map(|ty| &ty.kind), Some(TypeKind::Slice(ty)) if ty == element)
                     || !table.get(*element).is_some_and(|ty| {
-                        ty.meta.boundary == PinnedBoundary::Host
+                        ty.boundary() == PinnedBoundary::Host
                             && !ty.js.needs_clone
-                            && !ty.layout.needs_drop
+                            && !ty.layout.needs_drop()
                     })
                 {
                     return Err(HostArgsDecline::PackElement);
@@ -223,8 +225,8 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                         };
                         func.values[array].ty = ty;
                     }
-                    if let Some(op) = block.op_mut(index) {
-                        op.kind = OpKind::Host { payload, args };
+                    if let Some(mut op) = block.op_mut(index) {
+                        op.set_throwing_kind(ThrowingOpKind::Host { payload, args });
                     }
                     stats.would_lower += 1;
                 }

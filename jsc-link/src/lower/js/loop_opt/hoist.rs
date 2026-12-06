@@ -3,14 +3,19 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
+};
+use mires_jsast::ptr::PtrProp;
 
 use super::super::ast_util::{
     alloc_fresh_local, any_local_expr_in_stmts, collect_written_idents_expr,
     collect_written_idents_stmts_with, count_ident_reads_stmts, exact_u32, expr_has_call,
     expr_has_side_effect, expr_mentions_any_local_ident, expr_mentions_ident, expr_reads_ident,
-    is_panic_callee, is_pure_math_callee, negate_bool_expr, rt_call, rt_member,
-    scan_local_rw_usage, stmts_definitely_diverge, stmts_read_ident, WriteScanMode, TA_CTORS,
+    is_panic_callee, is_pure_math_callee, negate_bool_expr, rt_member, rt_shim_call,
+    rt_shim_member, scan_local_rw_usage, stmts_definitely_diverge, stmts_read_ident,
+    TypedArrayKind, WriteScanMode,
 };
 use super::util::{
     collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts, expr_has_non_panic_call,
@@ -81,6 +86,43 @@ impl LicmState {
         collect_prop_writes_expr(expr, &mut prop_w);
         for (_, p) in prop_w {
             self.invalidate_prop_name(&p);
+        }
+    }
+
+    fn record_unconditional_assign_target(
+        &mut self,
+        lhs: &AssignTarget,
+        local_names: &HashSet<String>,
+    ) {
+        let mut bases = HashSet::new();
+        UncondPropVisitor {
+            bases: &mut bases,
+            nested: Some(&mut self.non_null_props),
+        }
+        .visit_assign_target(lhs);
+        for b in bases {
+            if let Some((orig_obj, orig_prop)) = self.prop_aliases.get(&b).cloned() {
+                self.non_null_props.insert((orig_obj, orig_prop));
+            }
+            self.non_null.insert(b);
+        }
+        let check_sub = |sub: &Expr, st: &mut Self| {
+            if expr_has_mutating_call(sub, local_names) {
+                st.invalidate_calls();
+            }
+            let mut prop_w = HashSet::new();
+            collect_prop_writes_expr(sub, &mut prop_w);
+            for (_, p) in prop_w {
+                st.invalidate_prop_name(&p);
+            }
+        };
+        match lhs {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => check_sub(obj, self),
+            AssignTarget::Index(obj, key) => {
+                check_sub(obj, self);
+                check_sub(key, self);
+            }
         }
     }
 }
@@ -163,6 +205,17 @@ fn static_prop_access(expr: &Expr) -> Option<(&Expr, &str)> {
     }
 }
 
+fn static_target_prop_access(target: &AssignTarget) -> Option<(&Expr, &str)> {
+    match target {
+        AssignTarget::Member(obj, prop) => Some((obj.as_ref(), prop.as_str())),
+        AssignTarget::Index(obj, key) => match key.as_ref() {
+            Expr::Str(prop) => Some((obj.as_ref(), prop.as_str())),
+            _ => None,
+        },
+        AssignTarget::Ident(_) => None,
+    }
+}
+
 fn record_binding_init(
     name: &str,
     init: Option<&Expr>,
@@ -199,7 +252,7 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSe
         }
         Expr::Assign(lhs, rhs) => {
             state.record_unconditional_expr(rhs, local_names);
-            if let Expr::Ident(dst) = lhs.as_ref() {
+            if let AssignTarget::Ident(dst) = lhs {
                 let dst_clone = dst.clone();
                 let alias = static_prop_access(rhs.as_ref()).and_then(|(base, prop)| match base {
                     Expr::Ident(b) => Some((b.clone(), prop.to_owned())),
@@ -216,22 +269,26 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSe
                     }
                 }
             } else {
-                state.record_unconditional_expr(lhs, local_names);
-                match lhs.as_ref() {
-                    Expr::Member(_, prop) => {
-                        state.invalidate_prop_name(prop);
-                    }
-                    Expr::Index(_, key) => match key.as_ref() {
-                        Expr::Str(prop) => state.invalidate_prop_name(prop),
-                        Expr::Member(_, p) if p == mires_jsast::ptr::OFF => {
-                            state.invalidate_calls();
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
+                state.record_unconditional_assign_target(lhs, local_names);
                 let mut written = HashSet::new();
-                collect_written_idents_expr(lhs, &mut written);
+                match lhs {
+                    AssignTarget::Ident(_) => unreachable!(),
+                    AssignTarget::Member(obj, prop) => {
+                        state.invalidate_prop_name(prop);
+                        collect_written_idents_expr(obj, &mut written);
+                    }
+                    AssignTarget::Index(obj, key) => {
+                        match key.as_ref() {
+                            Expr::Str(prop) => state.invalidate_prop_name(prop),
+                            Expr::Member(_, p) if p == mires_jsast::ptr::OFF => {
+                                state.invalidate_calls();
+                            }
+                            _ => {}
+                        }
+                        collect_written_idents_expr(obj, &mut written);
+                        collect_written_idents_expr(key, &mut written);
+                    }
+                }
                 for w in written {
                     state.invalidate_ident(&w);
                 }
@@ -379,13 +436,13 @@ fn hoist_props_switch(
     let mut prop_w = HashSet::new();
     let mut has_call = false;
     for c in cases.iter_mut() {
-        if stmts_have_loop(&c.body) {
+        if stmts_have_loop(c.body()) {
             let mut c_st = state.clone();
-            hoist_props_in_block(&mut c.body, cx, &mut c_st);
+            hoist_props_in_block(c.body_mut(), cx, &mut c_st);
         }
-        collect_written_idents_stmts_with(&c.body, &mut written, WriteScanMode::NON_DIVERGING);
-        collect_any_prop_name_writes_stmts(&c.body, &mut prop_w);
-        has_call |= stmts_have_mutating_call(&c.body, cx.local_names, false);
+        collect_written_idents_stmts_with(c.body(), &mut written, WriteScanMode::NON_DIVERGING);
+        collect_any_prop_name_writes_stmts(c.body(), &mut prop_w);
+        has_call |= stmts_have_mutating_call(c.body(), cx.local_names, false);
     }
     state.invalidate_effects(written, prop_w, has_call);
 }
@@ -597,7 +654,7 @@ fn hoist_loop_field_props(
                 // properties across writes through another alias (`c.len = f`) or calls.
                 cx.escaped_locals.insert(tmp.clone());
                 pre_hoisted_stmts.push(jsast::assign_stmt(
-                    jsast::id(&tmp),
+                    jsast::AssignTarget::ident(&tmp),
                     Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
                 ));
                 if state.non_null_props.contains(&(obj.clone(), prop.clone())) {
@@ -716,7 +773,7 @@ fn hoist_loop_slice_props(
         for (obj, prop) in uncond_cands {
             let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, slice_prop_prefix(&prop));
             pre_hoisted_stmts.push(jsast::assign_stmt(
-                jsast::id(&tmp),
+                jsast::AssignTarget::ident(&tmp),
                 Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
             ));
             subst.insert((obj, prop), tmp);
@@ -732,7 +789,7 @@ fn hoist_loop_slice_props(
                 let tmp =
                     alloc_fresh_local(cx.local_names, cx.extra_decls, slice_prop_prefix(&prop));
                 g_stmts.push(jsast::assign_stmt(
-                    jsast::id(&tmp),
+                    jsast::AssignTarget::ident(&tmp),
                     Expr::Member(Box::new(Expr::Ident(obj.clone())), prop.clone()),
                 ));
                 g_subst.insert((obj, prop), tmp);
@@ -844,23 +901,39 @@ fn is_slice_prop(prop: &str) -> bool {
     )
 }
 
-fn is_non_null_rt_method(name: &str) -> bool {
+fn is_non_null_rt_helper(helper: ShimHelper) -> bool {
     matches!(
-        name,
-        "sfp"
-            | "bstr_bytes"
-            | "str_bytes"
-            | "slice"
-            | "subslice"
-            | "unwindow_slice"
-            | "scale"
-            | "scale_scalar"
-            | "unscale"
-            | "unscale_scalar"
-            | "unscale_pod_scalar"
-    ) || name.starts_with("nv_with_cap_")
-        || name.starts_with("nv_zeroed_")
-        || name.starts_with("nv_from_slice_")
+        helper,
+        ShimHelper::Sfp
+            | ShimHelper::BstrBytes
+            | ShimHelper::StrBytes
+            | ShimHelper::UnwindowSlice
+            | ShimHelper::Scale
+            | ShimHelper::ScaleScalar
+            | ShimHelper::Unscale
+            | ShimHelper::UnscaleScalar
+            | ShimHelper::UnscalePodScalar
+            | ShimHelper::NvWithCapU8
+            | ShimHelper::NvWithCapI8
+            | ShimHelper::NvWithCapU16
+            | ShimHelper::NvWithCapI16
+            | ShimHelper::NvWithCapU32
+            | ShimHelper::NvWithCapI32
+            | ShimHelper::NvWithCapF32
+            | ShimHelper::NvWithCapF64
+            | ShimHelper::NvZeroedU8
+            | ShimHelper::NvZeroedI8
+            | ShimHelper::NvZeroedU16
+            | ShimHelper::NvZeroedI16
+            | ShimHelper::NvZeroedU32
+            | ShimHelper::NvZeroedI32
+            | ShimHelper::NvZeroedF32
+            | ShimHelper::NvZeroedF64
+    )
+}
+
+fn is_non_null_rt_method_name(name: &str) -> bool {
+    ShimHelper::from_name(name).is_some_and(is_non_null_rt_helper)
 }
 
 fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> bool {
@@ -885,9 +958,10 @@ fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> bool {
                     || n.contains("$deref_mut$")
                     || n.contains("$as_slice$")
                     || n.contains("$as_mut_slice$")
-                    || n.strip_prefix("$rt_").is_some_and(is_non_null_rt_method)
+                    || n.strip_prefix("$rt_")
+                        .is_some_and(is_non_null_rt_method_name)
             }
-            _ => rt_member(callee).is_some_and(is_non_null_rt_method),
+            _ => rt_shim_member(callee).is_some_and(is_non_null_rt_helper),
         },
         _ => false,
     }
@@ -899,6 +973,25 @@ struct UncondPropVisitor<'a> {
 }
 
 impl Visit for UncondPropVisitor<'_> {
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let Some((obj, _)) = static_target_prop_access(target) {
+            match obj {
+                Expr::Ident(id) => {
+                    self.bases.insert(id.clone());
+                }
+                other => {
+                    if let Some((Expr::Ident(id), inner_prop)) = static_prop_access(other) {
+                        if let Some(nested) = self.nested.as_deref_mut() {
+                            nested.insert((id.clone(), inner_prop.to_owned()));
+                        }
+                    }
+                }
+            }
+            self.visit_expr(obj);
+            return;
+        }
+        jsast::walk_assign_target(self, target);
+    }
     fn visit_expr(&mut self, expr: &Expr) {
         if let Some((obj, _)) = static_prop_access(expr) {
             match obj {
@@ -919,8 +1012,8 @@ impl Visit for UncondPropVisitor<'_> {
         match expr {
             Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
                 self.visit_expr(r);
-                if !matches!(l.as_ref(), Expr::Ident(_)) {
-                    self.visit_expr(l);
+                if !matches!(l, AssignTarget::Ident(_)) {
+                    self.visit_assign_target(l);
                 }
             }
             Expr::Binary(op, l, r) => {
@@ -976,7 +1069,7 @@ impl Visit for PropReadCollector<'_> {
             Stmt::Switch(d, cases) => {
                 self.visit_expr(d);
                 for c in cases {
-                    self.visit_stmts(&c.body);
+                    self.visit_stmts(c.body());
                 }
             }
             Stmt::FunctionDecl { .. } => {}
@@ -1003,10 +1096,10 @@ impl Visit for PropReadCollector<'_> {
                         if hw.starts_with("$hw_") && hb.starts_with("$hb_")
                 ) => {}
             Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Some((base, _)) = static_prop_access(lhs.as_ref()) {
+                if let Some((base, _)) = static_target_prop_access(lhs) {
                     self.visit_expr(base);
                 } else {
-                    self.visit_expr(lhs);
+                    self.visit_assign_target(lhs);
                 }
                 self.visit_expr(rhs);
             }
@@ -1070,14 +1163,16 @@ fn propagate_loop_slice_aliases_expr(
                 }
             }
             if let Expr::Call(callee, args) = expr {
-                if rt_member(callee) == Some("unwindow") && matches!(args.len(), 1 | 2) {
-                    if let Expr::Ident(id) = &mut args[0] {
+                if rt_shim_member(callee) == Some(ShimHelper::Unwindow)
+                    && matches!(args.len(), 1 | 2)
+                {
+                    if let ArgOrElem::Value(Expr::Ident(id)) = &mut args[0] {
                         if let Some(inv) = self.aliases.get(id) {
                             *id = inv.clone();
                         }
                     }
                     for a in args.iter_mut().skip(1) {
-                        self.visit_expr_mut(a);
+                        self.visit_expr_mut(a.expr_mut());
                     }
                     return;
                 }
@@ -1104,16 +1199,15 @@ fn propagate_loop_slice_aliases_expr(
             match expr {
                 Expr::Arrow(..) => {}
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let Expr::Member(base, _) = lhs.as_mut() {
-                        self.visit_expr_mut(base);
-                    } else if let Expr::Index(base, key) = lhs.as_mut() {
-                        if matches!(key.as_ref(), Expr::Str(_)) {
+                    match lhs {
+                        AssignTarget::Ident(_) => {}
+                        AssignTarget::Member(base, _) => self.visit_expr_mut(base),
+                        AssignTarget::Index(base, key) => {
                             self.visit_expr_mut(base);
-                        } else {
-                            self.visit_expr_mut(lhs);
+                            if !matches!(key.as_ref(), Expr::Str(_)) {
+                                self.visit_expr_mut(key);
+                            }
                         }
-                    } else {
-                        self.visit_expr_mut(lhs);
                     }
                     self.visit_expr_mut(rhs);
                 }
@@ -1142,30 +1236,35 @@ fn propagate_loop_slice_aliases_assign(
         }
         Expr::Assign(lhs, rhs) => {
             propagate_loop_slice_aliases_expr(rhs, aliases, local_names);
-            if let Expr::Ident(dst) = lhs.as_ref() {
-                let dst = dst.clone();
-                aliases.remove(&dst);
-                if let Expr::Ident(src) = rhs.as_ref() {
-                    if !assigned_in_loop.contains(src) && src != &dst {
-                        aliases.insert(dst, src.clone());
+            match lhs {
+                AssignTarget::Ident(dst) => {
+                    let dst = dst.clone();
+                    aliases.remove(&dst);
+                    if let Expr::Ident(src) = rhs.as_ref() {
+                        if !assigned_in_loop.contains(src) && src != &dst {
+                            aliases.insert(dst, src.clone());
+                        }
                     }
                 }
-            } else {
-                if let Expr::Member(base, _) = lhs.as_mut() {
+                AssignTarget::Member(base, _) => {
                     propagate_loop_slice_aliases_expr(base, aliases, local_names);
-                } else if let Expr::Index(base, key) = lhs.as_mut() {
-                    if matches!(key.as_ref(), Expr::Str(_)) {
-                        propagate_loop_slice_aliases_expr(base, aliases, local_names);
-                    } else {
-                        propagate_loop_slice_aliases_expr(lhs, aliases, local_names);
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(base, &mut w);
+                    for k in w {
+                        aliases.remove(&k);
                     }
-                } else {
-                    propagate_loop_slice_aliases_expr(lhs, aliases, local_names);
                 }
-                let mut w = HashSet::new();
-                collect_written_idents_expr(lhs, &mut w);
-                for k in w {
-                    aliases.remove(&k);
+                AssignTarget::Index(base, key) => {
+                    propagate_loop_slice_aliases_expr(base, aliases, local_names);
+                    if !matches!(key.as_ref(), Expr::Str(_)) {
+                        propagate_loop_slice_aliases_expr(key, aliases, local_names);
+                    }
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(base, &mut w);
+                    collect_written_idents_expr(key, &mut w);
+                    for k in w {
+                        aliases.remove(&k);
+                    }
                 }
             }
         }
@@ -1234,7 +1333,7 @@ fn propagate_loop_slice_aliases_stmts(
             Stmt::Block(b) => {
                 propagate_loop_slice_aliases_stmts(b, assigned_in_loop, local_names, aliases);
             }
-            Stmt::LoopForever(_, b) => {
+            Stmt::LoopForever(b) => {
                 let mut w = HashSet::new();
                 collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
                 for k in &w {
@@ -1265,7 +1364,7 @@ fn propagate_loop_slice_aliases_stmts(
                             &mut b_al,
                         );
                     }
-                    Stmt::LoopForever(_, b) => {
+                    Stmt::LoopForever(b) => {
                         let mut w = HashSet::new();
                         collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
                         for k in &w {
@@ -1380,7 +1479,7 @@ fn collect_first_eval_prop_bases_expr(
             }
             collect_first_eval_prop_bases_expr(r, local_names, out)
         }
-        Expr::Assign(lhs, rhs) if matches!(lhs.as_ref(), Expr::Ident(id) if local_names.contains(id)) => {
+        Expr::Assign(AssignTarget::Ident(id), rhs) if local_names.contains(id) => {
             collect_first_eval_prop_bases_expr(rhs, local_names, out)
         }
         Expr::Seq(items) => {
@@ -1397,7 +1496,10 @@ fn collect_first_eval_prop_bases_expr(
                 || collect_first_eval_prop_bases_expr(callee, local_names, out);
             if callee_safe {
                 for a in args {
-                    if !collect_first_eval_prop_bases_expr(a, local_names, out) {
+                    let Some(ae) = a.as_value() else {
+                        break;
+                    };
+                    if !collect_first_eval_prop_bases_expr(ae, local_names, out) {
                         break;
                     }
                 }
@@ -1472,7 +1574,7 @@ fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSet<String>)>
                 (c.clone(), then_b.as_slice())
             }
             [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
-                if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
+                if matches!(fl, AssignTarget::Ident(fn_) if fn_ == fu)
                     && !expr_has_side_effect(fr)
                     && stmts_definitely_exit_loop(else_b, lp.label) =>
             {
@@ -1516,8 +1618,10 @@ fn is_fresh_unaliased_rhs(expr: &Expr) -> bool {
     match expr {
         Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
         Expr::Call(callee, _) => match callee.as_ref() {
-            Expr::Ident(n) => n.strip_prefix("$rt_").is_some_and(is_non_null_rt_method),
-            _ => rt_member(callee).is_some_and(is_non_null_rt_method),
+            Expr::Ident(n) => n
+                .strip_prefix("$rt_")
+                .is_some_and(is_non_null_rt_method_name),
+            _ => rt_shim_member(callee).is_some_and(is_non_null_rt_helper),
         },
         _ => false,
     }
@@ -1572,10 +1676,17 @@ fn collect_escaped_idents_stmts(
                     self.escaped.insert(id.clone());
                 }
                 Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
-                    if let Expr::Ident(dst) = l.as_ref() {
-                        self.record_def(dst, r);
-                    } else {
-                        self.visit_expr(l);
+                    match l {
+                        AssignTarget::Ident(dst) => {
+                            self.record_def(dst, r);
+                        }
+                        _ if matches!(
+                            static_target_prop_access(l),
+                            Some((Expr::Ident(_), p)) if is_slice_prop(p)
+                        ) => {}
+                        _ => {
+                            self.visit_assign_target(l);
+                        }
                     }
                     if !matches!(static_prop_access(r.as_ref()), Some((Expr::Ident(_), p)) if is_slice_prop(p))
                     {
@@ -1586,7 +1697,7 @@ fn collect_escaped_idents_stmts(
                     if !is_panic_callee(c) {
                         self.visit_expr(c);
                         for a in args {
-                            self.visit_expr(a);
+                            self.visit_expr(a.expr());
                         }
                     }
                 }
@@ -1637,18 +1748,18 @@ impl Visit for PropWriteCollector<'_> {
             return;
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-            match lhs.as_ref() {
-                Expr::Member(obj, prop) => {
+            match lhs {
+                AssignTarget::Member(obj, prop) => {
                     if let Expr::Ident(id) = obj.as_ref() {
                         self.0.insert((id.clone(), prop.clone()));
                     }
                 }
-                Expr::Index(obj, key) => {
+                AssignTarget::Index(obj, key) => {
                     if let (Expr::Ident(id), Expr::Str(prop)) = (obj.as_ref(), key.as_ref()) {
                         self.0.insert((id.clone(), prop.clone()));
                     }
                 }
-                _ => {}
+                AssignTarget::Ident(_) => {}
             }
         }
         jsast::walk_expr(self, expr);
@@ -1681,16 +1792,15 @@ fn replace_hoisted_props_stmt(stmt: &mut Stmt, subst: &HashMap<(String, String),
             match expr {
                 Expr::Arrow(..) => {}
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let Expr::Member(base, _) = lhs.as_mut() {
-                        self.visit_expr_mut(base);
-                    } else if let Expr::Index(base, key) = lhs.as_mut() {
-                        if matches!(key.as_ref(), Expr::Str(_)) {
+                    match lhs {
+                        AssignTarget::Ident(_) => {}
+                        AssignTarget::Member(base, _) => self.visit_expr_mut(base),
+                        AssignTarget::Index(base, key) => {
                             self.visit_expr_mut(base);
-                        } else {
-                            self.visit_expr_mut(lhs);
+                            if !matches!(key.as_ref(), Expr::Str(_)) {
+                                self.visit_expr_mut(key);
+                            }
                         }
-                    } else {
-                        self.visit_expr_mut(lhs);
                     }
                     self.visit_expr_mut(rhs);
                 }
@@ -1723,8 +1833,16 @@ fn count_all_ident_reads_in_fn(stmts: &[Stmt]) -> (HashMap<String, usize>, bool)
                     *self.reads.entry(id.clone()).or_default() += 1;
                 }
                 Expr::Assign(lhs, rhs) => {
-                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
-                        self.visit_expr(lhs);
+                    if !matches!(lhs, AssignTarget::Ident(_)) {
+                        self.visit_assign_target(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let AssignTarget::Ident(id) = lhs {
+                        *self.reads.entry(id.clone()).or_default() += 1;
+                    } else {
+                        self.visit_assign_target(lhs);
                     }
                     self.visit_expr(rhs);
                 }
@@ -1741,7 +1859,8 @@ fn count_all_ident_reads_in_fn(stmts: &[Stmt]) -> (HashMap<String, usize>, bool)
 }
 
 fn is_typed_array_ctor_name(name: &str) -> bool {
-    TA_CTORS.contains(&name) || matches!(name, "BigInt64Array" | "BigUint64Array")
+    TypedArrayKind::from_ctor_name(name).is_some()
+        || matches!(name, "BigInt64Array" | "BigUint64Array")
 }
 
 fn flatten_and_terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -1797,21 +1916,27 @@ fn expr_is_pure_raw_array_cond(expr: &Expr, p: &str, local_names: &HashSet<Strin
                     self.visit_expr(r)
                 }
                 Expr::Member(obj, prop)
-                    if matches!(prop.as_str(), "$b" | "$o" | "$w" | "constructor" | "length") =>
+                    if matches!(
+                        PtrProp::from_name(prop),
+                        Some(PtrProp::Buf | PtrProp::Off | PtrProp::Window)
+                    ) || matches!(prop.as_str(), "constructor" | "length") =>
                 {
                     self.visit_expr(obj)
                 }
                 Expr::Call(callee, args)
-                    if args.len() == 1
-                        && matches!(
-                            callee.as_ref(),
-                            Expr::Member(obj, prop)
-                                if prop == "isView"
-                                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
-                                    && !self.local_names.contains("ArrayBuffer")
-                        ) =>
+                    if matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, prop)
+                            if prop == "isView"
+                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                                && !self.local_names.contains("ArrayBuffer")
+                    ) =>
                 {
-                    self.visit_expr(&args[0])
+                    if let [ArgOrElem::Value(arg0)] = args.as_slice() {
+                        self.visit_expr(arg0)
+                    } else {
+                        ControlFlow::Break(())
+                    }
                 }
                 _ => ControlFlow::Break(()),
             }
@@ -1828,12 +1953,12 @@ fn expr_is_raw_array_subarray(expr: &Expr, p: &str) -> bool {
         let Expr::Member(obj, prop) = callee.as_ref() else {
             return false;
         };
-        if prop != "subarray"
-            || args.len() != 2
-            || !is_member_of_ident(obj, p, mires_jsast::ptr::BUF)
-        {
+        if prop != "subarray" || !is_member_of_ident(obj, p, mires_jsast::ptr::BUF) {
             return false;
         }
+        let [ArgOrElem::Value(a0), ArgOrElem::Value(a1)] = args.as_slice() else {
+            return false;
+        };
         let ok_arg = |a: &Expr| -> bool {
             is_member_of_ident(a, p, mires_jsast::ptr::OFF)
                 || matches!(
@@ -1843,7 +1968,7 @@ fn expr_is_raw_array_subarray(expr: &Expr, p: &str) -> bool {
                             && matches!(r.as_ref(), Expr::Num(_))
                 )
         };
-        ok_arg(&args[0]) && ok_arg(&args[1])
+        ok_arg(a0) && ok_arg(a1)
     };
     if is_subarray_call(expr) {
         return true;
@@ -1884,21 +2009,18 @@ fn match_raw_array_to_ref_ident<'a>(
     let Expr::Cond(cond, then_e, else_e) = expr else {
         return None;
     };
-    let ("array_ref", args) = rt_call(else_e)? else {
+    let (ShimHelper::ArrayRef, args) = rt_shim_call(else_e)? else {
         return None;
     };
-    if !(args.len() == 2 || args.len() == 3) {
-        return None;
-    }
-    let Expr::Ident(p) = &args[0] else {
-        return None;
+    let p = match args {
+        [ArgOrElem::Value(Expr::Ident(p)), ArgOrElem::Value(Expr::Num(n))]
+        | [ArgOrElem::Value(Expr::Ident(p)), ArgOrElem::Value(Expr::Num(n)), ArgOrElem::Value(Expr::Num(_))]
+            if n.is_finite() && *n >= 1.0 =>
+        {
+            p
+        }
+        _ => return None,
     };
-    if !matches!(&args[1], Expr::Num(n) if n.is_finite() && *n >= 1.0) {
-        return None;
-    }
-    if args.len() == 3 && !matches!(&args[2], Expr::Num(_)) {
-        return None;
-    }
     let mut terms = Vec::new();
     flatten_and_terms(cond, &mut terms);
     if terms.len() < 5 {
@@ -1928,15 +2050,16 @@ fn match_raw_array_to_ref_ident<'a>(
     let t3_ok = matches!(
         terms[3],
         Expr::Call(callee, cargs)
-            if cargs.len() == 1
-                && is_member_of_ident(&cargs[0], p, mires_jsast::ptr::BUF)
-                && matches!(
-                    callee.as_ref(),
-                    Expr::Member(obj, prop)
-                        if prop == "isView"
-                            && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
-                            && !local_names.contains("ArrayBuffer")
-                )
+            if matches!(
+                cargs.as_slice(),
+                [ArgOrElem::Value(a0)] if is_member_of_ident(a0, p, mires_jsast::ptr::BUF)
+            ) && matches!(
+                callee.as_ref(),
+                Expr::Member(obj, prop)
+                    if prop == "isView"
+                        && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                        && !local_names.contains("ArrayBuffer")
+            )
     );
     let t4_ok = matches!(
         terms[4],
@@ -1968,6 +2091,15 @@ fn replace_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
         to: &'a str,
     }
     impl VisitMut for Renamer<'_> {
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            if let AssignTarget::Ident(id) = target {
+                if id == self.from {
+                    *id = self.to.to_owned();
+                }
+                return;
+            }
+            jsast::walk_assign_target_mut(self, target);
+        }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if let Expr::Ident(id) = expr {
                 if id == self.from {
@@ -2041,7 +2173,10 @@ impl TryVisit for MutatingCallFinder<'_> {
                 if is_panic_callee(callee) {
                     return ControlFlow::Continue(());
                 }
-                let is_readonly_rt = matches!(rt_member(callee), Some("unwindow" | "array_ref"));
+                let is_readonly_rt = matches!(
+                    rt_shim_member(callee),
+                    Some(ShimHelper::Unwindow | ShimHelper::ArrayRef)
+                );
                 let is_pure_array_check = matches!(
                     callee.as_ref(),
                     Expr::Member(obj, prop)
@@ -2060,7 +2195,10 @@ impl TryVisit for MutatingCallFinder<'_> {
                     return ControlFlow::Break(());
                 }
                 for a in args {
-                    self.visit_expr(a)?;
+                    let Some(ae) = a.as_value() else {
+                        return ControlFlow::Break(());
+                    };
+                    self.visit_expr(ae)?;
                 }
                 ControlFlow::Continue(())
             }
@@ -2146,16 +2284,14 @@ impl Visit for UnwindowFieldCollector<'_> {
                 return;
             }
         }
-        if let Expr::Assign(lhs, rhs) = expr {
-            if let Expr::Ident(dst) = lhs.as_ref() {
-                self.record_assign(dst, rhs);
-            }
+        if let Expr::Assign(AssignTarget::Ident(dst), rhs) = expr {
+            self.record_assign(dst, rhs);
         }
         if let Some(p) = match_raw_array_to_ref_ident(expr, self.local_names) {
             self.target_idents.insert(p.to_owned());
         }
-        if let Some(("unwindow", args)) = rt_call(expr) {
-            if let Some(arg0) = args.first() {
+        if let Some((ShimHelper::Unwindow, args)) = rt_shim_call(expr) {
+            if let Some(ArgOrElem::Value(arg0)) = args.first() {
                 if let Some((Expr::Ident(obj), prop)) = static_prop_access(arg0) {
                     if is_hoistable_field_prop(prop) {
                         self.out.insert((obj.clone(), prop.to_owned()));
@@ -2275,43 +2411,42 @@ fn resolve_window_expr_target(
     None
 }
 
-/// Matches `($t = __rt.unwindow(arg0[, width]), $t.$b)[$t.$o (+ idx)?]`.
+/// Matches `($t = __rt.unwindow(arg0[, width]), $t.$b)` + `$t.$o (+ idx)?`.
 /// Returns `(temp_name, arg0)`.
-fn match_unwindow_index(expr: &Expr) -> Option<(&str, &Expr)> {
-    let Expr::Index(base, key) = expr else {
-        return None;
-    };
-    let Expr::Seq(items) = base.as_ref() else {
+fn match_unwindow_index_parts<'a>(base: &'a Expr, key: &'a Expr) -> Option<(&'a str, &'a Expr)> {
+    let Expr::Seq(items) = base else {
         return None;
     };
     if items.len() != 2 {
         return None;
     }
-    let Expr::Assign(lhs, rhs) = &items[0] else {
-        return None;
-    };
-    let Expr::Ident(t) = lhs.as_ref() else {
+    let Expr::Assign(AssignTarget::Ident(t), rhs) = &items[0] else {
         return None;
     };
     if !is_member_of_ident(&items[1], t, mires_jsast::ptr::BUF) {
         return None;
     }
-    let ("unwindow", args) = rt_call(rhs)? else {
+    let (ShimHelper::Unwindow, args) = rt_shim_call(rhs)? else {
         return None;
     };
-    if args.is_empty() || args.len() > 2 || expr_mentions_ident(&args[0], t) {
-        return None;
-    }
-    if args.len() == 2 && (expr_has_side_effect(&args[1]) || expr_mentions_ident(&args[1], t)) {
-        return None;
-    }
+    let arg0 = match args {
+        [ArgOrElem::Value(a0)] if !expr_mentions_ident(a0, t) => a0,
+        [ArgOrElem::Value(a0), ArgOrElem::Value(a1)]
+            if !expr_mentions_ident(a0, t)
+                && !expr_has_side_effect(a1)
+                && !expr_mentions_ident(a1, t) =>
+        {
+            a0
+        }
+        _ => return None,
+    };
     let key_ok = is_member_of_ident(key, t, mires_jsast::ptr::OFF)
         || matches!(
-            key.as_ref(),
+            key,
             Expr::Binary(BinOp::Add, l, r)
                 if is_member_of_ident(l, t, mires_jsast::ptr::OFF) && !expr_mentions_ident(r, t)
         );
-    key_ok.then_some((t.as_str(), &args[0]))
+    key_ok.then_some((t.as_str(), arg0))
 }
 
 const RAW_ARR_PLACEHOLDER: &str = "$__win_p__";
@@ -2362,7 +2497,7 @@ fn materialize_window_target(
             } else {
                 jsast::cond(is_object_check(obj), load, jsast::undefined())
             };
-            pre_hoisted_stmts.push(jsast::assign_stmt(jsast::id(&hp), rhs));
+            pre_hoisted_stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(&hp), rhs));
             field_temps.insert(target.clone(), hp.clone());
             hp
         }
@@ -2380,11 +2515,20 @@ fn materialize_window_target(
                 Expr::Member(Box::new(jsast::id(&mid)), p2.clone()),
                 jsast::undefined(),
             );
-            pre_hoisted_stmts.push(jsast::assign_stmt(jsast::id(&hp), rhs));
+            pre_hoisted_stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(&hp), rhs));
             field_temps.insert(target.clone(), hp.clone());
             hp
         }
     }
+}
+
+trait WindowHandler {
+    fn on_expr(&mut self, expr: &mut Expr, aliases: &HashMap<String, WindowTarget>) -> bool;
+    fn on_assign_target(
+        &mut self,
+        target: &mut AssignTarget,
+        aliases: &HashMap<String, WindowTarget>,
+    ) -> bool;
 }
 
 struct WindowAliasCfg<'a> {
@@ -2409,25 +2553,46 @@ impl WindowAliasCfg<'_> {
         }
     }
 
-    fn visit_expr_mut<F>(
+    fn visit_assign_target_mut<H: WindowHandler>(
+        &self,
+        target: &mut AssignTarget,
+        aliases: &HashMap<String, WindowTarget>,
+        handler: &mut H,
+    ) {
+        if handler.on_assign_target(target, aliases) {
+            return;
+        }
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(obj, _) => self.visit_expr_mut(obj, aliases, handler),
+            AssignTarget::Index(obj, idx) => {
+                self.visit_expr_mut(obj, aliases, handler);
+                self.visit_expr_mut(idx, aliases, handler);
+            }
+        }
+    }
+
+    fn visit_expr_mut<H: WindowHandler>(
         &self,
         expr: &mut Expr,
         aliases: &HashMap<String, WindowTarget>,
-        on_expr: &mut F,
-    ) where
-        F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool,
-    {
-        if on_expr(expr, aliases) || matches!(expr, Expr::Arrow(..)) {
+        handler: &mut H,
+    ) {
+        if handler.on_expr(expr, aliases) || matches!(expr, Expr::Arrow(..)) {
             return;
         }
-        struct Sub<'a, 'b, F> {
+        struct Sub<'a, 'b, H> {
             cfg: &'a WindowAliasCfg<'b>,
             aliases: &'a HashMap<String, WindowTarget>,
-            on_expr: &'a mut F,
+            handler: &'a mut H,
         }
-        impl<F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool> VisitMut for Sub<'_, '_, F> {
+        impl<H: WindowHandler> VisitMut for Sub<'_, '_, H> {
+            fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+                self.cfg
+                    .visit_assign_target_mut(target, self.aliases, self.handler);
+            }
             fn visit_expr_mut(&mut self, e: &mut Expr) {
-                self.cfg.visit_expr_mut(e, self.aliases, self.on_expr);
+                self.cfg.visit_expr_mut(e, self.aliases, self.handler);
             }
             fn visit_stmt_mut(&mut self, _: &mut Stmt) {}
         }
@@ -2435,42 +2600,49 @@ impl WindowAliasCfg<'_> {
             &mut Sub {
                 cfg: self,
                 aliases,
-                on_expr,
+                handler,
             },
             expr,
         );
     }
 
-    fn step_expr_mut<F>(
+    fn step_expr_mut<H: WindowHandler>(
         &self,
         expr: &mut Expr,
         aliases: &mut HashMap<String, WindowTarget>,
-        on_expr: &mut F,
-    ) where
-        F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool,
-    {
+        handler: &mut H,
+    ) {
         match expr {
             Expr::Seq(items) => {
                 for item in items {
-                    self.step_expr_mut(item, aliases, on_expr);
+                    self.step_expr_mut(item, aliases, handler);
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                self.visit_expr_mut(rhs, aliases, on_expr);
-                if let Expr::Ident(dst) = lhs.as_ref() {
+                self.visit_expr_mut(rhs, aliases, handler);
+                if let AssignTarget::Ident(dst) = lhs {
                     let dst = dst.clone();
                     self.update_alias(&dst, rhs, aliases);
                 } else {
-                    self.visit_expr_mut(lhs, aliases, on_expr);
+                    self.visit_assign_target_mut(lhs, aliases, handler);
                     let mut w = HashSet::new();
-                    collect_written_idents_expr(lhs, &mut w);
+                    match lhs {
+                        AssignTarget::Ident(_) => unreachable!(),
+                        AssignTarget::Member(obj, _) => {
+                            collect_written_idents_expr(obj, &mut w);
+                        }
+                        AssignTarget::Index(obj, idx) => {
+                            collect_written_idents_expr(obj, &mut w);
+                            collect_written_idents_expr(idx, &mut w);
+                        }
+                    }
                     for k in w {
                         aliases.remove(&k);
                     }
                 }
             }
             other => {
-                self.visit_expr_mut(other, aliases, on_expr);
+                self.visit_expr_mut(other, aliases, handler);
                 let mut w = HashSet::new();
                 collect_written_idents_expr(other, &mut w);
                 for k in w {
@@ -2480,32 +2652,28 @@ impl WindowAliasCfg<'_> {
         }
     }
 
-    fn visit_stmts_mut<F>(
+    fn visit_stmts_mut<H: WindowHandler>(
         &self,
         stmts: &mut [Stmt],
         aliases: &mut HashMap<String, WindowTarget>,
-        on_expr: &mut F,
-    ) where
-        F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool,
-    {
+        handler: &mut H,
+    ) {
         for stmt in stmts {
-            self.visit_stmt_mut(stmt, aliases, on_expr);
+            self.visit_stmt_mut(stmt, aliases, handler);
         }
     }
 
-    fn visit_stmt_mut<F>(
+    fn visit_stmt_mut<H: WindowHandler>(
         &self,
         stmt: &mut Stmt,
         aliases: &mut HashMap<String, WindowTarget>,
-        on_expr: &mut F,
-    ) where
-        F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool,
-    {
+        handler: &mut H,
+    ) {
         match stmt {
             Stmt::FunctionDecl { .. } => {}
-            Stmt::ExprStmt(e) => self.step_expr_mut(e, aliases, on_expr),
+            Stmt::ExprStmt(e) => self.step_expr_mut(e, aliases, handler),
             Stmt::Let(dst, Some(rhs)) | Stmt::Const(dst, rhs) => {
-                self.visit_expr_mut(rhs, aliases, on_expr);
+                self.visit_expr_mut(rhs, aliases, handler);
                 let dst = dst.clone();
                 self.update_alias(&dst, rhs, aliases);
             }
@@ -2515,7 +2683,7 @@ impl WindowAliasCfg<'_> {
             Stmt::Lets(decls) => {
                 for (dst, init) in decls {
                     if let Some(rhs) = init {
-                        self.visit_expr_mut(rhs, aliases, on_expr);
+                        self.visit_expr_mut(rhs, aliases, handler);
                         let dst = dst.clone();
                         self.update_alias(&dst, rhs, aliases);
                     } else {
@@ -2524,7 +2692,7 @@ impl WindowAliasCfg<'_> {
                 }
             }
             Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-                self.visit_expr_mut(e, aliases, on_expr);
+                self.visit_expr_mut(e, aliases, handler);
                 let mut w = HashSet::new();
                 collect_written_idents_expr(e, &mut w);
                 for k in w {
@@ -2532,17 +2700,17 @@ impl WindowAliasCfg<'_> {
                 }
             }
             Stmt::If(c, a, b) => {
-                self.visit_expr_mut(c, aliases, on_expr);
+                self.visit_expr_mut(c, aliases, handler);
                 let mut cw = HashSet::new();
                 collect_written_idents_expr(c, &mut cw);
                 for k in cw {
                     aliases.remove(&k);
                 }
                 let mut a_al = aliases.clone();
-                self.visit_stmts_mut(a, &mut a_al, on_expr);
+                self.visit_stmts_mut(a, &mut a_al, handler);
                 if let Some(eb) = b {
                     let mut b_al = aliases.clone();
-                    self.visit_stmts_mut(eb, &mut b_al, on_expr);
+                    self.visit_stmts_mut(eb, &mut b_al, handler);
                 }
                 let mut w = HashSet::new();
                 collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
@@ -2553,15 +2721,15 @@ impl WindowAliasCfg<'_> {
                     aliases.remove(&k);
                 }
             }
-            Stmt::Block(b) => self.visit_stmts_mut(b, aliases, on_expr),
-            Stmt::LoopForever(_, b) => {
+            Stmt::Block(b) => self.visit_stmts_mut(b, aliases, handler),
+            Stmt::LoopForever(b) => {
                 let mut w = HashSet::new();
                 collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
                 for k in &w {
                     aliases.remove(k);
                 }
                 let mut inner_al = aliases.clone();
-                self.visit_stmts_mut(b, &mut inner_al, on_expr);
+                self.visit_stmts_mut(b, &mut inner_al, handler);
             }
             Stmt::While(c, b) => {
                 let mut w = HashSet::new();
@@ -2570,19 +2738,19 @@ impl WindowAliasCfg<'_> {
                 for k in &w {
                     aliases.remove(k);
                 }
-                self.visit_expr_mut(c, aliases, on_expr);
+                self.visit_expr_mut(c, aliases, handler);
                 let mut inner_al = aliases.clone();
-                self.visit_stmts_mut(b, &mut inner_al, on_expr);
+                self.visit_stmts_mut(b, &mut inner_al, handler);
             }
             Stmt::Labeled(_, inner) => {
                 match inner.as_mut() {
                     Stmt::Block(b) => {
                         let mut b_al = aliases.clone();
-                        self.visit_stmts_mut(b, &mut b_al, on_expr);
+                        self.visit_stmts_mut(b, &mut b_al, handler);
                     }
                     other => {
                         let mut inner_al = aliases.clone();
-                        self.visit_stmt_mut(other, &mut inner_al, on_expr);
+                        self.visit_stmt_mut(other, &mut inner_al, handler);
                     }
                 }
                 let mut w = HashSet::new();
@@ -2596,29 +2764,31 @@ impl WindowAliasCfg<'_> {
                 }
             }
             Stmt::Switch(d, cases) => {
-                self.visit_expr_mut(d, aliases, on_expr);
+                self.visit_expr_mut(d, aliases, handler);
                 let mut w = HashSet::new();
                 collect_written_idents_expr(d, &mut w);
                 for case in cases.iter() {
-                    collect_written_idents_stmts_with(&case.body, &mut w, WriteScanMode::ALL);
+                    collect_written_idents_stmts_with(case.body(), &mut w, WriteScanMode::ALL);
                 }
                 for k in &w {
                     aliases.remove(k);
                 }
                 for case in cases {
-                    for t in &mut case.tests {
-                        self.visit_expr_mut(t, aliases, on_expr);
+                    for t in case.tests_mut() {
+                        self.visit_expr_mut(t, aliases, handler);
                     }
                     let mut c_al = aliases.clone();
-                    self.visit_stmts_mut(&mut case.body, &mut c_al, on_expr);
+                    self.visit_stmts_mut(case.body_mut(), &mut c_al, handler);
                 }
             }
-            Stmt::TryCatch { body, handler, .. } => {
+            Stmt::TryCatch {
+                body, handler: h, ..
+            } => {
                 aliases.clear();
                 let mut b_al = HashMap::new();
-                self.visit_stmts_mut(body, &mut b_al, on_expr);
+                self.visit_stmts_mut(body, &mut b_al, handler);
                 let mut h_al = HashMap::new();
-                self.visit_stmts_mut(handler, &mut h_al, on_expr);
+                self.visit_stmts_mut(h, &mut h_al, handler);
             }
             other => {
                 let mut w = HashSet::new();
@@ -2634,17 +2804,184 @@ impl WindowAliasCfg<'_> {
         }
     }
 
-    fn visit_loop_mut<F>(&self, loop_stmt: &mut Stmt, on_expr: &mut F)
-    where
-        F: FnMut(&mut Expr, &HashMap<String, WindowTarget>) -> bool,
-    {
+    fn visit_loop_mut<H: WindowHandler>(&self, loop_stmt: &mut Stmt, handler: &mut H) {
         if let Some(lp) = loop_stmt.as_loop_mut() {
             let mut aliases = HashMap::new();
             if let Some(c) = lp.cond {
-                self.visit_expr_mut(c, &aliases, on_expr);
+                self.visit_expr_mut(c, &aliases, handler);
             }
-            self.visit_stmts_mut(lp.body, &mut aliases, on_expr);
+            self.visit_stmts_mut(lp.body, &mut aliases, handler);
         }
+    }
+}
+
+struct WindowCollectHandler<'a> {
+    cfg: &'a WindowAliasCfg<'a>,
+    fn_ident_reads: &'a HashMap<String, usize>,
+    unwindow_targets: &'a mut HashSet<WindowTarget>,
+    raw_array_cands: &'a mut HashMap<String, (WindowTarget, Expr, Expr)>,
+}
+
+impl WindowCollectHandler<'_> {
+    fn record_unwindow(
+        &mut self,
+        base: &Expr,
+        key: &Expr,
+        aliases: &HashMap<String, WindowTarget>,
+    ) {
+        if let Some((t, arg0)) = match_unwindow_index_parts(base, key) {
+            if self.fn_ident_reads.get(t).copied() == Some(2) {
+                if let Some(target) = resolve_window_expr_target(
+                    arg0,
+                    self.cfg.assigned_in_loop,
+                    self.cfg.any_prop_name_written,
+                    self.cfg.local_names,
+                    aliases,
+                ) {
+                    self.unwindow_targets.insert(target);
+                }
+            }
+        }
+    }
+}
+
+impl WindowHandler for WindowCollectHandler<'_> {
+    fn on_expr(&mut self, expr: &mut Expr, aliases: &HashMap<String, WindowTarget>) -> bool {
+        if let Expr::Index(base, key) = &*expr {
+            self.record_unwindow(base, key, aliases);
+        }
+        if let Some(p) = match_raw_array_to_ref_ident(expr, self.cfg.local_names).map(str::to_owned)
+        {
+            if let Some(target) = resolve_window_expr_target(
+                &Expr::Ident(p.clone()),
+                self.cfg.assigned_in_loop,
+                self.cfg.any_prop_name_written,
+                self.cfg.local_names,
+                aliases,
+            ) {
+                if let Expr::Cond(cond, then_e, _) = &*expr {
+                    let (key, norm_cond, norm_then) = raw_array_cand_key(&target, &p, cond, then_e);
+                    self.raw_array_cands
+                        .entry(key)
+                        .or_insert((target, norm_cond, norm_then));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_assign_target(
+        &mut self,
+        target: &mut AssignTarget,
+        aliases: &HashMap<String, WindowTarget>,
+    ) -> bool {
+        if let AssignTarget::Index(base, key) = target {
+            self.record_unwindow(base, key, aliases);
+        }
+        false
+    }
+}
+
+struct WindowRewriteHandler<'a> {
+    cfg: &'a WindowAliasCfg<'a>,
+    fn_ident_reads: &'a HashMap<String, usize>,
+    unwindow_map: &'a HashMap<WindowTarget, (String, String, String)>,
+    raw_arr_map: &'a HashMap<String, String>,
+}
+
+impl WindowRewriteHandler<'_> {
+    fn rewrite_unwindow_parts(
+        &mut self,
+        base: &mut Expr,
+        key: &mut Expr,
+        aliases: &HashMap<String, WindowTarget>,
+    ) -> bool {
+        if self.unwindow_map.is_empty() {
+            return false;
+        }
+        let matched = match_unwindow_index_parts(base, key).and_then(|(t, arg0)| {
+            if self.fn_ident_reads.get(t).copied() == Some(2) {
+                let target = resolve_window_expr_target(
+                    arg0,
+                    self.cfg.assigned_in_loop,
+                    self.cfg.any_prop_name_written,
+                    self.cfg.local_names,
+                    aliases,
+                )?;
+                self.unwindow_map.get(&target).cloned()
+            } else {
+                None
+            }
+        });
+        let Some((hw, hb, ho)) = matched else {
+            return false;
+        };
+        let orig_base = std::mem::replace(base, Expr::Undefined);
+        let orig_key = std::mem::replace(key, Expr::Undefined);
+        *base = jsast::cond(jsast::id(&hw), jsast::id(&hb), orig_base);
+        let cfg = self.cfg;
+        *key = match orig_key {
+            Expr::Binary(BinOp::Add, off_member, mut idx) => {
+                cfg.visit_expr_mut(&mut idx, aliases, self);
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::cond(jsast::id(&hw), jsast::id(&ho), *off_member),
+                    *idx,
+                )
+            }
+            off_member => jsast::cond(jsast::id(&hw), jsast::id(&ho), off_member),
+        };
+        true
+    }
+}
+
+impl WindowHandler for WindowRewriteHandler<'_> {
+    fn on_expr(&mut self, expr: &mut Expr, aliases: &HashMap<String, WindowTarget>) -> bool {
+        if !self.raw_arr_map.is_empty() {
+            if let Some(p) = match_raw_array_to_ref_ident(expr, self.cfg.local_names) {
+                let p_owned = p.to_owned();
+                if let Some(target) = resolve_window_expr_target(
+                    &Expr::Ident(p_owned.clone()),
+                    self.cfg.assigned_in_loop,
+                    self.cfg.any_prop_name_written,
+                    self.cfg.local_names,
+                    aliases,
+                ) {
+                    if let Expr::Cond(cond, then_e, _) = expr {
+                        let (key, _, _) = raw_array_cand_key(&target, &p_owned, cond, then_e);
+                        if let Some(ha) = self.raw_arr_map.get(&key) {
+                            let placeholder = Expr::Undefined;
+                            let Expr::Cond(_, _, else_e) = std::mem::replace(expr, placeholder)
+                            else {
+                                unreachable!()
+                            };
+                            *expr = jsast::cond(
+                                jsast::binary(BinOp::StrictNe, jsast::id(ha), jsast::undefined()),
+                                jsast::id(ha),
+                                *else_e,
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Expr::Index(base, key) = expr {
+            return self.rewrite_unwindow_parts(base, key, aliases);
+        }
+        false
+    }
+
+    fn on_assign_target(
+        &mut self,
+        target: &mut AssignTarget,
+        aliases: &HashMap<String, WindowTarget>,
+    ) -> bool {
+        if let AssignTarget::Index(base, key) = target {
+            return self.rewrite_unwindow_parts(base, key, aliases);
+        }
+        false
     }
 }
 
@@ -2682,41 +3019,13 @@ fn hoist_loop_window_ops(
             any_prop_name_written: &analysis.any_prop_name_written,
             local_names: cx.local_names,
         };
-        cfg.visit_loop_mut(loop_stmt, &mut |expr, aliases| {
-            if let Some((t, arg0)) = match_unwindow_index(expr) {
-                if cx.fn_ident_reads.get(t).copied() == Some(2) {
-                    if let Some(target) = resolve_window_expr_target(
-                        arg0,
-                        cfg.assigned_in_loop,
-                        cfg.any_prop_name_written,
-                        cfg.local_names,
-                        aliases,
-                    ) {
-                        unwindow_targets.insert(target);
-                    }
-                }
-            }
-            if let Some(p) = match_raw_array_to_ref_ident(expr, cfg.local_names).map(str::to_owned)
-            {
-                if let Some(target) = resolve_window_expr_target(
-                    &Expr::Ident(p.clone()),
-                    cfg.assigned_in_loop,
-                    cfg.any_prop_name_written,
-                    cfg.local_names,
-                    aliases,
-                ) {
-                    if let Expr::Cond(cond, then_e, _) = &*expr {
-                        let (key, norm_cond, norm_then) =
-                            raw_array_cand_key(&target, &p, cond, then_e);
-                        raw_array_cands
-                            .entry(key)
-                            .or_insert((target, norm_cond, norm_then));
-                    }
-                    return true;
-                }
-            }
-            false
-        });
+        let mut handler = WindowCollectHandler {
+            cfg: &cfg,
+            fn_ident_reads: &cx.fn_ident_reads,
+            unwindow_targets: &mut unwindow_targets,
+            raw_array_cands: &mut raw_array_cands,
+        };
+        cfg.visit_loop_mut(loop_stmt, &mut handler);
     }
 
     if unwindow_targets.is_empty() && raw_array_cands.is_empty() {
@@ -2747,9 +3056,9 @@ fn hoist_loop_window_ops(
                 jsast::undefined(),
             ),
         );
-        pre_hoisted_stmts.push(jsast::assign_stmt(jsast::id(&hw), is_win));
+        pre_hoisted_stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(&hw), is_win));
         pre_hoisted_stmts.push(jsast::assign_stmt(
-            jsast::id(&hb),
+            jsast::AssignTarget::ident(&hb),
             jsast::cond(
                 jsast::id(&hw),
                 jsast::member(jsast::id(&val_id), mires_jsast::ptr::BUF),
@@ -2757,7 +3066,7 @@ fn hoist_loop_window_ops(
             ),
         ));
         pre_hoisted_stmts.push(jsast::assign_stmt(
-            jsast::id(&ho),
+            jsast::AssignTarget::ident(&ho),
             jsast::cond(
                 jsast::id(&hw),
                 jsast::member(jsast::id(&val_id), mires_jsast::ptr::OFF),
@@ -2783,7 +3092,7 @@ fn hoist_loop_window_ops(
         replace_ident_in_expr(&mut then_e, RAW_ARR_PLACEHOLDER, &val_id);
         let ha = alloc_fresh_local(cx.local_names, cx.extra_decls, "$ha_");
         pre_hoisted_stmts.push(jsast::assign_stmt(
-            jsast::id(&ha),
+            jsast::AssignTarget::ident(&ha),
             jsast::cond(cond, then_e, jsast::undefined()),
         ));
         raw_arr_map.insert(key, ha);
@@ -2794,101 +3103,13 @@ fn hoist_loop_window_ops(
         any_prop_name_written: &analysis.any_prop_name_written,
         local_names: cx.local_names,
     };
-    fn rewrite_window_expr(
-        expr: &mut Expr,
-        aliases: &HashMap<String, WindowTarget>,
-        cfg: &WindowAliasCfg<'_>,
-        fn_ident_reads: &HashMap<String, usize>,
-        unwindow_map: &HashMap<WindowTarget, (String, String, String)>,
-        raw_arr_map: &HashMap<String, String>,
-    ) -> bool {
-        if !raw_arr_map.is_empty() {
-            if let Some(p) = match_raw_array_to_ref_ident(expr, cfg.local_names) {
-                let p_owned = p.to_owned();
-                if let Some(target) = resolve_window_expr_target(
-                    &Expr::Ident(p_owned.clone()),
-                    cfg.assigned_in_loop,
-                    cfg.any_prop_name_written,
-                    cfg.local_names,
-                    aliases,
-                ) {
-                    if let Expr::Cond(cond, then_e, _) = expr {
-                        let (key, _, _) = raw_array_cand_key(&target, &p_owned, cond, then_e);
-                        if let Some(ha) = raw_arr_map.get(&key) {
-                            let placeholder = Expr::Undefined;
-                            let Expr::Cond(_, _, else_e) = std::mem::replace(expr, placeholder)
-                            else {
-                                unreachable!()
-                            };
-                            *expr = jsast::cond(
-                                jsast::binary(BinOp::StrictNe, jsast::id(ha), jsast::undefined()),
-                                jsast::id(ha),
-                                *else_e,
-                            );
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        if !unwindow_map.is_empty() {
-            let matched = match_unwindow_index(expr).and_then(|(t, arg0)| {
-                if fn_ident_reads.get(t).copied() == Some(2) {
-                    let target = resolve_window_expr_target(
-                        arg0,
-                        cfg.assigned_in_loop,
-                        cfg.any_prop_name_written,
-                        cfg.local_names,
-                        aliases,
-                    )?;
-                    unwindow_map.get(&target).cloned()
-                } else {
-                    None
-                }
-            });
-            if let Some((hw, hb, ho)) = matched {
-                let placeholder = Expr::Undefined;
-                let Expr::Index(base, key) = std::mem::replace(expr, placeholder) else {
-                    unreachable!()
-                };
-                let new_base = jsast::cond(jsast::id(&hw), jsast::id(&hb), *base);
-                let new_key = match *key {
-                    Expr::Binary(BinOp::Add, off_member, mut idx) => {
-                        cfg.visit_expr_mut(&mut idx, aliases, &mut |e, al| {
-                            rewrite_window_expr(
-                                e,
-                                al,
-                                cfg,
-                                fn_ident_reads,
-                                unwindow_map,
-                                raw_arr_map,
-                            )
-                        });
-                        jsast::binary(
-                            BinOp::Add,
-                            jsast::cond(jsast::id(&hw), jsast::id(&ho), *off_member),
-                            *idx,
-                        )
-                    }
-                    off_member => jsast::cond(jsast::id(&hw), jsast::id(&ho), off_member),
-                };
-                *expr = jsast::index(new_base, new_key);
-                return true;
-            }
-        }
-        false
-    }
-
-    cfg.visit_loop_mut(loop_stmt, &mut |expr, aliases| {
-        rewrite_window_expr(
-            expr,
-            aliases,
-            &cfg,
-            &cx.fn_ident_reads,
-            &unwindow_map,
-            &raw_arr_map,
-        )
-    });
+    let mut handler = WindowRewriteHandler {
+        cfg: &cfg,
+        fn_ident_reads: &cx.fn_ident_reads,
+        unwindow_map: &unwindow_map,
+        raw_arr_map: &raw_arr_map,
+    };
+    cfg.visit_loop_mut(loop_stmt, &mut handler);
 }
 
 // =================================================================================================
@@ -2927,18 +3148,18 @@ fn split_seq_stmts_in_block(block: &mut Vec<Stmt>) {
                     split_seq_stmts_in_block(eb);
                 }
             }
-            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+            Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                 split_seq_stmts_in_block(b);
             }
             Stmt::Labeled(_, inner) => match inner.as_mut() {
-                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                     split_seq_stmts_in_block(b);
                 }
                 _ => {}
             },
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    split_seq_stmts_in_block(&mut c.body);
+                    split_seq_stmts_in_block(c.body_mut());
                 }
             }
             _ => {}
@@ -2972,7 +3193,10 @@ fn match_slice_obj_fields(expr: &Expr) -> Option<(&Expr, &Expr, Option<&Expr>)> 
 }
 
 fn is_bstr_bytes_call(expr: &Expr) -> bool {
-    matches!(rt_call(expr), Some(("bstr_bytes" | "bstr_bytes_const", _)))
+    matches!(
+        rt_shim_call(expr),
+        Some((ShimHelper::BstrBytes | ShimHelper::BstrBytesConst, _))
+    )
 }
 
 /// Checks if `expr` is a clean slice expression given currently known `clean_slices` and
@@ -2995,15 +3219,24 @@ fn is_clean_slice_expr(
         return is_clean_slice_expr(t, clean_slices, clean_bufs)
             && is_clean_slice_expr(e, clean_slices, clean_bufs);
     }
-    if let Some((method, args)) = rt_call(expr) {
-        if matches!(method, "sfp" | "slice_from_parts") && args.len() >= 2 {
+    if let Some((helper, args)) = rt_shim_call(expr) {
+        if matches!(helper, ShimHelper::Sfp | ShimHelper::SliceFromParts) {
             // `slice_from_parts(p, len, 1)` or `sfp(p, len)`: clean if `p` is clean and byte arg
             // is absent or `1` (u8 byte slice).
-            let byte_ok = args.len() == 2 || exact_u32(&args[2]) == Some(1);
-            return byte_ok && is_clean_slice_expr(&args[0], clean_slices, clean_bufs);
+            return match args {
+                [ArgOrElem::Value(a0), ArgOrElem::Value(_)] => {
+                    is_clean_slice_expr(a0, clean_slices, clean_bufs)
+                }
+                [ArgOrElem::Value(a0), ArgOrElem::Value(_), ArgOrElem::Value(a2)] => {
+                    exact_u32(a2) == Some(1) && is_clean_slice_expr(a0, clean_slices, clean_bufs)
+                }
+                _ => false,
+            };
         }
-        if method == "byte_slice_ref" && args.len() == 1 {
-            return is_clean_slice_expr(&args[0], clean_slices, clean_bufs);
+        if helper == ShimHelper::ByteSliceRef {
+            if let [ArgOrElem::Value(a0)] = args {
+                return is_clean_slice_expr(a0, clean_slices, clean_bufs);
+            }
         }
     }
     false
@@ -3109,27 +3342,31 @@ fn simplify_clean_bstr_slice_ops(stmts: &mut [Stmt], local_names: &HashSet<Strin
                 return;
             }
             match expr {
-                Expr::Assign(lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
+                Expr::Assign(lhs, rhs) => match lhs {
+                    AssignTarget::Ident(n) => {
                         self.writes
                             .entry(n.clone())
                             .or_default()
                             .push(rhs.as_ref().clone());
-                    } else if let Expr::Member(obj, _) = lhs.as_ref() {
+                    }
+                    AssignTarget::Member(obj, _) => {
                         if let Expr::Ident(n) = obj.as_ref() {
                             self.prop_mutated.insert(n.clone());
                         }
                     }
-                }
-                Expr::CompoundAssign(_, lhs, _) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
+                    AssignTarget::Index(..) => {}
+                },
+                Expr::CompoundAssign(_, lhs, _) => match lhs {
+                    AssignTarget::Ident(n) => {
                         self.prop_mutated.insert(n.clone());
-                    } else if let Expr::Member(obj, _) = lhs.as_ref() {
+                    }
+                    AssignTarget::Member(obj, _) => {
                         if let Expr::Ident(n) = obj.as_ref() {
                             self.prop_mutated.insert(n.clone());
                         }
                     }
-                }
+                    AssignTarget::Index(..) => {}
+                },
                 _ => {}
             }
             jsast::walk_expr(self, expr);
@@ -3316,39 +3553,47 @@ fn resolve_clean_ptr_parts(
     }
 }
 
-fn subst_slice_fields_expr(expr: &mut Expr, fields: &HashMap<String, (Expr, Expr, Option<Expr>)>) {
-    struct Sub<'a>(&'a HashMap<String, (Expr, Expr, Option<Expr>)>);
-    impl VisitMut for Sub<'_> {
-        fn visit_expr_mut(&mut self, e: &mut Expr) {
-            if matches!(e, Expr::Arrow(..)) {
-                return;
-            }
-            if let Expr::Member(obj, prop) = e {
-                if let Expr::Ident(id) = obj.as_ref() {
-                    if let Some((b, o, l)) = self.0.get(id) {
-                        if prop == mires_jsast::ptr::BUF && is_cheap_slice_field_expr(b) {
-                            *e = b.clone();
-                            return;
-                        }
-                        if prop == mires_jsast::ptr::OFF && is_cheap_slice_field_expr(o) {
-                            *e = o.clone();
-                            return;
-                        }
-                        if prop == mires_jsast::ptr::LEN {
-                            if let Some(len_e) = l {
-                                if is_cheap_slice_field_expr(len_e) {
-                                    *e = len_e.clone();
-                                    return;
-                                }
+struct SliceFieldSub<'a>(&'a HashMap<String, (Expr, Expr, Option<Expr>)>);
+impl VisitMut for SliceFieldSub<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if matches!(e, Expr::Arrow(..)) {
+            return;
+        }
+        if let Expr::Member(obj, prop) = e {
+            if let Expr::Ident(id) = obj.as_ref() {
+                if let Some((b, o, l)) = self.0.get(id) {
+                    if prop == mires_jsast::ptr::BUF && is_cheap_slice_field_expr(b) {
+                        *e = b.clone();
+                        return;
+                    }
+                    if prop == mires_jsast::ptr::OFF && is_cheap_slice_field_expr(o) {
+                        *e = o.clone();
+                        return;
+                    }
+                    if prop == mires_jsast::ptr::LEN {
+                        if let Some(len_e) = l {
+                            if is_cheap_slice_field_expr(len_e) {
+                                *e = len_e.clone();
+                                return;
                             }
                         }
                     }
                 }
             }
-            jsast::walk_expr_mut(self, e);
         }
+        jsast::walk_expr_mut(self, e);
     }
-    Sub(fields).visit_expr_mut(expr);
+}
+
+fn subst_slice_fields_expr(expr: &mut Expr, fields: &HashMap<String, (Expr, Expr, Option<Expr>)>) {
+    SliceFieldSub(fields).visit_expr_mut(expr);
+}
+
+fn subst_slice_fields_assign_target(
+    target: &mut AssignTarget,
+    fields: &HashMap<String, (Expr, Expr, Option<Expr>)>,
+) {
+    SliceFieldSub(fields).visit_assign_target_mut(target);
 }
 
 fn simplify_clean_slice_expr(
@@ -3358,29 +3603,39 @@ fn simplify_clean_slice_expr(
     fields: &HashMap<String, (Expr, Expr, Option<Expr>)>,
 ) {
     // 1. Simplify `__rt.byte_slice_ref(x)` -> `x` when `x` is clean.
-    if let Some(("byte_slice_ref", args)) = rt_call(expr) {
-        if args.len() == 1 && is_clean_slice_expr(&args[0], clean_slices, clean_bufs) {
-            let mut inner = args[0].clone();
+    if let Some((ShimHelper::ByteSliceRef, [ArgOrElem::Value(arg0)])) = rt_shim_call(expr) {
+        if is_clean_slice_expr(arg0, clean_slices, clean_bufs) {
+            let mut inner = arg0.clone();
             simplify_clean_slice_expr(&mut inner, clean_slices, clean_bufs, fields);
             *expr = inner;
             return;
         }
     }
     // 2. Simplify `__rt.slice_from_parts(p, len, 1)` / `__rt.sfp(p, len)` -> `{ $b, $o, $l }`.
-    if let Some((method, args)) = rt_call(expr) {
-        let byte_ok = (method == "sfp" && args.len() == 2)
-            || (method == "slice_from_parts"
-                && (args.len() == 2 || (args.len() == 3 && exact_u32(&args[2]) == Some(1))));
-        if byte_ok && is_clean_slice_expr(&args[0], clean_slices, clean_bufs) {
-            if let Some((b, o)) = resolve_clean_ptr_parts(&args[0], fields) {
-                let mut len = args[1].clone();
-                subst_slice_fields_expr(&mut len, fields);
-                *expr = jsast::object_of(vec![
-                    (mires_jsast::ptr::BUF, b),
-                    (mires_jsast::ptr::OFF, o),
-                    (mires_jsast::ptr::LEN, len),
-                ]);
-                return;
+    if let Some((helper, args)) = rt_shim_call(expr) {
+        let matched_pair = match (helper, args) {
+            (
+                ShimHelper::Sfp | ShimHelper::SliceFromParts,
+                [ArgOrElem::Value(a0), ArgOrElem::Value(a1)],
+            ) => Some((a0, a1)),
+            (
+                ShimHelper::SliceFromParts,
+                [ArgOrElem::Value(a0), ArgOrElem::Value(a1), ArgOrElem::Value(a2)],
+            ) if exact_u32(a2) == Some(1) => Some((a0, a1)),
+            _ => None,
+        };
+        if let Some((a0, a1)) = matched_pair {
+            if is_clean_slice_expr(a0, clean_slices, clean_bufs) {
+                if let Some((b, o)) = resolve_clean_ptr_parts(a0, fields) {
+                    let mut len = a1.clone();
+                    subst_slice_fields_expr(&mut len, fields);
+                    *expr = jsast::object_of(vec![
+                        (mires_jsast::ptr::BUF, b),
+                        (mires_jsast::ptr::OFF, o),
+                        (mires_jsast::ptr::LEN, len),
+                    ]);
+                    return;
+                }
             }
         }
     }
@@ -3411,7 +3666,7 @@ fn simplify_clean_slice_block(
             Stmt::FunctionDecl { .. } => {}
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
                 simplify_clean_slice_expr(rhs, clean_slices, clean_bufs, fields);
-                if let Expr::Ident(dst) = lhs.as_ref() {
+                if let AssignTarget::Ident(dst) = lhs {
                     let dst = dst.clone();
                     let new_entry = match_slice_obj_fields(rhs).and_then(|(b, o, l)| {
                         (!expr_has_side_effect(b)
@@ -3430,7 +3685,7 @@ fn simplify_clean_slice_block(
                         fields.insert(dst, entry);
                     }
                 } else {
-                    subst_slice_fields_expr(lhs, fields);
+                    subst_slice_fields_assign_target(lhs, fields);
                     fields.clear();
                 }
             }
@@ -3486,7 +3741,7 @@ fn simplify_clean_slice_block(
                     fields,
                 );
             }
-            Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+            Stmt::LoopForever(b) | Stmt::While(_, b) => {
                 fields.clear();
                 let mut inner_fields = HashMap::new();
                 simplify_clean_slice_block(b, clean_slices, clean_bufs, &mut inner_fields);
@@ -3521,7 +3776,9 @@ fn is_sinkable_pure_rhs(expr: &Expr) -> bool {
             is_sinkable_pure_rhs(c) && is_sinkable_pure_rhs(t) && is_sinkable_pure_rhs(e)
         }
         Expr::Object(entries) => entries.iter().all(|(_, v)| is_sinkable_pure_rhs(v)),
-        Expr::Array(items) => items.iter().all(is_sinkable_pure_rhs),
+        Expr::Array(items) => items
+            .iter()
+            .all(|it| it.as_value().is_some_and(is_sinkable_pure_rhs)),
         // Member read on a pure base (`u.$b`, `C.$o`, `e.$l`) is pure when the base is non-null
         // (verified by caller or same-block def).
         Expr::Member(obj, prop) => {
@@ -3626,13 +3883,19 @@ fn stmts_have_any_call(stmts: &[Stmt]) -> bool {
 /// Checks whether a speculative `__rt.slice_from_parts`/`__rt.sfp`/`__rt.byte_slice_ref` call is
 /// dominated in side-effects by another call of the same kind in `between` on the same buffer.
 fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
-    let Some((method, args)) = rt_call(rhs) else {
+    let Some((helper, args)) = rt_shim_call(rhs) else {
         return false;
     };
-    if !matches!(method, "slice_from_parts" | "sfp" | "byte_slice_ref") {
+    if !matches!(
+        helper,
+        ShimHelper::SliceFromParts | ShimHelper::Sfp | ShimHelper::ByteSliceRef
+    ) {
         return false;
     }
-    if !args.iter().all(is_sinkable_pure_rhs) {
+    if !args
+        .iter()
+        .all(|a| a.as_value().is_some_and(is_sinkable_pure_rhs))
+    {
         return false;
     }
     // Check that `between` contains another `slice_from_parts`/`sfp`/`byte_slice_ref` call
@@ -3641,7 +3904,7 @@ fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
     let mut has_matching_call = false;
     let mut has_other_call = false;
     struct CallScan<'a> {
-        want_method: &'a str,
+        want_helper: ShimHelper,
         has_matching: &'a mut bool,
         has_other: &'a mut bool,
     }
@@ -3656,13 +3919,18 @@ fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
                 return;
             }
             if let Expr::Call(..) = expr {
-                if let Some((m, _)) = rt_call(expr) {
-                    if m == self.want_method
-                        || (matches!(self.want_method, "slice_from_parts" | "sfp")
-                            && matches!(m, "slice_from_parts" | "sfp"))
+                if let Some((h, _)) = rt_shim_call(expr) {
+                    if h == self.want_helper
+                        || (matches!(
+                            self.want_helper,
+                            ShimHelper::SliceFromParts | ShimHelper::Sfp
+                        ) && matches!(h, ShimHelper::SliceFromParts | ShimHelper::Sfp))
                     {
                         *self.has_matching = true;
-                    } else if !matches!(m, "slice_from_parts" | "sfp" | "byte_slice_ref") {
+                    } else if !matches!(
+                        h,
+                        ShimHelper::SliceFromParts | ShimHelper::Sfp | ShimHelper::ByteSliceRef
+                    ) {
                         *self.has_other = true;
                     }
                 } else {
@@ -3673,7 +3941,7 @@ fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
         }
     }
     CallScan {
-        want_method: method,
+        want_helper: helper,
         has_matching: &mut has_matching_call,
         has_other: &mut has_other_call,
     }
@@ -3745,18 +4013,16 @@ fn sink_speculative_loop_stmts(stmts: &mut [Stmt], local_names: &HashSet<String>
     impl DeadPureSweep<'_> {
         fn prune_block(&self, block: &mut Vec<Stmt>) {
             block.retain(|s| {
-                if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = s {
-                    if let Expr::Ident(dst) = lhs.as_ref() {
-                        if self.local_names.contains(dst)
-                            && is_sinkable_pure_rhs(rhs)
-                            && !expr_reads_any_member_or_index(rhs)
-                            && self
-                                .usage
-                                .get(dst)
-                                .is_some_and(|u| u.reads == 0 && !u.in_closure && !u.shadowed)
-                        {
-                            return false;
-                        }
+                if let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = s {
+                    if self.local_names.contains(dst)
+                        && is_sinkable_pure_rhs(rhs)
+                        && !expr_reads_any_member_or_index(rhs)
+                        && self
+                            .usage
+                            .get(dst)
+                            .is_some_and(|u| u.reads == 0 && !u.in_closure && !u.shadowed)
+                    {
+                        return false;
                     }
                 }
                 true
@@ -3769,11 +4035,11 @@ fn sink_speculative_loop_stmts(stmts: &mut [Stmt], local_names: &HashSet<String>
                             self.prune_block(eb);
                         }
                     }
-                    Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                         self.prune_block(b);
                     }
                     Stmt::Labeled(_, inner) => match inner.as_mut() {
-                        Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                        Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                             self.prune_block(b);
                         }
                         _ => {}
@@ -3831,10 +4097,8 @@ fn sink_in_loop_block(
             while k > 0 {
                 k -= 1;
                 let sink_decision = (|| -> Option<bool> {
-                    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &block[k] else {
-                        return None;
-                    };
-                    let Expr::Ident(dst) = lhs.as_ref() else {
+                    let Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(dst), rhs)) = &block[k]
+                    else {
                         return None;
                     };
                     if !local_names.contains(dst) {
@@ -3949,18 +4213,18 @@ fn sink_in_loop_block(
                     sink_in_loop_block(eb, local_names, usage);
                 }
             }
-            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+            Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                 sink_in_loop_block(b, local_names, usage);
             }
             Stmt::Labeled(_, inner) => match inner.as_mut() {
-                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
                     sink_in_loop_block(b, local_names, usage);
                 }
                 _ => {}
             },
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    sink_in_loop_block(&mut c.body, local_names, usage);
+                    sink_in_loop_block(c.body_mut(), local_names, usage);
                 }
             }
             _ => {}
@@ -3971,6 +4235,7 @@ fn sink_in_loop_block(
 
 #[cfg(test)]
 mod licm_tests {
+    use super::super::super::ast_util::call_rt;
     use super::*;
 
     #[test]
@@ -3981,264 +4246,261 @@ mod licm_tests {
     fn bstr_split_loop_sinks_speculative_slices_and_eliminates_hot_allocs() {
         // Byte-slice `split_at` + `split_first` loop rooted at `__rt.bstr_bytes`.
         let mut body = vec![
-            jsast::assign_stmt(jsast::id("d"), jsast::num(0.0)),
+            jsast::assign_stmt(jsast::AssignTarget::ident("d"), jsast::num(0.0)),
             jsast::assign_stmt(
-                jsast::id("e"),
-                jsast::rt_call("bstr_bytes", vec![jsast::id("b")]),
+                jsast::AssignTarget::ident("e"),
+                call_rt(ShimHelper::BstrBytes, vec![jsast::id("b")]),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    jsast::assign_stmt(
-                        jsast::id("z"),
-                        jsast::member(jsast::id("e"), mires_jsast::ptr::LEN),
-                    ),
-                    Stmt::If(
-                        jsast::binary(BinOp::Lt, jsast::id("d"), jsast::id("z")),
-                        vec![
-                            jsast::assign_stmt(
-                                jsast::id("ao"),
-                                jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+            Stmt::LoopForever(vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("z"),
+                    jsast::member(jsast::id("e"), mires_jsast::ptr::LEN),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::Lt, jsast::id("d"), jsast::id("z")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("ao"),
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::BUF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("aq"),
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("ap"),
+                            jsast::member(jsast::id("e"), mires_jsast::ptr::LEN),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("h"),
+                            jsast::object_of(vec![
+                                (mires_jsast::ptr::BUF, jsast::id("ao")),
+                                (mires_jsast::ptr::OFF, jsast::id("aq")),
+                                (mires_jsast::ptr::LEN, jsast::id("ap")),
+                            ]),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("u"),
+                            call_rt(
+                                ShimHelper::SliceFromParts,
+                                vec![jsast::id("h"), jsast::id("d"), jsast::num(1.0)],
                             ),
-                            jsast::assign_stmt(
-                                jsast::id("aq"),
-                                jsast::member(jsast::id("e"), mires_jsast::ptr::OFF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("ap"),
-                                jsast::member(jsast::id("e"), mires_jsast::ptr::LEN),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("h"),
-                                jsast::object_of(vec![
-                                    (mires_jsast::ptr::BUF, jsast::id("ao")),
-                                    (mires_jsast::ptr::OFF, jsast::id("aq")),
-                                    (mires_jsast::ptr::LEN, jsast::id("ap")),
-                                ]),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("u"),
-                                jsast::rt_call(
-                                    "slice_from_parts",
-                                    vec![jsast::id("h"), jsast::id("d"), jsast::num(1.0)],
-                                ),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("ar"),
-                                jsast::member(jsast::id("u"), mires_jsast::ptr::BUF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("at"),
-                                jsast::member(jsast::id("u"), mires_jsast::ptr::OFF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("as"),
-                                jsast::member(jsast::id("u"), mires_jsast::ptr::LEN),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("v"),
-                                jsast::rt_call(
-                                    "slice_from_parts",
-                                    vec![
-                                        jsast::cond(
-                                            jsast::binary(
-                                                BinOp::StrictEq,
-                                                jsast::id("d"),
-                                                jsast::num(0.0),
-                                            ),
-                                            jsast::id("h"),
-                                            jsast::object_of(vec![
-                                                (
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("ar"),
+                            jsast::member(jsast::id("u"), mires_jsast::ptr::BUF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("at"),
+                            jsast::member(jsast::id("u"), mires_jsast::ptr::OFF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("as"),
+                            jsast::member(jsast::id("u"), mires_jsast::ptr::LEN),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("v"),
+                            call_rt(
+                                ShimHelper::SliceFromParts,
+                                vec![
+                                    jsast::cond(
+                                        jsast::binary(
+                                            BinOp::StrictEq,
+                                            jsast::id("d"),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::id("h"),
+                                        jsast::object_of(vec![
+                                            (
+                                                mires_jsast::ptr::BUF,
+                                                jsast::member(
+                                                    jsast::id("h"),
                                                     mires_jsast::ptr::BUF,
+                                                ),
+                                            ),
+                                            (
+                                                mires_jsast::ptr::OFF,
+                                                jsast::binary(
+                                                    BinOp::Add,
                                                     jsast::member(
                                                         jsast::id("h"),
-                                                        mires_jsast::ptr::BUF,
+                                                        mires_jsast::ptr::OFF,
                                                     ),
+                                                    jsast::id("d"),
                                                 ),
+                                            ),
+                                            (
+                                                mires_jsast::ptr::SCALE,
+                                                jsast::member(
+                                                    jsast::id("h"),
+                                                    mires_jsast::ptr::SCALE,
+                                                ),
+                                            ),
+                                        ]),
+                                    ),
+                                    jsast::binary(
+                                        BinOp::UShr,
+                                        jsast::binary(BinOp::Sub, jsast::id("z"), jsast::id("d")),
+                                        jsast::num(0.0),
+                                    ),
+                                    jsast::num(1.0),
+                                ],
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("au"),
+                            jsast::member(jsast::id("v"), mires_jsast::ptr::BUF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("aw"),
+                            jsast::member(jsast::id("v"), mires_jsast::ptr::OFF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("av"),
+                            jsast::member(jsast::id("v"), mires_jsast::ptr::LEN),
+                        ),
+                        Stmt::ExprStmt(Expr::Seq(vec![
+                            jsast::assign(
+                                jsast::AssignTarget::ident("A"),
+                                call_rt(
+                                    ShimHelper::ByteSliceRef,
+                                    vec![jsast::object_of(vec![
+                                        (mires_jsast::ptr::BUF, jsast::id("ar")),
+                                        (mires_jsast::ptr::OFF, jsast::id("at")),
+                                        (mires_jsast::ptr::LEN, jsast::id("as")),
+                                    ])],
+                                ),
+                            ),
+                            jsast::assign(
+                                jsast::AssignTarget::ident("B"),
+                                call_rt(
+                                    ShimHelper::ByteSliceRef,
+                                    vec![jsast::object_of(vec![
+                                        (mires_jsast::ptr::BUF, jsast::id("au")),
+                                        (mires_jsast::ptr::OFF, jsast::id("aw")),
+                                        (mires_jsast::ptr::LEN, jsast::id("av")),
+                                    ])],
+                                ),
+                            ),
+                        ])),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("O"),
+                            jsast::member(jsast::id("B"), mires_jsast::ptr::BUF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("Q"),
+                            jsast::member(jsast::id("B"), mires_jsast::ptr::OFF),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("P"),
+                            jsast::member(jsast::id("B"), mires_jsast::ptr::LEN),
+                        ),
+                        Stmt::If(
+                            jsast::binary(BinOp::Ge, jsast::id("P"), jsast::num(1.0)),
+                            vec![
+                                Stmt::ExprStmt(Expr::Seq(vec![
+                                    Expr::Seq(vec![
+                                        jsast::assign(
+                                            jsast::AssignTarget::ident("ax"),
+                                            jsast::id("O"),
+                                        ),
+                                        jsast::assign(
+                                            jsast::AssignTarget::ident("ay"),
+                                            jsast::id("Q"),
+                                        ),
+                                    ]),
+                                    jsast::assign(
+                                        jsast::AssignTarget::ident("C"),
+                                        call_rt(
+                                            ShimHelper::ByteSliceRef,
+                                            vec![jsast::object_of(vec![
+                                                (mires_jsast::ptr::BUF, jsast::id("O")),
                                                 (
                                                     mires_jsast::ptr::OFF,
                                                     jsast::binary(
                                                         BinOp::Add,
-                                                        jsast::member(
-                                                            jsast::id("h"),
-                                                            mires_jsast::ptr::OFF,
-                                                        ),
-                                                        jsast::id("d"),
+                                                        jsast::id("Q"),
+                                                        jsast::num(1.0),
                                                     ),
                                                 ),
                                                 (
-                                                    mires_jsast::ptr::SCALE,
-                                                    jsast::member(
-                                                        jsast::id("h"),
-                                                        mires_jsast::ptr::SCALE,
+                                                    mires_jsast::ptr::LEN,
+                                                    jsast::binary(
+                                                        BinOp::Sub,
+                                                        jsast::id("P"),
+                                                        jsast::num(1.0),
                                                     ),
                                                 ),
+                                            ])],
+                                        ),
+                                    ),
+                                ])),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("az"),
+                                    jsast::member(jsast::id("C"), mires_jsast::ptr::BUF),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("aB"),
+                                    jsast::member(jsast::id("C"), mires_jsast::ptr::OFF),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("aA"),
+                                    jsast::member(jsast::id("C"), mires_jsast::ptr::LEN),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("R"),
+                                    Expr::Index(
+                                        Box::new(jsast::id("ax")),
+                                        Box::new(jsast::id("ay")),
+                                    ),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("S"),
+                                    Expr::Index(
+                                        Box::new(jsast::id("tbl")),
+                                        Box::new(jsast::id("R")),
+                                    ),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("aC"),
+                                    jsast::binary(
+                                        BinOp::UShr,
+                                        jsast::binary(BinOp::Add, jsast::id("d"), jsast::num(1.0)),
+                                        jsast::num(0.0),
+                                    ),
+                                ),
+                                Stmt::If(
+                                    jsast::binary(BinOp::StrictEq, jsast::id("S"), jsast::num(0.0)),
+                                    vec![jsast::assign_stmt(
+                                        jsast::AssignTarget::ident("d"),
+                                        jsast::id("aC"),
+                                    )],
+                                    Some(vec![
+                                        Stmt::ExprStmt(jsast::call(
+                                            jsast::id("emit"),
+                                            vec![jsast::id("A"), jsast::id("R")],
+                                        )),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("d"),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::assign_stmt(
+                                            jsast::AssignTarget::ident("e"),
+                                            jsast::object_of(vec![
+                                                (mires_jsast::ptr::BUF, jsast::id("az")),
+                                                (mires_jsast::ptr::OFF, jsast::id("aB")),
+                                                (mires_jsast::ptr::LEN, jsast::id("aA")),
                                             ]),
                                         ),
-                                        jsast::binary(
-                                            BinOp::UShr,
-                                            jsast::binary(
-                                                BinOp::Sub,
-                                                jsast::id("z"),
-                                                jsast::id("d"),
-                                            ),
-                                            jsast::num(0.0),
-                                        ),
-                                        jsast::num(1.0),
-                                    ],
+                                    ]),
                                 ),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("au"),
-                                jsast::member(jsast::id("v"), mires_jsast::ptr::BUF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("aw"),
-                                jsast::member(jsast::id("v"), mires_jsast::ptr::OFF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("av"),
-                                jsast::member(jsast::id("v"), mires_jsast::ptr::LEN),
-                            ),
-                            Stmt::ExprStmt(Expr::Seq(vec![
-                                jsast::assign(
-                                    jsast::id("A"),
-                                    jsast::rt_call(
-                                        "byte_slice_ref",
-                                        vec![jsast::object_of(vec![
-                                            (mires_jsast::ptr::BUF, jsast::id("ar")),
-                                            (mires_jsast::ptr::OFF, jsast::id("at")),
-                                            (mires_jsast::ptr::LEN, jsast::id("as")),
-                                        ])],
-                                    ),
-                                ),
-                                jsast::assign(
-                                    jsast::id("B"),
-                                    jsast::rt_call(
-                                        "byte_slice_ref",
-                                        vec![jsast::object_of(vec![
-                                            (mires_jsast::ptr::BUF, jsast::id("au")),
-                                            (mires_jsast::ptr::OFF, jsast::id("aw")),
-                                            (mires_jsast::ptr::LEN, jsast::id("av")),
-                                        ])],
-                                    ),
-                                ),
-                            ])),
-                            jsast::assign_stmt(
-                                jsast::id("O"),
-                                jsast::member(jsast::id("B"), mires_jsast::ptr::BUF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("Q"),
-                                jsast::member(jsast::id("B"), mires_jsast::ptr::OFF),
-                            ),
-                            jsast::assign_stmt(
-                                jsast::id("P"),
-                                jsast::member(jsast::id("B"), mires_jsast::ptr::LEN),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::Ge, jsast::id("P"), jsast::num(1.0)),
-                                vec![
-                                    Stmt::ExprStmt(Expr::Seq(vec![
-                                        Expr::Seq(vec![
-                                            jsast::assign(jsast::id("ax"), jsast::id("O")),
-                                            jsast::assign(jsast::id("ay"), jsast::id("Q")),
-                                        ]),
-                                        jsast::assign(
-                                            jsast::id("C"),
-                                            jsast::rt_call(
-                                                "byte_slice_ref",
-                                                vec![jsast::object_of(vec![
-                                                    (mires_jsast::ptr::BUF, jsast::id("O")),
-                                                    (
-                                                        mires_jsast::ptr::OFF,
-                                                        jsast::binary(
-                                                            BinOp::Add,
-                                                            jsast::id("Q"),
-                                                            jsast::num(1.0),
-                                                        ),
-                                                    ),
-                                                    (
-                                                        mires_jsast::ptr::LEN,
-                                                        jsast::binary(
-                                                            BinOp::Sub,
-                                                            jsast::id("P"),
-                                                            jsast::num(1.0),
-                                                        ),
-                                                    ),
-                                                ])],
-                                            ),
-                                        ),
-                                    ])),
-                                    jsast::assign_stmt(
-                                        jsast::id("az"),
-                                        jsast::member(jsast::id("C"), mires_jsast::ptr::BUF),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::id("aB"),
-                                        jsast::member(jsast::id("C"), mires_jsast::ptr::OFF),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::id("aA"),
-                                        jsast::member(jsast::id("C"), mires_jsast::ptr::LEN),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::id("R"),
-                                        Expr::Index(
-                                            Box::new(jsast::id("ax")),
-                                            Box::new(jsast::id("ay")),
-                                        ),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::id("S"),
-                                        Expr::Index(
-                                            Box::new(jsast::id("tbl")),
-                                            Box::new(jsast::id("R")),
-                                        ),
-                                    ),
-                                    jsast::assign_stmt(
-                                        jsast::id("aC"),
-                                        jsast::binary(
-                                            BinOp::UShr,
-                                            jsast::binary(
-                                                BinOp::Add,
-                                                jsast::id("d"),
-                                                jsast::num(1.0),
-                                            ),
-                                            jsast::num(0.0),
-                                        ),
-                                    ),
-                                    Stmt::If(
-                                        jsast::binary(
-                                            BinOp::StrictEq,
-                                            jsast::id("S"),
-                                            jsast::num(0.0),
-                                        ),
-                                        vec![jsast::assign_stmt(jsast::id("d"), jsast::id("aC"))],
-                                        Some(vec![
-                                            Stmt::ExprStmt(jsast::call(
-                                                jsast::id("emit"),
-                                                vec![jsast::id("A"), jsast::id("R")],
-                                            )),
-                                            jsast::assign_stmt(jsast::id("d"), jsast::num(0.0)),
-                                            jsast::assign_stmt(
-                                                jsast::id("e"),
-                                                jsast::object_of(vec![
-                                                    (mires_jsast::ptr::BUF, jsast::id("az")),
-                                                    (mires_jsast::ptr::OFF, jsast::id("aB")),
-                                                    (mires_jsast::ptr::LEN, jsast::id("aA")),
-                                                ]),
-                                            ),
-                                        ]),
-                                    ),
-                                ],
-                                Some(vec![Stmt::Throw(jsast::num(0.0))]),
-                            ),
-                        ],
-                        Some(vec![Stmt::Break(None)]),
-                    ),
-                ],
-            ),
+                            ],
+                            Some(vec![Stmt::Throw(jsast::num(0.0))]),
+                        ),
+                    ],
+                    Some(vec![Stmt::Break(None)]),
+                ),
+            ]),
         ];
 
         let mut locals: HashSet<String> = [
@@ -4271,31 +4533,34 @@ mod licm_tests {
 
     #[test]
     fn sink_does_not_move_non_local_i64_hi_read_across_call() {
-        let mut body = vec![Stmt::LoopForever(
-            None,
-            vec![
-                jsast::assign_stmt(
-                    jsast::id("lo"),
-                    jsast::call(
-                        jsast::id("$__mires_i64_mul"),
-                        vec![jsast::id("a"), jsast::id("b")],
+        let mut body = vec![Stmt::LoopForever(vec![
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("lo"),
+                jsast::call(
+                    jsast::id("$__mires_i64_mul"),
+                    vec![jsast::id("a"), jsast::id("b")],
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("hi"),
+                jsast::id("$__mires_i64_hi"),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("ok"),
+                jsast::call(jsast::id("helper"), vec![]),
+            ),
+            Stmt::If(
+                jsast::id("ok"),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("out"),
+                        jsast::binary(BinOp::Add, jsast::id("lo"), jsast::id("hi")),
                     ),
-                ),
-                jsast::assign_stmt(jsast::id("hi"), jsast::id("$__mires_i64_hi")),
-                jsast::assign_stmt(jsast::id("ok"), jsast::call(jsast::id("helper"), vec![])),
-                Stmt::If(
-                    jsast::id("ok"),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::id("out"),
-                            jsast::binary(BinOp::Add, jsast::id("lo"), jsast::id("hi")),
-                        ),
-                        Stmt::Break(None),
-                    ],
-                    Some(vec![Stmt::Break(None)]),
-                ),
-            ],
-        )];
+                    Stmt::Break(None),
+                ],
+                Some(vec![Stmt::Break(None)]),
+            ),
+        ])];
         let mut locals: HashSet<String> = ["a", "b", "lo", "hi", "ok", "out"]
             .into_iter()
             .map(str::to_owned)
@@ -4318,31 +4583,28 @@ mod licm_tests {
         // inside the loop; LICM must NOT hoist `f.i1` out of the loop.
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("init"),
+                jsast::AssignTarget::ident("init"),
                 Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    jsast::assign_stmt(
-                        jsast::id("a"),
-                        Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
-                    ),
-                    jsast::assign_stmt(
-                        jsast::id("b"),
-                        Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
-                    ),
-                    jsast::assign_stmt(
-                        Expr::Index(Box::new(jsast::id("f")), Box::new(jsast::string("i1"))),
-                        Expr::Index(Box::new(jsast::id("f")), Box::new(jsast::string("i2"))),
-                    ),
-                    Stmt::If(
-                        jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
-                        vec![Stmt::Break(None)],
-                        None,
-                    ),
-                ],
-            ),
+            Stmt::LoopForever(vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("a"),
+                    Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("b"),
+                    Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::id("f"), jsast::string("i1")),
+                    Expr::Index(Box::new(jsast::id("f")), Box::new(jsast::string("i2"))),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+                    vec![Stmt::Break(None)],
+                    None,
+                ),
+            ]),
         ];
         let mut locals: HashSet<String> =
             ["init", "a", "b"].into_iter().map(str::to_owned).collect();
@@ -4362,35 +4624,41 @@ mod licm_tests {
         // NOT hoist `$hp_0.len` because `$hp_0` aliases `c` whose `.len` is mutated in the loop.
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("init"),
+                jsast::AssignTarget::ident("init"),
                 jsast::member(jsast::member(jsast::id("a"), "entries"), "len"),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    jsast::assign_stmt(jsast::id("b"), jsast::member(jsast::id("a"), "entries")),
-                    jsast::assign_stmt(jsast::id("buf"), jsast::member(jsast::id("b"), "buf")),
-                    jsast::assign_stmt(jsast::id("len"), jsast::member(jsast::id("b"), "len")),
-                    Stmt::If(
-                        jsast::binary(BinOp::Ge, jsast::id("len"), Expr::Num(1.0)),
-                        vec![
-                            jsast::assign_stmt(
-                                jsast::id("c"),
-                                jsast::member(jsast::id("a"), "entries"),
-                            ),
-                            jsast::assign_stmt(
+            Stmt::LoopForever(vec![
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("b"),
+                    jsast::member(jsast::id("a"), "entries"),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("buf"),
+                    jsast::member(jsast::id("b"), "buf"),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("len"),
+                    jsast::member(jsast::id("b"), "len"),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::Ge, jsast::id("len"), Expr::Num(1.0)),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("c"),
+                            jsast::member(jsast::id("a"), "entries"),
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::member(jsast::id("c"), "len"),
+                            jsast::binary(
+                                BinOp::Sub,
                                 jsast::member(jsast::id("c"), "len"),
-                                jsast::binary(
-                                    BinOp::Sub,
-                                    jsast::member(jsast::id("c"), "len"),
-                                    Expr::Num(1.0),
-                                ),
+                                Expr::Num(1.0),
                             ),
-                        ],
-                        Some(vec![Stmt::Break(None)]),
-                    ),
-                ],
-            ),
+                        ),
+                    ],
+                    Some(vec![Stmt::Break(None)]),
+                ),
+            ]),
         ];
         let mut locals: HashSet<String> = ["a", "init", "b", "c", "buf", "len"]
             .into_iter()
@@ -4410,22 +4678,22 @@ mod licm_tests {
         // `v = a.entries` before the loop aliases `a.entries`: a call `mutate(a)` inside the loop
         // may mutate `a.entries.len`, so `v.len` must not be hoisted.
         let mut body = vec![
-            jsast::assign_stmt(jsast::id("v"), jsast::member(jsast::id("a"), "entries")),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    Stmt::If(
-                        jsast::binary(
-                            BinOp::StrictEq,
-                            jsast::member(jsast::id("v"), "len"),
-                            Expr::Num(0.0),
-                        ),
-                        vec![Stmt::Break(None)],
-                        None,
-                    ),
-                    Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
-                ],
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("v"),
+                jsast::member(jsast::id("a"), "entries"),
             ),
+            Stmt::LoopForever(vec![
+                Stmt::If(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(jsast::id("v"), "len"),
+                        Expr::Num(0.0),
+                    ),
+                    vec![Stmt::Break(None)],
+                    None,
+                ),
+                Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
+            ]),
         ];
         let mut locals: HashSet<String> = ["a", "v"].into_iter().map(str::to_owned).collect();
         let mut extra_decls = Vec::new();
@@ -4442,31 +4710,25 @@ mod licm_tests {
         // WAW hazard regression: `had_errors = false` before an inner loop that conditionally sets
         // `had_errors = true`, followed by an `if` reading `had_errors` in only one arm. Sinking
         // `had_errors = false` past the inner loop would clobber `had_errors = true`.
-        let mut body = vec![Stmt::LoopForever(
-            None,
-            vec![
-                jsast::assign_stmt(jsast::id("had_errors"), Expr::Bool(false)),
-                Stmt::LoopForever(
-                    None,
-                    vec![Stmt::If(
-                        jsast::id("bad"),
-                        vec![
-                            jsast::assign_stmt(jsast::id("had_errors"), Expr::Bool(true)),
-                            Stmt::Break(None),
-                        ],
-                        Some(vec![Stmt::Break(None)]),
-                    )],
-                ),
-                Stmt::If(
-                    jsast::id("done"),
-                    vec![
-                        jsast::assign_stmt(jsast::id("out"), jsast::id("had_errors")),
-                        Stmt::Break(None),
-                    ],
-                    Some(vec![Stmt::Break(None)]),
-                ),
-            ],
-        )];
+        let mut body = vec![Stmt::LoopForever(vec![
+            jsast::assign_stmt(jsast::AssignTarget::ident("had_errors"), Expr::Bool(false)),
+            Stmt::LoopForever(vec![Stmt::If(
+                jsast::id("bad"),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("had_errors"), Expr::Bool(true)),
+                    Stmt::Break(None),
+                ],
+                Some(vec![Stmt::Break(None)]),
+            )]),
+            Stmt::If(
+                jsast::id("done"),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::ident("out"), jsast::id("had_errors")),
+                    Stmt::Break(None),
+                ],
+                Some(vec![Stmt::Break(None)]),
+            ),
+        ])];
         let mut locals: HashSet<String> = ["bad", "done", "had_errors", "out"]
             .into_iter()
             .map(str::to_owned)
@@ -4497,15 +4759,15 @@ mod licm_tests {
         let label = || Expr::Index(Box::new(jsast::id("i")), Box::new(jsast::string("label")));
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("Y"),
+                jsast::AssignTarget::ident("Y"),
                 jsast::member(label(), mires_jsast::ptr::LEN),
             ),
-            jsast::assign_stmt(jsast::id("c"), Expr::Num(1.0)),
+            jsast::assign_stmt(jsast::AssignTarget::ident("c"), Expr::Num(1.0)),
             Stmt::While(
                 jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("lim")),
                 vec![
                     jsast::assign_stmt(
-                        jsast::id("ap"),
+                        jsast::AssignTarget::ident("ap"),
                         Expr::Index(
                             Box::new(jsast::member(jsast::id("b"), mires_jsast::ptr::BUF)),
                             Box::new(jsast::binary(
@@ -4529,7 +4791,7 @@ mod licm_tests {
                             ),
                         ),
                         vec![jsast::assign_stmt(
-                            jsast::id("c"),
+                            jsast::AssignTarget::ident("c"),
                             jsast::binary(
                                 BinOp::UShr,
                                 jsast::binary(BinOp::Add, jsast::id("c"), Expr::Num(1.0)),
@@ -4570,22 +4832,25 @@ mod licm_tests {
         let label = || Expr::Index(Box::new(jsast::id("i")), Box::new(jsast::string("label")));
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("Y"),
+                jsast::AssignTarget::ident("Y"),
                 jsast::member(label(), mires_jsast::ptr::LEN),
             ),
             Stmt::While(
                 jsast::binary(BinOp::Lt, jsast::id("c"), jsast::id("lim")),
                 vec![
                     jsast::assign_stmt(
-                        jsast::id("x"),
+                        jsast::AssignTarget::ident("x"),
                         Expr::Index(
                             Box::new(jsast::member(label(), mires_jsast::ptr::BUF)),
                             Box::new(jsast::id("c")),
                         ),
                     ),
-                    jsast::assign_stmt(label(), jsast::id("other")),
                     jsast::assign_stmt(
-                        jsast::id("c"),
+                        AssignTarget::index(jsast::id("i"), jsast::string("label")),
+                        jsast::id("other"),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("c"),
                         jsast::binary(BinOp::Add, jsast::id("c"), Expr::Num(1.0)),
                     ),
                 ],
@@ -4617,34 +4882,31 @@ mod licm_tests {
     fn non_exiting_else_blocks_iter0_guarded_licm() {
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("g"),
+                jsast::AssignTarget::ident("g"),
                 jsast::member(jsast::id("a"), mires_jsast::ptr::LEN),
             ),
-            jsast::assign_stmt(jsast::id("d"), Expr::Num(0.0)),
-            Stmt::LoopForever(
-                None,
-                vec![Stmt::If(
-                    jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::id("g")),
-                    vec![
-                        jsast::assign_stmt(
-                            jsast::id("k"),
-                            Expr::Index(
-                                Box::new(jsast::member(jsast::id("b"), mires_jsast::ptr::BUF)),
-                                Box::new(jsast::member(jsast::id("b"), mires_jsast::ptr::OFF)),
-                            ),
+            jsast::assign_stmt(jsast::AssignTarget::ident("d"), Expr::Num(0.0)),
+            Stmt::LoopForever(vec![Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("d"), jsast::id("g")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("k"),
+                        Expr::Index(
+                            Box::new(jsast::member(jsast::id("b"), mires_jsast::ptr::BUF)),
+                            Box::new(jsast::member(jsast::id("b"), mires_jsast::ptr::OFF)),
                         ),
-                        Stmt::Return(Some(jsast::id("k"))),
-                    ],
-                    Some(vec![jsast::assign_stmt(
-                        jsast::id("d"),
-                        jsast::binary(
-                            BinOp::UShr,
-                            jsast::binary(BinOp::Add, jsast::id("d"), Expr::Num(1.0)),
-                            Expr::Num(0.0),
-                        ),
-                    )]),
-                )],
-            ),
+                    ),
+                    Stmt::Return(Some(jsast::id("k"))),
+                ],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("d"),
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Add, jsast::id("d"), Expr::Num(1.0)),
+                        Expr::Num(0.0),
+                    ),
+                )]),
+            )]),
         ];
         let mut locals: HashSet<String> = ["g", "d", "k"].into_iter().map(str::to_owned).collect();
         let mut extra_decls = Vec::new();
@@ -4665,7 +4927,10 @@ mod licm_tests {
         let mk_unw = |t: &str, arg: Expr, idx: Expr| {
             jsast::index(
                 jsast::seq(vec![
-                    jsast::assign(jsast::id(t), jsast::rt_call("unwindow", vec![arg])),
+                    jsast::assign(
+                        jsast::AssignTarget::ident(t),
+                        call_rt(ShimHelper::Unwindow, vec![arg]),
+                    ),
                     jsast::member(jsast::id(t), mires_jsast::ptr::BUF),
                 ]),
                 jsast::binary(
@@ -4738,8 +5003,8 @@ mod licm_tests {
             jsast::cond(
                 cond,
                 sub,
-                jsast::rt_call(
-                    "array_ref",
+                call_rt(
+                    ShimHelper::ArrayRef,
                     vec![p_id(), jsast::num(33026.0), jsast::num(1.0)],
                 ),
             )
@@ -4748,49 +5013,40 @@ mod licm_tests {
         // Positive: `a.b.dict` deref before nested loop + diverging tail `$panic(); throw $err();`
         let mut body = vec![
             jsast::assign_stmt(
-                jsast::id("m"),
+                jsast::AssignTarget::ident("m"),
                 jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
             ),
             jsast::assign_stmt(
-                jsast::id("v"),
+                jsast::AssignTarget::ident("v"),
                 mk_unw("t0", jsast::id("m"), jsast::num(0.0)),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    Stmt::LoopForever(
-                        None,
-                        vec![
-                            jsast::assign_stmt(
-                                jsast::id("g"),
-                                jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
-                            ),
-                            Stmt::If(
-                                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::num(8.0)),
-                                vec![
-                                    jsast::assign_stmt(jsast::id("r"), mk_raw_arr("g")),
-                                    jsast::assign_stmt(
-                                        jsast::id("v"),
-                                        mk_unw(
-                                            "t1",
-                                            jsast::member(
-                                                jsast::member(jsast::id("a"), "b"),
-                                                "next",
-                                            ),
-                                            jsast::id("i"),
-                                        ),
-                                    ),
-                                    Stmt::Break(None),
-                                ],
-                                None,
-                            ),
-                            Stmt::ExprStmt(jsast::call(jsast::id("panic_oob"), vec![])),
-                            Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
-                        ],
+            Stmt::LoopForever(vec![
+                Stmt::LoopForever(vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("g"),
+                        jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
                     ),
-                    Stmt::Break(None),
-                ],
-            ),
+                    Stmt::If(
+                        jsast::binary(BinOp::Lt, jsast::id("i"), jsast::num(8.0)),
+                        vec![
+                            jsast::assign_stmt(jsast::AssignTarget::ident("r"), mk_raw_arr("g")),
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("v"),
+                                mk_unw(
+                                    "t1",
+                                    jsast::member(jsast::member(jsast::id("a"), "b"), "next"),
+                                    jsast::id("i"),
+                                ),
+                            ),
+                            Stmt::Break(None),
+                        ],
+                        None,
+                    ),
+                    Stmt::ExprStmt(jsast::call(jsast::id("panic_oob"), vec![])),
+                    Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
+                ]),
+                Stmt::Break(None),
+            ]),
             Stmt::Return(Some(jsast::id("v"))),
         ];
         let mut locals: HashSet<String> = ["a", "i", "m", "v", "g", "r", "t0", "t1"]
@@ -4823,27 +5079,24 @@ mod licm_tests {
         // Negative: `try { mutate(); throw e; } catch (e) {}` inside loop must block hoisting!
         let mut neg_body = vec![
             jsast::assign_stmt(
-                jsast::id("m"),
+                jsast::AssignTarget::ident("m"),
                 jsast::member(jsast::member(jsast::id("a"), "b"), "dict"),
             ),
-            Stmt::LoopForever(
-                None,
-                vec![
-                    Stmt::TryCatch {
-                        body: vec![
-                            Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
-                            Stmt::Throw(jsast::num(1.0)),
-                        ],
-                        binding: "e".to_owned(),
-                        handler: vec![],
-                    },
-                    jsast::assign_stmt(
-                        jsast::id("v"),
-                        mk_unw("t0", jsast::id("m"), jsast::id("i")),
-                    ),
-                    Stmt::Break(None),
-                ],
-            ),
+            Stmt::LoopForever(vec![
+                Stmt::TryCatch {
+                    body: vec![
+                        Stmt::ExprStmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
+                        Stmt::Throw(jsast::num(1.0)),
+                    ],
+                    binding: "e".to_owned(),
+                    handler: vec![],
+                },
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("v"),
+                    mk_unw("t0", jsast::id("m"), jsast::id("i")),
+                ),
+                Stmt::Break(None),
+            ]),
             Stmt::Return(Some(jsast::id("v"))),
         ];
         let mut neg_locals: HashSet<String> = ["a", "i", "m", "v", "t0", "e"]

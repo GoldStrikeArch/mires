@@ -5,10 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::analysis::arena::{ArenaFieldKind, ArenaHandle, ProgramBoundsFacts, ReturnVecElemBound};
 use crate::analysis::heap::{global_vec_elem_ty, is_direct_global_vec_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
-    CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId, StandardOperation, TypeId,
-    UnaryOp,
+    CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
@@ -136,7 +135,7 @@ impl Analysis {
                 }
             }
         }
-        for (pi, &pv) in func.params.iter().enumerate() {
+        for (pi, &pv) in func.params().iter().enumerate() {
             let pty = func.values[pv].ty;
             if let Some(def) = slice_def(table, pty)
                 .or_else(|| vec_ref_def(table, pty))
@@ -158,7 +157,7 @@ impl Analysis {
             if matches!(
                 table.get(table.peeled(base)).map(|d| &d.kind),
                 Some(TypeKind::Adt {
-                    form: rcgjs_object::jir::types::NominalForm::Struct,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct { .. },
                     ..
                 })
             ) {
@@ -168,7 +167,7 @@ impl Analysis {
         // Seed certified `ParamArenaIndex` entry params.
         if let Some(plist) = af.param_arena_indices.get(&func.item) {
             for p in plist {
-                if let Some(&pv) = func.params.get(p.idx_param) {
+                if let Some(&pv) = func.params().get(p.idx_param) {
                     let handle = match p.holder_field {
                         Some(hf) => ArenaHandle::ParamHolder(p.arena_param, hf),
                         None => ArenaHandle::Param(p.arena_param),
@@ -663,7 +662,7 @@ impl Analysis {
         &mut self,
         pcx: &ArenaPropCx<'_>,
         res: ValueId,
-        callee: &Callee,
+        callee: &RCallee,
         semantic: &CallSemantic,
         args: &[ValueId],
         state: &mut ArenaOriginState,
@@ -723,7 +722,7 @@ impl Analysis {
                 }
             },
             CallSemantic::Ordinary => {
-                if let Callee::Direct { item, .. } = callee {
+                if let RCallee::Direct { item, .. } = callee {
                     self.propagate_ordinary_call_arena_ref(pcx, res, res_c, *item, args, state);
                 }
             }
@@ -838,7 +837,7 @@ impl Analysis {
                 continue;
             }
             for (pos, &param) in func.blocks[b].params.iter().enumerate() {
-                if self.widths[param.0 as usize].is_none() {
+                if self.widths[param].is_none() {
                     continue;
                 }
                 let pc = self.canon(param);
@@ -888,7 +887,7 @@ impl Analysis {
                     } else if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
                         self.def_kind(func, ac)
                     {
-                        let max = self.widths[ac.0 as usize].map_or(u128::MAX, width_max);
+                        let max = self.widths[ac].map_or(u128::MAX, width_max);
                         Some(mask(*bits, *bytes).min(max))
                     } else {
                         ok = false;

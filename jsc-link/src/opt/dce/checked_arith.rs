@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, RTerm, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId};
 use crate::jir::types::TypeKind;
@@ -28,13 +30,18 @@ use super::{signed_value, CfgCache};
 /// this small lowering normalization.
 pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
     #[derive(Clone, Copy)]
+    enum UseState {
+        Unused,
+        Projected { bool_ty: Option<TypeId> },
+        Invalid,
+    }
+
+    #[derive(Clone, Copy)]
     struct Candidate {
         lhs: ValueId,
         ty: TypeId,
         origin: crate::jir::origin::OriginId,
-        bool_ty: Option<TypeId>,
-        projected: bool,
-        valid: bool,
+        state: UseState,
     }
 
     let mut candidates: BTreeMap<ValueId, Candidate> = BTreeMap::new();
@@ -61,9 +68,7 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
                     lhs: *l,
                     ty: *ty,
                     origin: op.origin,
-                    bool_ty: None,
-                    projected: false,
-                    valid: true,
+                    state: UseState::Unused,
                 },
             );
         }
@@ -78,6 +83,9 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
                 let Some(candidate) = candidates.get_mut(&used) else {
                     return;
                 };
+                if matches!(candidate.state, UseState::Invalid) {
+                    return;
+                }
                 match (&op.kind, op.result) {
                     (
                         OpKind::Field {
@@ -87,7 +95,9 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
                         },
                         Some(result),
                     ) if *base == used && func.values[result].ty == candidate.ty => {
-                        candidate.projected = true;
+                        if matches!(candidate.state, UseState::Unused) {
+                            candidate.state = UseState::Projected { bool_ty: None };
+                        }
                     }
                     (
                         OpKind::Field {
@@ -98,21 +108,27 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
                         Some(result),
                     ) if *base == used => {
                         let ty = func.values[result].ty;
-                        candidate.projected = true;
-                        candidate.valid &= candidate.bool_ty.is_none_or(|known| known == ty);
-                        candidate.bool_ty = Some(ty);
+                        candidate.state = match candidate.state {
+                            UseState::Unused | UseState::Projected { bool_ty: None } => {
+                                UseState::Projected { bool_ty: Some(ty) }
+                            }
+                            UseState::Projected { bool_ty: Some(k) } if k == ty => {
+                                UseState::Projected { bool_ty: Some(ty) }
+                            }
+                            UseState::Projected { .. } | UseState::Invalid => UseState::Invalid,
+                        };
                     }
-                    _ => candidate.valid = false,
+                    _ => candidate.state = UseState::Invalid,
                 }
             });
         }
         block.term.for_each_use(|used| {
             if let Some(candidate) = candidates.get_mut(&used) {
-                candidate.valid = false;
+                candidate.state = UseState::Invalid;
             }
         });
     }
-    candidates.retain(|_, candidate| candidate.valid && candidate.projected);
+    candidates.retain(|_, candidate| matches!(candidate.state, UseState::Projected { .. }));
     if candidates.is_empty() {
         return false;
     }
@@ -120,7 +136,10 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
     let mut overflow_values: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for (pair, candidate) in &candidates {
         func.values[*pair].ty = candidate.ty;
-        if let Some(bool_ty) = candidate.bool_ty {
+        if let UseState::Projected {
+            bool_ty: Some(bool_ty),
+        } = candidate.state
+        {
             let overflow = func.push_value(bool_ty, Carrier::Baseline, candidate.origin);
             overflow_values.insert(*pair, overflow);
         }
@@ -190,19 +209,31 @@ pub(super) fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) ->
 }
 
 #[derive(Clone, Copy)]
-struct SignedStepCandidate {
-    ty: TypeId,
-    has_ovf_proj: bool,
-    valid: bool,
+enum StepCandidate {
+    /// Proven non-overflowing signed `AddWithOverflow`; waiting to confirm a `.1` overflow projection.
+    Pending(TypeId),
+    /// Proven and projected via `.1` with all uses valid; ready to rewrite.
+    Ready(TypeId),
+    /// Disqualified by an unsupported use.
+    Invalid,
+}
+
+impl StepCandidate {
+    const fn ty(self) -> Option<TypeId> {
+        match self {
+            Self::Pending(ty) | Self::Ready(ty) => Some(ty),
+            Self::Invalid => None,
+        }
+    }
 }
 
 struct SignedStepCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
-    defs: Vec<Option<(RBlockId, usize)>>,
-    reachable: Vec<bool>,
-    preds: Vec<Vec<(RBlockId, Vec<ValueId>)>>,
-    single_edge: Vec<Option<ValueId>>,
+    defs: IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    reachable: IndexVec<RBlockId, bool>,
+    preds: IndexVec<RBlockId, Vec<(RBlockId, Vec<ValueId>)>>,
+    single_edge: IndexVec<ValueId, Option<ValueId>>,
 }
 
 impl<'a> SignedStepCx<'a> {
@@ -218,11 +249,12 @@ impl<'a> SignedStepCx<'a> {
         }
 
         let mut has_signed_add_ovf = false;
-        let mut defs: Vec<Option<(RBlockId, usize)>> = vec![None; n_values];
+        let mut defs: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+            IndexVec::from_elem(None, n_values);
         for (b_id, block) in func.blocks.iter_enumerated() {
             for (op_idx, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
-                    defs[result.0 as usize] = Some((b_id, op_idx));
+                    defs[result] = Some((b_id, op_idx));
                 }
                 if let OpKind::Binary {
                     op: BinaryOp::AddWithOverflow,
@@ -240,49 +272,48 @@ impl<'a> SignedStepCx<'a> {
             return None;
         }
 
-        let reachable = if let Some(doms) = cached_doms {
-            (0..n_blocks)
-                .map(|i| doms.is_reachable(RBlockId(i as u32)))
-                .collect()
+        let reachable: IndexVec<RBlockId, bool> = if let Some(doms) = cached_doms {
+            IndexVec::from_fn(n_blocks, |b| doms.is_reachable(b))
         } else {
-            let mut reachable = vec![false; n_blocks];
-            reachable[0] = true;
+            let mut reachable: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+            reachable[RBlockId(0)] = true;
             let mut stack = vec![RBlockId(0)];
             while let Some(b) = stack.pop() {
                 func.blocks[b].term.for_each_succ(|succ| {
-                    let s = succ.0 as usize;
-                    if s < n_blocks && !reachable[s] {
-                        reachable[s] = true;
-                        stack.push(succ);
+                    if let Some(slot) = reachable.get_mut(succ) {
+                        if !*slot {
+                            *slot = true;
+                            stack.push(succ);
+                        }
                     }
                 });
             }
             reachable
         };
 
-        let mut preds: Vec<Vec<(RBlockId, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
+        let mut preds: IndexVec<RBlockId, Vec<(RBlockId, Vec<ValueId>)>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
         for (pred_id, block) in func.blocks.iter_enumerated() {
-            if !reachable[pred_id.0 as usize] {
+            if !reachable[pred_id] {
                 continue;
             }
             for (target, args) in block.term.edges() {
-                let t = target.0 as usize;
-                if t < n_blocks {
-                    preds[t].push((pred_id, args.to_vec()));
+                if let Some(list) = preds.get_mut(target) {
+                    list.push((pred_id, args.to_vec()));
                 }
             }
         }
 
-        let mut single_edge: Vec<Option<ValueId>> = vec![None; n_values];
+        let mut single_edge: IndexVec<ValueId, Option<ValueId>> =
+            IndexVec::from_elem(None, n_values);
         for (b_id, block) in func.blocks.iter_enumerated() {
-            let b_idx = b_id.0 as usize;
-            if b_idx == 0 || !reachable[b_idx] {
+            if b_id == RBlockId(0) || !reachable[b_id] {
                 continue;
             }
-            if let [(pred_id, args)] = preds[b_idx].as_slice() {
+            if let [(pred_id, args)] = preds[b_id].as_slice() {
                 if *pred_id != b_id && args.len() == block.params.len() {
                     for (&param, &arg) in block.params.iter().zip(args.iter()) {
-                        single_edge[param.0 as usize] = Some(arg);
+                        single_edge[param] = Some(arg);
                     }
                 }
             }
@@ -299,7 +330,7 @@ impl<'a> SignedStepCx<'a> {
     }
 
     fn def_op(&self, v: ValueId) -> Option<&'a Op> {
-        let (b, i) = self.defs.get(v.0 as usize).copied().flatten()?;
+        let (b, i) = self.defs.get(v).copied().flatten()?;
         self.func.blocks.get(b)?.op(i)
     }
 
@@ -310,7 +341,7 @@ impl<'a> SignedStepCx<'a> {
                     OpKind::Copy(s) | OpKind::Move(s) => v = s,
                     _ => break,
                 }
-            } else if let Some(src) = self.single_edge.get(v.0 as usize).copied().flatten() {
+            } else if let Some(src) = self.single_edge.get(v).copied().flatten() {
                 v = src;
             } else {
                 break;
@@ -345,7 +376,7 @@ impl<'a> SignedStepCx<'a> {
                     _ => return None,
                 }
             } else {
-                let src = self.single_edge.get(cur.0 as usize).copied().flatten()?;
+                let src = self.single_edge.get(cur).copied().flatten()?;
                 cur = src;
             }
         }
@@ -379,12 +410,11 @@ impl<'a> SignedStepCx<'a> {
     /// proves `x_root < some_y` at `signed_ty`.
     fn collect_lt_edge_facts(&self) -> Vec<(RBlockId, ValueId, TypeId)> {
         let mut edge_facts: Vec<(RBlockId, ValueId, TypeId)> = Vec::new();
-        for t_idx in 1..self.func.blocks.len() {
-            if !self.reachable[t_idx] || self.preds[t_idx].len() != 1 {
+        for t_id in self.func.blocks.indices().skip(1) {
+            if !self.reachable[t_id] || self.preds[t_id].len() != 1 {
                 continue;
             }
-            let t_id = RBlockId(t_idx as u32);
-            let pred_id = self.preds[t_idx][0].0;
+            let pred_id = self.preds[t_id][0].0;
             if pred_id == t_id {
                 continue;
             }
@@ -403,18 +433,18 @@ impl<'a> SignedStepCx<'a> {
                 .map_or(1, |(_, bits)| (bits / 8).max(1) as u8);
             let mut reaches_t = false;
             let mut all_nonzero = true;
-            for (val, target, _) in cases {
-                if *target == t_id {
+            for case in cases {
+                if case.target.block == t_id {
                     reaches_t = true;
-                    if mask(*val, width_bytes) == 0 {
+                    if mask(case.value, width_bytes) == 0 {
                         all_nonzero = false;
                         break;
                     }
                 }
             }
-            if default.0 == t_id {
+            if default.block == t_id {
                 reaches_t = true;
-                if !cases.iter().any(|(val, _, _)| mask(*val, width_bytes) == 0) {
+                if !cases.iter().any(|case| mask(case.value, width_bytes) == 0) {
                     all_nonzero = false;
                 }
             }
@@ -447,13 +477,12 @@ impl<'a> SignedStepCx<'a> {
         &self,
         doms: &Dominators,
         edge_facts: &[(RBlockId, ValueId, TypeId)],
-    ) -> BTreeMap<ValueId, SignedStepCandidate> {
-        let mut candidates: BTreeMap<ValueId, SignedStepCandidate> = BTreeMap::new();
-        for (b_idx, block) in self.func.blocks.iter().enumerate() {
-            if !self.reachable[b_idx] {
+    ) -> BTreeMap<ValueId, StepCandidate> {
+        let mut candidates: BTreeMap<ValueId, StepCandidate> = BTreeMap::new();
+        for (b_id, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[b_id] {
                 continue;
             }
-            let b_id = RBlockId(b_idx as u32);
             for op in block.all_ops() {
                 let (
                     Some(result),
@@ -481,25 +510,24 @@ impl<'a> SignedStepCx<'a> {
                             fact_ty == *ty && fact_x == r_root && doms.dominates(fact_b, b_id)
                         }));
                 if proven {
-                    candidates.insert(
-                        result,
-                        SignedStepCandidate {
-                            ty: *ty,
-                            has_ovf_proj: false,
-                            valid: true,
-                        },
-                    );
+                    candidates.insert(result, StepCandidate::Pending(*ty));
                 }
             }
         }
         candidates
     }
 
-    fn validate_candidate_uses(&self, candidates: &mut BTreeMap<ValueId, SignedStepCandidate>) {
+    fn validate_candidate_uses(
+        &self,
+        candidates: &mut BTreeMap<ValueId, StepCandidate>,
+    ) -> BTreeMap<ValueId, TypeId> {
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 op.kind.for_each_use(|used| {
                     let Some(cand) = candidates.get_mut(&used) else {
+                        return;
+                    };
+                    let Some(cand_ty) = cand.ty() else {
                         return;
                     };
                     match (&op.kind, op.result) {
@@ -510,7 +538,7 @@ impl<'a> SignedStepCx<'a> {
                                 field: 0,
                             },
                             Some(result),
-                        ) if *base == used && self.func.values[result].ty == cand.ty => {}
+                        ) if *base == used && self.func.values[result].ty == cand_ty => {}
                         (
                             OpKind::Field {
                                 base,
@@ -524,31 +552,34 @@ impl<'a> SignedStepCx<'a> {
                                 Some(TypeKind::Bool)
                             ) =>
                         {
-                            cand.has_ovf_proj = true;
+                            *cand = StepCandidate::Ready(cand_ty);
                         }
-                        _ => cand.valid = false,
+                        _ => *cand = StepCandidate::Invalid,
                     }
                 });
             }
             block.term.for_each_use(|used| {
                 if let Some(cand) = candidates.get_mut(&used) {
-                    cand.valid = false;
+                    *cand = StepCandidate::Invalid;
                 }
             });
         }
-        candidates.retain(|_, cand| cand.valid && cand.has_ovf_proj);
+        candidates
+            .iter()
+            .filter_map(|(&val, &cand)| match cand {
+                StepCandidate::Ready(ty) => Some((val, ty)),
+                StepCandidate::Pending(_) | StepCandidate::Invalid => None,
+            })
+            .collect()
     }
 }
 
-fn rewrite_signed_step_candidates(
-    func: &mut Func,
-    candidates: &BTreeMap<ValueId, SignedStepCandidate>,
-) {
-    for (&pair, cand) in candidates {
-        func.values[pair].ty = cand.ty;
+fn rewrite_signed_step_candidates(func: &mut Func, candidates: &BTreeMap<ValueId, TypeId>) {
+    for (&pair, &ty) in candidates {
+        func.values[pair].ty = ty;
     }
     for block in &mut func.blocks {
-        for op in block.all_ops_mut() {
+        for op in &mut block.plain_ops {
             if let Some(_pair) = op.result.filter(|r| candidates.contains_key(r)) {
                 if let OpKind::Binary {
                     op: BinaryOp::AddWithOverflow,
@@ -595,7 +626,7 @@ pub(super) fn fold_signed_lt_step_overflow(
     table: &TypeTable,
     cfg: &mut CfgCache,
 ) -> bool {
-    let candidates = {
+    let ready = {
         let Some(cx) = SignedStepCx::build(func, table, cfg.get_cached().map(|c| &c.doms)) else {
             return false;
         };
@@ -608,12 +639,11 @@ pub(super) fn fold_signed_lt_step_overflow(
         if candidates.is_empty() {
             return false;
         }
-        cx.validate_candidate_uses(&mut candidates);
-        candidates
+        cx.validate_candidate_uses(&mut candidates)
     };
-    if candidates.is_empty() {
+    if ready.is_empty() {
         return false;
     }
-    rewrite_signed_step_candidates(func, &candidates);
+    rewrite_signed_step_candidates(func, &ready);
     true
 }

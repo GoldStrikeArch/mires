@@ -47,10 +47,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
-    Carrier, CellId, Func, FuncBuilder, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    BlockTarget, Carrier, CellId, Func, FuncBuilder, InvokeOp, Op, OpKind, Proj, RBlockId, RTerm,
+    Root, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId};
-use crate::jir::types::{EnumRepr, NominalForm, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, EnumRepr, IntWidth, TypeKind, TypeTable};
 
 use super::candidates;
 use super::cfg::{mask, Cfg, CfgReach};
@@ -67,6 +68,17 @@ pub struct PeaStats {
     pub escaped: u32,
     /// Block parameters the rewrite introduced for per-field merges.
     pub params_added: u32,
+    /// Whether an auxiliary rewrite (copy elision, slice-view forwarding, or pure-op sinking)
+    /// modified the function even when zero object nodes were scalarized.
+    pub aux_changed: bool,
+}
+
+impl PeaStats {
+    /// Whether any part of the partial-escape pass modified the function.
+    #[inline]
+    pub const fn changed(&self) -> bool {
+        self.scalarized > 0 || self.aux_changed
+    }
 }
 
 mod copy_elide;
@@ -75,8 +87,8 @@ mod slice_sink;
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
     let mut ref_cache = RefTypeCache::default();
-    let mut cfg = Cfg::of(func);
-    let mut reach_cache: Option<CfgReach> = None;
+    let cfg = Cfg::of(func);
+    let mut reach_cache: Option<CfgReach<'_>> = None;
     let mut aux_changed = slice_sink::forward_slice_views(func, table, &cfg, false);
     aux_changed |= copy_elide::elide_non_scalarizable_copies(
         func,
@@ -94,15 +106,17 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
         scalarized: objects - escaped,
         escaped,
         params_added: 0,
+        aux_changed: false,
     };
+    let mut rebuilt_cfg: Option<Cfg> = None;
     if stats.scalarized > 0 {
         match rewrite(func, table, &analysis, &cfg) {
             Some((built, params_added)) => {
                 *func = built;
                 stats.params_added = params_added;
                 unbox_cells(func, table);
-                cfg = Cfg::of(func);
                 reach_cache = None;
+                rebuilt_cfg = Some(Cfg::of(func));
             }
             // The rewrite found the function in a shape it does not model. Doing nothing is always
             // correct here, so the function is left exactly as the builder made it.
@@ -112,13 +126,33 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
             }
         }
     }
-    aux_changed |=
-        copy_elide::elide_cross_block_copies(func, table, &cfg, &mut reach_cache, &mut ref_cache);
-    aux_changed |= slice_sink::forward_slice_views(func, table, &cfg, true);
-    aux_changed |= slice_sink::sink_pure_ops(func, table, &cfg);
-    if stats.scalarized == 0 && aux_changed {
-        stats.scalarized = 1;
-    }
+    let final_cfg = match &rebuilt_cfg {
+        Some(new_cfg) => {
+            let mut new_reach: Option<CfgReach<'_>> = None;
+            aux_changed |= copy_elide::elide_cross_block_copies(
+                func,
+                table,
+                new_cfg,
+                &mut new_reach,
+                &mut ref_cache,
+            );
+            new_cfg
+        }
+        None => {
+            aux_changed |= copy_elide::elide_cross_block_copies(
+                func,
+                table,
+                &cfg,
+                &mut reach_cache,
+                &mut ref_cache,
+            );
+            &cfg
+        }
+    };
+    aux_changed |= slice_sink::forward_slice_views(func, table, final_cfg, true);
+    aux_changed |= slice_sink::sink_pure_ops(func, table, final_cfg);
+    stats.aux_changed = aux_changed;
+    debug_assert_eq!(stats.scalarized + stats.escaped, stats.objects);
     stats
 }
 
@@ -145,7 +179,7 @@ fn extend_cell_proj(
                 if !matches!(
                     table.get(peeled).map(|d| &d.kind),
                     Some(TypeKind::Adt {
-                        form: NominalForm::Enum,
+                        kind: AdtKind::Enum { .. },
                         ..
                     })
                 ) {
@@ -157,7 +191,7 @@ fn extend_cell_proj(
                 let peeled = table.peeled(cur_ty);
                 match table.get(peeled).map(|d| &d.kind) {
                     Some(TypeKind::Adt {
-                        form: NominalForm::Struct | NominalForm::Enum,
+                        kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
                         ..
                     })
                     | Some(TypeKind::Tuple(_)) => {}
@@ -201,6 +235,24 @@ fn record_cell_alias(
     true
 }
 
+struct NonEmptyProj {
+    first: CellProjStep,
+    rest: Vec<CellProjStep>,
+}
+
+enum CellRewrite {
+    Load(CellId),
+    ProjectedLoad {
+        cell: CellId,
+        cell_ty: TypeId,
+        steps: NonEmptyProj,
+    },
+    Store {
+        cell: CellId,
+        v: ValueId,
+    },
+}
+
 /// Promotes `BorrowView { root: Root::Cell(c), path }` (empty path or pure `Downcast`/`Field`
 /// projections) whose only uses (including `Copy`/`Move` aliases and `[Proj::Deref, ...]`
 /// reborrows/projections) are `Deref`/`StoreThrough` into direct `CellLoad(c)` (+ `Field` chain)
@@ -209,19 +261,6 @@ fn record_cell_alias(
 ///
 /// Dead `BorrowView` / alias ops are left unused for `dce` to sweep so `Func::verify` stays valid.
 pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
-    enum CellRewrite {
-        Load(CellId),
-        ProjectedLoad {
-            cell: CellId,
-            cell_ty: TypeId,
-            steps: Vec<CellProjStep>,
-        },
-        Store {
-            cell: CellId,
-            v: ValueId,
-        },
-    }
-
     let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
     let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
@@ -383,14 +422,17 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                 continue;
             }
             for (b_id, o_idx, steps) in derefs {
-                let rw = if steps.is_empty() {
-                    CellRewrite::Load(*cell)
-                } else {
-                    CellRewrite::ProjectedLoad {
+                let mut iter = steps.into_iter();
+                let rw = match iter.next() {
+                    None => CellRewrite::Load(*cell),
+                    Some(first) => CellRewrite::ProjectedLoad {
                         cell: *cell,
                         cell_ty,
-                        steps,
-                    }
+                        steps: NonEmptyProj {
+                            first,
+                            rest: iter.collect(),
+                        },
+                    },
                 };
                 rewrites.insert((b_id, o_idx), rw);
             }
@@ -434,20 +476,27 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                         kind: OpKind::CellLoad(*cell),
                     });
                     let mut cur = load_id;
-                    for &(variant, field, step_ty) in &steps[..steps.len() - 1] {
-                        let mid = func.push_value(step_ty, Carrier::Baseline, origin);
-                        new_ops.push(Op {
-                            result: Some(mid),
-                            origin,
-                            kind: OpKind::Field {
-                                base: cur,
-                                variant,
-                                field,
-                            },
-                        });
-                        cur = mid;
-                    }
-                    let &(last_variant, last_field, _) = steps.last().expect("non-empty steps");
+                    let (last_variant, last_field) = match steps.rest.split_last() {
+                        None => (steps.first.0, steps.first.1),
+                        Some((&(last_variant, last_field, _), middle)) => {
+                            for &(variant, field, step_ty) in
+                                std::iter::once(&steps.first).chain(middle.iter())
+                            {
+                                let mid = func.push_value(step_ty, Carrier::Baseline, origin);
+                                new_ops.push(Op {
+                                    result: Some(mid),
+                                    origin,
+                                    kind: OpKind::Field {
+                                        base: cur,
+                                        variant,
+                                        field,
+                                    },
+                                });
+                                cur = mid;
+                            }
+                            (last_variant, last_field)
+                        }
+                    };
                     op.kind = OpKind::Field {
                         base: cur,
                         variant: last_variant,
@@ -639,7 +688,7 @@ fn sink_cold_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     }
 
     for (bb_id, remap) in per_block_remap {
-        for op in func.blocks[bb_id].all_ops_mut() {
+        for op in &mut func.blocks[bb_id].plain_ops {
             match &mut op.kind {
                 OpKind::BorrowView {
                     root: Root::Cell(cell),
@@ -777,7 +826,7 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
             OpKind::CellStore { cell, v } if touched.insert(*cell) => {
                 let count = store_counts.get(cell.0 as usize).copied().unwrap_or(0);
                 let cell_ty = func.cells[*cell].ty;
-                if count > 1 && func.params.contains(v) {
+                if count > 1 && func.params().contains(v) {
                     if !table.needs_clone(cell_ty) {
                         insertions.push((op_idx, *cell, *v, false));
                     } else if !func.cells[*cell].boxed && count_value_uses(func, *v) == 1 {
@@ -837,8 +886,20 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
 /// A node index into `Analysis::nodes`.
 type NodeId = usize;
 
-/// What a tracked view names: a node, and a field of it (`None` for the whole object).
-type View = (NodeId, Option<u32>);
+/// What a tracked view names: either a whole node or one field/slot of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewTarget {
+    Whole(NodeId),
+    Field { node: NodeId, field: u32 },
+}
+
+impl ViewTarget {
+    const fn node(self) -> NodeId {
+        match self {
+            Self::Whole(node) | Self::Field { node, .. } => node,
+        }
+    }
+}
 
 /// The semantic type and physical carrier required by a value or virtual field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -879,52 +940,89 @@ struct EnumInfo {
     discr_ty: TypeId,
     discr_bytes: u8,
     variants: Vec<EnumVariantSlots>,
+    slots: Vec<Shape>,
+}
+
+/// Virtual slot layout of a tracked object node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum NodeLayout {
+    Single { variant: u32, fields: Vec<Shape> },
+    MultiEnum(EnumInfo),
+}
+
+/// Provenance of a tracked object node (mutually exclusive: direct aggregate/param, copy of a
+/// value, or snapshot deref of a whole-object view).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NodeOrigin {
+    Direct,
+    CopyOf(ValueId),
+    DerefEnum(NodeId),
 }
 
 /// One object node: the shape it would have if it never escaped.
 #[derive(Clone, Debug)]
 struct Node {
     shape: Shape,
-    variant: u32,
-    fields: Vec<Shape>,
-    enum_info: Option<EnumInfo>,
+    layout: NodeLayout,
     /// The value the node came into existence as.
     def: ValueId,
     /// The block that value is defined in.
     block: RBlockId,
-    /// For a `Copy` node, the value copied from.
-    copied_from: Option<ValueId>,
-    /// For a `Deref` of a multi-variant whole-enum view, the node snapshot-copied from.
-    deref_from: Option<NodeId>,
+    /// How this node was constructed relative to another value or node.
+    origin: NodeOrigin,
 }
 
 impl Node {
-    /// The `variant` a `Field`/`SetField` on this node has to name, as an op spells it.
+    fn slots(&self) -> &[Shape] {
+        match &self.layout {
+            NodeLayout::Single { fields, .. } => fields,
+            NodeLayout::MultiEnum(info) => &info.slots,
+        }
+    }
+
+    fn enum_info(&self) -> Option<&EnumInfo> {
+        match &self.layout {
+            NodeLayout::Single { .. } => None,
+            NodeLayout::MultiEnum(info) => Some(info),
+        }
+    }
+
+    fn single_variant(&self) -> Option<u32> {
+        match &self.layout {
+            NodeLayout::Single { variant, .. } => Some(*variant),
+            NodeLayout::MultiEnum(_) => None,
+        }
+    }
+
+    /// The `variant` a `Field`/`SetField` on a single-variant node has to name, as an op spells it.
     fn downcast(&self) -> Option<u32> {
-        (self.variant != 0).then_some(self.variant)
+        self.single_variant().filter(|&v| v != 0)
     }
 
     fn slot_of(&self, variant: Option<u32>, field: u32) -> Option<usize> {
-        if let Some(info) = &self.enum_info {
-            let v = variant.unwrap_or(0) as usize;
-            let vinfo = info.variants.get(v)?;
-            (field as usize)
-                .checked_add(vinfo.slot_offset)
-                .filter(|_| (field as usize) < vinfo.fields.len())
-        } else {
-            (variant.unwrap_or(self.variant) == self.variant
-                && (field as usize) < self.fields.len())
-            .then_some(field as usize)
+        match &self.layout {
+            NodeLayout::MultiEnum(info) => {
+                let v = variant.unwrap_or(0) as usize;
+                let vinfo = info.variants.get(v)?;
+                (field as usize)
+                    .checked_add(vinfo.slot_offset)
+                    .filter(|_| (field as usize) < vinfo.fields.len())
+            }
+            NodeLayout::Single {
+                variant: own,
+                fields,
+            } => (variant.unwrap_or(*own) == *own && (field as usize) < fields.len())
+                .then_some(field as usize),
         }
     }
 
     fn variant_arity(&self, variant: Option<u32>) -> usize {
-        if let Some(info) = &self.enum_info {
-            info.variants
+        match &self.layout {
+            NodeLayout::MultiEnum(info) => info
+                .variants
                 .get(variant.unwrap_or(0) as usize)
-                .map_or(0, |v| v.fields.len())
-        } else {
-            self.fields.len()
+                .map_or(0, |v| v.fields.len()),
+            NodeLayout::Single { fields, .. } => fields.len(),
         }
     }
 }
@@ -945,7 +1043,7 @@ fn fits_int(value: i128, signed: bool, bits: u32) -> bool {
 
 fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
     let descriptor = table.get(ty)?;
-    if descriptor.layout.zst {
+    if descriptor.layout.is_zst() {
         return Some(ConstTree::Unit);
     }
     if let Some(inner) = descriptor.js.transparent {
@@ -955,12 +1053,16 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
         TypeKind::Pattern(base) => default_const_tree(table, *base),
         TypeKind::Bool => Some(ConstTree::Scalar { bits: 0, bytes: 1 }),
         TypeKind::Char => Some(ConstTree::Scalar { bits: 0, bytes: 4 }),
-        TypeKind::Integer { bits, .. } | TypeKind::Float { bits } => Some(ConstTree::Scalar {
+        TypeKind::Integer { width, .. } => Some(ConstTree::Scalar {
             bits: 0,
-            bytes: (*bits / 8).max(1) as u8,
+            bytes: width.bytes(),
+        }),
+        TypeKind::Float(width) => Some(ConstTree::Scalar {
+            bits: 0,
+            bytes: width.bytes(),
         }),
         TypeKind::RawPointer { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some(ConstTree::Address(0))
         }
@@ -974,22 +1076,18 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
             Some(ConstTree::Aggregate(vec![elem; *length as usize]))
         }
         TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
             ..
-        } => variants
-            .first()?
-            .fields
+        } => fields
             .iter()
             .map(|field| default_const_tree(table, field.ty))
             .collect::<Option<Vec<_>>>()
             .map(ConstTree::Aggregate),
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         } if matches!(
-            descriptor.js.enum_repr,
+            table.enum_repr(ty),
             Some(
                 EnumRepr::Number { .. }
                     | EnumRepr::Tag { fieldless: true }
@@ -1006,18 +1104,17 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
             Some(ConstTree::Variant { variant: 0, fields })
         }
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         } if matches!(
-            descriptor.js.enum_repr,
+            table.enum_repr(ty),
             Some(EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })
         ) =>
         {
             let Some(
                 EnumRepr::NullNiche { none_variant, .. }
                 | EnumRepr::SentinelNiche { none_variant, .. },
-            ) = descriptor.js.enum_repr
+            ) = table.enum_repr(ty)
             else {
                 unreachable!()
             };
@@ -1073,7 +1170,7 @@ fn enum_discr_type(
                 d.kind,
                 TypeKind::Integer {
                     signed: true,
-                    bits: 32
+                    width: IntWidth::W32,
                 }
             )
         })
@@ -1097,8 +1194,12 @@ fn build_enum_info(func: &Func, table: &TypeTable, ty: TypeId) -> Option<EnumInf
     let (discr_ty, discr_bytes) = enum_discr_type(func, table, ty, &shape)?;
     let mut offset = 1usize;
     let mut variants = Vec::with_capacity(shape.variants.len());
+    let mut slots =
+        Vec::with_capacity(1 + shape.variants.iter().map(|v| v.fields.len()).sum::<usize>());
+    slots.push(Shape::baseline(discr_ty));
     for variant in shape.variants {
         let len = variant.fields.len();
+        slots.extend(variant.fields.iter().copied().map(Shape::baseline));
         variants.push(EnumVariantSlots {
             logical_discr: variant.logical_discr,
             slot_offset: offset,
@@ -1110,6 +1211,7 @@ fn build_enum_info(func: &Func, table: &TypeTable, ty: TypeId) -> Option<EnumInf
         discr_ty,
         discr_bytes,
         variants,
+        slots,
     })
 }
 
@@ -1119,7 +1221,7 @@ struct Analysis {
     /// Every value that is an alias of a node.
     node_of: BTreeMap<ValueId, NodeId>,
     /// Every value that is a tracked view.
-    view_of: BTreeMap<ValueId, View>,
+    view_of: BTreeMap<ValueId, ViewTarget>,
     /// The node a node's field holds, for the fields that hold one.
     nested: BTreeMap<(NodeId, u32), NodeId>,
     /// `(child, parent)` links where a `BorrowView` rooted at `parent` stepped through `nested`
@@ -1199,19 +1301,15 @@ impl Analysis {
             return false;
         }
         let info = &self.nodes[node];
-        info.enum_info.is_none()
-            && info.shape.carrier == Carrier::Baseline
-            && !info.fields.is_empty()
-            && info
-                .fields
+        let NodeLayout::Single { variant, fields } = &info.layout else {
+            return false;
+        };
+        info.shape.carrier == Carrier::Baseline
+            && !fields.is_empty()
+            && fields
                 .iter()
                 .all(|f| f.carrier == Carrier::Baseline && !table.needs_clone(f.ty))
-            && candidates::field_reads_resolve(
-                table,
-                info.shape.ty,
-                info.variant,
-                info.fields.len(),
-            )
+            && candidates::field_reads_resolve(table, info.shape.ty, *variant, fields.len())
     }
 
     /// The node `v` is an alias of, if the fixpoint kept it virtual.
@@ -1223,15 +1321,15 @@ impl Analysis {
     }
 
     /// The view `v` is, if its node stayed virtual.
-    fn live_view(&self, v: ValueId) -> Option<View> {
+    fn live_view(&self, v: ValueId) -> Option<ViewTarget> {
         self.view_of
             .get(&v)
             .copied()
-            .filter(|(node, _)| !self.escaped.contains(node))
+            .filter(|view| !self.escaped.contains(&view.node()))
     }
 
     fn arity(&self, node: NodeId) -> usize {
-        self.nodes[node].fields.len()
+        self.nodes[node].slots().len()
     }
 
     /// Assigns nodes and views to values, to a fixpoint. Monotone and independent of escapes: a
@@ -1265,8 +1363,8 @@ impl Analysis {
                 }
             }
         }
-        for block in &func.blocks {
-            if block.id.0 == 0 || incoming[block.id.0 as usize].is_empty() {
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if block_id.0 == 0 || incoming[block_id.0 as usize].is_empty() {
                 continue;
             }
             for (position, param) in block.params.iter().enumerate() {
@@ -1276,12 +1374,12 @@ impl Analysis {
                     continue;
                 }
                 let ty = func.values[*param].ty;
-                if let Some(fields) = candidates::shape(table, ty, 0) {
-                    self.add_node(*param, block.id, ty, 0, fields, None);
+                if let Some(shape) = candidates::scalar_shape(table, ty) {
+                    self.add_node(*param, block_id, ty, 0, shape.fields, NodeOrigin::Direct);
                     continue;
                 }
                 if let Some(info) = build_enum_info(func, table, ty) {
-                    self.add_enum_node(*param, block.id, ty, info, None, None);
+                    self.add_enum_node(*param, block_id, ty, info, NodeOrigin::Direct);
                     continue;
                 }
                 // A multi-variant enum parameter, which `shape` refuses for its unknown variant,
@@ -1289,7 +1387,7 @@ impl Analysis {
                 // variant — the shape discriminant jump-threading leaves at each arm.
                 let mut agreed: Option<u32> = None;
                 let mut all_known = true;
-                for args in &incoming[block.id.0 as usize] {
+                for args in &incoming[block_id.0 as usize] {
                     let Some(arg) = args.get(position) else {
                         all_known = false;
                         break;
@@ -1310,7 +1408,7 @@ impl Analysis {
                     continue;
                 };
                 if let Some(fields) = candidates::variant_shape(table, ty, variant) {
-                    self.add_node(*param, block.id, ty, variant, fields, None);
+                    self.add_node(*param, block_id, ty, variant, fields, NodeOrigin::Direct);
                 }
             }
         }
@@ -1330,7 +1428,7 @@ impl Analysis {
                         let Some(&parent) = self.node_of.get(&result) else {
                             continue;
                         };
-                        if self.nodes[parent].enum_info.is_some() {
+                        if self.nodes[parent].enum_info().is_some() {
                             continue;
                         }
                         for (index, field) in fields.iter().enumerate() {
@@ -1341,7 +1439,7 @@ impl Analysis {
                         }
                     }
                 }
-                for block in &func.blocks {
+                for (block_id, block) in func.blocks.iter_enumerated() {
                     for op in &block.plain_ops {
                         if matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
                             continue;
@@ -1353,7 +1451,7 @@ impl Analysis {
                         {
                             continue;
                         }
-                        changed |= self.discover_op(result, block.id, &op.kind, func, table);
+                        changed |= self.discover_op(result, block_id, &op.kind, func, table);
                     }
                 }
                 if !changed {
@@ -1363,7 +1461,7 @@ impl Analysis {
             }
             // Phase 2: discover `BorrowView` and pointer `Cast` views now that `self.nested` is
             // settled for all currently discovered nodes.
-            for block in &func.blocks {
+            for (block_id, block) in func.blocks.iter_enumerated() {
                 for op in &block.plain_ops {
                     if !matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
                         continue;
@@ -1374,7 +1472,7 @@ impl Analysis {
                     if self.node_of.contains_key(&result) || self.view_of.contains_key(&result) {
                         continue;
                     }
-                    outer_changed |= self.discover_op(result, block.id, &op.kind, func, table);
+                    outer_changed |= self.discover_op(result, block_id, &op.kind, func, table);
                 }
             }
             if !outer_changed {
@@ -1415,7 +1513,7 @@ impl Analysis {
                     {
                         return false;
                     }
-                    self.add_enum_node(result, block, *aggregate_ty, info, None, None);
+                    self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
                     return true;
                 }
                 let Some(shape) = candidates::variant_shape(table, *aggregate_ty, *variant) else {
@@ -1428,7 +1526,14 @@ impl Analysis {
                 {
                     return false;
                 }
-                self.add_node(result, block, *aggregate_ty, *variant, shape, None);
+                self.add_node(
+                    result,
+                    block,
+                    *aggregate_ty,
+                    *variant,
+                    shape,
+                    NodeOrigin::Direct,
+                );
                 true
             }
             OpKind::Const(tree) => {
@@ -1448,7 +1553,7 @@ impl Analysis {
                         if vinfo.fields.len() != arity {
                             return false;
                         }
-                        self.add_enum_node(result, block, ty, info, None, None);
+                        self.add_enum_node(result, block, ty, info, NodeOrigin::Direct);
                         return true;
                     }
                 }
@@ -1458,66 +1563,13 @@ impl Analysis {
                 if shape.len() != arity {
                     return false;
                 }
-                self.add_node(result, block, ty, variant, shape, None);
+                self.add_node(result, block, ty, variant, shape, NodeOrigin::Direct);
                 true
             }
             // A copy is a *fresh* node over the same field values: mutating it must not touch the
             // original. A move renames, so it stays the same node.
             OpKind::Copy(v) if Shape::of(func, *v) == Shape::of(func, result) => {
-                match (self.node_of.get(v).copied(), self.view_of.get(v).copied()) {
-                    (Some(node), _) => {
-                        let source = self.nodes[node].clone();
-                        if let Some(info) = source.enum_info {
-                            self.add_enum_node(
-                                result,
-                                block,
-                                source.shape.ty,
-                                info,
-                                Some(*v),
-                                None,
-                            );
-                        } else {
-                            self.add_node(
-                                result,
-                                block,
-                                source.shape.ty,
-                                source.variant,
-                                source.fields.iter().map(|field| field.ty).collect(),
-                                Some(*v),
-                            );
-                        }
-                        true
-                    }
-                    (None, Some(view)) => {
-                        self.view_of.insert(result, view);
-                        true
-                    }
-                    (None, None) => {
-                        // A call result is necessarily a real value, but a local copy of its
-                        // single-variant product can still be virtual. Read and copy its fields
-                        // once at the copy site; later field mutation then
-                        // changes only the virtual copy. This is the common
-                        // `let mut chunks = slice.chunks_exact(n)` shape.
-                        let from_call =
-                            func.blocks
-                                .iter()
-                                .flat_map(|block| block.all_ops())
-                                .any(|op| {
-                                    op.result == Some(*v) && matches!(op.kind, OpKind::Call { .. })
-                                });
-                        let Some(fields) = from_call
-                            .then(|| candidates::shape(table, ty, 0))
-                            .flatten()
-                            .filter(|fields| {
-                                candidates::field_reads_resolve(table, ty, 0, fields.len())
-                            })
-                        else {
-                            return false;
-                        };
-                        self.add_node(result, block, ty, 0, fields, Some(*v));
-                        true
-                    }
-                }
+                self.discover_copy(result, block, *v, ty, func, table)
             }
             OpKind::Move(v) if Shape::of(func, *v) == Shape::of(func, result) => {
                 match (self.node_of.get(v).copied(), self.view_of.get(v).copied()) {
@@ -1541,9 +1593,14 @@ impl Analysis {
                 let Some(&parent) = self.node_of.get(base) else {
                     return false;
                 };
-                if self.nodes[parent].enum_info.is_some()
-                    || variant.unwrap_or(self.nodes[parent].variant) != self.nodes[parent].variant
-                {
+                let NodeLayout::Single {
+                    variant: parent_variant,
+                    ..
+                } = self.nodes[parent].layout
+                else {
+                    return false;
+                };
+                if variant.unwrap_or(parent_variant) != parent_variant {
                     return false;
                 }
                 match self.nested.get(&(parent, *field)) {
@@ -1558,30 +1615,39 @@ impl Analysis {
             // node for a multi-variant enum or non-cloning Copy aggregate so later whole-object
             // `StoreThrough` writes do not alias the dereferenced snapshot).
             OpKind::Deref(pointer) => match self.view_of.get(pointer).copied() {
-                Some((node, None)) if self.nodes[node].shape == Shape::of(func, result) => {
-                    if let Some(info) = self.nodes[node].enum_info.clone() {
-                        self.add_enum_node(result, block, ty, info, None, Some(node));
-                    } else if !self.nodes[node]
-                        .fields
-                        .iter()
-                        .any(|f| table.needs_clone(f.ty))
-                        && func.blocks.iter().any(|blk| {
-                            blk.plain_ops.iter().any(|op| {
-                                matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == ty)
-                            })
-                        })
-                    {
-                        let src = self.nodes[node].clone();
-                        self.add_node_with_deref(
-                            result,
-                            block,
-                            src.shape.ty,
-                            src.variant,
-                            src.fields.iter().map(|f| f.ty).collect(),
-                            Some(node),
-                        );
-                    } else {
-                        self.node_of.insert(result, node);
+                Some(ViewTarget::Whole(node))
+                    if self.nodes[node].shape == Shape::of(func, result) =>
+                {
+                    match self.nodes[node].layout.clone() {
+                        NodeLayout::MultiEnum(info) => {
+                            self.add_enum_node(
+                                result,
+                                block,
+                                ty,
+                                info,
+                                NodeOrigin::DerefEnum(node),
+                            );
+                        }
+                        NodeLayout::Single { variant, fields }
+                            if !fields.iter().any(|f| table.needs_clone(f.ty))
+                                && func.blocks.iter().any(|blk| {
+                                    blk.plain_ops.iter().any(|op| {
+                                        matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == ty)
+                                    })
+                                }) =>
+                        {
+                            self.add_node(
+                                result,
+                                block,
+                                self.nodes[node].shape.ty,
+                                variant,
+                                fields.iter().map(|f| f.ty).collect(),
+                                NodeOrigin::DerefEnum(node),
+                            );
+                        }
+                        NodeLayout::Single { .. } => {
+                            self.node_of.insert(result, node);
+                        }
                     }
                     true
                 }
@@ -1612,35 +1678,99 @@ impl Analysis {
                         Some(found) => found,
                         None => return false,
                     }
-                } else if let Some(&(node, field)) = self.view_of.get(root) {
-                    match (field, path.split_first()) {
+                } else if let Some(&target) = self.view_of.get(root) {
+                    match (target, path.split_first()) {
                         // Through a view of the whole object, the path names the field (depth 1 or 2).
-                        (None, Some((Proj::Deref, rest))) => {
+                        (ViewTarget::Whole(node), Some((Proj::Deref, rest))) => {
                             match self.resolve_view_path(node, rest) {
                                 Some(found) => found,
                                 None => return false,
                             }
                         }
                         // A reborrow of a view of one field names the same field.
-                        (Some(_), Some((Proj::Deref, []))) => ((node, field), None),
+                        (ViewTarget::Field { .. }, Some((Proj::Deref, []))) => (target, None),
                         _ => return false,
                     }
                 } else {
                     return false;
                 };
-                if view
-                    .1
-                    .is_some_and(|field| field as usize >= self.arity(view.0))
-                {
-                    return false;
+                if let ViewTarget::Field { node, field } = view {
+                    if field as usize >= self.arity(node) {
+                        return false;
+                    }
                 }
                 if let Some(parent) = parent_link {
-                    self.view_parent_links.push((view.0, parent));
+                    self.view_parent_links.push((view.node(), parent));
                 }
                 self.view_of.insert(result, view);
                 true
             }
             _ => false,
+        }
+    }
+
+    fn discover_copy(
+        &mut self,
+        result: ValueId,
+        block: RBlockId,
+        src: ValueId,
+        ty: TypeId,
+        func: &Func,
+        table: &TypeTable,
+    ) -> bool {
+        match (
+            self.node_of.get(&src).copied(),
+            self.view_of.get(&src).copied(),
+        ) {
+            (Some(node), _) => {
+                let source = self.nodes[node].clone();
+                match source.layout {
+                    NodeLayout::MultiEnum(info) => {
+                        self.add_enum_node(
+                            result,
+                            block,
+                            source.shape.ty,
+                            info,
+                            NodeOrigin::CopyOf(src),
+                        );
+                    }
+                    NodeLayout::Single { variant, fields } => {
+                        self.add_node(
+                            result,
+                            block,
+                            source.shape.ty,
+                            variant,
+                            fields.iter().map(|field| field.ty).collect(),
+                            NodeOrigin::CopyOf(src),
+                        );
+                    }
+                }
+                true
+            }
+            (None, Some(view)) => {
+                self.view_of.insert(result, view);
+                true
+            }
+            (None, None) => {
+                // A call result is necessarily a real value, but a local copy of its
+                // single-variant product can still be virtual. Read and copy its fields
+                // once at the copy site; later field mutation then changes only the virtual
+                // copy. This is the common `let mut chunks = slice.chunks_exact(n)` shape.
+                let from_call = func
+                    .blocks
+                    .iter()
+                    .flat_map(|block| block.all_ops())
+                    .any(|op| op.result == Some(src) && matches!(op.kind, OpKind::Call { .. }));
+                let Some(fields) = from_call
+                    .then(|| candidates::scalar_shape(table, ty).map(|s| s.fields))
+                    .flatten()
+                    .filter(|fields| candidates::field_reads_resolve(table, ty, 0, fields.len()))
+                else {
+                    return false;
+                };
+                self.add_node(result, block, ty, 0, fields, NodeOrigin::CopyOf(src));
+                true
+            }
         }
     }
 
@@ -1651,58 +1781,34 @@ impl Analysis {
         &self,
         start_node: NodeId,
         path: &[Proj],
-    ) -> Option<(View, Option<NodeId>)> {
-        if let Some(field) = tracked_field(path, &self.nodes[start_node]) {
-            if let Some(f) = field {
-                if self.nodes[start_node].enum_info.is_none() {
+    ) -> Option<(ViewTarget, Option<NodeId>)> {
+        if let Some(target) = tracked_view(start_node, path, &self.nodes[start_node]) {
+            if let ViewTarget::Field { field: f, .. } = target {
+                if self.nodes[start_node].enum_info().is_none() {
                     if let Some(&child) = self.nested.get(&(start_node, f)) {
-                        return Some(((child, None), Some(start_node)));
+                        return Some((ViewTarget::Whole(child), Some(start_node)));
                     }
                 }
             }
-            return Some(((start_node, field), None));
+            return Some((target, None));
         }
-        let node = &self.nodes[start_node];
-        if node.enum_info.is_some() {
+        let NodeLayout::Single { variant, .. } = self.nodes[start_node].layout else {
             return None;
-        }
+        };
         let (first_field, rest) = match path {
-            [Proj::Field { field, .. }, rest @ ..] if node.variant == 0 && !rest.is_empty() => {
+            [Proj::Field { field, .. }, rest @ ..] if variant == 0 && !rest.is_empty() => {
                 (*field, rest)
             }
             [Proj::Downcast { variant: k }, Proj::Field { field, .. }, rest @ ..]
-                if *k == node.variant && !rest.is_empty() =>
+                if *k == variant && !rest.is_empty() =>
             {
                 (*field, rest)
             }
             _ => return None,
         };
         let &child = self.nested.get(&(start_node, first_field))?;
-        let child_field = tracked_field(rest, &self.nodes[child])?;
-        Some(((child, child_field), Some(start_node)))
-    }
-
-    fn add_node_with_deref(
-        &mut self,
-        value: ValueId,
-        block: RBlockId,
-        ty: TypeId,
-        variant: u32,
-        fields: Vec<TypeId>,
-        deref_from: Option<NodeId>,
-    ) {
-        let id = self.nodes.len();
-        self.nodes.push(Node {
-            shape: Shape::baseline(ty),
-            variant,
-            fields: fields.into_iter().map(Shape::baseline).collect(),
-            enum_info: None,
-            def: value,
-            block,
-            copied_from: None,
-            deref_from,
-        });
-        self.node_of.insert(value, id);
+        let child_view = tracked_view(child, rest, &self.nodes[child])?;
+        Some((child_view, Some(start_node)))
     }
 
     fn add_node(
@@ -1712,18 +1818,18 @@ impl Analysis {
         ty: TypeId,
         variant: u32,
         fields: Vec<TypeId>,
-        copied_from: Option<ValueId>,
+        origin: NodeOrigin,
     ) {
         let id = self.nodes.len();
         self.nodes.push(Node {
             shape: Shape::baseline(ty),
-            variant,
-            fields: fields.into_iter().map(Shape::baseline).collect(),
-            enum_info: None,
+            layout: NodeLayout::Single {
+                variant,
+                fields: fields.into_iter().map(Shape::baseline).collect(),
+            },
             def: value,
             block,
-            copied_from,
-            deref_from: None,
+            origin,
         });
         self.node_of.insert(value, id);
     }
@@ -1734,25 +1840,15 @@ impl Analysis {
         block: RBlockId,
         ty: TypeId,
         info: EnumInfo,
-        copied_from: Option<ValueId>,
-        deref_from: Option<NodeId>,
+        origin: NodeOrigin,
     ) {
-        let mut fields =
-            Vec::with_capacity(1 + info.variants.iter().map(|v| v.fields.len()).sum::<usize>());
-        fields.push(Shape::baseline(info.discr_ty));
-        for v in &info.variants {
-            fields.extend(v.fields.iter().copied().map(Shape::baseline));
-        }
         let id = self.nodes.len();
         self.nodes.push(Node {
             shape: Shape::baseline(ty),
-            variant: 0,
-            fields,
-            enum_info: Some(info),
+            layout: NodeLayout::MultiEnum(info),
             def: value,
             block,
-            copied_from,
-            deref_from,
+            origin,
         });
         self.node_of.insert(value, id);
     }
@@ -1781,8 +1877,8 @@ impl Analysis {
                         }
                     }
                     OpKind::StoreThrough { ptr, .. } => {
-                        if let Some(&(node, _)) = self.view_of.get(ptr) {
-                            self.mutated_nodes.insert(node);
+                        if let Some(view) = self.view_of.get(ptr) {
+                            self.mutated_nodes.insert(view.node());
                         }
                     }
                     _ => {}
@@ -1860,16 +1956,13 @@ impl Analysis {
             return false;
         }
         let target = &self.nodes[target_node];
-        target.enum_info.is_none()
-            && target.shape == Shape::of(func, v)
-            && table.variants(target.shape.ty).len() <= 1
-            && !target.fields.iter().any(|f| table.needs_clone(f.ty))
-            && candidates::field_reads_resolve(
-                table,
-                target.shape.ty,
-                target.variant,
-                target.fields.len(),
-            )
+        let NodeLayout::Single { variant, fields } = &target.layout else {
+            return false;
+        };
+        target.shape == Shape::of(func, v)
+            && table.variant_count(target.shape.ty) <= 1
+            && !fields.iter().any(|f| table.needs_clone(f.ty))
+            && candidates::field_reads_resolve(table, target.shape.ty, *variant, fields.len())
     }
 
     fn seed_op_and_term_escapes(
@@ -1879,8 +1972,8 @@ impl Analysis {
         cfg: &Cfg,
         constraints: &mut EscapeConstraints,
     ) {
-        for &(node, field) in self.view_of.values() {
-            if let Some(field) = field {
+        for &view in self.view_of.values() {
+            if let ViewTarget::Field { node, field } = view {
                 constraints.unpinned.insert((node, field));
             }
         }
@@ -1895,7 +1988,7 @@ impl Analysis {
             }
         }
         for node in &self.nodes {
-            if let Some(src) = node.deref_from {
+            if let NodeOrigin::DerefEnum(src) = node.origin {
                 constraints.unpin_all(src, self.arity(src));
             }
         }
@@ -1903,15 +1996,11 @@ impl Analysis {
             let all: BTreeSet<NodeId> = (0..self.nodes.len()).collect();
             let bwd_live = backward_node_liveness(func, self, cfg, &all);
             for &id in &cfg.doms.rpo {
-                if let RTerm::Invoke {
-                    unwind: (u_blk, u_args),
-                    ..
-                } = &func.blocks[id].term
-                {
-                    for &arg in u_args {
+                if let RTerm::Invoke { unwind, .. } = &func.blocks[id].term {
+                    for &arg in &unwind.args {
                         self.seed(constraints, arg);
                     }
-                    if let Some(live_at_unwind) = bwd_live.get(u_blk.0 as usize) {
+                    if let Some(live_at_unwind) = bwd_live.get(unwind.block.0 as usize) {
                         for &node in live_at_unwind {
                             constraints.seed_node(node);
                         }
@@ -1935,11 +2024,11 @@ impl Analysis {
                     }
                 }
                 if let OpKind::StoreThrough { ptr, v } = &op.kind {
-                    if let Some(&(target_node, None)) = self.view_of.get(ptr) {
+                    if let Some(&ViewTarget::Whole(target_node)) = self.view_of.get(ptr) {
                         if let Some(&src_node) = self.node_of.get(v) {
                             if self.same_shape(target_node, src_node) {
                                 if self.nodes[src_node]
-                                    .fields
+                                    .slots()
                                     .iter()
                                     .any(|field| table.needs_clone(field.ty))
                                 {
@@ -1984,8 +2073,8 @@ impl Analysis {
             // a view; everything else a terminator reads needs a real object.
             for (_, args) in block.term.edges() {
                 for arg in args {
-                    if let Some(&(node, _)) = self.view_of.get(arg) {
-                        constraints.seed_node(node);
+                    if let Some(view) = self.view_of.get(arg) {
+                        constraints.seed_node(view.node());
                     }
                 }
             }
@@ -2037,13 +2126,13 @@ impl Analysis {
         // a node whose block dominates a header — and so is live there — unpins its fields.
         let headers: BTreeSet<RBlockId> = func
             .blocks
-            .iter()
-            .flat_map(|block| {
+            .iter_enumerated()
+            .flat_map(|(block_id, block)| {
                 block
                     .term
                     .successors()
                     .into_iter()
-                    .filter(|target| doms.dominates(*target, block.id))
+                    .filter(move |target| doms.dominates(*target, block_id))
             })
             .collect();
         for (index, node) in self.nodes.iter().enumerate() {
@@ -2052,7 +2141,7 @@ impl Analysis {
                     .iter()
                     .any(|header| node.block != *header && doms.dominates(node.block, *header))
             {
-                constraints.unpin_all(index, node.fields.len());
+                constraints.unpin_all(index, node.slots().len());
             }
         }
 
@@ -2091,24 +2180,24 @@ impl Analysis {
         // node at all — is *materialized on that edge* by the rewrite instead of escaping
         // everywhere (D11a). A parameter whose incoming values disagree in shape can only be a
         // real object, so it is seeded; its virtual arguments stay virtual.
-        for block in &func.blocks {
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (position, param) in block.params.iter().enumerate() {
                 let param_node = self.node_of.get(param).copied();
-                for args in &incoming[block.id.0 as usize] {
+                for args in &incoming[block_id.0 as usize] {
                     let arg_node = args
                         .get(position)
                         .and_then(|arg| self.node_of.get(arg).copied());
                     match (param_node, arg_node) {
                         (Some(p), Some(a)) if self.same_shape(p, a) => {
                             constraints.implications.push((a, p));
-                            if self.nodes[a].enum_info.is_some() {
+                            if self.nodes[a].enum_info().is_some() {
                                 constraints.implications.push((p, a));
                             }
                         }
                         (Some(p), _) => {
                             constraints.seed_node(p);
                         }
-                        (None, Some(a)) if self.nodes[a].enum_info.is_some() => {
+                        (None, Some(a)) if self.nodes[a].enum_info().is_some() => {
                             constraints.seed_node(a);
                         }
                         (None, _) => {}
@@ -2120,44 +2209,51 @@ impl Analysis {
         // A copy of an object that escaped reads its fields back out, which needs `Field` to name
         // them; a copy that escapes itself needs the original to still exist.
         for (id, node) in self.nodes.iter().enumerate() {
-            if let Some(src) = node.deref_from {
-                if node.fields.iter().any(|field| table.needs_clone(field.ty)) {
-                    constraints.seed_node(id);
-                    constraints.seed_node(src);
-                } else {
-                    constraints.implications.push((id, src));
-                    constraints.implications.push((src, id));
+            match node.origin {
+                NodeOrigin::Direct => {}
+                NodeOrigin::DerefEnum(src) => {
+                    if node.slots().iter().any(|field| table.needs_clone(field.ty)) {
+                        constraints.seed_node(id);
+                        constraints.seed_node(src);
+                    } else {
+                        constraints.implications.push((id, src));
+                        constraints.implications.push((src, id));
+                    }
                 }
-            }
-            let Some(source) = node.copied_from else {
-                continue;
-            };
-            // Sharing the field values is a duplicate only when no field is an object of its own.
-            if node.fields.iter().any(|field| table.needs_clone(field.ty))
-                && self.node_of.contains_key(&source)
-            {
-                constraints.seed_node(id);
-                if let Some(&from) = self.node_of.get(&source) {
-                    constraints.seed_node(from);
+                NodeOrigin::CopyOf(source) => {
+                    // Sharing the field values is a duplicate only when no field is an object of its own.
+                    if node.slots().iter().any(|field| table.needs_clone(field.ty))
+                        && self.node_of.contains_key(&source)
+                    {
+                        constraints.seed_node(id);
+                        if let Some(&from) = self.node_of.get(&source) {
+                            constraints.seed_node(from);
+                        }
+                        continue;
+                    }
+                    let Some(&from) = self.node_of.get(&source) else {
+                        continue;
+                    };
+                    constraints.implications.push((id, from));
+                    // A copy fixes its variant at the copy site. An object the copy reads its fields back
+                    // out of can be *given another variant* behind its back — `*r = None`, a `&mut` call,
+                    // `mem::replace` — and the copy would then read the old variant's fields off the new
+                    // object. Only a shape with one variant is safe to copy out of a real object.
+                    let can_read_from_real = match &node.layout {
+                        NodeLayout::Single { variant, fields } => {
+                            candidates::field_reads_resolve(
+                                table,
+                                node.shape.ty,
+                                *variant,
+                                fields.len(),
+                            ) && table.variant_count(node.shape.ty) <= 1
+                        }
+                        NodeLayout::MultiEnum(_) => false,
+                    };
+                    if !can_read_from_real {
+                        constraints.implications.push((from, id));
+                    }
                 }
-                continue;
-            }
-            let Some(&from) = self.node_of.get(&source) else {
-                continue;
-            };
-            constraints.implications.push((id, from));
-            // A copy fixes its variant at the copy site. An object the copy reads its fields back
-            // out of can be *given another variant* behind its back — `*r = None`, a `&mut` call,
-            // `mem::replace` — and the copy would then read the old variant's fields off the new
-            // object. Only a shape with one variant is safe to copy out of a real object.
-            if !candidates::field_reads_resolve(
-                table,
-                node.shape.ty,
-                node.variant,
-                node.fields.len(),
-            ) || table.variants(node.shape.ty).len() > 1
-            {
-                constraints.implications.push((from, id));
             }
         }
     }
@@ -2267,17 +2363,14 @@ impl Analysis {
         if let Some(&node) = self.node_of.get(&v) {
             constraints.seed_node(node);
         }
-        if let Some(&(node, _)) = self.view_of.get(&v) {
-            constraints.seed_node(node);
+        if let Some(view) = self.view_of.get(&v) {
+            constraints.seed_node(view.node());
         }
     }
 
     fn same_shape(&self, a: NodeId, b: NodeId) -> bool {
         let (a, b) = (&self.nodes[a], &self.nodes[b]);
-        a.shape == b.shape
-            && a.fields == b.fields
-            && a.enum_info == b.enum_info
-            && (a.enum_info.is_some() || a.variant == b.variant)
+        a.shape == b.shape && a.layout == b.layout
     }
 
     /// The operands of `kind` a node or a view may sit in without escaping.
@@ -2297,24 +2390,17 @@ impl Analysis {
             let Some(slot) = node.slot_of(*variant, field) else {
                 return false;
             };
-            let v = if node.enum_info.is_some() {
-                variant.unwrap_or(0)
-            } else {
-                node.variant
+            let v = match &node.layout {
+                NodeLayout::MultiEnum(_) => variant.unwrap_or(0),
+                NodeLayout::Single { variant: own, .. } => *own,
             };
-            node.fields.get(slot) == Some(&shape)
+            node.slots().get(slot) == Some(&shape)
                 && candidates::field_reads_resolve(
                     table,
                     node.shape.ty,
                     v,
                     node.variant_arity(*variant),
                 )
-        };
-        let view_field = |view: ValueId| -> Option<(NodeId, u32)> {
-            match self.view_of.get(&view) {
-                Some(&(node, Some(field))) => Some((node, field)),
-                _ => None,
-            }
         };
         let single = |value: ValueId, ok: bool| if ok { vec![value] } else { Vec::new() };
         match &op.kind {
@@ -2329,7 +2415,7 @@ impl Analysis {
                     op.result.is_some_and(|result| {
                         let shape = shape_of(result);
                         shape.carrier == Carrier::Baseline
-                            && (self.nodes[id].enum_info.is_none()
+                            && (self.nodes[id].enum_info().is_none()
                                 || table.int_info(shape.ty).is_some())
                     })
                 }),
@@ -2339,8 +2425,7 @@ impl Analysis {
                 op.result.is_none()
                     && self.node_of.get(base).is_some_and(|&id| {
                         self.nodes[id]
-                            .enum_info
-                            .as_ref()
+                            .enum_info()
                             .is_some_and(|info| (*variant as usize) < info.variants.len())
                     }),
             ),
@@ -2371,29 +2456,29 @@ impl Analysis {
             ),
             OpKind::Deref(pointer) => single(
                 *pointer,
-                match (view_field(*pointer), op.result) {
+                match (self.view_of.get(pointer).copied(), op.result) {
                     // Through a whole-object view the result is the object itself.
-                    (None, Some(result)) => self
-                        .view_of
-                        .get(pointer)
-                        .is_some_and(|(node, _)| self.nodes[*node].shape == shape_of(result)),
-                    (Some((node, field)), Some(result)) => {
-                        self.nodes[node].fields.get(field as usize) == Some(&shape_of(result))
+                    (Some(ViewTarget::Whole(node)), Some(result)) => {
+                        self.nodes[node].shape == shape_of(result)
                     }
-                    (_, None) => false,
+                    (Some(ViewTarget::Field { node, field }), Some(result)) => {
+                        self.nodes[node].slots().get(field as usize) == Some(&shape_of(result))
+                    }
+                    _ => false,
                 },
             ),
-            OpKind::StoreThrough { ptr, v } => {
-                if let Some((node, field)) = view_field(*ptr) {
-                    let field_shape = self.nodes[node].fields.get(field as usize);
+            OpKind::StoreThrough { ptr, v } => match self.view_of.get(ptr).copied() {
+                Some(ViewTarget::Field { node, field }) => {
+                    let field_shape = self.nodes[node].slots().get(field as usize);
                     let ok = field_shape == Some(&shape_of(*v))
                         && field_shape.is_some_and(|s| !table.is_indirect(s.ty));
                     single(*ptr, ok)
-                } else if let Some(&(target_node, None)) = self.view_of.get(ptr) {
+                }
+                Some(ViewTarget::Whole(target_node)) => {
                     if let Some(&src_node) = self.node_of.get(v) {
                         if self.same_shape(target_node, src_node)
                             && !self.nodes[src_node]
-                                .fields
+                                .slots()
                                 .iter()
                                 .any(|field| table.needs_clone(field.ty))
                         {
@@ -2406,10 +2491,9 @@ impl Analysis {
                     } else {
                         Vec::new()
                     }
-                } else {
-                    Vec::new()
                 }
-            }
+                None => Vec::new(),
+            },
             // A node in another node's field: the outer object holding it is what decides.
             // If the outer `Aggregate` is not a tracked node (e.g. a `[Word; 8]` array built
             // after an 80-round loop), an immutable scalar `Copy` struct can be materialized
@@ -2469,29 +2553,36 @@ impl Analysis {
     }
 }
 
-/// The field a tracked view's path names: `[]` is the whole object, `[Field]` is one field (behind
-/// the node's `Downcast` when it has one), and anything else is not tracked.
-fn tracked_field(path: &[Proj], node: &Node) -> Option<Option<u32>> {
+/// The target a tracked view's path names: `[]` is the whole object, `[Field]` is one field
+/// (behind the node's `Downcast` when it has one), and anything else is not tracked.
+fn tracked_view(node_id: NodeId, path: &[Proj], node: &Node) -> Option<ViewTarget> {
     match path {
-        [] => Some(None),
-        [Proj::Field { field, .. }] => {
-            if node.enum_info.is_some() {
-                node.slot_of(None, *field).map(|s| Some(s as u32))
-            } else if node.variant == 0 {
-                Some(Some(*field))
-            } else {
-                None
+        [] => Some(ViewTarget::Whole(node_id)),
+        [Proj::Field { field, .. }] => match &node.layout {
+            NodeLayout::MultiEnum(_) => node.slot_of(None, *field).map(|slot| ViewTarget::Field {
+                node: node_id,
+                field: slot as u32,
+            }),
+            NodeLayout::Single { variant: 0, .. } => Some(ViewTarget::Field {
+                node: node_id,
+                field: *field,
+            }),
+            NodeLayout::Single { .. } => None,
+        },
+        [Proj::Downcast { variant: k }, Proj::Field { field, .. }] => match &node.layout {
+            NodeLayout::MultiEnum(_) => {
+                node.slot_of(Some(*k), *field)
+                    .map(|slot| ViewTarget::Field {
+                        node: node_id,
+                        field: slot as u32,
+                    })
             }
-        }
-        [Proj::Downcast { variant: k }, Proj::Field { field, .. }] => {
-            if node.enum_info.is_some() {
-                node.slot_of(Some(*k), *field).map(|s| Some(s as u32))
-            } else if *k == node.variant {
-                Some(Some(*field))
-            } else {
-                None
-            }
-        }
+            NodeLayout::Single { variant, .. } if *k == *variant => Some(ViewTarget::Field {
+                node: node_id,
+                field: *field,
+            }),
+            NodeLayout::Single { .. } => None,
+        },
         _ => None,
     }
 }
@@ -2570,7 +2661,8 @@ fn backward_node_liveness(
                     used[bi].insert(n);
                 }
             }
-            if let Some(&(n, _)) = analysis.view_of.get(&v) {
+            if let Some(view) = analysis.view_of.get(&v) {
+                let n = view.node();
                 if active.contains(&n) {
                     used[bi].insert(n);
                 }
@@ -2692,7 +2784,7 @@ struct Rewriter<'a> {
     materialized: BTreeMap<(RBlockId, NodeId), ValueId>,
     /// Remapped protected ops for `RTerm::Invoke` blocks, prepared during the RPO op walk so
     /// their result values are mapped before `normal` successors run.
-    invoke_ops: BTreeMap<RBlockId, Op>,
+    invoke_ops: BTreeMap<RBlockId, InvokeOp>,
     params_added: u32,
 }
 
@@ -2791,7 +2883,7 @@ impl Rewriter<'_> {
                         .iter()
                         .map(|value| value.value())
                         .collect::<Option<Vec<_>>>()?;
-                    let shape = self.analysis.nodes[node].fields[field];
+                    let shape = self.analysis.nodes[node].slots()[field];
                     flags.push(true);
                     values.push(FieldVal::Value(self.field_param(id, shape, origin)));
                     self.params_added += 1;
@@ -2821,7 +2913,7 @@ impl Rewriter<'_> {
 
     /// One block parameter per field of `node`.
     fn fresh_params(&mut self, id: RBlockId, node: NodeId, origin: OriginId) -> Vec<FieldVal> {
-        let fields = self.analysis.nodes[node].fields.clone();
+        let fields = self.analysis.nodes[node].slots().to_vec();
         self.params_added += fields.len() as u32;
         fields
             .into_iter()
@@ -2853,7 +2945,7 @@ impl Rewriter<'_> {
     /// Current initialized fields in the exact shape their merge or materializer expects.
     fn field_values(&self, node: NodeId, state: &State) -> Option<Vec<ValueId>> {
         let values = state.get(&node)?;
-        let fields = &self.analysis.nodes[node].fields;
+        let fields = self.analysis.nodes[node].slots();
         if values.len() != fields.len() {
             return None;
         }
@@ -2942,14 +3034,13 @@ impl Rewriter<'_> {
                 }
                 None => None,
             };
-            self.invoke_ops.insert(
-                id,
-                Op {
-                    result: new_result,
-                    origin: op.origin,
-                    kind,
-                },
-            );
+            let invoke_op = InvokeOp::try_from_op(Op {
+                result: new_result,
+                origin: op.origin,
+                kind,
+            })
+            .ok()?;
+            self.invoke_ops.insert(id, invoke_op);
         }
         Some(())
     }
@@ -3021,9 +3112,12 @@ impl Rewriter<'_> {
         state: &mut State,
     ) -> Option<bool> {
         let origin = self.old.values[result].origin;
-        let fields = self.analysis.nodes[node].fields.clone();
-        let enum_info = self.analysis.nodes[node].enum_info.clone();
-        let deref_from = self.analysis.nodes[node].deref_from;
+        let fields = self.analysis.nodes[node].slots().to_vec();
+        let enum_info = self.analysis.nodes[node].enum_info().cloned();
+        let deref_from = match self.analysis.nodes[node].origin {
+            NodeOrigin::DerefEnum(src) => Some(src),
+            NodeOrigin::Direct | NodeOrigin::CopyOf(_) => None,
+        };
         let values: Vec<FieldVal> = match kind {
             OpKind::Aggregate {
                 variant, fields, ..
@@ -3165,28 +3259,29 @@ impl Rewriter<'_> {
                 *state.get_mut(&node)?.get_mut(slot)? = value;
             }
             OpKind::Deref(pointer) => {
-                let Some((node, Some(field))) = self.analysis.live_view(*pointer) else {
+                let Some(ViewTarget::Field { node, field }) = self.analysis.live_view(*pointer)
+                else {
                     return Some(false);
                 };
                 let value = state.get(&node)?.get(field as usize)?.value()?;
                 self.map.insert(op.result?, value);
             }
             OpKind::StoreThrough { ptr, v } => match self.analysis.live_view(*ptr) {
-                Some((node, Some(field))) => {
+                Some(ViewTarget::Field { node, field }) => {
                     let value = FieldVal::Value(self.value(*v)?);
                     *state.get_mut(&node)?.get_mut(field as usize)? = value;
                 }
-                Some((target_node, None)) => {
+                Some(ViewTarget::Whole(target_node)) => {
                     if let Some(src_node) = self.analysis.live_node(*v) {
                         if !self.analysis.same_shape(target_node, src_node) {
                             return Some(false);
                         }
                         let new_slots = state.get(&src_node)?.clone();
                         *state.get_mut(&target_node)? = new_slots;
-                    } else if self.analysis.nodes[target_node].enum_info.is_none() {
+                    } else if self.analysis.nodes[target_node].enum_info().is_none() {
                         let base = self.value(*v)?;
                         let downcast = self.analysis.nodes[target_node].downcast();
-                        let fields = self.analysis.nodes[target_node].fields.clone();
+                        let fields = self.analysis.nodes[target_node].slots().to_vec();
                         let new_slots: Vec<FieldVal> = fields
                             .iter()
                             .enumerate()
@@ -3217,50 +3312,46 @@ impl Rewriter<'_> {
                 };
                 let result = op.result?;
                 let ty = self.old.values[result].ty;
-                if let Some(info) = self.analysis.nodes[node].enum_info.clone() {
-                    let tag = state.get(&node)?.first()?.value()?;
-                    let out = if ty == info.discr_ty {
-                        tag
-                    } else {
-                        self.table.int_info(ty)?;
-                        self.builder.op(
-                            id,
-                            OpKind::Cast {
-                                kind: CastKind::IntToInt,
-                                v: tag,
-                                from: info.discr_ty,
-                                to: ty,
-                            },
-                            ty,
-                            op.origin,
-                        )
-                    };
-                    self.map.insert(result, out);
-                } else {
-                    let (_, bits) = self.table.int_info(ty)?;
-                    let (node_ty, variant) = {
-                        let node = &self.analysis.nodes[node];
-                        (node.shape.ty, node.variant)
-                    };
-                    let discriminant = self
-                        .table
-                        .variants(node_ty)
-                        .get(variant as usize)?
-                        .logical_discr;
-                    let bytes = (bits / 8) as u8;
-                    let kind = OpKind::Const(ConstTree::Scalar {
-                        bits: mask(discriminant as u128, bytes),
-                        bytes,
-                    });
-                    let new = self.builder.op(id, kind, ty, op.origin);
-                    self.map.insert(result, new);
+                match self.analysis.nodes[node].layout.clone() {
+                    NodeLayout::MultiEnum(info) => {
+                        let tag = state.get(&node)?.first()?.value()?;
+                        let out = if ty == info.discr_ty {
+                            tag
+                        } else {
+                            self.table.int_info(ty)?;
+                            self.builder.op(
+                                id,
+                                OpKind::Cast {
+                                    kind: CastKind::IntToInt,
+                                    v: tag,
+                                    from: info.discr_ty,
+                                    to: ty,
+                                },
+                                ty,
+                                op.origin,
+                            )
+                        };
+                        self.map.insert(result, out);
+                    }
+                    NodeLayout::Single { variant, .. } => {
+                        let (_, bits) = self.table.int_info(ty)?;
+                        let node_ty = self.analysis.nodes[node].shape.ty;
+                        let discriminant = self.table.logical_discriminant(node_ty, variant)?;
+                        let bytes = (bits / 8) as u8;
+                        let kind = OpKind::Const(ConstTree::Scalar {
+                            bits: mask(discriminant as u128, bytes),
+                            bytes,
+                        });
+                        let new = self.builder.op(id, kind, ty, op.origin);
+                        self.map.insert(result, new);
+                    }
                 }
             }
             OpKind::SetDiscriminant { base, variant } => {
                 let Some(node) = self.analysis.live_node(*base) else {
                     return Some(false);
                 };
-                let Some(info) = self.analysis.nodes[node].enum_info.clone() else {
+                let Some(info) = self.analysis.nodes[node].enum_info().cloned() else {
                     return Some(false);
                 };
                 let discr = info.variants.get(*variant as usize)?.logical_discr;
@@ -3390,7 +3481,10 @@ impl Rewriter<'_> {
 
     fn term(&mut self, id: RBlockId) -> Option<RTerm> {
         Some(match self.old.blocks[id].term.clone() {
-            RTerm::Goto(target, args) => RTerm::Goto(target, self.edge(id, target, &args)?),
+            RTerm::Goto(target) => {
+                let args = self.edge(id, target.block, &target.args)?;
+                RTerm::Goto(BlockTarget::new(target.block, args))
+            }
             RTerm::Switch {
                 scrut,
                 scrut_ty,
@@ -3401,20 +3495,27 @@ impl Rewriter<'_> {
                 scrut_ty,
                 cases: cases
                     .iter()
-                    .map(|(case, target, args)| {
-                        Some((*case, *target, self.edge(id, *target, args)?))
+                    .map(|case| {
+                        let args = self.edge(id, case.target.block, &case.target.args)?;
+                        Some(SwitchCase::new(
+                            case.value,
+                            BlockTarget::new(case.target.block, args),
+                        ))
                     })
                     .collect::<Option<_>>()?,
-                default: (default.0, self.edge(id, default.0, &default.1)?),
+                default: BlockTarget::new(
+                    default.block,
+                    self.edge(id, default.block, &default.args)?,
+                ),
             },
             RTerm::Invoke { normal, unwind, .. } => {
                 let op = self.invoke_ops.remove(&id)?;
-                let normal_args = self.edge(id, normal.0, &normal.1)?;
-                let unwind_args = self.edge(id, unwind.0, &unwind.1)?;
+                let normal_args = self.edge(id, normal.block, &normal.args)?;
+                let unwind_args = self.edge(id, unwind.block, &unwind.args)?;
                 RTerm::Invoke {
                     op: Box::new(op),
-                    normal: (normal.0, normal_args),
-                    unwind: (unwind.0, unwind_args),
+                    normal: BlockTarget::new(normal.block, normal_args),
+                    unwind: BlockTarget::new(unwind.block, unwind_args),
                 }
             }
             RTerm::Return(v) => RTerm::Return(match v {
@@ -3464,7 +3565,7 @@ impl Rewriter<'_> {
             for (field, passed) in flags.iter().enumerate() {
                 if *passed {
                     let value = values.get(field)?.value()?;
-                    if self.shape(value) != self.analysis.nodes[node].fields[field] {
+                    if self.shape(value) != self.analysis.nodes[node].slots()[field] {
                         return None;
                     }
                     out.push(value);
@@ -3493,24 +3594,26 @@ impl Rewriter<'_> {
         if info.shape.carrier != Carrier::Baseline {
             return None;
         }
-        let (variant, fields) = if let Some(ei) = &info.enum_info {
-            let tag_val = *fields.first()?;
-            let tag_bits = self.constants.get(&tag_val).copied()?;
-            let mut found = None;
-            for (v_idx, vinfo) in ei.variants.iter().enumerate() {
-                if mask(vinfo.logical_discr as u128, ei.discr_bytes) == tag_bits {
-                    if found.is_some() {
-                        return None;
+        let (variant, fields) = match &info.layout {
+            NodeLayout::MultiEnum(ei) => {
+                let tag_val = *fields.first()?;
+                let tag_bits = self.constants.get(&tag_val).copied()?;
+                let mut found = None;
+                for (v_idx, vinfo) in ei.variants.iter().enumerate() {
+                    if mask(vinfo.logical_discr as u128, ei.discr_bytes) == tag_bits {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some((
+                            v_idx as u32,
+                            fields[vinfo.slot_offset..vinfo.slot_offset + vinfo.fields.len()]
+                                .to_vec(),
+                        ));
                     }
-                    found = Some((
-                        v_idx as u32,
-                        fields[vinfo.slot_offset..vinfo.slot_offset + vinfo.fields.len()].to_vec(),
-                    ));
                 }
+                found?
             }
-            found?
-        } else {
-            (info.variant, fields)
+            NodeLayout::Single { variant, .. } => (*variant, fields),
         };
         let kind = OpKind::Aggregate {
             ty: info.shape.ty,
@@ -3529,12 +3632,15 @@ impl Rewriter<'_> {
     fn materialize_at(&mut self, block: RBlockId, node: NodeId, state: &State) -> Option<ValueId> {
         let fields = self.field_values(node, state)?;
         let info = &self.analysis.nodes[node];
-        if info.shape.carrier != Carrier::Baseline || info.enum_info.is_some() {
+        let NodeLayout::Single { variant, .. } = info.layout else {
+            return None;
+        };
+        if info.shape.carrier != Carrier::Baseline {
             return None;
         }
         let kind = OpKind::Aggregate {
             ty: info.shape.ty,
-            variant: info.variant,
+            variant,
             active_field: None,
             fields,
         };

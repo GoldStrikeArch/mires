@@ -47,21 +47,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::index_vec::{Idx, IndexVec};
 
 use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
 use crate::jir::repr::{
-    CellId, Func, FuncBuilder, Op, OpKind, PreAbi, Proj, RAssertMessage, RBlockId, RTerm, Root,
-    ValueId, VerifiedFunc,
+    BlockTarget, CellId, Func, FuncBuilder, InvokeOp, OpKind, PreAbi, Proj, RAssertMessage,
+    RBlockId, RCallee, RTerm, Root, SwitchCase, ThrowingOpKind, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    AggregateKind, AssertMessage, BlockId, BlockTable, Body, BodyKind, BorrowKind, Call, Callee,
-    CastKind, ConstTree, Constant, LocalId, LocalRole, LocalTable, Operand, OperandKind, Place,
+    AggregateKind, AssertMessage, BlockId, BlockTable, Body, BorrowKind, Call, Callee, CastKind,
+    ConstTree, Constant, FnBody, LocalId, LocalRole, LocalTable, Operand, OperandKind, Place,
     Projection, Rvalue, StatementKind, TerminateReason, Terminator, TypeId, Unwind,
 };
-use crate::jir::types::{EnumRepr, NominalForm, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, EnumRepr, IntWidth, TypeKind, TypeTable};
 use crate::jir::VerifyErrorKind;
 
 use super::plan::{placeholder_view_ok, NO_ORIGIN};
@@ -93,24 +93,24 @@ pub fn build_with(
     interns: &Interns,
     fold_runtime_checks: bool,
 ) -> Result<VerifiedFunc<PreAbi>, Decline> {
-    let Some((locals, blocks)) = body.as_function() else {
+    let Some(fn_body) = body.as_fn() else {
         // Named by what the body IS, so a report groups the two non-function kinds apart: they
         // have their own lowerings (`js::function::lower_static`, `lower_vtable`) and reaching
         // here at all means the caller dispatched wrongly.
-        let op = match body.kind {
-            BodyKind::Static { .. } => OpClass::Static,
-            BodyKind::Vtable { .. } => OpClass::Vtable,
-            BodyKind::Function { .. } => OpClass::Other,
+        let op = match body {
+            Body::Static(_) => OpClass::Static,
+            Body::Vtable(_) => OpClass::Vtable,
+            Body::Function(_) => OpClass::Other,
         };
         return Err(decline(
             op,
-            format!("{} bodies are not functions", body.kind.as_str()),
+            format!("{} bodies are not functions", body.kind_str()),
         ));
     };
-    if blocks.is_empty() {
+    if fn_body.blocks.is_empty() {
         return Err(decline(OpClass::Region, "function body has no blocks"));
     }
-    let mut analysis = Analysis::of(body, locals, blocks, table, interns);
+    let mut analysis = Analysis::of(body, fn_body, table, interns);
     let mut cells: BTreeSet<LocalId> = analysis.cells.clone();
     let mut moves = true;
     // Demotion rounds: the first pass finds any local read where no definition reaches or any
@@ -119,14 +119,17 @@ pub fn build_with(
     // rest of the function, falling back to `moves = false` only if demotion fails to converge.
     for _ in 0..8 {
         let mut builder = Builder::new(
-            body,
+            fn_body,
             origins,
             table,
             interns,
             &analysis,
             &cells,
-            (moves, fold_runtime_checks),
-        )?;
+            BuildFlags {
+                moves,
+                fold_runtime_checks,
+            },
+        );
         builder.run()?;
         if !builder.undefined.is_empty() {
             cells.extend(builder.undefined.iter().copied());
@@ -426,13 +429,9 @@ fn leading_field(place: &Place) -> Option<(Option<u32>, u32, TypeId)> {
 }
 
 impl Analysis {
-    fn of(
-        body: &Body,
-        locals: &LocalTable,
-        blocks: &BlockTable,
-        table: &TypeTable,
-        interns: &Interns,
-    ) -> Analysis {
+    fn of(body: &Body, fn_body: &FnBody, table: &TypeTable, interns: &Interns) -> Analysis {
+        let locals = &fn_body.locals;
+        let blocks = &fn_body.blocks;
         let mut uses = vec![LocalUse::default(); locals.len()];
         let mut borrowed_indirect_locals: BTreeSet<LocalId> = BTreeSet::new();
         let mut borrowed_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> = BTreeSet::new();
@@ -529,7 +528,7 @@ impl Analysis {
                         table.get(table.peeled(decl.ty)).map(|d| &d.kind),
                         Some(
                             TypeKind::Adt {
-                                form: NominalForm::Struct,
+                                kind: AdtKind::Struct { .. },
                                 ..
                             } | TypeKind::Tuple(_)
                                 | TypeKind::Array { .. }
@@ -543,17 +542,17 @@ impl Analysis {
         // express (`assembly.rs`), so it is storage: a cell, allocated again at each point.
         let assembly = super::assembly::Assembly::of(body, table);
         cells.extend(assembly.locals());
-        for local in locals {
-            let use_ = uses[local.id.0 as usize];
+        for (local_id, local) in locals.iter_enumerated() {
+            let use_ = uses[local_id.0 as usize];
             let is_arg = local.role == LocalRole::Argument;
             if use_.bare_borrowed && !table.is_indirect(local.ty) {
-                cells.insert(local.id);
-                boxed.insert(local.id);
+                cells.insert(local_id);
+                boxed.insert(local_id);
             } else if use_.proj_defs > 0 && use_.defs == 0 && !is_arg {
-                cells.insert(local.id);
+                cells.insert(local_id);
             }
         }
-        let location_ty = if body.signature.abi.caller_location {
+        let location_ty = if fn_body.signature.abi.caller_location {
             location_type(blocks, table, interns)
         } else {
             None
@@ -642,30 +641,28 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
     let is_location = |ty: TypeId| {
         let descriptor = table.get(ty)?;
         let TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { name, fields },
             ..
         } = &descriptor.kind
         else {
             return None;
         };
-        let variant = variants.first()?;
-        if interns.str(variant.name) != Some("Location") || variant.fields.len() != 3 {
+        if interns.str(*name) != Some("Location") || fields.len() != 3 {
             return None;
         }
-        let file = table.get(variant.fields[0].ty)?;
+        let file = table.get(fields[0].ty)?;
         let TypeKind::Reference { pointee, .. } = file.kind else {
             return None;
         };
         if !matches!(table.get(pointee)?.kind, TypeKind::Str) {
             return None;
         }
-        for field in &variant.fields[1..] {
+        for field in &fields[1..] {
             if !matches!(
                 table.get(field.ty)?.kind,
                 TypeKind::Integer {
                     signed: false,
-                    bits: 32
+                    width: IntWidth::W32,
                 }
             ) {
                 return None;
@@ -690,6 +687,51 @@ fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> O
 // The construction pass
 // -------------------------------------------------------------------------------------------
 
+/// Typed index into the SSA builder's block table (source JIR-S blocks `0..blocks.len()`
+/// followed by appended private normal-return blocks for protected `Invoke` terminators).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct SsaBlockId(u32);
+
+impl SsaBlockId {
+    const ENTRY: Self = Self(0);
+
+    #[inline]
+    const fn from_source(block: BlockId) -> Self {
+        Self(block.0)
+    }
+
+    #[inline]
+    const fn to_rblock(self) -> RBlockId {
+        RBlockId(self.0)
+    }
+
+    #[inline]
+    fn as_source(self, source_count: usize) -> Option<BlockId> {
+        ((self.0 as usize) < source_count).then_some(BlockId(self.0))
+    }
+}
+
+impl Idx for SsaBlockId {
+    #[inline]
+    fn new(idx: usize) -> Self {
+        Self(idx as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Configuration flags for one SSA construction pass.
+#[derive(Clone, Copy, Debug)]
+struct BuildFlags {
+    /// Whether `Move` ops are emitted this pass.
+    moves: bool,
+    /// Whether `RuntimeCheck` switches take their decided edge (see [`build_with`]).
+    fold_runtime_checks: bool,
+}
+
 /// How a MIR local is carried.
 #[derive(Clone, Copy, Debug)]
 enum LocalKind {
@@ -697,31 +739,57 @@ enum LocalKind {
     Cell(CellId),
 }
 
+/// Lifecycle state of a block parameter under construction (Braun's phi).
+///
+/// Replaces the split `Param::removed: bool` + `Builder::replaced: BTreeMap` pair so a removed
+/// parameter always carries its replacement value and a live parameter always owns its operand
+/// slots.
+#[derive(Clone, Debug)]
+enum ParamState {
+    /// Active parameter whose operands correspond to the block's predecessor list (`None` until
+    /// sealed).
+    Live { operands: Vec<Option<ValueId>> },
+    /// Trivial parameter eliminated and forwarded to `replacement`.
+    Replaced(ValueId),
+}
+
 /// A block parameter under construction (Braun's phi).
 #[derive(Clone, Debug)]
 struct Param {
-    block: u32,
+    block: SsaBlockId,
     local: LocalId,
-    /// The operand per predecessor, in the predecessor list's order; `None` until sealed.
-    operands: Vec<Option<ValueId>>,
-    /// Whether the parameter was found trivial and replaced by [`Builder::replaced`].
-    removed: bool,
+    state: ParamState,
+}
+
+impl Param {
+    #[inline]
+    fn is_live(&self) -> bool {
+        matches!(self.state, ParamState::Live { .. })
+    }
+
+    #[inline]
+    fn replacement(&self) -> Option<ValueId> {
+        match self.state {
+            ParamState::Live { .. } => None,
+            ParamState::Replaced(value) => Some(value),
+        }
+    }
 }
 
 /// The shape of a block's terminator before its edge arguments are known.
 #[derive(Clone, Debug)]
 enum TermShape {
-    Goto(u32),
+    Goto(SsaBlockId),
     Invoke {
-        op: Box<Op>,
-        normal: u32,
-        unwind: u32,
+        op: Box<InvokeOp>,
+        normal: SsaBlockId,
+        unwind: SsaBlockId,
     },
     Switch {
         scrut: ValueId,
         scrut_ty: TypeId,
-        cases: Vec<(u128, u32)>,
-        default: u32,
+        cases: Vec<(u128, SsaBlockId)>,
+        default: SsaBlockId,
     },
     Return(Option<ValueId>),
     Unreachable,
@@ -729,7 +797,7 @@ enum TermShape {
 }
 
 struct Builder<'a> {
-    body: &'a Body,
+    fn_body: &'a FnBody,
     locals: &'a LocalTable,
     blocks: &'a BlockTable,
     origins: Option<&'a OriginTable>,
@@ -745,34 +813,32 @@ struct Builder<'a> {
     /// The locals whose read found no definition: demoted to cells for the next pass.
     undefined: BTreeSet<LocalId>,
     /// `current_def[local][block]`.
-    current_def: Vec<Vec<Option<ValueId>>>,
+    current_def: Vec<IndexVec<SsaBlockId, Option<ValueId>>>,
     /// A private normal successor for each protected source terminator.
-    normal_blocks: Vec<Option<u32>>,
+    normal_blocks: IndexVec<BlockId, Option<SsaBlockId>>,
     /// The invoking source block of each appended normal successor.
-    normal_sources: Vec<u32>,
+    normal_sources: Vec<BlockId>,
     /// Protected call results, assigned to their destination only in the normal successor.
-    call_results: Vec<Option<ValueId>>,
-    successors: Vec<Vec<BlockId>>,
+    call_results: IndexVec<BlockId, Option<ValueId>>,
+    successors: IndexVec<SsaBlockId, Vec<SsaBlockId>>,
     /// The reachable blocks in reverse postorder.
-    order: Vec<u32>,
-    reachable: Vec<bool>,
-    preds: Vec<Vec<u32>>,
-    sealed: Vec<bool>,
-    filled: Vec<bool>,
+    order: Vec<SsaBlockId>,
+    reachable: IndexVec<SsaBlockId, bool>,
+    preds: IndexVec<SsaBlockId, Vec<SsaBlockId>>,
+    sealed: IndexVec<SsaBlockId, bool>,
+    filled: IndexVec<SsaBlockId, bool>,
     /// The incomplete parameters of an unsealed block.
-    incomplete: Vec<Vec<ValueId>>,
+    incomplete: IndexVec<SsaBlockId, Vec<ValueId>>,
     params: BTreeMap<ValueId, Param>,
-    /// Trivial parameters and the value that replaces them.
-    replaced: BTreeMap<ValueId, ValueId>,
     /// Parameters that read a given value as an operand (for the trivial-phi cascade).
     param_users: BTreeMap<ValueId, Vec<ValueId>>,
     /// The terminator shape of each filled block.
-    terms: Vec<Option<TermShape>>,
+    terms: IndexVec<SsaBlockId, Option<TermShape>>,
     /// The block being filled and the origin of the statement being lowered.
-    block: u32,
+    block: SsaBlockId,
     origin: OriginId,
-    /// Positional statement origin: the index of the first statement of each block.
-    statement_base: Vec<usize>,
+    /// Positional statement origin: the index of the first statement of each source block.
+    statement_base: IndexVec<BlockId, usize>,
     /// The values that hold a whole local's definition, with the local (for `ValueDef::origin`):
     /// the first local a value defined, or the first with a user name.
     local_of_value: BTreeMap<ValueId, LocalId>,
@@ -782,64 +848,77 @@ struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     fn new(
-        body: &'a Body,
+        fn_body: &'a FnBody,
         origins: Option<&'a OriginTable>,
         table: &'a TypeTable,
         interns: &'a Interns,
         analysis: &'a Analysis,
         cells: &BTreeSet<LocalId>,
-        (moves, fold): (bool, bool),
-    ) -> Result<Self, Decline> {
-        let Some((locals, blocks)) = body.as_function() else {
-            return Err(decline(
-                OpClass::Other,
-                format!("{} bodies are not functions", body.kind.as_str()),
-            ));
-        };
-        let mut successors: Vec<_> = blocks
+        flags: BuildFlags,
+    ) -> Self {
+        let BuildFlags {
+            moves,
+            fold_runtime_checks: fold,
+        } = flags;
+        let locals = &fn_body.locals;
+        let blocks = &fn_body.blocks;
+        let mut successors: IndexVec<SsaBlockId, Vec<SsaBlockId>> = blocks
             .iter()
-            .map(|block| block_successors(&block.terminator, fold))
+            .map(|block| {
+                block_successors(&block.terminator, fold)
+                    .into_iter()
+                    .map(SsaBlockId::from_source)
+                    .collect()
+            })
             .collect();
-        let mut normal_blocks = vec![None; blocks.len()];
-        let mut normal_sources = Vec::new();
-        for (index, block) in blocks.iter().enumerate() {
+        let mut normal_blocks: IndexVec<BlockId, Option<SsaBlockId>> =
+            IndexVec::from_elem(None, blocks.len());
+        let mut normal_sources: Vec<BlockId> = Vec::new();
+        for (src_id, block) in blocks.iter_enumerated() {
             if let Some(unwind) = cleanup_target(&block.terminator) {
-                let normal = successors.len() as u32;
-                normal_blocks[index] = Some(normal);
-                normal_sources.push(index as u32);
-                let normal_edges =
-                    std::mem::replace(&mut successors[index], vec![BlockId(normal), unwind]);
+                let normal = SsaBlockId::new(successors.len());
+                normal_blocks[src_id] = Some(normal);
+                normal_sources.push(src_id);
+                let src_ssa = SsaBlockId::from_source(src_id);
+                let normal_edges = std::mem::replace(
+                    &mut successors[src_ssa],
+                    vec![normal, SsaBlockId::from_source(unwind)],
+                );
                 successors.push(normal_edges);
             }
         }
         let n = successors.len();
-        let (order, reachable, preds) = cfg(&successors);
-        let mut fb = FuncBuilder::new(body.item, body.signature.clone());
+        let Cfg {
+            order,
+            reachable,
+            preds,
+        } = cfg(&successors);
+        let mut fb = FuncBuilder::new(fn_body.item, fn_body.signature.clone());
         // Source blocks keep their numbers. Appended normal blocks isolate call-result writes
         // from cleanup paths, even when the original normal target has other predecessors.
         for _ in 1..n {
             fb.block();
         }
         let mut kinds = Vec::with_capacity(locals.len());
-        for local in locals {
-            if cells.contains(&local.id) {
+        for (local_id, local) in locals.iter_enumerated() {
+            if cells.contains(&local_id) {
                 let origin = origins
-                    .and_then(|origins| origins.locals.get(local.id.0 as usize).copied())
+                    .and_then(|origins| origins.locals.get(local_id).copied())
                     .unwrap_or(NO_ORIGIN);
-                let boxed = analysis.boxed.contains(&local.id);
+                let boxed = analysis.boxed.contains(&local_id);
                 kinds.push(LocalKind::Cell(fb.cell(local.ty, boxed, origin)));
             } else {
                 kinds.push(LocalKind::Value);
             }
         }
-        let mut statement_base = Vec::with_capacity(n);
+        let mut statement_base: IndexVec<BlockId, usize> = IndexVec::with_capacity(blocks.len());
         let mut base = 0;
         for block in blocks {
             statement_base.push(base);
             base += block.statements.len();
         }
-        Ok(Builder {
-            body,
+        Builder {
+            fn_body,
             locals,
             blocks,
             origins,
@@ -851,51 +930,52 @@ impl<'a> Builder<'a> {
             moves,
             fold,
             undefined: BTreeSet::new(),
-            current_def: vec![vec![None; n]; locals.len()],
+            current_def: (0..locals.len())
+                .map(|_| IndexVec::from_elem(None, n))
+                .collect(),
             normal_blocks,
             normal_sources,
-            call_results: vec![None; blocks.len()],
+            call_results: IndexVec::from_elem(None, blocks.len()),
             successors,
             order,
             reachable,
             preds,
-            sealed: vec![false; n],
-            filled: vec![false; n],
-            incomplete: vec![Vec::new(); n],
+            sealed: IndexVec::from_elem(false, n),
+            filled: IndexVec::from_elem(false, n),
+            incomplete: IndexVec::from_elem(Vec::new(), n),
             params: BTreeMap::new(),
-            replaced: BTreeMap::new(),
             param_users: BTreeMap::new(),
-            terms: vec![None; n],
-            block: 0,
+            terms: IndexVec::from_elem(None, n),
+            block: SsaBlockId::ENTRY,
             origin: NO_ORIGIN,
             statement_base,
             local_of_value: BTreeMap::new(),
             uninit_values: BTreeSet::new(),
-        })
+        }
     }
 
     // -- origins ------------------------------------------------------------------------------
 
-    fn statement_origin(&self, block: u32, index: usize) -> OriginId {
+    fn statement_origin(&self, block: BlockId, index: usize) -> OriginId {
         self.origins
             .and_then(|origins| {
                 origins
                     .statements
-                    .get(self.statement_base[block as usize] + index)
+                    .get(self.statement_base[block] + index)
                     .copied()
             })
             .unwrap_or(NO_ORIGIN)
     }
 
-    fn terminator_origin(&self, block: u32) -> OriginId {
+    fn terminator_origin(&self, block: BlockId) -> OriginId {
         self.origins
-            .and_then(|origins| origins.terminators.get(block as usize).copied())
+            .and_then(|origins| origins.terminators.get(block).copied())
             .unwrap_or(NO_ORIGIN)
     }
 
     fn local_origin(&self, local: LocalId) -> OriginId {
         self.origins
-            .and_then(|origins| origins.locals.get(local.0 as usize).copied())
+            .and_then(|origins| origins.locals.get(local).copied())
             .unwrap_or(NO_ORIGIN)
     }
 
@@ -904,7 +984,13 @@ impl<'a> Builder<'a> {
     }
 
     fn rblock(&self) -> RBlockId {
-        RBlockId(self.block)
+        self.block.to_rblock()
+    }
+
+    fn current_source_block(&self) -> BlockId {
+        self.block
+            .as_source(self.blocks.len())
+            .expect("current block must be a source JIR-S block")
     }
 
     // -- values -------------------------------------------------------------------------------
@@ -931,8 +1017,8 @@ impl<'a> Builder<'a> {
 
     // -- Braun's algorithm --------------------------------------------------------------------
 
-    fn write_local(&mut self, local: LocalId, block: u32, value: ValueId) {
-        self.current_def[local.0 as usize][block as usize] = Some(value);
+    fn write_local(&mut self, local: LocalId, block: SsaBlockId, value: ValueId) {
+        self.current_def[local.0 as usize][block] = Some(value);
         match self.local_of_value.get(&value) {
             Some(existing) if *existing == local => {}
             Some(existing) if self.has_user_name(*existing) || !self.has_user_name(local) => {}
@@ -946,7 +1032,7 @@ impl<'a> Builder<'a> {
         self.origins.is_some_and(|origins| {
             origins
                 .locals
-                .get(local.0 as usize)
+                .get(local)
                 .and_then(|id| origins.origin(*id))
                 .is_some_and(|origin| origin.local_name.is_some())
         })
@@ -958,22 +1044,22 @@ impl<'a> Builder<'a> {
     /// Braun's `readVariable`/`readVariableRecursive`, with the walk up a chain of single-
     /// predecessor blocks turned into a loop: a body can be hundreds of blocks deep, and the
     /// recursion is only needed where predecessors merge.
-    fn read_variable(&mut self, local: LocalId, block: u32) -> Option<ValueId> {
+    fn read_variable(&mut self, local: LocalId, block: SsaBlockId) -> Option<ValueId> {
         // The blocks passed on the way up, to memoize the answer on the way back down.
-        let mut path: Vec<u32> = Vec::new();
+        let mut path: Vec<SsaBlockId> = Vec::new();
         let mut current = block;
         let found: Option<ValueId> = loop {
-            if let Some(value) = self.current_def[local.0 as usize][current as usize] {
+            if let Some(value) = self.current_def[local.0 as usize][current] {
                 break Some(self.resolve(value));
             }
-            if !self.sealed[current as usize] {
+            if !self.sealed[current] {
                 // The block's predecessors are not all known yet: an incomplete parameter.
                 let param = self.new_param(local, current);
-                self.incomplete[current as usize].push(param);
+                self.incomplete[current].push(param);
                 self.write_local(local, current, param);
                 break Some(param);
             }
-            match self.preds[current as usize].as_slice() {
+            match self.preds[current].as_slice() {
                 // The entry, or a block nothing reaches: no definition.
                 [] => break None,
                 [pred] => {
@@ -1000,18 +1086,19 @@ impl<'a> Builder<'a> {
         Some(value)
     }
 
-    fn new_param(&mut self, local: LocalId, block: u32) -> ValueId {
+    fn new_param(&mut self, local: LocalId, block: SsaBlockId) -> ValueId {
         let ty = self.local_ty(local);
         let origin = self.local_origin(local);
-        let param = self.fb.block_param(RBlockId(block), ty, origin);
-        let count = self.preds[block as usize].len();
+        let param = self.fb.block_param(block.to_rblock(), ty, origin);
+        let count = self.preds[block].len();
         self.params.insert(
             param,
             Param {
                 block,
                 local,
-                operands: vec![None; count],
-                removed: false,
+                state: ParamState::Live {
+                    operands: vec![None; count],
+                },
             },
         );
         self.local_of_value.insert(param, local);
@@ -1026,7 +1113,7 @@ impl<'a> Builder<'a> {
             let info = &self.params[&param];
             (info.local, info.block)
         };
-        let preds = self.preds[block as usize].clone();
+        let preds = self.preds[block].clone();
         let mut undefined = false;
         for (index, pred) in preds.iter().enumerate() {
             match self.read_variable(local, *pred) {
@@ -1034,8 +1121,12 @@ impl<'a> Builder<'a> {
                     // Reading a predecessor can recursively remove a parameter. Register
                     // this use on its surviving value so later simplifications notify us.
                     let value = self.resolve(value);
-                    if let Some(info) = self.params.get_mut(&param) {
-                        info.operands[index] = Some(value);
+                    if let Some(Param {
+                        state: ParamState::Live { operands },
+                        ..
+                    }) = self.params.get_mut(&param)
+                    {
+                        operands[index] = Some(value);
                     }
                     self.param_users.entry(value).or_default().push(param);
                 }
@@ -1054,12 +1145,14 @@ impl<'a> Builder<'a> {
     /// Braun's `tryRemoveTrivialPhi`: a parameter whose operands are all itself or one other
     /// value is that value.
     fn try_remove_trivial(&mut self, param: ValueId) -> ValueId {
-        let operands: Vec<ValueId> = self.params[&param]
-            .operands
-            .iter()
-            .flatten()
-            .map(|v| self.resolve(*v))
-            .collect();
+        let operands: Vec<ValueId> = match &self.params[&param].state {
+            ParamState::Live { operands } => operands
+                .iter()
+                .flatten()
+                .map(|v| self.resolve(*v))
+                .collect(),
+            ParamState::Replaced(rep) => return self.resolve(*rep),
+        };
         let mut same: Option<ValueId> = None;
         for operand in operands {
             if Some(operand) == same || operand == param {
@@ -1076,16 +1169,15 @@ impl<'a> Builder<'a> {
             return param;
         };
         if let Some(info) = self.params.get_mut(&param) {
-            info.removed = true;
+            info.state = ParamState::Replaced(same);
         }
-        self.replaced.insert(param, same);
         // Every parameter that used this one may have become trivial.
         let users = self.param_users.remove(&param).unwrap_or_default();
         for user in users {
             if user == param {
                 continue;
             }
-            if self.params.get(&user).is_some_and(|info| !info.removed) {
+            if self.params.get(&user).is_some_and(Param::is_live) {
                 self.param_users.entry(same).or_default().push(user);
                 self.try_remove_trivial(user);
             }
@@ -1096,25 +1188,25 @@ impl<'a> Builder<'a> {
     /// Follows the replacement chain of a removed parameter.
     fn resolve(&self, mut value: ValueId) -> ValueId {
         let mut steps = 0;
-        while let Some(next) = self.replaced.get(&value) {
-            value = *next;
+        while let Some(next) = self.params.get(&value).and_then(Param::replacement) {
+            value = next;
             steps += 1;
-            if steps > self.replaced.len() {
+            if steps > self.params.len() {
                 break;
             }
         }
         value
     }
 
-    fn seal(&mut self, block: u32) {
-        if self.sealed[block as usize] {
+    fn seal(&mut self, block: SsaBlockId) {
+        if self.sealed[block] {
             return;
         }
-        let incomplete = std::mem::take(&mut self.incomplete[block as usize]);
+        let incomplete = std::mem::take(&mut self.incomplete[block]);
         for param in incomplete {
             let _ = self.add_param_operands(param);
         }
-        self.sealed[block as usize] = true;
+        self.sealed[block] = true;
     }
 
     // -- the pass -----------------------------------------------------------------------------
@@ -1122,30 +1214,26 @@ impl<'a> Builder<'a> {
     fn run(&mut self) -> Result<(), Decline> {
         self.entry_prelude()?;
         // The entry has no predecessors: sealed from the start.
-        self.seal(0);
+        self.seal(SsaBlockId::ENTRY);
         let order = self.order.clone();
         for block in order {
             self.fill(block)?;
-            self.filled[block as usize] = true;
+            self.filled[block] = true;
             // Seal every successor whose predecessors are now all filled.
-            let successors = self.successors[block as usize].clone();
+            let successors = self.successors[block].clone();
             for successor in successors {
-                let successor = successor.0;
-                if !self.reachable[successor as usize] || self.sealed[successor as usize] {
+                if !self.reachable[successor] || self.sealed[successor] {
                     continue;
                 }
-                if self.preds[successor as usize]
-                    .iter()
-                    .all(|pred| self.filled[*pred as usize])
-                {
+                if self.preds[successor].iter().all(|pred| self.filled[*pred]) {
                     self.seal(successor);
                 }
             }
         }
         // Whatever is left unsealed (a loop whose back edge comes from an unreachable block, or
         // an ordering the successor scan missed) is sealed now that everything is filled.
-        for block in 0..self.successors.len() as u32 {
-            if self.reachable[block as usize] {
+        for block in self.successors.indices() {
+            if self.reachable[block] {
                 self.seal(block);
             }
         }
@@ -1154,19 +1242,19 @@ impl<'a> Builder<'a> {
 
     /// Parameters, cells, and the spread tuple: what the entry block runs before its statements.
     fn entry_prelude(&mut self) -> Result<(), Decline> {
-        self.block = 0;
+        self.block = SsaBlockId::ENTRY;
         self.origin = self
             .origins
             .and_then(|origins| origins.terminators.first().copied())
             .unwrap_or(NO_ORIGIN);
-        let spread = self.body.signature.abi.spread;
+        let spread = self.fn_body.signature.abi.spread;
         let mut param_values: Vec<(LocalId, ValueId)> = Vec::new();
-        for local in self.locals {
+        for (local_id, local) in self.locals.iter_enumerated() {
             if local.role != LocalRole::Argument {
                 continue;
             }
-            let origin = self.local_origin(local.id);
-            if let Some(spread) = spread.filter(|spread| spread.local == local.id) {
+            let origin = self.local_origin(local_id);
+            if let Some(spread) = spread.filter(|spread| spread.local == local_id) {
                 let TypeKind::Tuple(elements) = self
                     .table
                     .get(local.ty)
@@ -1197,13 +1285,13 @@ impl<'a> Builder<'a> {
                     },
                     local.ty,
                 );
-                param_values.push((local.id, tuple));
+                param_values.push((local_id, tuple));
             } else {
                 let value = self.fb.param(local.ty, origin);
-                param_values.push((local.id, value));
+                param_values.push((local_id, value));
             }
         }
-        if self.body.signature.abi.caller_location {
+        if self.fn_body.signature.abi.caller_location {
             // The `Location` type is in the table only when some call site in the object spelled
             // a location; a body that merely forwards its own has nothing to name the parameter's
             // type with, and the lowering never reads it (the parameter is `$loc` by position),
@@ -1211,7 +1299,7 @@ impl<'a> Builder<'a> {
             let location_ty = self
                 .analysis
                 .location_ty
-                .unwrap_or(self.body.signature.result);
+                .unwrap_or(self.fn_body.signature.result);
             self.fb.param(location_ty, NO_ORIGIN);
         }
         // Every cell exists from the entry on, so every use is dominated by its allocation.
@@ -1230,7 +1318,7 @@ impl<'a> Builder<'a> {
         }
         for (local, value) in param_values {
             match self.kinds[local.0 as usize] {
-                LocalKind::Value => self.write_local(local, 0, value),
+                LocalKind::Value => self.write_local(local, SsaBlockId::ENTRY, value),
                 LocalKind::Cell(cell) => {
                     self.origin = self.local_origin(local);
                     self.effect(OpKind::CellStore { cell, v: value });
@@ -1240,32 +1328,37 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn fill(&mut self, block: u32) -> Result<(), Decline> {
+    fn fill(&mut self, block: SsaBlockId) -> Result<(), Decline> {
         self.block = block;
-        if block as usize >= self.blocks.len() {
+        let Some(src_block) = block.as_source(self.blocks.len()) else {
             return self.fill_normal(block);
-        }
-        let data = &self.blocks[BlockId(block)];
+        };
+        let data = &self.blocks[src_block];
         for (index, statement) in data.statements.iter().enumerate() {
-            self.origin = self.statement_origin(block, index);
+            self.origin = self.statement_origin(src_block, index);
             self.statement(&statement.kind)?;
-            if let Some(locals) = self.analysis.assembly.after_statement.get(&(block, index)) {
+            if let Some(locals) = self
+                .analysis
+                .assembly
+                .after_statement
+                .get(&(src_block, index))
+            {
                 self.fresh_storage(locals);
             }
         }
-        self.origin = self.terminator_origin(block);
+        self.origin = self.terminator_origin(src_block);
         let shape = self.terminator(&data.terminator)?;
-        self.terms[block as usize] = Some(shape);
+        self.terms[block] = Some(shape);
         Ok(())
     }
 
-    fn fill_normal(&mut self, block: u32) -> Result<(), Decline> {
-        let source = self.normal_sources[block as usize - self.blocks.len()];
+    fn fill_normal(&mut self, block: SsaBlockId) -> Result<(), Decline> {
+        let source = self.normal_sources[block.index() - self.blocks.len()];
         self.origin = self.terminator_origin(source);
-        let terminator = &self.blocks[BlockId(source)].terminator;
+        let terminator = &self.blocks[source].terminator;
         let target = match terminator {
             Terminator::Call(call) => {
-                if let Some(value) = self.call_results[source as usize] {
+                if let Some(value) = self.call_results[source] {
                     self.write_place(&call.destination, value)?;
                 } else if call.target.is_some()
                     && (!self.table.is_zst(call.destination.ty)
@@ -1282,8 +1375,8 @@ impl<'a> Builder<'a> {
             Terminator::Drop { target, .. } | Terminator::Assert { target, .. } => Some(*target),
             _ => unreachable!("a private normal block belongs to a call, drop, or assert"),
         };
-        self.terms[block as usize] = Some(match target {
-            Some(target) => TermShape::Goto(target.0),
+        self.terms[block] = Some(match target {
+            Some(target) => TermShape::Goto(SsaBlockId::from_source(target)),
             None => TermShape::Unreachable,
         });
         Ok(())
@@ -1332,10 +1425,10 @@ impl<'a> Builder<'a> {
                 if self.analysis.identity_preserved_locals.contains(&local)
                     && !self.uninit_values.contains(&value)
                 {
-                    let prev = if self.sealed[self.block as usize] {
+                    let prev = if self.sealed[self.block] {
                         self.read_variable(local, self.block)
                     } else {
-                        self.current_def[local.0 as usize][self.block as usize]
+                        self.current_def[local.0 as usize][self.block]
                     };
                     if let Some(prev) = prev {
                         if !self.uninit_values.contains(&prev) {
@@ -1369,7 +1462,7 @@ impl<'a> Builder<'a> {
     fn is_sized(&self, ty: TypeId) -> bool {
         self.table
             .get(ty)
-            .is_some_and(|descriptor| descriptor.layout.size.is_some())
+            .is_some_and(|descriptor| descriptor.layout.size().is_some())
     }
 
     /// The type of a synthetic view of a place of type `ty`: a reference type from the table, or
@@ -1388,8 +1481,8 @@ impl<'a> Builder<'a> {
         // A pointer-typed place with no reference type in the table: the view is consumed by the
         // op right after it and its type is never inspected (`plan.rs`, "Synthetic views"), so
         // any non-pointer type of the table stands in. Deterministic: the first that qualifies.
-        let stand_in = std::iter::once(self.body.signature.result)
-            .chain(self.body.signature.arguments.iter().copied())
+        let stand_in = std::iter::once(self.fn_body.signature.result)
+            .chain(self.fn_body.signature.arguments.iter().copied())
             .chain(self.table.ids())
             .find(|candidate| placeholder_view_ok(self.table, *candidate));
         stand_in.ok_or_else(|| {
@@ -1606,7 +1699,7 @@ impl<'a> Builder<'a> {
                     self.table.get(self.table.peeled(local_ty)).map(|d| &d.kind),
                     Some(
                         TypeKind::Adt {
-                            form: NominalForm::Struct,
+                            kind: AdtKind::Struct { .. },
                             ..
                         } | TypeKind::Tuple(_)
                     )
@@ -2087,11 +2180,13 @@ impl<'a> Builder<'a> {
                     // is the whole value. Loading the cell instead would read storage that may
                     // not hold a value yet: MIR can give a local its value by `SetDiscriminant`
                     // alone (`assembly.rs`), and a load of an uninitialized cell is undefined.
-                    let fieldless = self
-                        .table
-                        .variants(self.table.peeled(ty))
-                        .get(variant as usize)
-                        .is_some_and(|descriptor| descriptor.fields.is_empty());
+                    let peeled = self.table.peeled(ty);
+                    let fieldless = self.table.enum_repr(peeled) != Some(EnumRepr::State)
+                        && self
+                            .table
+                            .variants(peeled)
+                            .get(variant as usize)
+                            .is_some_and(|descriptor| descriptor.fields.is_empty());
                     if fieldless && self.table.peeled(ty) == self.table.peeled(place.ty) {
                         let whole = self.op(
                             OpKind::Aggregate {
@@ -2138,12 +2233,14 @@ impl<'a> Builder<'a> {
 
     fn terminator(&mut self, terminator: &Terminator) -> Result<TermShape, Decline> {
         Ok(match terminator {
-            Terminator::Goto(target) => TermShape::Goto(target.0),
+            Terminator::Goto(target) => TermShape::Goto(SsaBlockId::from_source(*target)),
             Terminator::FalseEdge { real, .. } | Terminator::FalseUnwind { real, .. } => {
-                TermShape::Goto(real.0)
+                TermShape::Goto(SsaBlockId::from_source(*real))
             }
             Terminator::Switch { .. } if self.fold && folded_switch(terminator).is_some() => {
-                TermShape::Goto(folded_switch(terminator).expect("checked").0)
+                TermShape::Goto(SsaBlockId::from_source(
+                    folded_switch(terminator).expect("checked"),
+                ))
             }
             Terminator::Switch {
                 discriminant,
@@ -2156,16 +2253,16 @@ impl<'a> Builder<'a> {
                     scrut_ty: discriminant.ty,
                     cases: targets
                         .iter()
-                        .map(|(value, target)| (*value, target.0))
+                        .map(|(value, target)| (*value, SsaBlockId::from_source(*target)))
                         .collect(),
-                    default: otherwise.0,
+                    default: SsaBlockId::from_source(*otherwise),
                 }
             }
             Terminator::Return => {
                 let ret = LocalId(0);
                 // A zero-sized result returns nothing, assigned or not (v1 returns nothing for
                 // `()`; the interpreters agree on the type's one value).
-                if self.table.is_zst(self.body.signature.result) {
+                if self.table.is_zst(self.fn_body.signature.result) {
                     return Ok(TermShape::Return(None));
                 }
                 match self.kinds[0] {
@@ -2213,24 +2310,24 @@ impl<'a> Builder<'a> {
                 if async_drop.is_some() {
                     return Err(decline(OpClass::Drop, "async drop"));
                 }
-                if let Some(normal) = self.normal_blocks[self.block as usize] {
+                let src_block = self.current_source_block();
+                if let Some(normal) = self.normal_blocks[src_block] {
                     let root = self.root_of(place.local);
                     let path = self.full_path(place);
                     let Unwind::Cleanup(unwind) = unwind else {
                         unreachable!()
                     };
                     TermShape::Invoke {
-                        op: Box::new(Op {
-                            result: None,
-                            origin: self.origin,
-                            kind: OpKind::Drop {
+                        op: Box::new(InvokeOp::effect(
+                            self.origin,
+                            ThrowingOpKind::Drop {
                                 root,
                                 path,
                                 glue: *glue,
                             },
-                        }),
+                        )),
                         normal,
-                        unwind: unwind.0,
+                        unwind: SsaBlockId::from_source(*unwind),
                     }
                 } else {
                     if !matches!(glue, crate::jir::semantic::DropGlue::None) {
@@ -2242,7 +2339,7 @@ impl<'a> Builder<'a> {
                             glue: *glue,
                         });
                     }
-                    TermShape::Goto(target.0)
+                    TermShape::Goto(SsaBlockId::from_source(*target))
                 }
             }
             Terminator::Assert {
@@ -2255,30 +2352,27 @@ impl<'a> Builder<'a> {
             } => {
                 let cond = self.operand(condition)?;
                 let msg = self.assert_message(message)?;
-                let kind = OpKind::Assert {
+                let kind = ThrowingOpKind::Assert {
                     cond,
                     expected: *expected,
                     msg,
                     track_caller: *track_caller,
                 };
-                match self.normal_blocks[self.block as usize] {
+                let src_block = self.current_source_block();
+                match self.normal_blocks[src_block] {
                     Some(normal) => {
                         let Unwind::Cleanup(unwind) = unwind else {
                             unreachable!()
                         };
                         TermShape::Invoke {
-                            op: Box::new(Op {
-                                result: None,
-                                origin: self.origin,
-                                kind,
-                            }),
+                            op: Box::new(InvokeOp::effect(self.origin, kind)),
                             normal,
-                            unwind: unwind.0,
+                            unwind: SsaBlockId::from_source(*unwind),
                         }
                     }
                     None => {
-                        self.effect(kind);
-                        TermShape::Goto(target.0)
+                        self.effect(kind.into());
+                        TermShape::Goto(SsaBlockId::from_source(*target))
                     }
                 }
             }
@@ -2315,8 +2409,8 @@ impl<'a> Builder<'a> {
     }
 
     fn call(&mut self, call: &Call) -> Result<TermShape, Decline> {
-        let function = match &call.callee {
-            Callee::Indirect { .. } => Some(self.operand(&call.function)?),
+        let indirect_fn = match &call.callee {
+            Callee::Indirect { function, .. } => Some(self.operand(function)?),
             _ => None,
         };
         let mut args = Vec::with_capacity(call.arguments.len());
@@ -2327,45 +2421,92 @@ impl<'a> Builder<'a> {
         let diverges = call.target.is_none();
         let zst = self.table.is_zst(dest_ty);
         let produces = !diverges && !zst && !matches!(call.callee, Callee::Nop);
-        let kind = match &call.callee {
+        let src_block = self.current_source_block();
+        let folded_false = matches!(
+            &call.callee,
+            Callee::Intrinsic { name, .. }
+                if self.fold
+                    && self.normal_blocks[src_block].is_none()
+                    && matches!(
+                        self.interns.str(*name),
+                        Some("is_val_statically_known" | "contract_checks")
+                    )
+        );
+        if folded_false {
             // Compile-time-false on this target: the printer already spells these intrinsics
             // `false` (`js/intrinsics.rs`), but only a `Const` lets `opt::dce` fold the
             // `if (false)` arm away. Folded under the same flag as the `RuntimeCheck` switches
             // ([`build_with`]), so the `off` lane's text is untouched.
-            Callee::Intrinsic { name, .. }
-                if self.fold
-                    && self.normal_blocks[self.block as usize].is_none()
-                    && matches!(
-                        self.interns.str(*name),
-                        Some("is_val_statically_known" | "contract_checks")
-                    ) =>
-            {
-                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })
+            let kind = OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 });
+            if produces {
+                let value = self.op(kind, dest_ty);
+                self.write_place(&call.destination, value)?;
+            } else {
+                self.effect(kind);
+                if !diverges && (!zst || call.destination.projection.is_empty()) {
+                    let unit = self.op(OpKind::Const(ConstTree::Unit), dest_ty);
+                    self.write_place(&call.destination, unit)?;
+                }
             }
+            if !diverges {
+                if let Some(locals) = self.analysis.assembly.after_call.get(&src_block) {
+                    self.fresh_storage(locals);
+                }
+            }
+            return Ok(match call.target {
+                Some(target) => TermShape::Goto(SsaBlockId::from_source(target)),
+                None => TermShape::Unreachable,
+            });
+        }
+        let kind = match &call.callee {
             Callee::Intrinsic {
                 name,
                 types,
                 fallback,
-            } => OpKind::Intrinsic {
+            } => ThrowingOpKind::Intrinsic {
                 name: *name,
                 types: types.clone(),
                 fallback: *fallback,
                 args,
                 track_caller: call.track_caller,
             },
-            callee => OpKind::Call {
-                callee: callee.clone(),
-                function,
-                args,
-                track_caller: call.track_caller,
-                semantic: call.semantic,
-                host: call.host.clone(),
-            },
+            callee => {
+                let rcallee = match callee {
+                    Callee::Direct(target) => RCallee::Direct {
+                        item: target.item,
+                        link_name: target.link_name,
+                    },
+                    Callee::Foreign { definition, symbol } => RCallee::Foreign {
+                        definition: *definition,
+                        symbol: *symbol,
+                    },
+                    Callee::Indirect { signature, .. } => RCallee::Indirect {
+                        function: indirect_fn.expect("indirect call computed function operand"),
+                        signature: *signature,
+                    },
+                    Callee::Virtual { slot, receiver } => RCallee::Virtual {
+                        slot: *slot,
+                        receiver: *receiver,
+                    },
+                    Callee::Runtime { member, sysroot } => RCallee::Runtime {
+                        member: *member,
+                        sysroot: *sysroot,
+                    },
+                    Callee::Nop => RCallee::Nop,
+                    Callee::Intrinsic { .. } => unreachable!("handled above"),
+                };
+                ThrowingOpKind::Call {
+                    callee: rcallee,
+                    args,
+                    track_caller: call.track_caller,
+                    semantic: call.semantic.clone(),
+                }
+            }
         };
-        if let Some(normal) = self.normal_blocks[self.block as usize] {
+        if let Some(normal) = self.normal_blocks[src_block] {
             let result = if produces {
                 let value = self.fb.value(dest_ty, self.origin);
-                self.call_results[self.block as usize] = Some(value);
+                self.call_results[src_block] = Some(value);
                 Some(value)
             } else {
                 None
@@ -2374,20 +2515,16 @@ impl<'a> Builder<'a> {
                 unreachable!()
             };
             return Ok(TermShape::Invoke {
-                op: Box::new(Op {
-                    result,
-                    origin: self.origin,
-                    kind,
-                }),
+                op: Box::new(InvokeOp::new(result, self.origin, kind)),
                 normal,
-                unwind: unwind.0,
+                unwind: SsaBlockId::from_source(unwind),
             });
         }
         if produces {
-            let value = self.op(kind, dest_ty);
+            let value = self.op(kind.into(), dest_ty);
             self.write_place(&call.destination, value)?;
         } else {
-            self.effect(kind);
+            self.effect(kind.into());
             if !diverges && (!zst || call.destination.projection.is_empty()) {
                 // A `()`-returning call still defines its destination.
                 let unit = self.op(OpKind::Const(ConstTree::Unit), dest_ty);
@@ -2395,12 +2532,12 @@ impl<'a> Builder<'a> {
             }
         }
         if !diverges {
-            if let Some(locals) = self.analysis.assembly.after_call.get(&self.block) {
+            if let Some(locals) = self.analysis.assembly.after_call.get(&src_block) {
                 self.fresh_storage(locals);
             }
         }
         Ok(match call.target {
-            Some(target) => TermShape::Goto(target.0),
+            Some(target) => TermShape::Goto(SsaBlockId::from_source(target)),
             None => TermShape::Unreachable,
         })
     }
@@ -2410,26 +2547,25 @@ impl<'a> Builder<'a> {
     /// Resolves parameter replacements, drops removed parameters, and installs the terminators
     /// with their edge arguments.
     fn finish(mut self) -> Result<(Func, BTreeMap<ValueId, LocalId>), Decline> {
-        let n = self.successors.len();
         // Edge arguments: for each (pred, succ), the operands of succ's surviving params.
-        let mut edge_args: BTreeMap<(u32, u32), Vec<ValueId>> = BTreeMap::new();
-        for block in 0..n as u32 {
-            if !self.reachable[block as usize] {
+        let mut edge_args: BTreeMap<(SsaBlockId, SsaBlockId), Vec<ValueId>> = BTreeMap::new();
+        for block in self.successors.indices() {
+            if !self.reachable[block] {
                 continue;
             }
-            let params: Vec<ValueId> = self.fb.func().blocks[RBlockId(block)].params.clone();
+            let params: Vec<ValueId> = self.fb.func().blocks[block.to_rblock()].params.clone();
             let kept: Vec<ValueId> = params
                 .iter()
                 .copied()
-                .filter(|param| self.params.get(param).is_none_or(|info| !info.removed))
+                .filter(|param| self.params.get(param).is_none_or(Param::is_live))
                 .collect();
-            for (index, pred) in self.preds[block as usize].iter().enumerate() {
+            for (index, pred) in self.preds[block].iter().enumerate() {
                 let mut args = Vec::with_capacity(kept.len());
                 for param in &kept {
-                    let operand = self
-                        .params
-                        .get(param)
-                        .and_then(|info| info.operands.get(index).copied().flatten());
+                    let operand = self.params.get(param).and_then(|info| match &info.state {
+                        ParamState::Live { operands } => operands.get(index).copied().flatten(),
+                        ParamState::Replaced(_) => None,
+                    });
                     match operand {
                         Some(operand) => args.push(self.resolve(operand)),
                         None => {
@@ -2443,27 +2579,26 @@ impl<'a> Builder<'a> {
                 edge_args.insert((*pred, block), args);
             }
         }
-        // Rewrite every value use through the replacement map and drop the removed params.
-        let replaced = std::mem::take(&mut self.replaced);
+        // Rewrite every value use through the parameter replacement state and drop removed params.
+        let params_table = std::mem::take(&mut self.params);
         let resolve = |v: ValueId| -> ValueId {
             let mut value = v;
             let mut steps = 0;
-            while let Some(next) = replaced.get(&value) {
-                value = *next;
+            while let Some(next) = params_table.get(&value).and_then(Param::replacement) {
+                value = next;
                 steps += 1;
-                if steps > replaced.len() {
+                if steps > params_table.len() {
                     break;
                 }
             }
             value
         };
-        let removed: BTreeSet<ValueId> = self
-            .params
+        let removed: BTreeSet<ValueId> = params_table
             .iter()
-            .filter(|(_, info)| info.removed)
+            .filter(|(_, info)| !info.is_live())
             .map(|(param, _)| *param)
             .collect();
-        let terms = std::mem::take(&mut self.terms);
+        let mut terms = std::mem::take(&mut self.terms);
         let local_of_value = std::mem::take(&mut self.local_of_value);
         let local_origins: Vec<OriginId> = (0..self.locals.len())
             .map(|index| self.local_origin(LocalId(index as u32)))
@@ -2484,26 +2619,27 @@ impl<'a> Builder<'a> {
                 op.kind.visit_values_mut(|v| *v = resolve(*v));
             }
         }
-        for (index, shape) in terms.into_iter().enumerate() {
-            let Some(shape) = shape else {
+        for (block, slot) in terms.iter_enumerated_mut() {
+            let Some(shape) = slot.take() else {
                 continue;
             };
-            let block = index as u32;
-            let args = |target: u32| -> Vec<ValueId> {
+            let args = |target: SsaBlockId| -> Vec<ValueId> {
                 edge_args.get(&(block, target)).cloned().unwrap_or_default()
             };
             let term = match shape {
-                TermShape::Goto(target) => RTerm::Goto(RBlockId(target), args(target)),
+                TermShape::Goto(target) => {
+                    RTerm::Goto(BlockTarget::new(target.to_rblock(), args(target)))
+                }
                 TermShape::Invoke {
                     mut op,
                     normal,
                     unwind,
                 } => {
-                    op.kind.visit_values_mut(|v| *v = resolve(*v));
+                    op.visit_values_mut(|v| *v = resolve(*v));
                     RTerm::Invoke {
                         op,
-                        normal: (RBlockId(normal), args(normal)),
-                        unwind: (RBlockId(unwind), args(unwind)),
+                        normal: BlockTarget::new(normal.to_rblock(), args(normal)),
+                        unwind: BlockTarget::new(unwind.to_rblock(), args(unwind)),
                     }
                 }
                 TermShape::Switch {
@@ -2516,15 +2652,20 @@ impl<'a> Builder<'a> {
                     scrut_ty,
                     cases: cases
                         .into_iter()
-                        .map(|(value, target)| (value, RBlockId(target), args(target)))
+                        .map(|(value, target)| {
+                            SwitchCase::new(
+                                value,
+                                BlockTarget::new(target.to_rblock(), args(target)),
+                            )
+                        })
                         .collect(),
-                    default: (RBlockId(default), args(default)),
+                    default: BlockTarget::new(default.to_rblock(), args(default)),
                 },
                 TermShape::Return(v) => RTerm::Return(v.map(resolve)),
                 TermShape::Unreachable => RTerm::Unreachable,
                 TermShape::Throw => RTerm::Throw(None),
             };
-            func.blocks[RBlockId(block)].term = term;
+            func.blocks[block.to_rblock()].term = term;
         }
         // A removed parameter is referenced by nothing now and defined by nothing either, which
         // the verifier rejects: compact it out of the value table and remap `local_of_value` to
@@ -2572,14 +2713,13 @@ fn compact_values_with_map(func: &mut Func, dead: &BTreeSet<ValueId>) -> Vec<Opt
     }
     let renumber = |v: ValueId| -> ValueId { map[v.0 as usize].unwrap_or(v) };
     func.values = values;
-    func.params = func.params.iter().map(|v| renumber(*v)).collect();
     for block in &mut func.blocks {
         block.params = block.params.iter().map(|v| renumber(*v)).collect();
-        for op in block.all_ops_mut() {
-            if let Some(result) = op.result.as_mut() {
+        for mut op in block.all_ops_mut() {
+            if let Some(result) = op.result_mut() {
                 *result = renumber(*result);
             }
-            op.kind.visit_values_mut(|v| *v = renumber(*v));
+            op.visit_values_mut(|v| *v = renumber(*v));
         }
         block.term.visit_values_mut(|v| *v = renumber(*v));
     }
@@ -2672,25 +2812,32 @@ fn block_successors(terminator: &Terminator, fold: bool) -> Vec<BlockId> {
     }
 }
 
+/// Reachable block order, reachability flags, and deduplicated predecessor lists for SSA construction.
+struct Cfg {
+    order: Vec<SsaBlockId>,
+    reachable: IndexVec<SsaBlockId, bool>,
+    preds: IndexVec<SsaBlockId, Vec<SsaBlockId>>,
+}
+
 /// The reachable blocks in reverse postorder, the reachability flags, and the
 /// predecessor lists (deduplicated, in discovery order) over those blocks.
-fn cfg(successors: &[Vec<BlockId>]) -> (Vec<u32>, Vec<bool>, Vec<Vec<u32>>) {
+fn cfg(successors: &IndexVec<SsaBlockId, Vec<SsaBlockId>>) -> Cfg {
     let n = successors.len();
-    let mut reachable = vec![false; n];
-    let mut postorder = Vec::new();
-    let mut stack: Vec<(u32, usize)> = Vec::new();
+    let mut reachable: IndexVec<SsaBlockId, bool> = IndexVec::from_elem(false, n);
+    let mut postorder: Vec<SsaBlockId> = Vec::new();
+    let mut stack: Vec<(SsaBlockId, usize)> = Vec::new();
     if n > 0 {
-        reachable[0] = true;
-        stack.push((0, 0));
+        reachable[SsaBlockId::ENTRY] = true;
+        stack.push((SsaBlockId::ENTRY, 0));
     }
     while let Some((block, next)) = stack.last_mut() {
-        let edges = &successors[*block as usize];
+        let edges = &successors[*block];
         if *next < edges.len() {
-            let successor = edges[*next].0 as usize;
+            let successor = edges[*next];
             *next += 1;
-            if successor < n && !reachable[successor] {
+            if successor.index() < n && !reachable[successor] {
                 reachable[successor] = true;
-                stack.push((successor as u32, 0));
+                stack.push((successor, 0));
             }
         } else {
             postorder.push(*block);
@@ -2698,16 +2845,19 @@ fn cfg(successors: &[Vec<BlockId>]) -> (Vec<u32>, Vec<bool>, Vec<Vec<u32>>) {
         }
     }
     postorder.reverse();
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut preds: IndexVec<SsaBlockId, Vec<SsaBlockId>> = IndexVec::from_elem(Vec::new(), n);
     for &block in &postorder {
-        for successor in &successors[block as usize] {
-            let index = successor.0 as usize;
-            if index < n && reachable[index] && !preds[index].contains(&block) {
-                preds[index].push(block);
+        for &successor in &successors[block] {
+            if successor.index() < n && reachable[successor] && !preds[successor].contains(&block) {
+                preds[successor].push(block);
             }
         }
     }
-    (postorder, reachable, preds)
+    Cfg {
+        order: postorder,
+        reachable,
+        preds,
+    }
 }
 
 #[cfg(test)]
@@ -2722,8 +2872,7 @@ mod ssa_demotion_tests {
         AbiSignature, BasicBlock, BodySemantic, DefinitionId, ItemId, Local, Signature, Statement,
     };
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
-        TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
     };
 
     #[test]
@@ -2746,7 +2895,6 @@ mod ssa_demotion_tests {
             peeled,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields,
@@ -2755,13 +2903,7 @@ mod ssa_demotion_tests {
             id: BOOL,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                align: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: mk_js(BOOL, None, false, false, Vec::new()),
         });
         interns.intern_type(TypeDescriptor {
@@ -2769,21 +2911,14 @@ mod ssa_demotion_tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: mk_js(
                 I32,
                 Some(IntFacts {
                     signed: true,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 false,
                 false,
@@ -2803,51 +2938,35 @@ mod ssa_demotion_tests {
                     crate_id: 1,
                     local_hash: 3,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
                     fields: vec![pair_field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: mk_js(PAIR, None, true, true, vec![pair_field]),
         });
 
         let locals = IndexVec::from(vec![
             Local {
-                id: LocalId(0),
                 ty: PAIR,
                 role: LocalRole::Return,
             },
             Local {
-                id: LocalId(1),
                 ty: BOOL,
                 role: LocalRole::Argument,
             },
             Local {
-                id: LocalId(2),
                 ty: PAIR,
                 role: LocalRole::Temporary,
             },
             Local {
-                id: LocalId(3),
                 ty: PAIR,
                 role: LocalRole::Temporary,
             },
             Local {
-                id: LocalId(4),
                 ty: PAIR,
                 role: LocalRole::Temporary,
             },
@@ -2881,7 +3000,6 @@ mod ssa_demotion_tests {
         let blocks = IndexVec::from(vec![
             // bb0: _2 = Pair(1); _4 = Pair(2); switch(_1) [0 -> bb2, otherwise -> bb1]
             BasicBlock {
-                id: BlockId(0),
                 cleanup: false,
                 statements: vec![
                     Statement {
@@ -2908,7 +3026,6 @@ mod ssa_demotion_tests {
             },
             // bb1: _3 = move _2; goto bb3
             BasicBlock {
-                id: BlockId(1),
                 cleanup: false,
                 statements: vec![Statement {
                     kind: StatementKind::Assign {
@@ -2923,14 +3040,12 @@ mod ssa_demotion_tests {
             },
             // bb2: goto bb3
             BasicBlock {
-                id: BlockId(2),
                 cleanup: false,
                 statements: Vec::new(),
                 terminator: Terminator::Goto(BlockId(3)),
             },
             // bb3: _3 = copy _2 (UseAfterMove of _2!); _0 = move _4 (valid Move of _4!); return
             BasicBlock {
-                id: BlockId(3),
                 cleanup: false,
                 statements: vec![
                     Statement {
@@ -2955,7 +3070,7 @@ mod ssa_demotion_tests {
                 terminator: Terminator::Return,
             },
         ]);
-        let body = Body {
+        let body = Body::Function(rcgjs_object::jir::semantic::FnBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -2963,7 +3078,8 @@ mod ssa_demotion_tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function { locals, blocks },
+            locals,
+            blocks,
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 abi: AbiSignature {
@@ -2973,7 +3089,7 @@ mod ssa_demotion_tests {
                 arguments: vec![BOOL],
                 result: PAIR,
             },
-        };
+        });
 
         let func = build_with(&body, None, &interns.types, &interns, false)
             .expect("targeted UseAfterMove demotion should succeed");

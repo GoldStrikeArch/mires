@@ -4,12 +4,13 @@ mod identity_tests {
     use crate::jir::hash::Hash128;
     use crate::jir::interns::{Interns, StrId};
     use crate::jir::semantic::{
-        AbiSignature, BasicBlock, BinaryOp, BlockId, Body, BodyKind, BodySemantic, Call,
-        CallSemantic, Callee, Constant, DefinitionId, ItemId, Local, LocalId, LocalRole, Operand,
-        OperandKind, Place, Rvalue, Signature, Statement, StatementKind, Terminator, Unwind,
+        AbiSignature, BasicBlock, BinaryOp, BlockId, Body, BodySemantic, Call, CallSemantic,
+        Callee, Constant, DefinitionId, DirectItemRef, FnBody, ItemId, Local, LocalId, LocalRole,
+        Operand, OperandKind, Place, Rvalue, Signature, Statement, StatementKind, Terminator,
+        Unwind,
     };
     use crate::jir::types::TypeId;
-    use crate::object::{BlobRef, ItemKind, Linkage};
+    use crate::object::ItemKind;
 
     const I32: TypeId = TypeId(3);
 
@@ -61,17 +62,14 @@ mod identity_tests {
     fn locals() -> Vec<Local> {
         vec![
             Local {
-                id: LocalId(0),
                 role: LocalRole::Return,
                 ty: I32,
             },
             Local {
-                id: LocalId(1),
                 role: LocalRole::Argument,
                 ty: I32,
             },
             Local {
-                id: LocalId(2),
                 role: LocalRole::Temporary,
                 ty: I32,
             },
@@ -79,12 +77,8 @@ mod identity_tests {
     }
 
     fn body(blocks: Vec<BasicBlock>) -> Body {
-        Body {
+        Body::Function(FnBody {
             item: item(1),
-            kind: BodyKind::Function {
-                locals: crate::index_vec::IndexVec::from(locals()),
-                blocks: crate::index_vec::IndexVec::from(blocks),
-            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![I32],
@@ -96,20 +90,20 @@ mod identity_tests {
                     ..AbiSignature::default()
                 },
             },
-        }
+            locals: crate::index_vec::IndexVec::from(locals()),
+            blocks: crate::index_vec::IndexVec::from(blocks),
+        })
     }
 
     /// `fn f(a) { t = a + 1; goto exit; exit: ret = t + 0; return }`, blocks numbered 0 and 1.
     fn plain() -> Body {
         body(vec![
             BasicBlock {
-                id: BlockId(0),
                 cleanup: false,
                 statements: vec![assign(2, 1, 1)],
                 terminator: Terminator::Goto(BlockId(1)),
             },
             BasicBlock {
-                id: BlockId(1),
                 cleanup: false,
                 statements: vec![assign(0, 2, 0)],
                 terminator: Terminator::Return,
@@ -117,42 +111,39 @@ mod identity_tests {
         ])
     }
 
-    /// The same function: blocks numbered 7 and 3, storage markers and nops between the
-    /// statements, the goto spelled as a false edge, one unreachable block left behind, and one
-    /// local (5) that only the storage markers mention.
+    /// The same function: storage markers and nops between the statements, the goto spelled as a
+    /// false edge, one unreachable block inserted before the exit block (shifting its index from
+    /// 1 to 2), and one extra local (3) that only the storage markers mention.
     fn noisy() -> Body {
         let mut noisy = body(vec![
             BasicBlock {
-                id: BlockId(7),
                 cleanup: false,
                 statements: vec![
                     Statement {
                         kind: StatementKind::StorageLive(LocalId(2)),
                     },
                     Statement {
-                        kind: StatementKind::StorageLive(LocalId(5)),
+                        kind: StatementKind::StorageLive(LocalId(3)),
                     },
                     Statement {
                         kind: StatementKind::Nop,
                     },
                     assign(2, 1, 1),
                     Statement {
-                        kind: StatementKind::StorageDead(LocalId(5)),
+                        kind: StatementKind::StorageDead(LocalId(3)),
                     },
                 ],
                 terminator: Terminator::FalseEdge {
-                    real: BlockId(3),
-                    imaginary: BlockId(9),
+                    real: BlockId(2),
+                    imaginary: BlockId(1),
                 },
             },
             BasicBlock {
-                id: BlockId(9),
                 cleanup: false,
                 statements: vec![assign(0, 1, 77)],
                 terminator: Terminator::Unreachable,
             },
             BasicBlock {
-                id: BlockId(3),
                 cleanup: false,
                 statements: vec![
                     Statement {
@@ -166,8 +157,7 @@ mod identity_tests {
                 terminator: Terminator::Return,
             },
         ]);
-        noisy.as_function_mut().unwrap().0.push(Local {
-            id: LocalId(5),
+        noisy.as_fn_mut().unwrap().locals.push(Local {
             role: LocalRole::Temporary,
             ty: I32,
         });
@@ -214,7 +204,10 @@ mod identity_tests {
         let body = plain();
         let hash = semantic_hash(&body, &interns);
         let summary = PhysicalSummary::of(&body, &interns.types, hash).expect("a function");
-        assert_eq!(summary.validate(&body, &interns.types, hash), Ok(()));
+        let validated = summary
+            .validate(&body, &interns.types, hash)
+            .expect("valid physical summary");
+        assert_eq!(validated.summary(), &summary);
 
         let mut stale = summary.clone();
         stale.format += 1;
@@ -239,15 +232,10 @@ mod identity_tests {
     #[test]
     fn the_normal_form_drops_what_it_says_it_drops() {
         let normalized = NormalizedBody::of(&noisy(), &Interns::new());
-        let (norm_locals, norm_blocks) = normalized.body.as_function().unwrap();
-        assert_eq!(norm_blocks.len(), 2, "the dead block is gone");
-        assert_eq!(
-            norm_blocks.iter().map(|block| block.id).collect::<Vec<_>>(),
-            vec![BlockId(0), BlockId(1)],
-            "blocks are renumbered from the entry"
-        );
+        let func = normalized.body.as_fn().unwrap();
+        assert_eq!(func.blocks.len(), 2, "the dead block is gone");
         assert!(
-            norm_blocks
+            func.blocks
                 .iter()
                 .flat_map(|block| &block.statements)
                 .all(|statement| matches!(statement.kind, StatementKind::Assign { .. })),
@@ -255,13 +243,13 @@ mod identity_tests {
         );
         assert!(
             matches!(
-                norm_blocks[BlockId(0)].terminator,
+                func.blocks[BlockId(0)].terminator,
                 Terminator::Goto(BlockId(1))
             ),
             "the false edge became the edge it really is"
         );
         assert_eq!(
-            norm_locals.len(),
+            func.locals.len(),
             3,
             "the local only the storage markers mentioned is gone"
         );
@@ -294,22 +282,19 @@ mod identity_tests {
     #[test]
     fn interned_strings_hash_by_content_not_by_id() {
         let call = |name: StrId| BasicBlock {
-            id: BlockId(0),
             cleanup: false,
             statements: Vec::new(),
             terminator: Terminator::Call(Call {
-                function: scalar(0),
-                callee: Callee::Direct {
+                callee: Callee::Direct(DirectItemRef {
                     item: item(2),
                     link_name: name,
-                },
+                }),
                 semantic: CallSemantic::Ordinary,
                 arguments: vec![copy(1)],
                 destination: place(0),
                 target: None,
                 unwind: Unwind::Continue,
                 track_caller: crate::jir::CallerLocation::None,
-                host: None,
             }),
         };
 
@@ -336,26 +321,16 @@ mod identity_tests {
     // -- the identity rule --
 
     fn summary(name: &str, item: Option<ItemId>, hash: Option<Hash128>) -> ItemSummary {
-        ItemSummary {
-            key: SemanticKey {
-                link_name: name.to_owned(),
+        match hash {
+            Some(hash) => {
+                ItemSummary::synthetic_available(crate::ident::JsName::new(name.to_owned()), item)
+                    .with_hashes(hash, hash)
+            }
+            None => ItemSummary::synthetic_unavailable(
+                crate::ident::JsName::new(name.to_owned()),
                 item,
-            },
-            body_hash: hash,
-            semantic_hash: hash,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef::default(),
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::empty(),
+                crate::jir::Decline::Encode(crate::jir::decline::EncodeDecline::Synthesized),
+            ),
         }
     }
 
@@ -410,7 +385,7 @@ mod identity_tests {
         let copy = |hash, cleanup| {
             let mut copy = summary("f", Some(item(1)), Some(hash));
             if cleanup {
-                copy.class.insert(ItemClass::UNWIND);
+                copy = copy.with_class(ItemClass::UNWIND);
             }
             copy
         };
@@ -499,10 +474,16 @@ mod identity_tests {
         use crate::object::{self, ItemInput, Linkage as ObjectLinkage};
 
         let origins = |body: &Body| OriginTable {
-            origins: Vec::new(),
+            origins: crate::index_vec::IndexVec::new(),
             statements: vec![crate::jir::origin::OriginId(0); body.statement_count()],
-            terminators: vec![crate::jir::origin::OriginId(0); body.function_blocks().len()],
-            locals: vec![crate::jir::origin::OriginId(0); body.function_locals().len()],
+            terminators: crate::index_vec::IndexVec::from_elem(
+                crate::jir::origin::OriginId(0),
+                body.function_blocks().len(),
+            ),
+            locals: crate::index_vec::IndexVec::from_elem(
+                crate::jir::origin::OriginId(0),
+                body.function_locals().len(),
+            ),
             item_path: StrId(0),
             root: None,
         };
@@ -510,20 +491,23 @@ mod identity_tests {
             let mut interns = Interns::new();
             interns.intern_str("path::to::f");
             let mut writer = object::Writer::new(object::test_header(crate_name), "", interns);
+            let origins = origins(body);
             writer.push_item(
                 "function f(a){return a}",
                 ItemInput {
                     key: SemanticKey {
-                        link_name: "f".to_owned(),
+                        link_name: crate::ident::JsName::new("f".to_owned()),
                         item: Some(item(1)),
                     },
-                    availability: Availability::Available,
+                    body: object::ItemInputBody::Available {
+                        body,
+                        origins: &origins,
+                    },
                     deps: Vec::new(),
                     kind: ItemKind::Fn,
                     linkage: ObjectLinkage::internal(),
                     order: None,
                     dts: false,
-                    body: Some((body, &origins(body))),
                 },
             );
             writer.finish(&[], &std::collections::BTreeMap::new())
@@ -535,11 +519,13 @@ mod identity_tests {
         let right = object::read(&right).expect("read").expect("an object");
         assert_eq!(merge_headers(&left.header, &right.header), Ok(()));
         assert_ne!(
-            left.summaries[0].body_hash, right.summaries[0].body_hash,
+            left.summaries[0].body_hash(),
+            right.summaries[0].body_hash(),
             "the blobs differ"
         );
         assert_eq!(
-            left.summaries[0].physical, right.summaries[0].physical,
+            left.summaries[0].physical(),
+            right.summaries[0].physical(),
             "normalization noise cannot change producer facts"
         );
         assert_eq!(
@@ -575,35 +561,25 @@ mod alias_tests {
     use super::super::*;
     use crate::jir::hash::Hash128;
     use crate::jir::semantic::{DefinitionId, ItemId};
-    use crate::object::{BlobRef, ItemKind, Linkage};
 
     fn summary(name: &str, local_hash: u64, hash: Option<Hash128>) -> ItemSummary {
-        ItemSummary {
-            key: SemanticKey {
-                link_name: name.to_owned(),
-                item: Some(ItemId {
-                    definition: DefinitionId {
-                        crate_id: 1,
-                        local_hash,
-                    },
-                    instantiation: u128::from(local_hash),
-                }),
+        let item = Some(ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash,
             },
-            body_hash: hash,
-            semantic_hash: hash,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef::default(),
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::empty(),
+            instantiation: u128::from(local_hash),
+        });
+        match hash {
+            Some(hash) => {
+                ItemSummary::synthetic_available(crate::ident::JsName::new(name.to_owned()), item)
+                    .with_hashes(hash, hash)
+            }
+            None => ItemSummary::synthetic_unavailable(
+                crate::ident::JsName::new(name.to_owned()),
+                item,
+                crate::jir::Decline::Encode(crate::jir::decline::EncodeDecline::Synthesized),
+            ),
         }
     }
 

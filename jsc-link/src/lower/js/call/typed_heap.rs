@@ -1,20 +1,22 @@
 //! Phase 3 Tier A typed-heap `Global` allocation/deallocation hooks
 //! (`StandardOperation::is_typed_heap`).
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{CastKind, StandardOperation};
 use rcgjs_object::jir::types::{
-    NominalForm, PointerForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, FloatWidth, IntWidth, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
 };
 
 use crate::analysis::heap::HeapPlan;
 
-use super::super::ast_util::{TA_CTORS, TA_SUFFIXES};
+use super::super::ast_util::TypedArrayKind;
 use super::super::ptr::sequenced;
-use super::super::{soa, value, JsCx, Res};
+use super::super::{shim_call, soa, value, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
@@ -112,7 +114,7 @@ impl JsCx<'_> {
                 let tracked =
                     heap.needs_box_tracking(table, elem) && value::is_slot_pointee(table, peeled);
                 if heap.non_rc_raw_alloc_reachable {
-                    let Some(size) = table.get(peeled).and_then(|d| d.layout.size) else {
+                    let Some(size) = table.get(peeled).and_then(|d| d.layout.size()) else {
                         return Ok(None);
                     };
                     let expr = self.expr_of(*val)?;
@@ -136,7 +138,7 @@ impl JsCx<'_> {
                         } else if ind1 {
                             call_args.push(Expr::Bool(true));
                         }
-                        jsast::rt_call("t_box_new_blk_tracked", call_args)
+                        shim_call(ShimHelper::TBoxNewBlkTracked, call_args)
                     } else {
                         let mut call_args = vec![expr, jsast::num(size as f64)];
                         let sk = box_scalar_kind(table, peeled);
@@ -154,13 +156,13 @@ impl JsCx<'_> {
                         } else if let Some(sk) = sk {
                             call_args.push(jsast::string(sk));
                         }
-                        jsast::rt_call("t_box_new_blk", call_args)
+                        shim_call(ShimHelper::TBoxNewBlk, call_args)
                     };
                     return Ok(Some(Lowered::value(slot)));
                 }
                 let expr = self.expr_of(*val)?;
                 let slot = if tracked && table.is_indirect(peeled) {
-                    jsast::rt_call("t_box_new_tracked", vec![expr])
+                    shim_call(ShimHelper::TBoxNewTracked, vec![expr])
                 } else {
                     ptr::slot(jsast::array(vec![expr]), jsast::num(0))
                 };
@@ -186,8 +188,8 @@ impl JsCx<'_> {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::rt_call(
-                    "t_dealloc_maybe",
+                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::TDeallocMaybe,
                     vec![p],
                 ))])))
             }
@@ -199,8 +201,8 @@ impl JsCx<'_> {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
-                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::rt_call(
-                    "t_dealloc_maybe",
+                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::TDeallocMaybe,
                     vec![p],
                 ))])))
             }
@@ -221,24 +223,24 @@ impl JsCx<'_> {
         let table = self.table;
         let heap = self.heap();
         let peeled = table.peeled(elem);
-        if let Some((k, _)) =
-            crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
+        if let Some(ta) = crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
+            .and_then(|(k, _)| TypedArrayKind::from_raw_kind(k))
         {
             if self.const_scalar_u128(*zeroed_v) == Some(0)
                 || crate::analysis::heap::ta_zero_is_numeric_zero(table, self.interns, elem)
             {
                 let cap = self.expr_of(*cap_v)?;
                 if heap.non_rc_raw_alloc_reachable {
-                    let mut call_args = vec![cap, jsast::num(f64::from(k))];
-                    if k >= 2 {
-                        call_args.push(jsast::string(TA_SUFFIXES[k as usize]));
+                    let mut call_args = vec![cap, jsast::num(f64::from(ta.raw_tag()))];
+                    if ta.raw_tag() >= 2 {
+                        call_args.push(jsast::string(ta.suffix()));
                     }
-                    return Ok(Some(Lowered::value(jsast::rt_call(
-                        "t_alloc_ta_blk",
+                    return Ok(Some(Lowered::value(shim_call(
+                        ShimHelper::TAllocTaBlk,
                         call_args,
                     ))));
                 }
-                let buf = jsast::new(jsast::id(TA_CTORS[k as usize]), vec![cap]);
+                let buf = ta.new_expr(cap);
                 return Ok(Some(Lowered::value(ptr::slot(buf, jsast::num(0)))));
             }
         }
@@ -252,10 +254,10 @@ impl JsCx<'_> {
             let Some(desc) = table.get(peeled) else {
                 return Ok(None);
             };
-            let (Some(size), Some(align)) = (desc.layout.size, desc.layout.align) else {
+            let (Some(size), Some(align)) = (desc.layout.size(), desc.layout.align()) else {
                 return Ok(None);
             };
-            if size == 0 || align == 0 || desc.layout.zst {
+            if size == 0 || align == 0 || desc.layout.is_zst() {
                 return Ok(None);
             }
             let ind1 = size == 1 && table.is_indirect(peeled);
@@ -278,8 +280,8 @@ impl JsCx<'_> {
                 } else if let Some(sk) = sk {
                     call_args.push(jsast::string(sk));
                 }
-                return Ok(Some(Lowered::value(jsast::rt_call(
-                    "t_alloc_arr_blk",
+                return Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::TAllocArrBlk,
                     call_args,
                 ))));
             }
@@ -298,7 +300,7 @@ impl JsCx<'_> {
                         } else if ind1 {
                             call_args.push(Expr::Bool(true));
                         }
-                        jsast::rt_call("t_box_new_blk_tracked", call_args)
+                        shim_call(ShimHelper::TBoxNewBlkTracked, call_args)
                     } else {
                         let mut call_args = vec![shell, jsast::num(size as f64)];
                         if let Some(cl_expr) = cl {
@@ -313,7 +315,7 @@ impl JsCx<'_> {
                             call_args.push(jsast::undefined());
                             call_args.push(Expr::Bool(true));
                         }
-                        jsast::rt_call("t_box_new_blk", call_args)
+                        shim_call(ShimHelper::TBoxNewBlk, call_args)
                     };
                     return Ok(Some(Lowered::value(slot)));
                 }
@@ -334,8 +336,8 @@ impl JsCx<'_> {
                     call_args.push(jsast::undefined());
                     call_args.push(Expr::Bool(true));
                 }
-                return Ok(Some(Lowered::value(jsast::rt_call(
-                    "t_alloc_arr_blk",
+                return Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::TAllocArrBlk,
                     call_args,
                 ))));
             }
@@ -351,7 +353,7 @@ impl JsCx<'_> {
             if self.const_scalar_u128(*cap_v) == Some(1) {
                 if let Some(shell) = shell_expr {
                     let slot = if tracked {
-                        jsast::rt_call("t_box_new_tracked", vec![shell])
+                        shim_call(ShimHelper::TBoxNewTracked, vec![shell])
                     } else {
                         ptr::slot(jsast::array(vec![shell]), jsast::num(0))
                     };
@@ -365,8 +367,8 @@ impl JsCx<'_> {
                 if tracked {
                     call_args.push(Expr::Bool(true));
                 }
-                return Ok(Some(Lowered::value(jsast::rt_call(
-                    "t_alloc_arr",
+                return Ok(Some(Lowered::value(shim_call(
+                    ShimHelper::TAllocArr,
                     call_args,
                 ))));
             }
@@ -382,7 +384,10 @@ impl JsCx<'_> {
         if tracked {
             call_args.push(Expr::Bool(true));
         }
-        Ok(Some(Lowered::value(jsast::rt_call("t_alloc_z", call_args))))
+        Ok(Some(Lowered::value(shim_call(
+            ShimHelper::TAllocZ,
+            call_args,
+        ))))
     }
 
     fn lower_typed_realloc(&mut self, elem: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
@@ -400,28 +405,28 @@ impl JsCx<'_> {
             crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
         {
             let helper = if checked {
-                "t_realloc_ta_checked"
+                ShimHelper::TReallocTaChecked
             } else {
-                "t_realloc_ta"
+                ShimHelper::TReallocTa
             };
-            return Ok(Some(Lowered::value(jsast::rt_call(
+            return Ok(Some(Lowered::value(shim_call(
                 helper,
                 vec![p, old_cap, new_cap, jsast::num(f64::from(k))],
             ))));
         }
         if !checked {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "t_realloc_arr",
+            Ok(Some(Lowered::value(shim_call(
+                ShimHelper::TReallocArr,
                 vec![p, new_cap],
             ))))
         } else {
             let es = table
                 .get(peeled)
-                .and_then(|d| d.layout.size)
+                .and_then(|d| d.layout.size())
                 .unwrap_or(1)
                 .max(1);
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "t_realloc_arr_checked",
+            Ok(Some(Lowered::value(shim_call(
+                ShimHelper::TReallocArrChecked,
                 vec![p, old_cap, new_cap, jsast::num(es as f64)],
             ))))
         }
@@ -441,13 +446,10 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let tail_idx = tail_info.field as usize;
-        let Some(TypeKind::Adt { variants, .. }) = value::kind(table, rc_inner_ty) else {
+        let Some(sfields) = table.struct_fields(rc_inner_ty) else {
             return Ok(None);
         };
-        let [variant] = variants.as_slice() else {
-            return Ok(None);
-        };
-        let Some(tail_field) = variant.fields.get(tail_idx) else {
+        let Some(tail_field) = sfields.get(tail_idx) else {
             return Ok(None);
         };
         let Some(TypeKind::Slice(elem_ty)) = value::kind(table, tail_field.ty) else {
@@ -459,20 +461,21 @@ impl JsCx<'_> {
         let tail_buf = if table.is_zst(elem_peeled) {
             let align = table
                 .get(*elem_ty)
-                .and_then(|d| d.layout.align)
+                .and_then(|d| d.layout.align())
                 .unwrap_or(1)
                 .max(1);
             jsast::num(align as f64)
-        } else if let Some((k, _)) =
+        } else if let Some(ta) =
             crate::analysis::heap::peeled_typed_array_kind(table, self.interns, *elem_ty)
+                .and_then(|(k, _)| TypedArrayKind::from_raw_kind(k))
         {
-            jsast::new(jsast::id(TA_CTORS[k as usize]), vec![len_ref.clone()])
+            ta.new_expr(len_ref.clone())
         } else {
             jsast::new(jsast::id("Array"), vec![len_ref.clone()])
         };
 
-        let mut fields: Vec<(String, Expr)> = Vec::with_capacity(variant.fields.len());
-        for (idx, field) in variant.fields.iter().enumerate() {
+        let mut fields: Vec<(String, Expr)> = Vec::with_capacity(sfields.len());
+        for (idx, field) in sfields.iter().enumerate() {
             let Some(key_name) = value::key_name(self.interns, field.key) else {
                 return Ok(None);
             };
@@ -488,7 +491,7 @@ impl JsCx<'_> {
 
         let record = Expr::Object(fields);
         let slot = if heap.needs_box_tracking(table, rc_inner_ty) {
-            jsast::rt_call("t_box_new_tracked", vec![record])
+            shim_call(ShimHelper::TBoxNewTracked, vec![record])
         } else {
             ptr::slot(jsast::array(vec![record]), jsast::num(0))
         };
@@ -506,41 +509,41 @@ fn box_scalar_kind(table: &TypeTable, peeled: TypeId) -> Option<&'static str> {
     match value::kind(table, peeled)? {
         TypeKind::Integer {
             signed: false,
-            bits: 16,
+            width: IntWidth::W16,
         } => Some("u16"),
         TypeKind::Integer {
             signed: true,
-            bits: 16,
+            width: IntWidth::W16,
         } => Some("i16"),
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: IntWidth::W32,
         } => Some("u32"),
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: IntWidth::W32,
         } => Some("i32"),
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: IntWidth::W64,
         } => Some("u64"),
         TypeKind::Integer {
             signed: true,
-            bits: 64,
+            width: IntWidth::W64,
         } => Some("i64"),
         TypeKind::Integer {
             signed: false,
-            bits: 128,
+            width: IntWidth::W128,
         } => Some("u128"),
         TypeKind::Integer {
             signed: true,
-            bits: 128,
+            width: IntWidth::W128,
         } => Some("i128"),
-        TypeKind::Float { bits: 32 } => Some("f32"),
-        TypeKind::Float { bits: 64 } => Some("f64"),
+        TypeKind::Float(FloatWidth::F32) => Some("f32"),
+        TypeKind::Float(FloatWidth::F64) => Some("f64"),
         TypeKind::Char => Some("u32"),
         TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some("u32")
         }
@@ -558,11 +561,11 @@ fn init_counter_one(table: &TypeTable, interns: &Interns, ty: TypeId, depth: u8)
     let peeled = table.peeled(ty);
     match value::kind(table, peeled) {
         Some(TypeKind::Integer { .. }) => Some(jsast::num(1)),
-        Some(TypeKind::Adt { variants, .. }) => {
-            let [v] = variants.as_slice() else {
-                return None;
-            };
-            let mut real_fields = v.fields.iter().filter(|f| !table.is_zst(f.ty));
+        Some(TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        }) => {
+            let mut real_fields = fields.iter().filter(|f| !table.is_zst(f.ty));
             let inner_f = real_fields.next()?;
             if real_fields.next().is_some() {
                 return None;
@@ -591,10 +594,10 @@ fn uninit_shell(
     }
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.layout.zst {
+    if desc.layout.is_zst() {
         return Some(jsast::undefined());
     }
-    if heap.native_string_enabled && desc.meta.candidate == RepresentationCandidate::String {
+    if heap.native_string_enabled && desc.candidate() == RepresentationCandidate::String {
         return Some(jsast::object_of(vec![
             ("s", jsast::string("")),
             ("cap", jsast::num(0)),
@@ -615,13 +618,11 @@ fn uninit_shell(
     match &desc.kind {
         TypeKind::Array { element, length } => {
             if depth == 0 {
-                if let Some((k, _)) =
+                if let Some(ta) =
                     crate::analysis::heap::peeled_typed_array_kind(table, interns, *element)
+                        .and_then(|(k, _)| TypedArrayKind::from_raw_kind(k))
                 {
-                    return Some(jsast::new(
-                        jsast::id(TA_CTORS[k as usize]),
-                        vec![jsast::num(*length as f64)],
-                    ));
+                    return Some(ta.new_expr(jsast::num(*length as f64)));
                 }
             }
             if *length <= 4 {
@@ -651,13 +652,11 @@ fn uninit_shell(
             }
         }
         TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
             ..
         } => {
-            let variant = variants.first()?;
-            let mut entries = Vec::with_capacity(variant.fields.len());
-            for field in &variant.fields {
+            let mut entries = Vec::with_capacity(fields.len());
+            for field in fields {
                 let key = value::key_name(interns, field.key)?;
                 entries.push((
                     key,
@@ -667,7 +666,7 @@ fn uninit_shell(
             Some(jsast::object(entries))
         }
         TypeKind::Adt {
-            form: NominalForm::Enum | NominalForm::Union,
+            kind: AdtKind::Enum { .. } | AdtKind::Union { .. },
             ..
         } if desc.js.is_indirect => Some(jsast::object(Vec::new())),
         _ => None,
@@ -688,7 +687,7 @@ fn uninit_field_shell(
             TypeKind::Array { .. }
             | TypeKind::Tuple(_)
             | TypeKind::Adt {
-                form: NominalForm::Struct,
+                kind: AdtKind::Struct { .. },
                 ..
             },
         ) => {
@@ -703,23 +702,21 @@ mod tests {
     use std::collections::BTreeSet;
 
     use mires_jir_ssa::repr::{
-        Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
+        Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId,
     };
     use mires_jsast::jsast;
     use rcgjs_object::index_vec::IndexVec;
-    use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
+    use rcgjs_object::item::{ItemSummary, JsName};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree,
-        DefinitionId, ItemId, Signature, StandardOperation,
+        AbiSignature, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, FnBody,
+        ItemId, Signature, StandardOperation,
     };
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        TypeId, TypeKind,
     };
-    use rcgjs_object::jir::ItemClass;
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
@@ -748,28 +745,14 @@ mod tests {
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect,
@@ -778,13 +761,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: false,
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -809,46 +790,20 @@ mod tests {
         items: &host::ItemIndex,
         nested_clone: NestedClone,
     ) -> String {
-        let body = Body {
+        let body = Body::Function(FnBody {
             item: func.item,
-            kind: BodyKind::Function {
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-        };
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "test_fn".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
         let js_name = JsName::new("test_fn".to_owned());
-        let opts = Opts {
-            optimizer: crate::opts::OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
             name: &js_name,
@@ -861,18 +816,12 @@ mod tests {
             items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            spills: &[],
-            abi: None,
-            final_lowering: false,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            bigints: None,
-            byte_views: ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: Some(heap),
             nested_clone,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
             track_panic_unwind: false,
         };
         let verified = func
@@ -920,7 +869,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
@@ -929,7 +878,7 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -938,7 +887,7 @@ mod tests {
             4,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -951,21 +900,16 @@ mod tests {
                     crate_id: 4,
                     local_hash: 101,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: fx,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(fx),
                         ty: u32_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -977,21 +921,16 @@ mod tests {
                     crate_id: 4,
                     local_hash: 102,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: fx,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(fx),
                         ty: u8_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             1,
             true,
@@ -1063,120 +1002,104 @@ mod tests {
             Op {
                 result: Some(v_b_u32),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(1),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_u32],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BoxNew),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_b_struct),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(2),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_struct],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BoxNew),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_b_ind1),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(3),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_ind1],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BoxNew),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_b_zst),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(4),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_unit],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BoxNew),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_ta_u32),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(5),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_cap, v_zero],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_ta_u8),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(6),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_cap, v_zero],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_arr_ind1),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(7),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_cap, v_zero],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_arr_ind1_const),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(70),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_four, v_zero],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
@@ -1194,15 +1117,13 @@ mod tests {
             Op {
                 result: Some(v_dealloc_res),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: mk_item(8),
                         link_name: hook,
                     },
-                    function: None,
                     args: vec![v_cast_u8],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
@@ -1220,15 +1141,13 @@ mod tests {
             Op {
                 result: Some(v_rt_dealloc_res),
                 kind: OpKind::Call {
-                    callee: Callee::Runtime {
+                    callee: RCallee::Runtime {
                         member: dealloc_member,
                         sysroot: false,
                     },
-                    function: None,
                     args: vec![v_cast_u8_raw, v_four, v_four],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 origin: OriginId(0),
             },
@@ -1244,11 +1163,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![v_u32, v_struct, v_ind1, v_unit, v_cap],
             cells: IndexVec::new(),
             values,
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![v_u32, v_struct, v_ind1, v_unit, v_cap],
                 plain_ops,
                 term: RTerm::Return(Some(v_arr_ind1)),
@@ -1328,7 +1245,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -1342,8 +1259,7 @@ mod tests {
             insert_item,
             host::ItemEntry {
                 name: "map_insert".to_owned(),
-                params: 3,
-                abi_known: true,
+                params: Some(3),
                 result: Some(u32_ty),
                 arguments: vec![map_ref, u32_ty, u32_ty],
                 caller_location: false,
@@ -1357,8 +1273,7 @@ mod tests {
             remove_item,
             host::ItemEntry {
                 name: "map_remove".to_owned(),
-                params: 2,
-                abi_known: true,
+                params: Some(2),
                 result: Some(u32_ty),
                 arguments: vec![map_ref, u32_ty],
                 caller_location: false,
@@ -1381,45 +1296,39 @@ mod tests {
             Op {
                 result: Some(v_unused_ins),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: insert_item,
                         link_name: insert_sym,
                     },
-                    function: None,
                     args: vec![v_map, v_k, v_v],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BTreeMapInsert),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_unused_rem),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: remove_item,
                         link_name: remove_sym,
                     },
-                    function: None,
                     args: vec![v_map, v_k],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BTreeMapRemove),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
             Op {
                 result: Some(v_used_ins),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: insert_item,
                         link_name: insert_sym,
                     },
-                    function: None,
                     args: vec![v_map, v_k, v_v],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::BTreeMapInsert),
-                    host: None,
                 },
                 origin: OriginId(0),
             },
@@ -1435,11 +1344,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![v_map, v_k, v_v],
             cells: IndexVec::new(),
             values,
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![v_map, v_k, v_v],
                 plain_ops,
                 term: RTerm::Return(Some(v_used_ins)),

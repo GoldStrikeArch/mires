@@ -1,4 +1,4 @@
-//! `ExportSchema` named-field helpers, primitive validation builders, and `WireStyle::JsonCodec`
+//! `ExportSchema` named-field helpers, primitive validation builders, and `JsonCodec`
 //! (`#[derive(ToJs, FromJs)]`) emission for [`MarshalEmitter`].
 
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
@@ -9,14 +9,14 @@ use rcgjs_object::jir::types::{
 
 use super::classify::{
     field_key_str, field_schema, field_wire_key, has_export_schema, is_tuple_fields, option_info,
-    struct_fields, variant_wire_name, CodecHostKind,
+    struct_fields, variant_wire_name, CodecHostKind, ConvertMode,
 };
 use super::helpers::{
     assign_obj_prop_stmt, default_field_expr, err_message_expr, guard_array_len,
     guard_plain_object, guard_type_error, has_own_expr, is_array_expr, is_nullish_strict,
     is_plain_object_expr, is_surrogate_expr, is_uint8_array_expr, not_finite_int_expr, or_all,
     out_of_range_expr, throw_type_error, typeof_is, typeof_ne, unknown_variant_msg, wrap_case_body,
-    MarshalEmitter, MarshalPool,
+    FinalizedMarshalPool, MarshalEmitter, MarshalRecorder,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
@@ -247,11 +247,17 @@ impl MarshalEmitter<'_, '_> {
             } else {
                 self.js_to_rust(spec.raw_expr, spec.field_ty)
             };
-            vec![jsast::assign_stmt(jsast::id(f_name.clone()), val)]
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(f_name.clone()),
+                val,
+            )]
         };
         stmts.push(jsast::if_else(
             spec.absent_cond,
-            vec![jsast::assign_stmt(jsast::id(f_name.clone()), def_expr)],
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(f_name.clone()),
+                def_expr,
+            )],
             else_stmts,
         ));
         jsast::id(f_name)
@@ -272,14 +278,14 @@ impl MarshalEmitter<'_, '_> {
         for (f_idx, field) in fields.iter().enumerate() {
             let f_idx_u32 = f_idx as u32;
             let fschema = field_schema(self.cx, ty, v_idx, f_idx_u32);
-            if fschema.skip {
+            if fschema.is_omit() {
                 continue;
             }
             let Some(wire_key) = field_wire_key(self.cx, ty, v_idx, f_idx_u32, field) else {
                 continue;
             };
             let raw = read_field(self, f_idx_u32, field);
-            if fschema.skip_if_none {
+            if fschema.skip_if_none() {
                 if let Some(opt) = option_info(self.cx.table, self.cx.interns, field.ty) {
                     conditional.push((wire_key, raw, opt));
                     continue;
@@ -347,8 +353,8 @@ impl MarshalEmitter<'_, '_> {
             let fschema = field_schema(self.cx, ty, v_idx, f_idx_u32);
             let rust_key = field_key_str(self.cx.interns, field.key)
                 .unwrap_or_else(|| format!("_{f_idx_u32}"));
-            if fschema.skip {
-                let val = default_field_expr(self.cx, field.ty, fschema.default_fn);
+            if fschema.is_omit() {
+                let val = default_field_expr(self.cx, field.ty, fschema.default_fn());
                 decoded.push((f_idx_u32, rust_key, val));
                 continue;
             }
@@ -356,7 +362,7 @@ impl MarshalEmitter<'_, '_> {
                 continue;
             };
             let prop_expr = jsast::member(obj_id.clone(), wire_key.clone());
-            if fschema.default {
+            if fschema.is_default() {
                 let absent_or_null = or_all([
                     jsast::not(has_own_expr(obj_id.clone(), &wire_key)),
                     is_nullish_strict(prop_expr.clone()),
@@ -368,7 +374,7 @@ impl MarshalEmitter<'_, '_> {
                         var_prefix: "f",
                         absent_cond: absent_or_null,
                         field_ty: field.ty,
-                        default_fn: fschema.default_fn,
+                        default_fn: fschema.default_fn(),
                         raw_expr: prop_expr,
                         err_prefix: jsast::string(format!("{wire_key}: ")),
                         wrap_err,
@@ -393,7 +399,7 @@ impl MarshalEmitter<'_, '_> {
                     .cx
                     .table
                     .get(self.cx.table.peeled(field.ty))
-                    .is_some_and(|d| d.meta.boundary_kind == BoundaryKind::HostAny)
+                    .is_some_and(|d| d.boundary_kind() == BoundaryKind::HostAny)
                 || self.cx.table.is_zst(field.ty);
             if !optional_on_wire {
                 stmts.push(guard_type_error(
@@ -463,7 +469,7 @@ impl MarshalEmitter<'_, '_> {
     ) -> Expr {
         let has_cond = fields.iter().enumerate().any(|(idx, f)| {
             let s = field_schema(self.cx, ty, 0, idx as u32);
-            !s.skip && s.skip_if_none && option_info(self.cx.table, self.cx.interns, f.ty).is_some()
+            s.skip_if_none() && option_info(self.cx.table, self.cx.interns, f.ty).is_some()
         });
         if !has_cond {
             return self.bind_once(expr, "st", |this, v| {
@@ -499,7 +505,7 @@ impl MarshalEmitter<'_, '_> {
         mut read_field: impl FnMut(&mut Self, u32, &FieldDescriptor, Expr) -> Expr,
     ) -> Expr {
         if fields.len() == 1 {
-            if field_schema(self.cx, ty, v_idx, 0).skip {
+            if field_schema(self.cx, ty, v_idx, 0).is_omit() {
                 return jsast::null();
             }
             let raw = read_field(self, 0, &fields[0], expr);
@@ -508,7 +514,7 @@ impl MarshalEmitter<'_, '_> {
         self.bind_once(expr, "ts", |this, v| {
             let mut items = Vec::with_capacity(fields.len());
             for (idx, field) in fields.iter().enumerate() {
-                if field_schema(this.cx, ty, v_idx, idx as u32).skip {
+                if field_schema(this.cx, ty, v_idx, idx as u32).is_omit() {
                     continue;
                 }
                 let raw = read_field(this, idx as u32, field, v.clone());
@@ -529,19 +535,19 @@ impl MarshalEmitter<'_, '_> {
             let f = &fields[0];
             let fschema = field_schema(self.cx, ty, v_idx, 0);
             let rust_key = field_key_str(self.cx.interns, f.key).unwrap_or_else(|| "_0".to_owned());
-            if fschema.skip {
+            if fschema.is_omit() {
                 return (
                     Vec::new(),
                     vec![(
                         0,
                         rust_key,
-                        default_field_expr(self.cx, f.ty, fschema.default_fn),
+                        default_field_expr(self.cx, f.ty, fschema.default_fn()),
                     )],
                 );
             }
             let conv = self.js_to_rust(val_id.clone(), f.ty);
-            let expr = if fschema.default {
-                let def = default_field_expr(self.cx, f.ty, fschema.default_fn);
+            let expr = if fschema.is_default() {
+                let def = default_field_expr(self.cx, f.ty, fschema.default_fn());
                 jsast::cond(is_nullish_strict(val_id.clone()), def, conv)
             } else {
                 conv
@@ -552,7 +558,7 @@ impl MarshalEmitter<'_, '_> {
         let active_count = fields
             .iter()
             .enumerate()
-            .filter(|(idx, _)| !field_schema(self.cx, ty, v_idx, *idx as u32).skip)
+            .filter(|(idx, _)| !field_schema(self.cx, ty, v_idx, *idx as u32).is_omit())
             .count();
         let mut stmts = vec![guard_array_len(
             val_id.clone(),
@@ -567,25 +573,25 @@ impl MarshalEmitter<'_, '_> {
             let fschema = field_schema(self.cx, ty, v_idx, f_idx);
             let rust_key =
                 field_key_str(self.cx.interns, field.key).unwrap_or_else(|| format!("_{idx}"));
-            if fschema.skip {
+            if fschema.is_omit() {
                 decoded.push((
                     f_idx,
                     rust_key,
-                    default_field_expr(self.cx, field.ty, fschema.default_fn),
+                    default_field_expr(self.cx, field.ty, fschema.default_fn()),
                 ));
                 continue;
             }
             let elem_expr = jsast::index(val_id.clone(), jsast::num(slot as f64));
             let prefix = jsast::string(format!("[{slot}]: "));
             slot += 1;
-            let val = if fschema.default {
+            let val = if fschema.is_default() {
                 self.emit_defaultable_field_decode(
                     &mut stmts,
                     DefaultDecodeSpec {
                         var_prefix: "e",
                         absent_cond: is_nullish_strict(elem_expr.clone()),
                         field_ty: field.ty,
-                        default_fn: fschema.default_fn,
+                        default_fn: fschema.default_fn(),
                         raw_expr: elem_expr,
                         err_prefix: prefix,
                         wrap_err: true,
@@ -759,7 +765,7 @@ impl MarshalEmitter<'_, '_> {
                 val
             };
             body.push(jsast::ret(constructed));
-            cases.push(jsast::case(vec![match_tag], wrap_case_body(body)));
+            cases.push(jsast::case(match_tag, wrap_case_body(body)));
         }
         if cases.is_empty() && !policy.strict_codec {
             return expr;
@@ -806,7 +812,7 @@ impl MarshalEmitter<'_, '_> {
                 let wire_vname = variant_wire_name(this.cx, peeled, v_idx, variant).to_owned();
                 if variant.fields.is_empty() {
                     unit_cases.push(jsast::case(
-                        vec![jsast::string(wire_vname)],
+                        jsast::string(wire_vname),
                         vec![jsast::ret(this.construct_enum_variant(
                             peeled,
                             v_idx,
@@ -848,7 +854,7 @@ impl MarshalEmitter<'_, '_> {
                         err_message_expr(err_id),
                     ))],
                 };
-                payload_cases.push(jsast::case(vec![jsast::string(wire_vname)], vec![wrapped]));
+                payload_cases.push(jsast::case(jsast::string(wire_vname), vec![wrapped]));
             }
 
             let mut stmts = Vec::new();
@@ -920,7 +926,7 @@ impl MarshalEmitter<'_, '_> {
             let conv = this.js_to_rust(jsast::index(a_id, i_id.clone()), elem_ty);
             let try_body = match &out_ref {
                 Some(out) => vec![jsast::assign_stmt(
-                    jsast::index(out.clone(), i_id.clone()),
+                    jsast::AssignTarget::index(out.clone(), i_id.clone()),
                     conv,
                 )],
                 None => vec![jsast::expr_stmt(conv)],
@@ -965,7 +971,7 @@ impl MarshalEmitter<'_, '_> {
                     Some(tag) => jsast::object(vec![(tag.to_owned(), jsast::string(wire_vname))]),
                     None => jsast::string(wire_vname),
                 };
-                cases.push(jsast::case(vec![rust_tag], vec![jsast::ret(out)]));
+                cases.push(jsast::case(rust_tag, vec![jsast::ret(out)]));
             }
             cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
             vec![jsast::switch(value::tag_expr(repr, v_id), cases)]
@@ -995,7 +1001,7 @@ impl MarshalEmitter<'_, '_> {
                 } else {
                     jsast::string(variant_wire_name(this.cx, peeled, idx as u32, variant))
                 };
-                cases.push(jsast::case(vec![match_val], vec![jsast::ret(rust_tag)]));
+                cases.push(jsast::case(match_val, vec![jsast::ret(rust_tag)]));
             }
             if !checked {
                 cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
@@ -1026,19 +1032,53 @@ impl MarshalEmitter<'_, '_> {
     }
 }
 
+/// Records the decode-error type (or its string field) into `recorder` during Pass 1 so
+/// [`build_decode_error_expr`] never mutates the finalized pool during Pass 2.
+pub(super) fn record_decode_error(
+    cx: &BoundaryCx<'_>,
+    err_ty: TypeId,
+    recorder: &mut MarshalRecorder,
+) {
+    let mode = ConvertMode::export_in(cx.converts_str_refs(), false);
+    let Some(desc) = cx.table.get(err_ty) else {
+        return;
+    };
+    if desc.boundary_kind() == BoundaryKind::String {
+        recorder.record_type(cx, err_ty, mode);
+        return;
+    }
+    if let Some(tf) = desc.js.transparent {
+        recorder.record_type(cx, tf.ty, mode);
+        return;
+    }
+    if let Some(fields) = struct_fields(cx.table, err_ty) {
+        let msg_idx = fields
+            .iter()
+            .position(|f| {
+                cx.table
+                    .get(cx.table.peeled(f.ty))
+                    .is_some_and(|d| d.boundary_kind() == BoundaryKind::String)
+            })
+            .or_else(|| fields.iter().position(|f| !cx.table.is_zst(f.ty)));
+        if let Some(msg_idx) = msg_idx {
+            recorder.record_type(cx, fields[msg_idx].ty, mode);
+        }
+    }
+}
+
 /// Builds a Rust `JsDecodeError` value (matching `err_ty`'s exact `TypeDescriptor`, whether
 /// transparent or `{ message: String }`) from a JavaScript string expression `msg_expr`.
 pub(super) fn build_decode_error_expr(
     cx: &BoundaryCx<'_>,
     err_ty: TypeId,
     msg_expr: Expr,
-    pool: &mut MarshalPool,
+    pool: &mut FinalizedMarshalPool,
 ) -> Expr {
     let mut export_emitter = MarshalEmitter::new_wrapper(cx, pool);
     let Some(desc) = cx.table.get(err_ty) else {
         return msg_expr;
     };
-    if desc.meta.boundary_kind == BoundaryKind::String {
+    if desc.boundary_kind() == BoundaryKind::String {
         return export_emitter.js_to_rust(msg_expr, err_ty);
     }
     if let Some(tf) = desc.js.transparent {
@@ -1050,7 +1090,7 @@ pub(super) fn build_decode_error_expr(
             .position(|f| {
                 cx.table
                     .get(cx.table.peeled(f.ty))
-                    .is_some_and(|d| d.meta.boundary_kind == BoundaryKind::String)
+                    .is_some_and(|d| d.boundary_kind() == BoundaryKind::String)
             })
             .or_else(|| fields.iter().position(|f| !cx.table.is_zst(f.ty)));
         if let Some(msg_idx) = msg_idx {

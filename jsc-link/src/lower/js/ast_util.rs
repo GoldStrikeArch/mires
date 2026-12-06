@@ -3,25 +3,193 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{
-    self, try_walk_expr, try_walk_stmt, walk_block_mut, walk_expr, walk_expr_mut, walk_stmt,
-    walk_stmt_mut, ArrowBody, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
+    self, try_walk_assign_target, try_walk_expr, try_walk_stmt, walk_assign_target,
+    walk_assign_target_mut, walk_block_mut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut,
+    ArgOrElem, ArrowBody, AssignTarget, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
 };
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::types::{TypeId, TypeTable};
 
-/// JavaScript TypedArray constructors indexed by `TypedArrayKind as usize`.
-pub const TA_CTORS: [&str; 8] = [
-    "Uint8Array",
-    "Int8Array",
-    "Uint16Array",
-    "Int16Array",
-    "Uint32Array",
-    "Int32Array",
-    "Float32Array",
-    "Float64Array",
-];
+/// Canonical JavaScript TypedArray element kind for ES2018 numeric typed arrays.
+///
+/// Single source of truth for TypedArray constructor names (`Uint8Array`..`Float64Array`),
+/// numeric runtime kind tags (`0..=7`), and the corresponding `NativeVec` [`ShimHelper`]s
+/// (`nv_grow_*`, `nv_with_cap_*`, `nv_zeroed_*`, `nv_reserve_*`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum TypedArrayKind {
+    U8 = 0,
+    I8 = 1,
+    U16 = 2,
+    I16 = 3,
+    U32 = 4,
+    I32 = 5,
+    F32 = 6,
+    F64 = 7,
+}
 
-/// Short TypedArray helper suffixes indexed by `TypedArrayKind as usize`.
-pub const TA_SUFFIXES: [&str; 8] = ["u8", "i8", "u16", "i16", "u32", "i32", "f32", "f64"];
+impl TypedArrayKind {
+    /// All 8 canonical ES2018 numeric TypedArray kinds in wire/tag order (`0..=7`).
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 8] = [
+        Self::U8,
+        Self::I8,
+        Self::U16,
+        Self::I16,
+        Self::U32,
+        Self::I32,
+        Self::F32,
+        Self::F64,
+    ];
+
+    /// Converts the raw `0..=7` kind discriminant (e.g. from `analysis::heap::native_vec_ta_kind`).
+    #[must_use]
+    pub(crate) const fn from_raw_kind(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::U8),
+            1 => Some(Self::I8),
+            2 => Some(Self::U16),
+            3 => Some(Self::I16),
+            4 => Some(Self::U32),
+            5 => Some(Self::I32),
+            6 => Some(Self::F32),
+            7 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    /// Resolves the canonical TypedArray backing kind for a `Vec<T, Global>` element type.
+    #[must_use]
+    pub(crate) fn from_native_vec_elem(
+        table: &TypeTable,
+        interns: &Interns,
+        elem: TypeId,
+    ) -> Option<Self> {
+        crate::analysis::heap::native_vec_ta_kind(table, interns, elem)
+            .and_then(Self::from_raw_kind)
+    }
+
+    /// Decodes an ES2018 numeric TypedArray constructor name (e.g. `"Uint8Array"`).
+    #[must_use]
+    pub(crate) fn from_ctor_name(name: &str) -> Option<Self> {
+        match name {
+            "Uint8Array" => Some(Self::U8),
+            "Int8Array" => Some(Self::I8),
+            "Uint16Array" => Some(Self::U16),
+            "Int16Array" => Some(Self::I16),
+            "Uint32Array" => Some(Self::U32),
+            "Int32Array" => Some(Self::I32),
+            "Float32Array" => Some(Self::F32),
+            "Float64Array" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    /// Numeric discriminant (`0..=7`) passed to polymorphic `runtime/shim.js` helpers
+    /// (`nv_from_raw_ta`, `nv_try_reserve_ta`, `nv_shrink_ta`, `_nv_et`).
+    #[must_use]
+    pub(crate) const fn raw_tag(self) -> u8 {
+        self as u8
+    }
+
+    /// JavaScript TypedArray constructor name (e.g. `"Uint8Array"`).
+    #[must_use]
+    pub(crate) const fn ctor_name(self) -> &'static str {
+        match self {
+            Self::U8 => "Uint8Array",
+            Self::I8 => "Int8Array",
+            Self::U16 => "Uint16Array",
+            Self::I16 => "Int16Array",
+            Self::U32 => "Uint32Array",
+            Self::I32 => "Int32Array",
+            Self::F32 => "Float32Array",
+            Self::F64 => "Float64Array",
+        }
+    }
+
+    /// Short element-type suffix (`"u8"`..`"f64"`).
+    #[must_use]
+    pub(crate) const fn suffix(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::I8 => "i8",
+            Self::U16 => "u16",
+            Self::I16 => "i16",
+            Self::U32 => "u32",
+            Self::I32 => "i32",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    /// `NativeVec` single-element grow helper (`__rt.nv_grow_*`).
+    #[must_use]
+    pub(crate) const fn grow_helper(self) -> ShimHelper {
+        match self {
+            Self::U8 => ShimHelper::NvGrowU8,
+            Self::I8 => ShimHelper::NvGrowI8,
+            Self::U16 => ShimHelper::NvGrowU16,
+            Self::I16 => ShimHelper::NvGrowI16,
+            Self::U32 => ShimHelper::NvGrowU32,
+            Self::I32 => ShimHelper::NvGrowI32,
+            Self::F32 => ShimHelper::NvGrowF32,
+            Self::F64 => ShimHelper::NvGrowF64,
+        }
+    }
+
+    /// `NativeVec` capacity preallocation helper (`__rt.nv_with_cap_*`).
+    #[must_use]
+    pub(crate) const fn with_cap_helper(self) -> ShimHelper {
+        match self {
+            Self::U8 => ShimHelper::NvWithCapU8,
+            Self::I8 => ShimHelper::NvWithCapI8,
+            Self::U16 => ShimHelper::NvWithCapU16,
+            Self::I16 => ShimHelper::NvWithCapI16,
+            Self::U32 => ShimHelper::NvWithCapU32,
+            Self::I32 => ShimHelper::NvWithCapI32,
+            Self::F32 => ShimHelper::NvWithCapF32,
+            Self::F64 => ShimHelper::NvWithCapF64,
+        }
+    }
+
+    /// `NativeVec` zeroed allocation helper (`__rt.nv_zeroed_*`).
+    #[must_use]
+    pub(crate) const fn zeroed_helper(self) -> ShimHelper {
+        match self {
+            Self::U8 => ShimHelper::NvZeroedU8,
+            Self::I8 => ShimHelper::NvZeroedI8,
+            Self::U16 => ShimHelper::NvZeroedU16,
+            Self::I16 => ShimHelper::NvZeroedI16,
+            Self::U32 => ShimHelper::NvZeroedU32,
+            Self::I32 => ShimHelper::NvZeroedI32,
+            Self::F32 => ShimHelper::NvZeroedF32,
+            Self::F64 => ShimHelper::NvZeroedF64,
+        }
+    }
+
+    /// `NativeVec` reserve helper (`__rt.nv_reserve_*`).
+    #[must_use]
+    pub(crate) const fn reserve_helper(self) -> ShimHelper {
+        match self {
+            Self::U8 => ShimHelper::NvReserveU8,
+            Self::I8 => ShimHelper::NvReserveI8,
+            Self::U16 => ShimHelper::NvReserveU16,
+            Self::I16 => ShimHelper::NvReserveI16,
+            Self::U32 => ShimHelper::NvReserveU32,
+            Self::I32 => ShimHelper::NvReserveI32,
+            Self::F32 => ShimHelper::NvReserveF32,
+            Self::F64 => ShimHelper::NvReserveF64,
+        }
+    }
+
+    /// Builds `new <TypedArray>(arg)`.
+    #[must_use]
+    pub(crate) fn new_expr(self, arg: Expr) -> Expr {
+        jsast::new(jsast::id(self.ctor_name()), vec![arg])
+    }
+}
 
 // =================================================================================================
 // Literal, atom, and callee predicates
@@ -173,11 +341,37 @@ pub fn rt_member(callee: &Expr) -> Option<&str> {
 }
 
 /// If `expr` is `__rt.<method>(args...)`, returns `Some((method, args))`.
-pub fn rt_call(expr: &Expr) -> Option<(&str, &[Expr])> {
+pub fn rt_call(expr: &Expr) -> Option<(&str, &[ArgOrElem])> {
     let Expr::Call(callee, args) = expr else {
         return None;
     };
     Some((rt_member(callee)?, args.as_slice()))
+}
+
+/// Calls a canonical `__rt.<helper>(args...)` runtime shim function from [`ShimHelper`].
+#[inline]
+pub(crate) fn call_rt(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    jsast::rt_call(helper.name(), args)
+}
+
+/// References a canonical `__rt.<helper>` runtime member/table from [`ShimHelper`].
+#[inline]
+pub(crate) fn rt_member_expr(helper: ShimHelper) -> Expr {
+    jsast::member(jsast::id("__rt"), helper.name())
+}
+
+/// If `callee` is `__rt.<helper>` matching a canonical [`ShimHelper`], returns `Some(helper)`.
+#[inline]
+pub(crate) fn rt_shim_member(callee: &Expr) -> Option<ShimHelper> {
+    rt_member(callee).and_then(ShimHelper::from_name)
+}
+
+/// If `expr` is `__rt.<helper>(args...)` matching a canonical [`ShimHelper`], returns
+/// `Some((helper, args))`.
+#[inline]
+pub(crate) fn rt_shim_call(expr: &Expr) -> Option<(ShimHelper, &[ArgOrElem])> {
+    let (name, args) = rt_call(expr)?;
+    Some((ShimHelper::from_name(name)?, args))
 }
 
 /// If `callee` is `Math.<method>`, returns `Some(method)`.
@@ -191,7 +385,7 @@ pub fn math_member(callee: &Expr) -> Option<&str> {
 }
 
 /// If `expr` is `Math.<method>(args...)`, returns `Some((method, args))`.
-pub fn math_call(expr: &Expr) -> Option<(&str, &[Expr])> {
+pub fn math_call(expr: &Expr) -> Option<(&str, &[ArgOrElem])> {
     let Expr::Call(callee, args) = expr else {
         return None;
     };
@@ -225,11 +419,24 @@ pub fn negate_bool_expr(expr: &Expr) -> Expr {
 
 /// Whether `expr` mentions identifier `target` (conservatively `true` for `Expr::Raw`).
 pub fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
-    jsast::any_expr(expr, |e| match e {
-        Expr::Ident(id) => id == target,
-        Expr::Raw(_) => true,
-        _ => false,
-    })
+    struct Finder<'a>(&'a str);
+    impl TryVisit for Finder<'_> {
+        type Break = ();
+        fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+            if matches!(target, AssignTarget::Ident(id) if id == self.0) {
+                return ControlFlow::Break(());
+            }
+            try_walk_assign_target(self, target)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Ident(id) if id == self.0 => ControlFlow::Break(()),
+                Expr::Raw(_) => ControlFlow::Break(()),
+                _ => try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder(target).visit_expr(expr).is_break()
 }
 
 /// Whether `expr` mentions any identifier in `set` outside nested `Expr::Arrow` bodies
@@ -238,6 +445,12 @@ pub fn expr_mentions_any_local_ident(expr: &Expr, set: &HashSet<String>) -> bool
     struct Finder<'a>(&'a HashSet<String>);
     impl TryVisit for Finder<'_> {
         type Break = ();
+        fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+            if matches!(target, AssignTarget::Ident(id) if self.0.contains(id)) {
+                return ControlFlow::Break(());
+            }
+            try_walk_assign_target(self, target)
+        }
         fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
                 Expr::Ident(id) if self.0.contains(id) => ControlFlow::Break(()),
@@ -256,7 +469,7 @@ pub fn expr_mentions_any_local_ident(expr: &Expr, set: &HashSet<String>) -> bool
 pub fn expr_writes_ident(expr: &Expr, target: &str) -> bool {
     let mut written = false;
     let res = visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
-        if name == target && (!ctx.in_closure || !ctx.shadowed_in_closure) {
+        if name == target && ctx.scope.targets_outer() {
             written = true;
         }
     });
@@ -308,7 +521,19 @@ pub fn expr_has_side_effect(expr: &Expr) -> bool {
                         return ControlFlow::Break(());
                     }
                     for arg in args {
+                        let Some(arg) = arg.as_value() else {
+                            return ControlFlow::Break(());
+                        };
                         self.visit_expr(arg)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Expr::Array(items) => {
+                    for item in items {
+                        let Some(item) = item.as_value() else {
+                            return ControlFlow::Break(());
+                        };
+                        self.visit_expr(item)?;
                     }
                     ControlFlow::Continue(())
                 }
@@ -418,8 +643,8 @@ pub fn stmt_may_exit_non_throw(stmt: &Stmt) -> bool {
         }
         Stmt::Switch(_, cases) => cases
             .iter()
-            .any(|c| c.body.iter().any(stmt_may_exit_non_throw)),
-        Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+            .any(|c| c.body().iter().any(stmt_may_exit_non_throw)),
+        Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
             b.iter().any(stmt_may_exit_non_throw)
         }
         Stmt::Labeled(_, inner) => stmt_may_exit_non_throw(inner),
@@ -469,13 +694,13 @@ pub fn stmts_definitely_exit(stmts: &[Stmt]) -> bool {
                 // no arm contains an unlabeled `break;` targeting this `switch`, and every arm
                 // either falls through (empty body) into an exiting arm or exits directly (via
                 // `return`, `throw`, `continue`, or a labeled `break` to an enclosing label).
-                let has_default = cases.iter().any(|c| c.tests.is_empty());
+                let has_default = cases.iter().any(jsast::SwitchCase::is_default);
                 if has_default
-                    && cases.last().is_some_and(|c| !c.body.is_empty())
-                    && cases.iter().all(|c| !has_unlabeled_switch_break(&c.body))
+                    && cases.last().is_some_and(|c| !c.body().is_empty())
+                    && cases.iter().all(|c| !has_unlabeled_switch_break(c.body()))
                     && cases
                         .iter()
-                        .all(|c| c.body.is_empty() || stmts_definitely_exit(&c.body))
+                        .all(|c| c.body().is_empty() || stmts_definitely_exit(c.body()))
                 {
                     return true;
                 }
@@ -643,6 +868,20 @@ impl Visit for FunctionSafetyScan {
         }
     }
 
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if self.has_raw {
+            return;
+        }
+        if let AssignTarget::Ident(n) = target {
+            if self.in_nested {
+                self.disqualified.insert(n.clone());
+            } else {
+                self.used_outside_nested.insert(n.clone());
+            }
+        }
+        walk_assign_target(self, target);
+    }
+
     fn visit_expr(&mut self, expr: &Expr) {
         if self.has_raw {
             return;
@@ -726,11 +965,50 @@ pub enum LocalWrite<'a> {
     FunctionDecl,
 }
 
+/// Scope classification of a [`LocalWrite`] event, making the illegal
+/// `(in_closure: false, shadowed_in_closure: true)` combination unrepresentable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteScope {
+    /// Write occurs directly in the enclosing function body (not inside a nested closure).
+    Direct,
+    /// Write occurs inside a nested closure and targets an outer (non-shadowed) binding.
+    ClosureFree,
+    /// Write occurs inside a nested closure and targets a binding shadowed by that closure.
+    ClosureShadowed,
+}
+
+impl WriteScope {
+    /// Returns `true` when the write occurs directly in the enclosing function body.
+    #[must_use]
+    pub const fn is_direct(self) -> bool {
+        matches!(self, Self::Direct)
+    }
+
+    /// Returns `true` when the write occurs inside a nested closure (`Arrow` / `FunctionDecl`).
+    #[must_use]
+    pub const fn in_closure(self) -> bool {
+        matches!(self, Self::ClosureFree | Self::ClosureShadowed)
+    }
+
+    /// Returns `true` when the write targets an outer (non-shadowed) binding.
+    #[must_use]
+    pub const fn targets_outer(self) -> bool {
+        matches!(self, Self::Direct | Self::ClosureFree)
+    }
+}
+
 /// Scope context delivered with each [`LocalWrite`] event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalWriteCtx {
-    pub in_closure: bool,
-    pub shadowed_in_closure: bool,
+    pub scope: WriteScope,
+}
+
+impl LocalWriteCtx {
+    /// Builds a [`LocalWriteCtx`] from its canonical [`WriteScope`].
+    #[must_use]
+    pub const fn new(scope: WriteScope) -> Self {
+        Self { scope }
+    }
 }
 
 /// Summary returned by [`visit_local_writes_stmts_with`] / [`visit_local_writes_expr_with`].
@@ -771,7 +1049,7 @@ impl ClosureScope {
         let mark = self.shadowed.len();
         if self.in_closure && self.respect_shadowing {
             for case in cases {
-                collect_direct_block_decls(&case.body, &mut self.shadowed);
+                collect_direct_block_decls(case.body(), &mut self.shadowed);
             }
         }
         mark
@@ -824,14 +1102,14 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> LocalWriteScanner<F> {
     }
 
     fn emit(&mut self, name: &str, kind: LocalWrite<'_>) {
-        (self.on_write)(
-            name,
-            kind,
-            LocalWriteCtx {
-                in_closure: self.scope.in_closure,
-                shadowed_in_closure: self.scope.is_shadowed(name),
-            },
-        );
+        let scope = if !self.scope.in_closure {
+            WriteScope::Direct
+        } else if self.scope.is_shadowed(name) {
+            WriteScope::ClosureShadowed
+        } else {
+            WriteScope::ClosureFree
+        };
+        (self.on_write)(name, kind, LocalWriteCtx::new(scope));
     }
 
     fn visit_let_decl(&mut self, name: &str, init: &Option<Expr>) {
@@ -891,10 +1169,10 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<
                 self.visit_expr(disc);
                 let mark = self.scope.push_switch(cases);
                 for case in cases {
-                    for test in &case.tests {
+                    for test in case.tests() {
                         self.visit_expr(test);
                     }
-                    for s in &case.body {
+                    for s in case.body() {
                         self.visit_stmt(s);
                     }
                 }
@@ -905,14 +1183,12 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<
                 binding,
                 handler,
             } => {
-                (self.on_write)(
-                    binding,
-                    LocalWrite::CatchBinding,
-                    LocalWriteCtx {
-                        in_closure: self.scope.in_closure,
-                        shadowed_in_closure: self.scope.in_closure,
-                    },
-                );
+                let scope = if self.scope.in_closure {
+                    WriteScope::ClosureShadowed
+                } else {
+                    WriteScope::Direct
+                };
+                (self.on_write)(binding, LocalWrite::CatchBinding, LocalWriteCtx::new(scope));
                 let prev_div = self.ignore_diverging;
                 self.ignore_diverging = false;
                 self.visit_stmts(body);
@@ -933,7 +1209,7 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<
         match expr {
             Expr::Raw(_) => self.has_raw = true,
             Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(id) = lhs.as_ref() {
+                if let AssignTarget::Ident(id) = lhs {
                     let kind = if matches!(expr, Expr::Assign(..)) {
                         LocalWrite::Assign(rhs)
                     } else {
@@ -941,7 +1217,7 @@ impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<
                     };
                     self.emit(id, kind);
                 } else {
-                    self.visit_expr(lhs);
+                    self.visit_assign_target(lhs);
                 }
                 self.visit_expr(rhs);
             }
@@ -992,7 +1268,7 @@ pub fn visit_local_writes_stmts(
 /// inside `expr`, including free outer writes inside nested closures.
 pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) -> WriteScanResult {
     visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
-        if !ctx.in_closure || !ctx.shadowed_in_closure {
+        if ctx.scope.targets_outer() {
             out.insert(name.to_owned());
         }
     })
@@ -1015,7 +1291,7 @@ pub fn collect_written_idents_stmts_with(
     mode: WriteScanMode,
 ) -> WriteScanResult {
     visit_local_writes_stmts_with(stmts, mode, |name, _kind, ctx| {
-        if !ctx.in_closure || !ctx.shadowed_in_closure {
+        if ctx.scope.targets_outer() {
             out.insert(name.to_owned());
         }
     })
@@ -1126,7 +1402,7 @@ pub fn scan_local_rw_usage(stmts: &[Stmt], filter: Option<&HashSet<String>>) -> 
                     }
                 }
                 Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
+                    if let AssignTarget::Ident(n) = lhs {
                         let in_cl = self.in_closure;
                         let is_compound = matches!(expr, Expr::CompoundAssign(..));
                         if let Some(u) = self.entry(n) {
@@ -1137,7 +1413,7 @@ pub fn scan_local_rw_usage(stmts: &[Stmt], filter: Option<&HashSet<String>>) -> 
                             u.in_closure |= in_cl;
                         }
                     } else {
-                        self.visit_expr(lhs);
+                        self.visit_assign_target(lhs);
                     }
                     self.visit_expr(rhs);
                 }
@@ -1165,8 +1441,14 @@ impl<F: FnMut(&str)> Visit for IdentReadVisitor<F> {
         match expr {
             Expr::Ident(id) => (self.0)(id),
             Expr::Assign(lhs, rhs) => {
-                if !matches!(lhs.as_ref(), Expr::Ident(_)) {
-                    self.visit_expr(lhs);
+                walk_assign_target(self, lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                if let AssignTarget::Ident(id) = lhs {
+                    (self.0)(id);
+                } else {
+                    walk_assign_target(self, lhs);
                 }
                 self.visit_expr(rhs);
             }
@@ -1260,10 +1542,10 @@ impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
                 self.visit_expr(disc)?;
                 let mark = self.scope.push_switch(cases);
                 for case in cases {
-                    for test in &case.tests {
+                    for test in case.tests() {
                         self.visit_expr(test)?;
                     }
-                    for s in &case.body {
+                    for s in case.body() {
                         self.visit_stmt(s)?;
                     }
                 }
@@ -1286,6 +1568,15 @@ impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
             }
             _ => try_walk_stmt(self, stmt),
         }
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+        if let AssignTarget::Ident(n) = target {
+            if self.scope.in_closure && !self.scope.is_shadowed(n) {
+                return (self.on_ident)(n);
+            }
+        }
+        try_walk_assign_target(self, target)
     }
 
     fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -1373,7 +1664,7 @@ pub trait LocalUsePolicy: Sized {
     }
     fn match_assign_lhs<'a>(
         &mut self,
-        _lhs: &'a Expr,
+        _lhs: &'a AssignTarget,
         _locals: &HashSet<String>,
     ) -> LocalUseMatch<'a> {
         LocalUseMatch::NoMatch
@@ -1451,13 +1742,9 @@ pub fn scan_local_uses<P: LocalUsePolicy>(
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
                 Stmt::Raw(_) => self.policy.on_raw(),
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs))
-                    if !self.scope.in_closure
-                        && matches!(lhs.as_ref(), Expr::Ident(n) if self.tracks(n)) =>
+                Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs))
+                    if !self.scope.in_closure && self.tracks(name) =>
                 {
-                    let Expr::Ident(name) = lhs.as_ref() else {
-                        unreachable!()
-                    };
                     if self.policy.on_stmt_write(name, rhs) {
                         self.visit_expr(rhs);
                     } else {
@@ -1486,10 +1773,10 @@ pub fn scan_local_uses<P: LocalUsePolicy>(
                     self.visit_expr(disc);
                     let mark = self.scope.push_switch(cases);
                     for case in cases {
-                        for test in &case.tests {
+                        for test in case.tests() {
                             self.visit_expr(test);
                         }
-                        for s in &case.body {
+                        for s in case.body() {
                             self.visit_stmt(s);
                         }
                     }
@@ -1528,6 +1815,16 @@ pub fn scan_local_uses<P: LocalUsePolicy>(
             }
         }
 
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                if self.tracks(name) {
+                    self.policy.on_other_use(name, self.scope.in_closure);
+                }
+                return;
+            }
+            walk_assign_target(self, target);
+        }
+
         fn visit_expr(&mut self, expr: &Expr) {
             if matches!(expr, Expr::Raw(_)) {
                 self.policy.on_raw();
@@ -1543,14 +1840,14 @@ pub fn scan_local_uses<P: LocalUsePolicy>(
                 Expr::Ident(name) if self.tracks(name) => {
                     self.policy.on_other_use(name, self.scope.in_closure);
                 }
-                Expr::Assign(lhs, rhs) => {
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     let matched = if self.scope.in_closure {
                         LocalUseMatch::NoMatch
                     } else {
                         self.policy.match_assign_lhs(lhs, self.locals)
                     };
                     if !self.handle_match(matched) {
-                        self.visit_expr(lhs);
+                        self.visit_assign_target(lhs);
                     }
                     self.visit_expr(rhs);
                 }
@@ -1648,30 +1945,43 @@ impl VisitMut for IdentSubst<'_> {
         }
         match expr {
             Expr::Arrow(..) => {}
-            Expr::Assign(lhs, rhs) => {
-                if !matches!(lhs.as_ref(), Expr::Ident(n) if n == self.target) {
-                    self.visit_expr_mut(lhs);
-                }
-                self.visit_expr_mut(rhs);
-            }
             _ => walk_expr_mut(self, expr),
         }
     }
 }
 
-/// Renames every `Expr::Ident(from)` to `to` across `stmts` (including inside closures).
+/// Renames every identifier occurrence (`Expr::Ident` and `AssignTarget::Ident`) matching `from`
+/// to `to` across `stmts` (including inside closures).
 pub fn rename_ident_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
-    jsast::visit_each_expr_mut(stmts, |e| {
-        if let Expr::Ident(name) = e {
-            if name == from {
-                *name = to.to_owned();
+    struct Renamer<'a> {
+        from: &'a str,
+        to: &'a str,
+    }
+    impl VisitMut for Renamer<'_> {
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            if let AssignTarget::Ident(name) = target {
+                if name == self.from {
+                    *name = self.to.to_owned();
+                }
+                return;
             }
+            walk_assign_target_mut(self, target);
         }
-    });
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Expr::Ident(name) = expr {
+                if name == self.from {
+                    *name = self.to.to_owned();
+                }
+                return;
+            }
+            walk_expr_mut(self, expr);
+        }
+    }
+    Renamer { from, to }.visit_stmts_mut(stmts);
 }
 
-/// Renames every `Expr::Ident` present as a key in `rename` across `stmts`, skipping nested
-/// `Stmt::FunctionDecl` and `Expr::Arrow` bodies.
+/// Renames every identifier (`Expr::Ident` and `AssignTarget::Ident`) present as a key in `rename`
+/// across `stmts`, skipping nested `Stmt::FunctionDecl` and `Expr::Arrow` bodies.
 pub fn rename_idents_local_stmts(stmts: &mut [Stmt], rename: &HashMap<String, String>) {
     struct LocalRenamer<'a>(&'a HashMap<String, String>);
     impl VisitMut for LocalRenamer<'_> {
@@ -1679,6 +1989,15 @@ pub fn rename_idents_local_stmts(stmts: &mut [Stmt], rename: &HashMap<String, St
             if !matches!(stmt, Stmt::FunctionDecl { .. }) {
                 walk_stmt_mut(self, stmt);
             }
+        }
+        fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+            if let AssignTarget::Ident(n) = target {
+                if let Some(target_name) = self.0.get(n) {
+                    *n = target_name.clone();
+                }
+                return;
+            }
+            walk_assign_target_mut(self, target);
         }
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             match expr {
@@ -1698,7 +2017,7 @@ pub fn rename_idents_local_stmts(stmts: &mut [Stmt], rename: &HashMap<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mires_jsast::jsast::{BinOp, CompoundOp, SwitchCase};
+    use mires_jsast::jsast::{BinOp, CompoundOp};
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_owned()).collect()
@@ -1709,13 +2028,13 @@ mod tests {
     }
 
     fn assign(name: &str, val: Expr) -> Stmt {
-        jsast::assign_stmt(jsast::id(name), val)
+        jsast::assign_stmt(jsast::AssignTarget::ident(name), val)
     }
 
     fn compound_assign(name: &str, op: CompoundOp, val: Expr) -> Stmt {
         Stmt::ExprStmt(Expr::CompoundAssign(
             op,
-            Box::new(jsast::id(name)),
+            AssignTarget::ident(name),
             Box::new(val),
         ))
     }
@@ -1726,9 +2045,9 @@ mod tests {
             // Free write inside arrow expr body (`() => (free_expr = 1)`).
             Stmt::ExprStmt(Expr::Arrow(
                 vec![],
-                ArrowBody::Expr(Box::new(Expr::Assign(
-                    Box::new(jsast::id("free_expr")),
-                    Box::new(jsast::num(1.0)),
+                ArrowBody::Expr(Box::new(jsast::assign(
+                    AssignTarget::ident("free_expr"),
+                    jsast::num(1.0),
                 ))),
             )),
             // Arrow block: shadowed param `p`, block-scoped `let b`, switch-scoped `let sw`,
@@ -1742,14 +2061,11 @@ mod tests {
                     Stmt::Switch(
                         jsast::id("k"),
                         vec![
-                            SwitchCase {
-                                tests: vec![jsast::num(0.0)],
-                                body: vec![Stmt::Let("sw".to_owned(), Some(jsast::num(1.0)))],
-                            },
-                            SwitchCase {
-                                tests: vec![jsast::num(1.0)],
-                                body: vec![assign("sw", jsast::num(2.0))],
-                            },
+                            jsast::case(
+                                jsast::num(0.0),
+                                vec![Stmt::Let("sw".to_owned(), Some(jsast::num(1.0)))],
+                            ),
+                            jsast::case(jsast::num(1.0), vec![assign("sw", jsast::num(2.0))]),
                         ],
                     ),
                     Stmt::TryCatch {
@@ -1786,19 +2102,19 @@ mod tests {
         collect_written_idents_stmts_with(&stmts, &mut local_written, WriteScanMode::LOCAL_ONLY);
         assert_eq!(local_written, set(&["fn_name", "outer"]));
 
-        // Verify `LocalWriteCtx` distinguishes free vs shadowed writes inside the try/catch.
+        // Verify `WriteScope` / `LocalWriteCtx` distinguishes free vs shadowed writes inside try/catch.
         let mut t_outer_events = Vec::new();
         visit_local_writes_stmts(&stmts, |name, _kind, ctx| {
             if name == "t_outer" {
-                t_outer_events.push((ctx.in_closure, ctx.shadowed_in_closure));
+                t_outer_events.push(ctx.scope);
             }
         });
         assert_eq!(
             t_outer_events,
             vec![
-                (true, true),  // CatchBinding inside closure
-                (true, false), // `t_outer = 1` in `try` body (free!)
-                (true, true),  // `t_outer = 2` in `catch (t_outer)` handler (shadowed!)
+                WriteScope::ClosureShadowed, // CatchBinding inside closure
+                WriteScope::ClosureFree,     // `t_outer = 1` in `try` body (free!)
+                WriteScope::ClosureShadowed, // `t_outer = 2` in `catch (t_outer)` handler (shadowed!)
             ]
         );
     }
@@ -1837,15 +2153,15 @@ mod tests {
             Stmt::While(
                 Expr::Binary(
                     BinOp::StrictNe,
-                    Box::new(Expr::Assign(
-                        Box::new(jsast::id("hdr_w")),
-                        Box::new(jsast::call(jsast::id("next"), vec![])),
+                    Box::new(jsast::assign(
+                        AssignTarget::ident("hdr_w"),
+                        jsast::call(jsast::id("next"), vec![]),
                     )),
                     Box::new(jsast::num(0.0)),
                 ),
                 vec![assign("while_body", jsast::num(1.0))],
             ),
-            Stmt::LoopForever(None, vec![assign("loop_body", jsast::num(1.0))]),
+            Stmt::LoopForever(vec![assign("loop_body", jsast::num(1.0))]),
         ];
 
         let mut all_w = HashSet::new();
@@ -1994,14 +2310,11 @@ mod tests {
                     Stmt::Switch(
                         jsast::num(0.0),
                         vec![
-                            SwitchCase {
-                                tests: vec![jsast::num(0.0)],
-                                body: vec![Stmt::Let("sw".to_owned(), Some(jsast::num(2.0)))],
-                            },
-                            SwitchCase {
-                                tests: vec![jsast::num(1.0)],
-                                body: vec![Stmt::ExprStmt(jsast::id("sw"))],
-                            },
+                            jsast::case(
+                                jsast::num(0.0),
+                                vec![Stmt::Let("sw".to_owned(), Some(jsast::num(2.0)))],
+                            ),
+                            jsast::case(jsast::num(1.0), vec![Stmt::ExprStmt(jsast::id("sw"))]),
                         ],
                     ),
                     Stmt::TryCatch {
@@ -2100,13 +2413,17 @@ mod tests {
             }
             fn match_assign_lhs<'a>(
                 &mut self,
-                lhs: &'a Expr,
+                lhs: &'a AssignTarget,
                 locals: &HashSet<String>,
             ) -> LocalUseMatch<'a> {
-                if let Some(id) = ident_member(lhs, "v") {
-                    if locals.contains(id) {
-                        self.0.consumed_lhs.push(id.to_owned());
-                        return LocalUseMatch::Consumed;
+                if let AssignTarget::Member(obj, prop) = lhs {
+                    if prop == "v" {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            if locals.contains(id) {
+                                self.0.consumed_lhs.push(id.clone());
+                                return LocalUseMatch::Consumed;
+                            }
+                        }
                     }
                 }
                 LocalUseMatch::NoMatch
@@ -2133,10 +2450,10 @@ mod tests {
 
         let stmts = vec![
             assign("x", jsast::num(1.0)),
-            Stmt::ExprStmt(Expr::Assign(
-                Box::new(jsast::member(jsast::id("x"), "v")),
-                Box::new(jsast::member(jsast::id("y"), "v")),
-            )),
+            jsast::assign_stmt(
+                AssignTarget::member(jsast::id("x"), "v"),
+                jsast::member(jsast::id("y"), "v"),
+            ),
             // Shadowed param `x` and block `let y` inside arrow; free `z` inside arrow.
             Stmt::ExprStmt(Expr::Arrow(
                 vec!["x".to_owned()],
@@ -2273,5 +2590,60 @@ mod tests {
         let mut extra = Vec::new();
         assert_eq!(alloc_fresh_local(&mut locals, &mut extra, "t"), "t1");
         assert_eq!(extra, vec![("t1".to_owned(), None)]);
+    }
+
+    #[test]
+    fn typed_array_kind_tables_helpers_and_round_trips() {
+        for (idx, kind) in TypedArrayKind::ALL.into_iter().enumerate() {
+            assert_eq!(kind.raw_tag() as usize, idx);
+            assert_eq!(TypedArrayKind::from_raw_kind(idx as u8), Some(kind));
+            assert_eq!(TypedArrayKind::from_ctor_name(kind.ctor_name()), Some(kind));
+            assert_eq!(
+                kind.grow_helper().name(),
+                format!("nv_grow_{}", kind.suffix())
+            );
+            assert_eq!(
+                kind.with_cap_helper().name(),
+                format!("nv_with_cap_{}", kind.suffix())
+            );
+            assert_eq!(
+                kind.zeroed_helper().name(),
+                format!("nv_zeroed_{}", kind.suffix())
+            );
+            assert_eq!(
+                kind.reserve_helper().name(),
+                format!("nv_reserve_{}", kind.suffix())
+            );
+        }
+        assert_eq!(TypedArrayKind::from_raw_kind(8), None);
+        assert_eq!(TypedArrayKind::from_ctor_name("BigInt64Array"), None);
+
+        let call = call_rt(ShimHelper::Sfp, vec![jsast::id("p"), jsast::num(4.0)]);
+        assert_eq!(
+            rt_shim_call(&call).map(|(h, args)| (h, args.len())),
+            Some((ShimHelper::Sfp, 2))
+        );
+        assert_eq!(
+            rt_shim_member(&rt_member_expr(ShimHelper::PodDv)),
+            Some(ShimHelper::PodDv)
+        );
+    }
+
+    #[test]
+    fn write_scope_predicates_and_ctx_invariants() {
+        assert!(WriteScope::Direct.is_direct());
+        assert!(!WriteScope::Direct.in_closure());
+        assert!(WriteScope::Direct.targets_outer());
+
+        assert!(!WriteScope::ClosureFree.is_direct());
+        assert!(WriteScope::ClosureFree.in_closure());
+        assert!(WriteScope::ClosureFree.targets_outer());
+
+        assert!(!WriteScope::ClosureShadowed.is_direct());
+        assert!(WriteScope::ClosureShadowed.in_closure());
+        assert!(!WriteScope::ClosureShadowed.targets_outer());
+
+        let direct = LocalWriteCtx::new(WriteScope::Direct);
+        assert_eq!(direct.scope, WriteScope::Direct);
     }
 }

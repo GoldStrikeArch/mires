@@ -3,11 +3,12 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
-use mires_jsast::jsast::{self, ArrowBody, BinOp, Expr, Stmt, TryVisit, Visit};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{self, ArrowBody, AssignTarget, BinOp, Expr, Stmt, TryVisit, Visit};
 
 use super::super::ast_util::{
     any_local_stmt, exact_u32, expr_has_side_effect, expr_mentions_ident, is_panic_callee,
-    is_pure_math_callee,
+    is_pure_math_callee, rt_shim_member,
 };
 
 /// Returns `true` if `stmts` contains any `while` or `for (;;)` loop outside nested functions.
@@ -25,7 +26,9 @@ fn is_pure_throw_arg(expr: &Expr) -> bool {
             matches!(
                 callee.as_ref(),
                 Expr::Ident(c) if matches!(c.as_str(), "Error" | "TypeError" | "RangeError")
-            ) && args.iter().all(|a| !expr_has_side_effect(a))
+            ) && args
+                .iter()
+                .all(|a| a.as_value().is_some_and(|e| !expr_has_side_effect(e)))
         }
         other => !expr_has_side_effect(other),
     }
@@ -70,14 +73,14 @@ pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
 }
 
 pub(super) fn is_pure_char_callee(callee: &Expr) -> bool {
-    match callee {
-        Expr::Member(obj, prop) => match obj.as_ref() {
-            Expr::Ident(base) if base == "String" && prop == "fromCharCode" => true,
-            Expr::Ident(base) if base == "__rt" && prop == "bstr_char" => true,
-            _ => false,
-        },
-        _ => false,
+    if rt_shim_member(callee) == Some(ShimHelper::BstrChar) {
+        return true;
     }
+    matches!(
+        callee,
+        Expr::Member(obj, prop)
+            if prop == "fromCharCode" && matches!(obj.as_ref(), Expr::Ident(base) if base == "String")
+    )
 }
 
 struct NonPanicCallFinder;
@@ -101,7 +104,10 @@ impl TryVisit for NonPanicCallFinder {
                     return ControlFlow::Break(());
                 }
                 for a in args {
-                    self.visit_expr(a)?;
+                    let Some(ae) = a.as_value() else {
+                        return ControlFlow::Break(());
+                    };
+                    self.visit_expr(ae)?;
                 }
                 ControlFlow::Continue(())
             }
@@ -130,16 +136,16 @@ impl Visit for AnyPropNameWriteCollector<'_> {
             return;
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-            match lhs.as_ref() {
-                Expr::Member(_, prop) => {
+            match lhs {
+                AssignTarget::Member(_, prop) => {
                     self.0.insert(prop.clone());
                 }
-                Expr::Index(_, key) => {
+                AssignTarget::Index(_, key) => {
                     if let Expr::Str(prop) = key.as_ref() {
                         self.0.insert(prop.clone());
                     }
                 }
-                _ => {}
+                AssignTarget::Ident(_) => {}
             }
         }
         jsast::walk_expr(self, expr);
@@ -167,7 +173,7 @@ fn stmts_continue_current_loop(stmts: &[Stmt], loop_label: Option<&str>) -> bool
                 Stmt::Continue(Some(lbl)) if self.loop_label == Some(lbl.as_str()) => {
                     ControlFlow::Break(())
                 }
-                Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                Stmt::LoopForever(b) | Stmt::While(_, b) => {
                     if self.loop_label.is_some() {
                         let prev = self.nested;
                         self.nested = true;
@@ -247,13 +253,13 @@ pub(super) fn extract_iter0_then_body_mut(stmt: &mut Stmt) -> Option<&mut [Stmt]
 fn find_const_init_in_expr(expr: &Expr, iv: &str) -> Result<Option<u32>, ()> {
     match expr {
         Expr::Assign(lhs, rhs) => {
-            if matches!(lhs.as_ref(), Expr::Ident(id) if id == iv) {
+            if matches!(lhs, AssignTarget::Ident(id) if id == iv) {
                 return exact_u32(rhs).map(Some).ok_or(());
             }
             if expr_has_non_panic_call(rhs) || expr_mentions_ident(rhs, iv) {
                 return Err(());
             }
-            if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+            if !matches!(lhs, AssignTarget::Ident(_)) {
                 return Err(());
             }
             Ok(None)
@@ -345,7 +351,7 @@ pub(super) fn loop_guaranteed_iter0_body(stmts: &[Stmt], loop_idx: usize) -> Opt
                 (cond, true, rest)
             }
             [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
-                if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
+                if matches!(fl, AssignTarget::Ident(fn_) if fn_ == fu)
                     && stmts_definitely_exit_loop(else_b, lp.label) =>
             {
                 (fr.as_ref(), false, then_b.as_slice())

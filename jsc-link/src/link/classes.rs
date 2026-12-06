@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
-use mires_jsast::dts::{parse_class_export, parse_default_export, ClassExportOp};
+use mires_jsast::dts::{parse_class_export, parse_default_export};
+
+pub(super) use mires_jsast::dts::ClassExportOp as ClassOp;
 
 use crate::item::LinkItem;
 use crate::jsast::{self, BinOp, Expr, Stmt, Style, UnOp};
@@ -12,26 +14,105 @@ use crate::opts::{Modules, Opts};
 
 use super::emit::{export_name_of, Unit};
 
+/// Canonical parsed form of an exported symbol's wire name (`__mires_cls$...`,
+/// `__mires_default$...`, or a plain exported identifier).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExportWireName<'a> {
+    Plain(&'a str),
+    DefaultItem(&'a str),
+    Class {
+        name: &'a str,
+        is_default: bool,
+        op: ClassOp<'a>,
+    },
+}
+
+impl<'a> ExportWireName<'a> {
+    pub(super) fn parse(wire: &'a str) -> Self {
+        if let Some((raw_class_name, op)) = parse_class_export(wire) {
+            let (name, is_default) = match parse_default_export(raw_class_name) {
+                Some(name) => (name, true),
+                None => (raw_class_name, false),
+            };
+            Self::Class {
+                name,
+                is_default,
+                op,
+            }
+        } else if let Some(local_name) = parse_default_export(wire) {
+            Self::DefaultItem(local_name)
+        } else {
+            Self::Plain(wire)
+        }
+    }
+
+    pub(super) const fn is_encoded(self) -> bool {
+        !matches!(self, Self::Plain(_))
+    }
+}
+
+/// Parameter arity of a synthesized class constructor or method.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MethodArity {
+    Fixed(usize),
+    Variadic,
+}
+
+impl MethodArity {
+    const fn from_param_count(count: Option<usize>) -> Self {
+        match count {
+            Some(n) => Self::Fixed(n),
+            None => Self::Variadic,
+        }
+    }
+
+    const fn without_self(self) -> Self {
+        match self {
+            Self::Fixed(n) => match n.checked_sub(1) {
+                Some(rest) => Self::Fixed(rest),
+                None => Self::Variadic,
+            },
+            Self::Variadic => Self::Variadic,
+        }
+    }
+}
+
+struct CtorSynth<'a> {
+    target: &'a str,
+    arity: MethodArity,
+}
+
+struct AccessorSynth<'a> {
+    prop: &'a str,
+    target: &'a str,
+}
+
+struct MethodSynth<'a> {
+    name: &'a str,
+    target: &'a str,
+    arity: MethodArity,
+}
+
 #[derive(Default)]
 struct ClassSynth<'a> {
     drop_fn: Option<&'a str>,
-    ctor_fn: Option<(&'a str, Option<usize>)>,
-    getters: Vec<(&'a str, &'a str)>,
-    setters: Vec<(&'a str, &'a str)>,
-    methods: Vec<(&'a str, &'a str, Option<usize>)>,
-    consuming_methods: Vec<(&'a str, &'a str, Option<usize>)>,
-    static_ctors: Vec<(&'a str, &'a str, Option<usize>)>,
-    static_methods: Vec<(&'a str, &'a str, Option<usize>)>,
+    ctor: Option<CtorSynth<'a>>,
+    getters: Vec<AccessorSynth<'a>>,
+    setters: Vec<AccessorSynth<'a>>,
+    methods: Vec<MethodSynth<'a>>,
+    consuming_methods: Vec<MethodSynth<'a>>,
+    static_ctors: Vec<MethodSynth<'a>>,
+    static_methods: Vec<MethodSynth<'a>>,
 }
 
-/// Returns the exact parameter count of `item` when fixed, reading JIR `summary.abi` directly
-/// when present and falling back to top-level `jslex` scanning only for items without JIR metadata
-/// (e.g. synthesized export facades or synthetic test fixtures).
-fn extract_fn_param_count(item: &LinkItem) -> Option<usize> {
-    if let Some(abi) = item.jir.summary.as_ref().and_then(|s| s.abi) {
-        return Some(usize::from(abi.parameters));
+/// Returns the parameter arity of `item`, reading JIR `summary.abi` directly when present and
+/// falling back to top-level `jslex` scanning only for items without JIR metadata (e.g.
+/// synthesized export facades or synthetic test fixtures).
+fn extract_fn_arity(item: &LinkItem) -> MethodArity {
+    if let Some(abi) = item.jir.summary().and_then(|s| s.abi()) {
+        return MethodArity::Fixed(usize::from(abi.parameters));
     }
-    extract_fn_param_count_from_js(&item.js, item.name.as_str())
+    MethodArity::from_param_count(extract_fn_param_count_from_js(&item.js, item.name.as_str()))
 }
 
 /// Extracts the exact parameter count of `function <target_name>(...)` at top level in `source`,
@@ -136,8 +217,8 @@ fn count_fixed_params(source: &str, tokens: &[jslex::Token]) -> Option<usize> {
     None
 }
 
-fn format_params(arity: Option<usize>, compact: bool) -> String {
-    let Some(count) = arity else {
+fn format_params(arity: MethodArity, compact: bool) -> String {
+    let MethodArity::Fixed(count) = arity else {
         return "...a".to_owned();
     };
     let sep = if compact { "," } else { ", " };
@@ -151,20 +232,30 @@ fn format_params(arity: Option<usize>, compact: bool) -> String {
     out
 }
 
-fn call_args(prefix: Option<Expr>, arity: Option<usize>) -> Vec<Expr> {
-    let mut args = Vec::with_capacity(prefix.is_some() as usize + arity.unwrap_or(1));
+fn call_args(prefix: Option<Expr>, arity: MethodArity) -> Vec<jsast::ArgOrElem> {
+    let extra = match arity {
+        MethodArity::Fixed(n) => n,
+        MethodArity::Variadic => 1,
+    };
+    let mut args = Vec::with_capacity(usize::from(prefix.is_some()) + extra);
     if let Some(first) = prefix {
-        args.push(first);
+        args.push(jsast::ArgOrElem::Value(first));
     }
     match arity {
-        Some(n) => args.extend((0..n).map(|idx| jsast::id(format!("a{idx}")))),
-        None => args.push(jsast::spread(jsast::id("a"))),
+        MethodArity::Fixed(n) => {
+            args.extend((0..n).map(|idx| jsast::ArgOrElem::Value(jsast::id(format!("a{idx}")))))
+        }
+        MethodArity::Variadic => args.push(jsast::spread(jsast::id("a"))),
     }
     args
 }
 
 fn this_ptr() -> Expr {
     jsast::member(jsast::id("this"), "_ptr")
+}
+
+fn this_ptr_target() -> jsast::AssignTarget {
+    jsast::AssignTarget::member(jsast::id("this"), "_ptr")
 }
 
 fn pick_ctor_token(
@@ -204,20 +295,14 @@ fn pick_ctor_token(
 /// (minified) or readable formatting from `jsast` expressions and statements.
 struct ClassEmitter<'a> {
     out: String,
-    compact: bool,
     style: Style,
     ct_token: &'a str,
 }
 
 impl<'a> ClassEmitter<'a> {
-    fn new(compact: bool, ct_token: &'a str) -> Self {
-        let style = if compact {
-            Style::Compact
-        } else {
-            Style::Readable
-        };
+    fn new(style: Style, ct_token: &'a str) -> Self {
         let mut out = String::new();
-        if !compact {
+        if !matches!(style, Style::Compact) {
             out.push('\n');
         }
         let token_decl = jsast::const_(ct_token, jsast::call(jsast::id("Symbol"), Vec::new()));
@@ -228,15 +313,18 @@ impl<'a> ClassEmitter<'a> {
         );
         Self {
             out,
-            compact,
             style,
             ct_token,
         }
     }
 
+    const fn is_compact(&self) -> bool {
+        matches!(self.style, Style::Compact)
+    }
+
     /// Optional single space omitted in compact mode.
-    fn sp(&self) -> &'static str {
-        if self.compact {
+    const fn sp(&self) -> &'static str {
+        if self.is_compact() {
             ""
         } else {
             " "
@@ -273,7 +361,11 @@ impl<'a> ClassEmitter<'a> {
     /// Writes one method inside the current class body.
     fn member(&mut self, header: &str, stmts: &[&str]) {
         let s = self.sp();
-        let (indent, nl) = if self.compact { ("", "") } else { ("  ", "\n") };
+        let (indent, nl) = if self.is_compact() {
+            ("", "")
+        } else {
+            ("  ", "\n")
+        };
         let _ = write!(
             self.out,
             "{indent}{header}{s}{{{s}{}{s}}}{nl}",
@@ -282,9 +374,10 @@ impl<'a> ClassEmitter<'a> {
     }
 
     fn emit_class(&mut self, class_name: &str, cls: ClassSynth<'_>, export_global: bool) {
+        let compact = self.is_compact();
         let s = self.sp();
         let ct = self.ct_token;
-        if self.compact {
+        if compact {
             let _ = write!(self.out, "class {class_name}{{");
         } else {
             let _ = write!(self.out, "\nclass {class_name} {{\n");
@@ -296,15 +389,15 @@ impl<'a> ClassEmitter<'a> {
         )));
         self.member("static _fromPtr(p)", &[&from_ptr_ret]);
 
-        match cls.ctor_fn {
-            Some((ctor, arity)) => {
+        match cls.ctor {
+            Some(CtorSynth { target, arity }) => {
                 let (params, tok_arg, ptr_arg) = match arity {
-                    Some(n) => (
-                        format_params(Some(n.max(2)), self.compact),
+                    MethodArity::Fixed(n) => (
+                        format_params(MethodArity::Fixed(n.max(2)), compact),
                         jsast::id("a0"),
                         jsast::id("a1"),
                     ),
-                    None => (
+                    MethodArity::Variadic => (
                         "...a".to_owned(),
                         jsast::index(jsast::id("a"), jsast::num(0)),
                         jsast::index(jsast::id("a"), jsast::num(1)),
@@ -312,11 +405,11 @@ impl<'a> ClassEmitter<'a> {
                 };
                 let is_token =
                     self.fmt_expr(&jsast::binary(BinOp::StrictEq, tok_arg, jsast::id(ct)));
-                let set_from_token = self.fmt_stmt(&jsast::assign_stmt(this_ptr(), ptr_arg));
+                let set_from_token = self.fmt_stmt(&jsast::assign_stmt(this_ptr_target(), ptr_arg));
                 let ret_void = self.fmt_stmt(&jsast::ret_void());
                 let call_ctor = self.fmt_stmt(&jsast::assign_stmt(
-                    this_ptr(),
-                    jsast::call(jsast::id(ctor), call_args(None, arity)),
+                    this_ptr_target(),
+                    jsast::call_with_args(jsast::id(target), call_args(None, arity)),
                 ));
                 let token_branch = self.block_if(&is_token, &[&set_from_token, &ret_void]);
                 self.member(
@@ -334,7 +427,7 @@ impl<'a> ClassEmitter<'a> {
                     "Error",
                     format!("{class_name} cannot be constructed directly"),
                 );
-                let set_ptr = self.fmt_stmt(&jsast::assign_stmt(this_ptr(), jsast::id("p")));
+                let set_ptr = self.fmt_stmt(&jsast::assign_stmt(this_ptr_target(), jsast::id("p")));
                 let guard = self.single_if(&not_token, &throw_direct);
                 self.member(&format!("constructor(t,{s}p)"), &[&guard, &set_ptr]);
             }
@@ -350,9 +443,9 @@ impl<'a> ClassEmitter<'a> {
             &self.throw_new("Error", format!("{class_name} was already freed")),
         );
         let take_ptr = self.fmt_stmt(&jsast::const_("p", this_ptr()));
-        let clear_ptr = self.fmt_stmt(&jsast::assign_stmt(this_ptr(), jsast::null()));
+        let clear_ptr = self.fmt_stmt(&jsast::assign_stmt(this_ptr_target(), jsast::null()));
 
-        for (prop, target) in cls.getters {
+        for AccessorSynth { prop, target } in cls.getters {
             let ret = self.fmt_stmt(&jsast::ret(jsast::call(
                 jsast::id(target),
                 vec![this_ptr()],
@@ -362,7 +455,7 @@ impl<'a> ClassEmitter<'a> {
                 &[&brand_guard, &freed_guard, &ret],
             );
         }
-        for (prop, target) in cls.setters {
+        for AccessorSynth { prop, target } in cls.setters {
             let call = self.fmt_stmt(&jsast::expr_stmt(jsast::call(
                 jsast::id(target),
                 vec![this_ptr(), jsast::id("v")],
@@ -372,45 +465,65 @@ impl<'a> ClassEmitter<'a> {
                 &[&brand_guard, &freed_guard, &call],
             );
         }
-        for (method, target, arity) in cls.methods {
-            let params = format_params(arity, self.compact);
-            let ret = self.fmt_stmt(&jsast::ret(jsast::call(
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.methods
+        {
+            let params = format_params(arity, compact);
+            let ret = self.fmt_stmt(&jsast::ret(jsast::call_with_args(
                 jsast::id(target),
                 call_args(Some(this_ptr()), arity),
             )));
             self.member(
-                &format!("{method}({params})"),
+                &format!("{name}({params})"),
                 &[&brand_guard, &freed_guard, &ret],
             );
         }
-        for (method, target, arity) in cls.consuming_methods {
-            let params = format_params(arity, self.compact);
-            let ret = self.fmt_stmt(&jsast::ret(jsast::call(
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.consuming_methods
+        {
+            let params = format_params(arity, compact);
+            let ret = self.fmt_stmt(&jsast::ret(jsast::call_with_args(
                 jsast::id(target),
                 call_args(Some(jsast::id("p")), arity),
             )));
             self.member(
-                &format!("{method}({params})"),
+                &format!("{name}({params})"),
                 &[&brand_guard, &freed_guard, &take_ptr, &clear_ptr, &ret],
             );
         }
-        for (method, target, arity) in cls.static_ctors {
-            let params = format_params(arity, self.compact);
-            let inner = jsast::call(jsast::id(target), call_args(None, arity));
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.static_ctors
+        {
+            let params = format_params(arity, compact);
+            let inner = jsast::call_with_args(jsast::id(target), call_args(None, arity));
             let ret = self.fmt_stmt(&jsast::ret(jsast::method_call(
                 jsast::id(class_name),
                 "_fromPtr",
                 vec![inner],
             )));
-            self.member(&format!("static {method}({params})"), &[&ret]);
+            self.member(&format!("static {name}({params})"), &[&ret]);
         }
-        for (method, target, arity) in cls.static_methods {
-            let params = format_params(arity, self.compact);
-            let ret = self.fmt_stmt(&jsast::ret(jsast::call(
+        for MethodSynth {
+            name,
+            target,
+            arity,
+        } in cls.static_methods
+        {
+            let params = format_params(arity, compact);
+            let ret = self.fmt_stmt(&jsast::ret(jsast::call_with_args(
                 jsast::id(target),
                 call_args(None, arity),
             )));
-            self.member(&format!("static {method}({params})"), &[&ret]);
+            self.member(&format!("static {name}({params})"), &[&ret]);
         }
         if let Some(drop_fn) = cls.drop_fn {
             let ptr_not_null =
@@ -437,7 +550,10 @@ impl<'a> ClassEmitter<'a> {
             ));
             let proto = jsast::member(jsast::id(class_name), "prototype");
             let assign = self.fmt_stmt(&jsast::assign_stmt(
-                jsast::index(proto.clone(), jsast::member(jsast::id("Symbol"), "dispose")),
+                jsast::AssignTarget::index(
+                    proto.clone(),
+                    jsast::member(jsast::id("Symbol"), "dispose"),
+                ),
                 jsast::member(proto, "free"),
             ));
             let _ = writeln!(self.out, "{}", self.single_if(&cond, &assign));
@@ -449,7 +565,7 @@ impl<'a> ClassEmitter<'a> {
                 jsast::string("undefined"),
             ));
             let assign = self.fmt_stmt(&jsast::assign_stmt(
-                jsast::member(jsast::id("globalThis"), class_name),
+                jsast::AssignTarget::member(jsast::id("globalThis"), class_name),
                 jsast::id(class_name),
             ));
             let _ = writeln!(self.out, "{}", self.single_if(&cond, &assign));
@@ -466,41 +582,64 @@ pub(super) fn synthesize_classes(
 ) -> String {
     let mut classes: BTreeMap<&str, ClassSynth<'_>> = BTreeMap::new();
     for item in &unit.items {
-        if !item.linkage.exported {
+        if !item.linkage.is_exported() {
             continue;
         }
-        let Some((raw_class_name, op)) = parse_class_export(export_name_of(item)) else {
+        let ExportWireName::Class {
+            name: class_name,
+            op,
+            ..
+        } = ExportWireName::parse(export_name_of(item))
+        else {
             continue;
         };
-        let class_name = parse_default_export(raw_class_name).unwrap_or(raw_class_name);
         let fn_ident = renames
             .get(item.name.as_str())
             .map_or(item.name.as_str(), String::as_str);
         let entry = classes.entry(class_name).or_default();
         match op {
-            ClassExportOp::Drop => entry.drop_fn = Some(fn_ident),
-            ClassExportOp::Ctor => {
-                entry.ctor_fn = Some((fn_ident, extract_fn_param_count(item)));
+            ClassOp::Drop => entry.drop_fn = Some(fn_ident),
+            ClassOp::Ctor => {
+                entry.ctor = Some(CtorSynth {
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
             }
-            ClassExportOp::Getter(prop) => entry.getters.push((prop, fn_ident)),
-            ClassExportOp::Setter(prop) => entry.setters.push((prop, fn_ident)),
-            ClassExportOp::Method(method) => {
-                let arity = extract_fn_param_count(item).and_then(|n| n.checked_sub(1));
-                entry.methods.push((method, fn_ident, arity));
+            ClassOp::Getter(prop) => entry.getters.push(AccessorSynth {
+                prop,
+                target: fn_ident,
+            }),
+            ClassOp::Setter(prop) => entry.setters.push(AccessorSynth {
+                prop,
+                target: fn_ident,
+            }),
+            ClassOp::Method(name) => {
+                entry.methods.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item).without_self(),
+                });
             }
-            ClassExportOp::ConsumingMethod(method) => {
-                let arity = extract_fn_param_count(item).and_then(|n| n.checked_sub(1));
-                entry.consuming_methods.push((method, fn_ident, arity));
+            ClassOp::ConsumingMethod(name) => {
+                entry.consuming_methods.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item).without_self(),
+                });
             }
-            ClassExportOp::StaticCtor(method) => {
-                entry
-                    .static_ctors
-                    .push((method, fn_ident, extract_fn_param_count(item)));
+            ClassOp::StaticCtor(name) => {
+                entry.static_ctors.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
             }
-            ClassExportOp::StaticMethod(method) => {
-                entry
-                    .static_methods
-                    .push((method, fn_ident, extract_fn_param_count(item)));
+            ClassOp::StaticMethod(name) => {
+                entry.static_methods.push(MethodSynth {
+                    name,
+                    target: fn_ident,
+                    arity: extract_fn_arity(item),
+                });
             }
         }
     }
@@ -509,8 +648,13 @@ pub(super) fn synthesize_classes(
     }
 
     let ct_token = pick_ctor_token(unit, renames, &classes);
-    let mut emitter = ClassEmitter::new(opts.minify.is_enabled(), &ct_token);
-    let export_global = opts.modules != Modules::Esm;
+    let style = if opts.link.minify.is_enabled() {
+        Style::Compact
+    } else {
+        Style::Readable
+    };
+    let mut emitter = ClassEmitter::new(style, &ct_token);
+    let export_global = opts.modules() != Modules::Esm;
     for (class_name, cls) in classes {
         emitter.emit_class(class_name, cls, export_global);
     }
@@ -525,12 +669,12 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use mires_jsast::dts::{encode_class_export, encode_default_export, ClassExportOp};
+    use mires_jsast::dts::{try_encode_class_export, try_encode_default_export, ClassExportOp};
 
     use crate::diag::Sink;
     use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-    use crate::link::emit::{print_units_with_opts, Unit};
-    use crate::opts::{MinifyMode, RuntimeMode};
+    use crate::link::emit::{print_units_with_opts, Unit, UnitDest};
+    use crate::opts::{EsmConfig, LinkOpts, MinifyMode, ModuleConfig, RuntimeDelivery};
 
     use super::*;
 
@@ -541,7 +685,7 @@ mod tests {
             js,
             refs: BTreeSet::new(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -566,19 +710,23 @@ mod tests {
     }
 
     fn guard_test_items() -> Vec<LinkItem> {
-        let drop_sym = encode_class_export("Counter", ClassExportOp::Drop);
-        let ctor_sym = encode_class_export("Counter", ClassExportOp::Ctor);
-        let get_sym = encode_class_export("Counter", ClassExportOp::Getter("count"));
-        let set_sym = encode_class_export("Counter", ClassExportOp::Setter("count"));
-        let add_sym = encode_class_export("Counter", ClassExportOp::Method("add"));
-        let take_sym = encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue"));
-        let from_sym = encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero"));
-        let static_only_sym = encode_class_export("MathBox", ClassExportOp::StaticMethod("pi"));
+        let drop_sym = try_encode_class_export("Counter", ClassExportOp::Drop).unwrap();
+        let ctor_sym = try_encode_class_export("Counter", ClassExportOp::Ctor).unwrap();
+        let get_sym = try_encode_class_export("Counter", ClassExportOp::Getter("count")).unwrap();
+        let set_sym = try_encode_class_export("Counter", ClassExportOp::Setter("count")).unwrap();
+        let add_sym = try_encode_class_export("Counter", ClassExportOp::Method("add")).unwrap();
+        let take_sym =
+            try_encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue"))
+                .unwrap();
+        let from_sym =
+            try_encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero")).unwrap();
+        let static_only_sym =
+            try_encode_class_export("MathBox", ClassExportOp::StaticMethod("pi")).unwrap();
 
-        let wire_app = encode_default_export("App");
-        let app_drop_sym = encode_class_export(&wire_app, ClassExportOp::Drop);
-        let app_ctor_sym = encode_class_export(&wire_app, ClassExportOp::Ctor);
-        let app_id_sym = encode_class_export(&wire_app, ClassExportOp::Method("id"));
+        let wire_app = try_encode_default_export("App").unwrap();
+        let app_drop_sym = try_encode_class_export(&wire_app, ClassExportOp::Drop).unwrap();
+        let app_ctor_sym = try_encode_class_export(&wire_app, ClassExportOp::Ctor).unwrap();
+        let app_id_sym = try_encode_class_export(&wire_app, ClassExportOp::Method("id")).unwrap();
 
         let state = LinkItem {
             name: JsName::new("__state".to_owned()),
@@ -668,11 +816,11 @@ mod tests {
         // 1. Inline runtime mode (readable): zero cls_reg/cls_unreg, instanceof guard on every
         //    instance member (`get`, `set`, method, consuming method, `free`).
         let inline_path = dir.join("inline.mjs");
-        let inline_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::Inline,
-            ..Opts::default()
-        };
+        let inline_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -680,10 +828,11 @@ mod tests {
             &BTreeMap::new(),
             &[Unit {
                 label: "inline".to_owned(),
-                path: Some(inline_path.clone()),
+                dest: UnitDest::File(inline_path.clone()),
                 items: items.clone(),
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -727,12 +876,12 @@ mod tests {
 
         // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
         let min_path = dir.join("inline.min.mjs");
-        let min_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::Inline,
+        let min_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
             minify: MinifyMode::All,
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let dcx_m = Sink::new();
         let printed_m = print_units_with_opts(
             &dcx_m,
@@ -740,10 +889,11 @@ mod tests {
             &BTreeMap::new(),
             &[Unit {
                 label: "inline_min".to_owned(),
-                path: Some(min_path.clone()),
+                dest: UnitDest::File(min_path.clone()),
                 items: items.clone(),
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -777,11 +927,11 @@ mod tests {
 
         // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
         let ext_path = dir.join("ext.mjs");
-        let ext_opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::External,
-            ..Opts::default()
-        };
+        let ext_opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::default(),
+            ..LinkOpts::default()
+        });
         let dcx_e = Sink::new();
         let printed_e = print_units_with_opts(
             &dcx_e,
@@ -789,10 +939,11 @@ mod tests {
             &BTreeMap::new(),
             &[Unit {
                 label: "ext".to_owned(),
-                path: Some(ext_path),
+                dest: UnitDest::File(ext_path),
                 items,
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -876,72 +1027,60 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
     #[test]
     fn extract_fn_param_count_handles_fixed_default_destructuring_and_rest_params() {
         let mk = |name: &str, js: &str| make_exported_fn(name.to_owned(), js.to_owned());
-        assert_eq!(extract_fn_param_count(&mk("f", "function f() {}")), Some(0));
         assert_eq!(
-            extract_fn_param_count(&mk("f", "// comment\nfunction f(a) { return a; }")),
-            Some(1)
+            extract_fn_arity(&mk("f", "function f() {}")),
+            MethodArity::Fixed(0)
         );
         assert_eq!(
-            extract_fn_param_count(&mk(
+            extract_fn_arity(&mk("f", "// comment\nfunction f(a) { return a; }")),
+            MethodArity::Fixed(1)
+        );
+        assert_eq!(
+            extract_fn_arity(&mk(
                 "f",
                 "function f(a, b = foo(1, 2), { c, d } = { c: 1, d: 2 }, [e, ...r],) {}"
             )),
-            Some(4)
+            MethodArity::Fixed(4)
         );
         assert_eq!(
-            extract_fn_param_count(&mk("f", "function f(...args) {}")),
-            None
+            extract_fn_arity(&mk("f", "function f(...args) {}")),
+            MethodArity::Variadic
         );
         assert_eq!(
-            extract_fn_param_count(&mk("f", "function f(a, ...rest) {}")),
-            None
+            extract_fn_arity(&mk("f", "function f(a, ...rest) {}")),
+            MethodArity::Variadic
         );
         assert_eq!(
-            extract_fn_param_count(&mk("f", "const f = (a, b) => a + b;")),
-            None
+            extract_fn_arity(&mk("f", "const f = (a, b) => a + b;")),
+            MethodArity::Variadic
         );
 
-        // When JIR summary carries an `AbiSignature`, `extract_fn_param_count` uses it directly
+        // When JIR summary carries an `AbiSignature`, `extract_fn_arity` uses it directly
         // without re-lexing `item.js`.
         let mut with_jir = mk("f", "/* non-function placeholder */");
-        with_jir.jir = crate::item::LinkJir::from_summary(crate::jir::summary::ItemSummary {
-            key: crate::jir::summary::SemanticKey {
-                link_name: "f".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: crate::jir::summary::Availability::Available,
-            deps: Vec::new(),
-            abi: Some(crate::jir::semantic::AbiSignature {
-                parameters: 3,
-                ..Default::default()
-            }),
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::exported("f".to_owned()),
-            order: None,
-            dts: false,
-            fallback: Default::default(),
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: Default::default(),
-        });
-        assert_eq!(extract_fn_param_count(&with_jir), Some(3));
+        with_jir.jir = crate::item::LinkJir::from_summary(
+            crate::jir::summary::ItemSummary::synthetic_available("f".into(), None)
+                .with_linkage(Linkage::exported("f".into()))
+                .with_abi(Some(crate::jir::semantic::AbiSignature {
+                    parameters: 3,
+                    ..Default::default()
+                })),
+        );
+        assert_eq!(extract_fn_arity(&with_jir), MethodArity::Fixed(3));
     }
 
     #[test]
     fn fixed_arity_ctors_rest_fallback_and_ct_token_collision_avoidance_run_in_node() {
         let dir = temp_dir("fixed-arity-ct-token");
 
-        let zero_ctor = encode_class_export("Zero", ClassExportOp::Ctor);
-        let zero_get = encode_class_export("Zero", ClassExportOp::Method("val"));
-        let tri_ctor = encode_class_export("Triple", ClassExportOp::Ctor);
-        let tri_sum = encode_class_export("Triple", ClassExportOp::Method("sumWith"));
-        let tri_make = encode_class_export("Triple", ClassExportOp::StaticCtor("fromPair"));
-        let var_ctor = encode_class_export("Variadic", ClassExportOp::Ctor);
-        let var_call = encode_class_export("Variadic", ClassExportOp::Method("join"));
+        let zero_ctor = try_encode_class_export("Zero", ClassExportOp::Ctor).unwrap();
+        let zero_get = try_encode_class_export("Zero", ClassExportOp::Method("val")).unwrap();
+        let tri_ctor = try_encode_class_export("Triple", ClassExportOp::Ctor).unwrap();
+        let tri_sum = try_encode_class_export("Triple", ClassExportOp::Method("sumWith")).unwrap();
+        let tri_make =
+            try_encode_class_export("Triple", ClassExportOp::StaticCtor("fromPair")).unwrap();
+        let var_ctor = try_encode_class_export("Variadic", ClassExportOp::Ctor).unwrap();
+        let var_call = try_encode_class_export("Variadic", ClassExportOp::Method("join")).unwrap();
 
         // Deliberately define `__mires_ct` in the unit so the synthesized token must pick `__mires_ct_0`.
         let collision_item = make_exported_fn(
@@ -982,11 +1121,11 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
         let items: Vec<&LinkItem> = owned.iter().collect();
 
         let mod_path = dir.join("classes.mjs");
-        let opts = Opts {
-            modules: Modules::Esm,
-            runtime: RuntimeMode::None,
-            ..Opts::default()
-        };
+        let opts = Opts::from_link(LinkOpts {
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::None,
+            ..LinkOpts::default()
+        });
         let dcx = Sink::new();
         let printed = print_units_with_opts(
             &dcx,
@@ -994,10 +1133,11 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
             &BTreeMap::new(),
             &[Unit {
                 label: "classes".to_owned(),
-                path: Some(mod_path.clone()),
+                dest: UnitDest::File(mod_path.clone()),
                 items,
                 exports: BTreeSet::new(),
                 entry: None,
+                test_main: None,
             }],
             false,
         );
@@ -1062,5 +1202,45 @@ assert.strictEqual(v2.join(1, 2, 3), 16);
             String::from_utf8_lossy(&out.stderr),
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_wire_name_parses_plain_default_and_class_exports_uniformly() {
+        assert_eq!(
+            ExportWireName::parse("greet"),
+            ExportWireName::Plain("greet")
+        );
+        assert!(!ExportWireName::parse("greet").is_encoded());
+
+        let def_fn = try_encode_default_export("greet").unwrap();
+        assert_eq!(
+            ExportWireName::parse(&def_fn),
+            ExportWireName::DefaultItem("greet")
+        );
+        assert!(ExportWireName::parse(&def_fn).is_encoded());
+
+        let named_cls = try_encode_class_export("Counter", ClassExportOp::Method("add")).unwrap();
+        assert_eq!(
+            ExportWireName::parse(&named_cls),
+            ExportWireName::Class {
+                name: "Counter",
+                is_default: false,
+                op: ClassOp::Method("add"),
+            }
+        );
+
+        let def_cls = try_encode_class_export(
+            &try_encode_default_export("App").unwrap(),
+            ClassExportOp::Ctor,
+        )
+        .unwrap();
+        assert_eq!(
+            ExportWireName::parse(&def_cls),
+            ExportWireName::Class {
+                name: "App",
+                is_default: true,
+                op: ClassOp::Ctor,
+            }
+        );
     }
 }

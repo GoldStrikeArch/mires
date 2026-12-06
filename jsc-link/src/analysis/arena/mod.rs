@@ -35,19 +35,21 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mires_jir_ssa::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId,
+};
 use rcgjs_object::jir::decline::{Decline, EncodeDecline};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, ItemId, StandardOperation,
+    Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, GlobalReference, ItemId,
+    StandardOperation,
 };
-use rcgjs_object::jir::summary::Availability;
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 
 use crate::analysis::heap::{self, global_vec_elem_ty, HeapPlan};
-use crate::analysis::reach::{self, ReachPolicy};
+use crate::analysis::reach::{self, InterceptedOpPolicy, ReachPolicy};
+use crate::analysis::type_escape::{TrackedSet, TypeTableKey};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
@@ -173,8 +175,7 @@ pub(super) struct LiveProgram<'a> {
     pub drop_glue_items: BTreeSet<ItemId>,
     pub root_or_exported: BTreeSet<ItemId>,
     pub address_taken: BTreeSet<ItemId>,
-    pub poisoned_defs: BTreeSet<DefinitionId>,
-    pub all_arenas_poisoned: bool,
+    pub poisoned_defs: TrackedSet<DefinitionId>,
 }
 
 impl LiveProgram<'_> {
@@ -211,7 +212,7 @@ pub fn analyze<F: std::borrow::Borrow<Func>>(
     let program = gather_live_program(table, funcs, native_bodies, &filtered_live, opts, heap);
 
     // 4. Stage 1: Whole-program monotone-arena discovery & verification.
-    if !program.all_arenas_poisoned {
+    if !program.poisoned_defs.is_all() {
         fixpoint::analyze_arenas(&program, &mut facts);
     }
 
@@ -240,12 +241,10 @@ fn filter_live_items<F: std::borrow::Borrow<Func>>(
 }
 
 fn is_synthesized_item(item: &LinkItem) -> bool {
-    item.jir.summary.is_none()
+    item.jir.summary().is_none()
         || matches!(
-            item.jir.summary.as_ref().map(|s| &s.availability),
-            Some(Availability::Unavailable(Decline::Encode(
-                EncodeDecline::Synthesized
-            )))
+            item.jir.summary().and_then(|s| s.decline()),
+            Some(Decline::Encode(EncodeDecline::Synthesized))
         )
 }
 
@@ -263,56 +262,58 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
     let mut drop_glue_items: BTreeSet<ItemId> = BTreeSet::new();
     let mut root_or_exported: BTreeSet<ItemId> = BTreeSet::new();
     let mut address_taken: BTreeSet<ItemId> = BTreeSet::new();
-    let mut all_arenas_poisoned = false;
-    let mut poisoned_defs: BTreeSet<DefinitionId> = BTreeSet::new();
-    let mut seen_poison_tys: HashMap<usize, HashSet<TypeId>> = HashMap::new();
+    let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str);
+    let mut poisoned_defs: TrackedSet<DefinitionId> = TrackedSet::default();
+    let mut seen_poison_tys: HashMap<TypeTableKey, HashSet<TypeId>> = HashMap::new();
 
     for name in filtered_live {
         let Some((key, item)) = table.get_key_value(name) else {
             continue;
         };
-        let is_root = item.linkage.root
-            || item.linkage.exported
-            || opts.roots.iter().any(|r| r == name.as_str());
+        let is_root = item.linkage.is_root()
+            || item.linkage.is_exported()
+            || opts.link.roots.iter().any(|r| r == name.as_str());
 
         if item.kind == ItemKind::Static {
-            if let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) {
+            if let (Some(static_body), Some(interns)) = (
+                item.jir.body().and_then(Body::as_static),
+                item.jir.interns(),
+            ) {
                 let seen = seen_poison_tys
-                    .entry(std::ptr::from_ref(&interns.types) as usize)
+                    .entry(TypeTableKey::of(&interns.types))
                     .or_default();
                 collect_all_adt_defs_in_ty_memo(
                     &interns.types,
-                    body.signature.result,
+                    static_body.ty,
                     seen,
                     &mut poisoned_defs,
                 );
-                if let BodyKind::Static { init, .. } = &body.kind {
-                    collect_const_fn_refs(init, &mut address_taken);
-                }
+                collect_const_fn_refs(&static_body.init, &mut address_taken);
             } else if !is_synthesized_item(item) || item.js.contains(".buf") {
-                all_arenas_poisoned = true;
+                poisoned_defs.saturate();
             }
             continue;
         }
-        if item.kind != ItemKind::Fn || is_skipped_stdlib_hook(item, native_bodies, heap) {
+        if item.kind != ItemKind::Fn || is_skipped_stdlib_hook(item, native_bodies, heap, op_policy)
+        {
             continue;
         }
-        let body_sem = item.jir.body.as_ref().map(|b| b.semantic);
+        let body_sem = item.jir.body().and_then(Body::semantic);
         let Some(interns) = item.jir.interns() else {
             if !is_synthesized_item(item) {
-                all_arenas_poisoned = true;
+                poisoned_defs.saturate();
             }
             continue;
         };
         let Some(Ok(func)) = funcs.get(name) else {
             // Declined or unlowered live function: conservatively poison any ADT its crate
             // mentions, or everything if no body metadata is available.
-            if let Some(body) = item.jir.body.as_ref() {
-                if !matches!(body.semantic, BodySemantic::DropGlue(_)) {
+            if let Some(fn_body) = item.jir.body().and_then(Body::as_fn) {
+                if !matches!(fn_body.semantic, BodySemantic::DropGlue { .. }) {
                     let seen = seen_poison_tys
-                        .entry(std::ptr::from_ref(&interns.types) as usize)
+                        .entry(TypeTableKey::of(&interns.types))
                         .or_default();
-                    for &arg_ty in &body.signature.arguments {
+                    for &arg_ty in &fn_body.signature.arguments {
                         collect_all_adt_defs_in_ty_memo(
                             &interns.types,
                             arg_ty,
@@ -322,11 +323,11 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
                     }
                     collect_all_adt_defs_in_ty_memo(
                         &interns.types,
-                        body.signature.result,
+                        fn_body.signature.result,
                         seen,
                         &mut poisoned_defs,
                     );
-                    for local in body.function_locals() {
+                    for local in &fn_body.locals {
                         collect_all_adt_defs_in_ty_memo(
                             &interns.types,
                             local.ty,
@@ -336,7 +337,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
                     }
                 }
             } else {
-                all_arenas_poisoned = true;
+                poisoned_defs.saturate();
             }
             continue;
         };
@@ -349,7 +350,7 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
             Some(BodySemantic::Standard(op)) => {
                 std_body_items.insert(func.item, op);
             }
-            Some(BodySemantic::DropGlue(_)) => {
+            Some(BodySemantic::DropGlue { .. }) => {
                 drop_glue_items.insert(func.item);
             }
             _ => {}
@@ -382,7 +383,6 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         root_or_exported,
         address_taken,
         poisoned_defs,
-        all_arenas_poisoned,
     }
 }
 
@@ -401,7 +401,7 @@ fn compute_trusted_std_bodies(
                 match &op.kind {
                     OpKind::Const(tree) => collect_const_fn_refs(tree, address_taken),
                     OpKind::Call {
-                        callee: Callee::Direct { item, .. },
+                        callee: RCallee::Direct { item, .. },
                         semantic,
                         ..
                     } => {
@@ -446,14 +446,18 @@ impl ReachPolicy<usize> for UserItemReachPolicy<'_> {
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { item, .. },
-                        ..
-                    }
-                    | OpKind::Drop {
-                        glue: DropGlue::Direct { item, .. },
+                        callee: RCallee::Direct { item, .. },
                         ..
                     } => {
                         if let Some(&ci) = self.by_item_id.get(item) {
+                            enqueue(ci);
+                        }
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(&ci) = self.by_item_id.get(&target.item) {
                             enqueue(ci);
                         }
                     }
@@ -524,7 +528,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_
             return;
         };
         let is_vec_drop_body = matches!(
-            item.jir.body.as_ref().map(|b| b.semantic),
+            item.jir.body().and_then(Body::semantic),
             Some(BodySemantic::Standard(StandardOperation::VecDrop))
         );
         if is_vec_drop_body {
@@ -537,8 +541,8 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_
                 }
                 let is_drop_glue = self.table.get(r).is_some_and(|ri| {
                     matches!(
-                        ri.jir.body.as_ref().map(|b| b.semantic),
-                        Some(BodySemantic::DropGlue(_))
+                        ri.jir.body().and_then(Body::semantic),
+                        Some(BodySemantic::DropGlue { .. })
                     ) && !ri.debug_path.contains("raw_vec::RawVec")
                         && !ri.name.as_str().contains("raw_vec$RawVec")
                 });
@@ -552,18 +556,22 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for PruneVecDropPolicy<'_
             let func: &Func = func.borrow();
             for block in &func.blocks {
                 for op in block.all_ops() {
-                    if let OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
-                        ..
-                    }
-                    | OpKind::Drop {
-                        glue: DropGlue::Direct { link_name, .. },
-                        ..
-                    } = &op.kind
+                    let link_name = match &op.kind {
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } => Some(*link_name),
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } => Some(target.link_name),
+                        _ => None,
+                    };
+                    if let Some(jn) = link_name
+                        .and_then(|id| interns.str(id))
+                        .and_then(|s| self.live.get(s))
                     {
-                        if let Some(jn) = interns.str(*link_name).and_then(|s| self.live.get(s)) {
-                            enqueue(jn.clone());
-                        }
+                        enqueue(jn.clone());
                     }
                 }
             }
@@ -595,9 +603,9 @@ fn prune_dead_native_vec_drop_helpers<F: std::borrow::Borrow<Func>>(
         .iter()
         .filter(|name| {
             table.get(*name).is_some_and(|item| {
-                item.linkage.root
-                    || item.linkage.exported
-                    || opts.roots.iter().any(|r| r == name.as_str())
+                item.linkage.is_root()
+                    || item.linkage.is_exported()
+                    || opts.link.roots.iter().any(|r| r == name.as_str())
             })
         })
         .cloned()
@@ -613,29 +621,26 @@ fn is_skipped_stdlib_hook(
     item: &LinkItem,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     heap: &HeapPlan,
+    op_policy: InterceptedOpPolicy,
 ) -> bool {
     if native_bodies.contains_key(&item.name) {
         return true;
     }
     if heap.native_vec_enabled
-        && !item.linkage.root
-        && !item.linkage.exported
+        && !item.linkage.is_root()
+        && !item.linkage.is_exported()
         && (item.debug_path.starts_with("alloc::raw_vec::")
             || item.name.as_str().starts_with("alloc$raw_vec$"))
     {
         return true;
     }
-    if let Some(body) = item.jir.body.as_ref() {
-        if let BodySemantic::Standard(op) = body.semantic {
-            if (heap.typed_heap_enabled
-                && (op.is_typed_heap() || (!heap.fat_str && op.is_fast_str_op())))
-                || (heap.native_string_enabled && op.is_native_string())
-                || (heap.native_vec_enabled && op.is_native_vec())
-            {
+    if let Some(sem) = item.jir.body().and_then(Body::semantic) {
+        if let BodySemantic::Standard(op) = sem {
+            if op_policy.skips_hook_in_reachability(op) {
                 return true;
             }
         }
-        if matches!(body.semantic, BodySemantic::DropGlue(_))
+        if matches!(sem, BodySemantic::DropGlue { .. })
             && heap.native_vec_enabled
             && heap::is_noop_global_vec_drop_glue(
                 Some(item),
@@ -652,12 +657,16 @@ fn is_skipped_stdlib_hook(
 pub(super) fn collect_const_fn_refs(tree: &ConstTree, out: &mut BTreeSet<ItemId>) {
     match tree {
         ConstTree::Global {
-            target: GlobalReference::Function { item, .. },
+            target: GlobalReference::Function(target),
             ..
         } => {
-            out.insert(*item);
+            out.insert(target.item);
         }
-        ConstTree::Aggregate(items) | ConstTree::Slice(items) => {
+        ConstTree::Aggregate(items)
+        | ConstTree::Slice(items)
+        | ConstTree::ConstSlot {
+            elements: items, ..
+        } => {
             for item in items {
                 collect_const_fn_refs(item, out);
             }
@@ -678,9 +687,9 @@ fn collect_all_adt_defs_in_ty_memo(
     table: &TypeTable,
     ty: TypeId,
     seen: &mut HashSet<TypeId>,
-    out: &mut BTreeSet<DefinitionId>,
+    out: &mut TrackedSet<DefinitionId>,
 ) {
-    if !seen.insert(ty) {
+    if out.is_all() || !seen.insert(ty) {
         return;
     }
     let mut stack = vec![ty];
@@ -713,11 +722,21 @@ fn for_each_type_child(kind: &TypeKind, mut f: impl FnMut(TypeId, bool)) {
         TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
             f(*pointee, false);
         }
-        TypeKind::Adt { args, variants, .. } => {
-            for variant in variants {
-                for field in &variant.fields {
-                    f(field.ty, true);
+        TypeKind::Adt { args, kind, .. } => {
+            match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for field in fields {
+                        f(field.ty, true);
+                    }
                 }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        for field in &variant.fields {
+                            f(field.ty, true);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
             }
             for &arg in args {
                 f(arg, false);
@@ -728,28 +747,18 @@ fn for_each_type_child(kind: &TypeKind, mut f: impl FnMut(TypeId, bool)) {
                 f(upvar, true);
             }
         }
-        TypeKind::Coroutine {
-            upvars,
-            saved_locals,
-            variants,
-            ..
-        } => {
-            for variant in variants {
-                for field in &variant.fields {
-                    f(field.ty, true);
-                }
+        TypeKind::Coroutine(coro) => {
+            for saved in coro.saved_locals.iter() {
+                f(saved.ty, true);
             }
-            for &(_, saved) in saved_locals {
-                f(saved, true);
-            }
-            for &upvar in upvars {
+            for &upvar in &coro.upvars {
                 f(upvar, true);
             }
         }
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
-        | TypeKind::Float { .. }
+        | TypeKind::Float(_)
         | TypeKind::Str
         | TypeKind::Never
         | TypeKind::Opaque
@@ -823,17 +832,14 @@ impl TableReachIndex {
             let peeled = types.peeled(base);
             if let Some(TypeKind::Adt {
                 def,
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
             }) = types.get(peeled).map(|d| &d.kind)
             {
-                if variants.len() == 1 {
-                    for (fi, field) in variants[0].fields.iter().enumerate() {
-                        if let Some(elem_def) = vec_elem_def(types, field.ty) {
-                            if let Some(&ci) = def_to_cidx.get(&elem_def) {
-                                holder_vec_entries[i].push((ci as u32, *def, fi as u32));
-                            }
+                for (fi, field) in fields.iter().enumerate() {
+                    if let Some(elem_def) = vec_elem_def(types, field.ty) {
+                        if let Some(&ci) = def_to_cidx.get(&elem_def) {
+                            holder_vec_entries[i].push((ci as u32, *def, fi as u32));
                         }
                     }
                 }
@@ -976,7 +982,7 @@ impl TableReachIndex {
 /// Lazily builds at most one [`TableReachIndex`] per distinct `TypeTable` address.
 pub(super) struct ReachIndexCache<'a> {
     candidate_defs: &'a [DefinitionId],
-    by_table: HashMap<usize, TableReachIndex>,
+    by_table: HashMap<TypeTableKey, TableReachIndex>,
 }
 
 impl<'a> ReachIndexCache<'a> {
@@ -988,7 +994,7 @@ impl<'a> ReachIndexCache<'a> {
     }
 
     pub(super) fn get(&mut self, types: &TypeTable) -> &TableReachIndex {
-        let key = std::ptr::from_ref(types) as usize;
+        let key = TypeTableKey::of(types);
         self.by_table
             .entry(key)
             .or_insert_with(|| TableReachIndex::build(types, self.candidate_defs))
@@ -1032,16 +1038,13 @@ pub(super) fn holder_vec_fields(
     let mut out = Vec::new();
     if let Some(TypeKind::Adt {
         def,
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     }) = table.get(peeled).map(|d| &d.kind)
     {
-        if variants.len() == 1 {
-            for (fi, field) in variants[0].fields.iter().enumerate() {
-                if vec_elem_def(table, field.ty) == Some(elem_def) {
-                    out.push((*def, fi as u32));
-                }
+        for (fi, field) in fields.iter().enumerate() {
+            if vec_elem_def(table, field.ty) == Some(elem_def) {
+                out.push((*def, fi as u32));
             }
         }
     }

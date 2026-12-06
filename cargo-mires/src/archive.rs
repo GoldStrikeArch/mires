@@ -57,11 +57,18 @@ pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<()> {
     let mut writer = TarWriter { inner: gz };
 
     for entry in &entries {
-        if entry.is_dir {
-            let dir_path = format!("{}/", entry.rel_posix);
-            writer.write_header(&dir_path, entry.mode, 0, b'5')?;
-        } else {
-            writer.write_file(&entry.rel_posix, &entry.full_path, entry.mode, entry.size)?;
+        match &entry.kind {
+            WalkEntryKind::Dir { mode } => {
+                let dir_path = format!("{}/", entry.rel_posix);
+                writer.write_header(&dir_path, *mode, 0, b'5')?;
+            }
+            WalkEntryKind::File {
+                full_path,
+                mode,
+                size,
+            } => {
+                writer.write_file(&entry.rel_posix, full_path, *mode, *size)?;
+            }
         }
     }
 
@@ -164,12 +171,20 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+enum WalkEntryKind {
+    Dir {
+        mode: u32,
+    },
+    File {
+        full_path: PathBuf,
+        mode: u32,
+        size: u64,
+    },
+}
+
 struct WalkEntry {
     rel_posix: String,
-    full_path: PathBuf,
-    is_dir: bool,
-    mode: u32,
-    size: u64,
+    kind: WalkEntryKind,
 }
 
 fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<()> {
@@ -201,19 +216,19 @@ fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<
         if meta.file_type().is_dir() {
             out.push(WalkEntry {
                 rel_posix,
-                full_path: full_path.clone(),
-                is_dir: true,
-                mode: dir_mode(&meta),
-                size: 0,
+                kind: WalkEntryKind::Dir {
+                    mode: dir_mode(&meta),
+                },
             });
             collect_entries(root, &child_rel, out)?;
         } else if meta.file_type().is_file() {
             out.push(WalkEntry {
                 rel_posix,
-                full_path,
-                is_dir: false,
-                mode: file_mode(&meta),
-                size: meta.len(),
+                kind: WalkEntryKind::File {
+                    full_path,
+                    mode: file_mode(&meta),
+                    size: meta.len(),
+                },
             });
         } else if meta.file_type().is_symlink() {
             // Follow symlink to regular file/dir if it stays within `root`, else skip.
@@ -229,18 +244,18 @@ fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<
             if target_meta.is_file() {
                 out.push(WalkEntry {
                     rel_posix,
-                    full_path,
-                    is_dir: false,
-                    mode: file_mode(&target_meta),
-                    size: target_meta.len(),
+                    kind: WalkEntryKind::File {
+                        full_path,
+                        mode: file_mode(&target_meta),
+                        size: target_meta.len(),
+                    },
                 });
             } else if target_meta.is_dir() {
                 out.push(WalkEntry {
                     rel_posix,
-                    full_path: full_path.clone(),
-                    is_dir: true,
-                    mode: dir_mode(&target_meta),
-                    size: 0,
+                    kind: WalkEntryKind::Dir {
+                        mode: dir_mode(&target_meta),
+                    },
                 });
                 collect_entries(root, &child_rel, out)?;
             }

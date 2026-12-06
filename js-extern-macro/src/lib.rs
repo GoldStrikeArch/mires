@@ -30,7 +30,8 @@
 use std::collections::BTreeMap;
 
 use mires_marker_abi::descriptor::{
-    Descriptor, Fact, ReturnKind, RootSpec, Shape, Slot, SlotFacts,
+    BindingRoot, CarrierFact, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier,
+    NonEmptySlotFacts, ObservationFact, ReturnKind, Shape, Slot, SlotFacts,
 };
 use proc_macro::TokenStream;
 use quote::quote;
@@ -62,7 +63,7 @@ pub fn js_extern(attr: TokenStream, item: TokenStream) -> TokenStream {
         Ok(block) => block,
         Err(error) => return error.to_compile_error().into(),
     };
-    match expand(&module, &block) {
+    match expand(module.as_ref(), &block) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
@@ -175,15 +176,13 @@ pub fn derive_from_js(item: TokenStream) -> TokenStream {
 
 /// The attribute's own argument: `module = "chart.js"`, or nothing for a global.
 struct ModuleArg {
-    module: String,
+    module: Option<ModuleSpecifier>,
 }
 
 impl Parse for ModuleArg {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         if input.is_empty() {
-            return Ok(Self {
-                module: String::new(),
-            });
+            return Ok(Self { module: None });
         }
         let key: Ident = input.parse()?;
         if key != "module" {
@@ -198,28 +197,327 @@ impl Parse for ModuleArg {
             return Err(input.error("`js_extern` takes one argument"));
         }
         Ok(Self {
-            module: value.value(),
+            module: ModuleSpecifier::from_string(value.value()),
         })
     }
 }
 
-/// One declaration's `#[js(..)]`: the shape, the JavaScript name it gives, and its flags.
+/// Canonical resolved root target (never uses `""` as a global sentinel).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RootTarget {
+    /// Rooted at global scope (`explicit_flag` records whether the wire `g` flag is written).
+    Global { explicit_flag: bool },
+    /// Imported from a non-empty ES module specifier.
+    Module(ModuleSpecifier),
+}
+
+impl RootTarget {
+    /// Resolves a free-function declaration's effective root from its item override and enclosing
+    /// block module (`None` leaves member/indexed shapes on argument 0 and calls/news on global).
+    fn resolve_decl(
+        override_spec: Option<&RootOverride>,
+        block_module: Option<&ModuleSpecifier>,
+    ) -> Option<Self> {
+        match override_spec {
+            Some(RootOverride::ExplicitGlobal) => Some(Self::Global {
+                explicit_flag: true,
+            }),
+            Some(RootOverride::ClearModule) => None,
+            Some(RootOverride::Module(spec)) => Some(Self::Module(spec.clone())),
+            None => block_module.cloned().map(Self::Module),
+        }
+    }
+}
+
+/// Item-, type-, impl-, or method-level root override inside `#[js(..)]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RootOverride {
+    /// Explicit `global` flag (clears enclosing module and sets the wire `g` flag).
+    ExplicitGlobal,
+    /// `module = ""` (clears enclosing module without setting the wire `g` flag).
+    ClearModule,
+    /// Non-empty `module = "specifier"`.
+    Module(ModuleSpecifier),
+}
+
+impl RootOverride {
+    /// Combines optional `global` and `module = ".."` attribute entries, rejecting conflicts.
+    pub(crate) fn from_flags(
+        global: Option<proc_macro2::Span>,
+        module: Option<(proc_macro2::Span, String)>,
+    ) -> syn::Result<Option<Self>> {
+        if let (Some(span), Some((_, value))) = (global, &module) {
+            if !value.is_empty() {
+                return Err(syn::Error::new(
+                    span,
+                    format!("`global` and `module = \"{value}\"` name two different roots"),
+                ));
+            }
+        }
+        if global.is_some() {
+            return Ok(Some(Self::ExplicitGlobal));
+        }
+        Ok(
+            module.map(|(_, value)| match ModuleSpecifier::from_string(value) {
+                Some(spec) => Self::Module(spec),
+                None => Self::ClearModule,
+            }),
+        )
+    }
+}
+
+/// Validated `#[js(..)]` operation shape carrying only the return-adaptation and variadic flags
+/// legal for that shape.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ValidatedShape {
+    Call {
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    New {
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    Method {
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+    Get {
+        return_kind: ReturnKind,
+    },
+    Set,
+    Index {
+        nullable: bool,
+    },
+    IndexSet,
+    Has {
+        nullable: bool,
+    },
+    ComputedMethod {
+        return_kind: ReturnKind,
+        variadic: bool,
+    },
+}
+
+impl ValidatedShape {
+    /// Validates raw shape + flag spans into a typed [`ValidatedShape`].
+    pub(crate) fn from_raw(
+        shape: Shape,
+        nullable: Option<proc_macro2::Span>,
+        fallible: Option<proc_macro2::Span>,
+        variadic: Option<proc_macro2::Span>,
+    ) -> syn::Result<Self> {
+        if let Some(span) = variadic {
+            if !shape.supports_variadic() {
+                return Err(syn::Error::new(
+                    span,
+                    "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
+                ));
+            }
+        }
+        if let Some(span) = nullable {
+            if !shape.returns_a_value() {
+                return Err(syn::Error::new(
+                    span,
+                    "`nullable` describes a returned value, and this shape returns none",
+                ));
+            }
+        }
+        if let Some(span) = fallible {
+            if !matches!(
+                shape,
+                Shape::Call | Shape::New | Shape::Method | Shape::ComputedMethod | Shape::Get
+            ) {
+                return Err(syn::Error::new(
+                    span,
+                    "`fallible` applies to a call, construction, method or property read",
+                ));
+            }
+        }
+        let return_kind = match (nullable, fallible) {
+            (Some(_), Some(span)) => {
+                return Err(syn::Error::new(
+                    span,
+                    "`fallible` and `nullable` cannot describe the same declaration",
+                ));
+            }
+            (Some(_), None) => ReturnKind::Nullable,
+            (None, Some(_)) => ReturnKind::Fallible,
+            (None, None) => ReturnKind::Plain,
+        };
+        let variadic = variadic.is_some();
+
+        Ok(match shape {
+            Shape::Call => Self::Call {
+                return_kind,
+                variadic,
+            },
+            Shape::New => Self::New {
+                return_kind,
+                variadic,
+            },
+            Shape::Method => Self::Method {
+                return_kind,
+                variadic,
+            },
+            Shape::Get => Self::Get { return_kind },
+            Shape::Set => Self::Set,
+            Shape::Index => Self::Index {
+                nullable: return_kind == ReturnKind::Nullable,
+            },
+            Shape::IndexSet => Self::IndexSet,
+            Shape::Has => Self::Has {
+                nullable: return_kind == ReturnKind::Nullable,
+            },
+            Shape::ComputedMethod => Self::ComputedMethod {
+                return_kind,
+                variadic,
+            },
+        })
+    }
+
+    const fn is_fallible(self) -> bool {
+        matches!(
+            self,
+            Self::Call {
+                return_kind: ReturnKind::Fallible,
+                ..
+            } | Self::New {
+                return_kind: ReturnKind::Fallible,
+                ..
+            } | Self::Method {
+                return_kind: ReturnKind::Fallible,
+                ..
+            } | Self::Get {
+                return_kind: ReturnKind::Fallible,
+            } | Self::ComputedMethod {
+                return_kind: ReturnKind::Fallible,
+                ..
+            }
+        )
+    }
+
+    const fn is_variadic(self) -> bool {
+        matches!(
+            self,
+            Self::Call { variadic: true, .. }
+                | Self::New { variadic: true, .. }
+                | Self::Method { variadic: true, .. }
+                | Self::ComputedMethod { variadic: true, .. }
+        )
+    }
+
+    const fn shape(self) -> Shape {
+        match self {
+            Self::Call { .. } => Shape::Call,
+            Self::New { .. } => Shape::New,
+            Self::Method { .. } => Shape::Method,
+            Self::Get { .. } => Shape::Get,
+            Self::Set => Shape::Set,
+            Self::Index { .. } => Shape::Index,
+            Self::IndexSet => Shape::IndexSet,
+            Self::Has { .. } => Shape::Has,
+            Self::ComputedMethod { .. } => Shape::ComputedMethod,
+        }
+    }
+
+    fn into_js_op(self, target: Option<RootTarget>) -> JsOp {
+        let binding_root = || match target.clone() {
+            Some(RootTarget::Global {
+                explicit_flag: true,
+            }) => BindingRoot::ExplicitGlobal,
+            Some(RootTarget::Global {
+                explicit_flag: false,
+            })
+            | None => BindingRoot::Global,
+            Some(RootTarget::Module(spec)) => BindingRoot::Module(spec),
+        };
+        let member_root = || match target.clone() {
+            Some(RootTarget::Global { .. }) => MemberRoot::Global,
+            Some(RootTarget::Module(spec)) => MemberRoot::Module(spec),
+            None => MemberRoot::Argument,
+        };
+        let indexed_root = || match target {
+            Some(RootTarget::Global { .. }) => IndexedRoot::Global,
+            Some(RootTarget::Module(_)) | None => IndexedRoot::Argument,
+        };
+
+        match self {
+            Self::Call {
+                return_kind,
+                variadic,
+            } => JsOp::Call {
+                root: binding_root(),
+                return_kind,
+                variadic,
+            },
+            Self::New {
+                return_kind,
+                variadic,
+            } => JsOp::New {
+                root: binding_root(),
+                return_kind,
+                variadic,
+            },
+            Self::Method {
+                return_kind,
+                variadic,
+            } => JsOp::Method {
+                root: member_root(),
+                return_kind,
+                variadic,
+            },
+            Self::Get { return_kind } => JsOp::Get {
+                root: member_root(),
+                return_kind,
+            },
+            Self::Set => JsOp::Set {
+                root: member_root(),
+            },
+            Self::Index { nullable } => JsOp::Index {
+                root: indexed_root(),
+                return_kind: if nullable {
+                    ReturnKind::Nullable
+                } else {
+                    ReturnKind::Plain
+                },
+            },
+            Self::IndexSet => JsOp::IndexSet {
+                root: indexed_root(),
+            },
+            Self::Has { nullable } => JsOp::Has {
+                root: indexed_root(),
+                return_kind: if nullable {
+                    ReturnKind::Nullable
+                } else {
+                    ReturnKind::Plain
+                },
+            },
+            Self::ComputedMethod {
+                return_kind,
+                variadic,
+            } => JsOp::ComputedMethod {
+                root: indexed_root(),
+                return_kind,
+                variadic,
+            },
+        }
+    }
+}
+
+/// One declaration's validated `#[js(..)]`: typed shape, optional JS path, and optional root override.
 pub(crate) struct JsAttr {
-    pub(crate) shape: Shape,
+    pub(crate) shape: ValidatedShape,
     pub(crate) name: Option<String>,
-    pub(crate) nullable: bool,
-    pub(crate) fallible: bool,
-    pub(crate) global: bool,
-    pub(crate) variadic: bool,
-    pub(crate) module: Option<String>,
+    pub(crate) root: Option<RootOverride>,
 }
 
 impl Parse for JsAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut shape = None;
         let mut name = None;
-        let mut nullable = false;
-        let mut fallible = false;
+        let mut nullable = None;
+        let mut fallible = None;
         let mut global = None;
         let mut variadic = None;
         let mut module = None;
@@ -234,16 +532,16 @@ impl Parse for JsAttr {
                     name = value;
                 }
                 JsEntry::Nullable(span) => {
-                    if nullable {
+                    if nullable.is_some() {
                         return Err(syn::Error::new(span, "duplicate `nullable` in `#[js(..)]`"));
                     }
-                    nullable = true;
+                    nullable = Some(span);
                 }
                 JsEntry::Fallible(span) => {
-                    if fallible {
+                    if fallible.is_some() {
                         return Err(syn::Error::new(span, "duplicate `fallible` in `#[js(..)]`"));
                     }
-                    fallible = true;
+                    fallible = Some(span);
                 }
                 JsEntry::Global(span) => {
                     if global.is_some() {
@@ -272,32 +570,12 @@ impl Parse for JsAttr {
                  `set`, `index`, `index_set` or `has`",
             )
         })?;
-        if let Some(span) = variadic {
-            if !shape.supports_variadic() {
-                return Err(syn::Error::new(
-                    span,
-                    "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
-                ));
-            }
-        }
-        // The two name a root each, so a declaration carrying both says two things and means one.
-        // `global` on its own is what clears a block's module; see [`ParsedDecl::into_descriptor`].
-        if let (Some(span), Some((_, module))) = (global, &module) {
-            if !module.is_empty() {
-                return Err(syn::Error::new(
-                    span,
-                    format!("`global` and `module = \"{module}\"` name two different roots"),
-                ));
-            }
-        }
+        let validated_shape = ValidatedShape::from_raw(shape, nullable, fallible, variadic)?;
+        let root = RootOverride::from_flags(global, module)?;
         Ok(Self {
-            shape,
+            shape: validated_shape,
             name,
-            nullable,
-            fallible,
-            global: global.is_some(),
-            variadic: variadic.is_some(),
-            module: module.map(|(_, value)| value),
+            root,
         })
     }
 }
@@ -391,57 +669,56 @@ impl Parse for JsEntry {
 /// bare word naming how the host observes it. A parameter with no attribute says nothing, which is
 /// what every declaration written before this existed says, and the consumer classifies it from
 /// its Rust type instead.
-struct SlotAttr(SlotFacts);
+struct SlotAttr(NonEmptySlotFacts);
 
 impl Parse for SlotAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut facts = SlotFacts::default();
+        let mut facts = SlotFacts::EMPTY;
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             if key == "accepts" {
                 let carriers;
                 syn::parenthesized!(carriers in input);
                 for name in Punctuated::<Ident, Token![,]>::parse_terminated(&carriers)? {
-                    let fact = Fact::from_word(&name.to_string())
-                        .filter(|fact| fact.is_carrier())
-                        .ok_or_else(|| {
-                            syn::Error::new(
-                                name.span(),
-                                format!("`{name}` is not a carrier: {}", words(Fact::carriers())),
-                            )
-                        })?;
-                    facts = facts.with(fact);
-                }
-            } else {
-                let fact = Fact::from_word(&key.to_string())
-                    .filter(|fact| !fact.is_carrier())
-                    .ok_or_else(|| {
+                    let carrier = CarrierFact::from_word(&name.to_string()).ok_or_else(|| {
                         syn::Error::new(
-                            key.span(),
+                            name.span(),
                             format!(
-                                "`{key}` is not a parameter fact: `accepts(..)`, {}",
-                                words(Fact::observations())
+                                "`{name}` is not a carrier: {}",
+                                format_words(CarrierFact::all().map(CarrierFact::word))
                             ),
                         )
                     })?;
-                facts = facts.with(fact);
+                    facts = facts.with_carrier(carrier);
+                }
+            } else {
+                let obs = ObservationFact::from_word(&key.to_string()).ok_or_else(|| {
+                    syn::Error::new(
+                        key.span(),
+                        format!(
+                            "`{key}` is not a parameter fact: `accepts(..)`, {}",
+                            format_words(ObservationFact::all().map(ObservationFact::word))
+                        ),
+                    )
+                })?;
+                facts = facts.with_observation(obs);
             }
             if input.is_empty() {
                 break;
             }
             input.parse::<Token![,]>()?;
         }
-        if facts.is_empty() {
-            return Err(input.error("a parameter's `#[js(..)]` says at least one thing"));
-        }
-        Ok(Self(facts))
+        let non_empty = facts
+            .into_non_empty()
+            .ok_or_else(|| input.error("a parameter's `#[js(..)]` says at least one thing"))?;
+        Ok(Self(non_empty))
     }
 }
 
-/// The words `facts` can be spelled with, for an error message.
-fn words(facts: impl Iterator<Item = Fact>) -> String {
-    facts
-        .map(|fact| format!("`{}`", fact.word()))
+/// The words a set of facts can be spelled with, for an error message.
+fn format_words<'a>(words: impl Iterator<Item = &'a str>) -> String {
+    words
+        .map(|word| format!("`{word}`"))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -450,7 +727,7 @@ fn words(facts: impl Iterator<Item = Fact>) -> String {
 ///
 /// The attributes are removed rather than copied through, because what the macro writes is an
 /// ordinary Rust function and `#[js(..)]` is not an attribute rustc knows.
-fn take_slots(signature: &mut Signature) -> syn::Result<BTreeMap<Slot, SlotFacts>> {
+fn take_slots(signature: &mut Signature) -> syn::Result<BTreeMap<Slot, NonEmptySlotFacts>> {
     let mut slots = BTreeMap::new();
     let inputs = signature.inputs.span();
     for (index, argument) in signature.inputs.iter_mut().enumerate() {
@@ -484,7 +761,10 @@ fn take_slots(signature: &mut Signature) -> syn::Result<BTreeMap<Slot, SlotFacts
 }
 
 /// The marker functions a block expands to.
-fn expand(module: &str, block: &ItemForeignMod) -> syn::Result<proc_macro2::TokenStream> {
+fn expand(
+    module: Option<&ModuleSpecifier>,
+    block: &ItemForeignMod,
+) -> syn::Result<proc_macro2::TokenStream> {
     let mut out = proc_macro2::TokenStream::new();
     for item in &block.items {
         let ForeignItem::Fn(function) = item else {
@@ -505,18 +785,18 @@ fn expand(module: &str, block: &ItemForeignMod) -> syn::Result<proc_macro2::Toke
 
 /// Parsed parts of one `#[js_extern]` / `js_bindings!` function declaration before validation.
 struct ParsedDecl<'a> {
-    module: &'a str,
+    block_module: Option<&'a ModuleSpecifier>,
     js: JsAttr,
     kept_attrs: Vec<&'a Attribute>,
     visibility: &'a Visibility,
     signature: Signature,
-    slots: BTreeMap<Slot, SlotFacts>,
+    slots: BTreeMap<Slot, NonEmptySlotFacts>,
 }
 
 impl<'a> ParsedDecl<'a> {
     /// Extracts `#[js(..)]` and parameter slot attributes from one declaration's parts.
     fn from_parts(
-        module: &'a str,
+        block_module: Option<&'a ModuleSpecifier>,
         attrs: &'a [Attribute],
         visibility: &'a Visibility,
         signature: &Signature,
@@ -543,12 +823,12 @@ impl<'a> ParsedDecl<'a> {
             )
         })?;
 
-        Self::from_js_attr(module, js, kept_attrs, visibility, signature)
+        Self::from_js_attr(block_module, js, kept_attrs, visibility, signature)
     }
 
     /// Constructs a [`ParsedDecl`] from a pre-parsed [`JsAttr`] and extracts parameter slot facts.
     fn from_js_attr(
-        module: &'a str,
+        block_module: Option<&'a ModuleSpecifier>,
         js: JsAttr,
         kept_attrs: Vec<&'a Attribute>,
         visibility: &'a Visibility,
@@ -564,7 +844,7 @@ impl<'a> ParsedDecl<'a> {
         }
 
         Ok(Self {
-            module,
+            block_module,
             js,
             kept_attrs,
             visibility,
@@ -573,58 +853,25 @@ impl<'a> ParsedDecl<'a> {
         })
     }
 
-    /// Validates shape, return kind, root, name, and arity, returning the wire [`Descriptor`].
+    /// Validates signature return type, name, and arity, returning the wire [`Descriptor`].
     fn into_descriptor(self) -> syn::Result<Descriptor> {
         let js = self.js;
         let signature = &self.signature;
         let ident = &signature.ident;
 
-        if js.variadic && !js.shape.supports_variadic() {
+        if js.shape.is_fallible() && !returns_result_js_value(signature) {
             return Err(syn::Error::new(
-                ident.span(),
-                "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
+                signature.output.span(),
+                "a `fallible` declaration returns `Result<T, JsValue>`",
             ));
         }
-        if js.nullable && !js.shape.returns_a_value() {
-            return Err(syn::Error::new(
-                ident.span(),
-                "`nullable` describes a returned value, and this shape returns none",
-            ));
-        }
-        if js.fallible
-            && !matches!(
-                js.shape,
-                Shape::Call | Shape::New | Shape::Method | Shape::ComputedMethod | Shape::Get
-            )
-        {
-            return Err(syn::Error::new(
-                ident.span(),
-                "`fallible` applies to a call, construction, method or property read",
-            ));
-        }
-        let return_kind = match (js.nullable, js.fallible) {
-            (true, true) => {
-                return Err(syn::Error::new(
-                    ident.span(),
-                    "`fallible` and `nullable` cannot describe the same declaration",
-                ));
-            }
-            (true, false) => ReturnKind::Nullable,
-            (false, true) => {
-                if !returns_result_js_value(signature) {
-                    return Err(syn::Error::new(
-                        signature.output.span(),
-                        "a `fallible` declaration returns `Result<T, JsValue>`",
-                    ));
-                }
-                ReturnKind::Fallible
-            }
-            (false, false) => ReturnKind::Plain,
-        };
+
+        let coarse_shape = js.shape.shape();
+        let variadic = js.shape.is_variadic();
 
         // An index off the receiver itself needs no path; everything else defaults to the Rust
         // name, which is what makes the common declaration a one liner.
-        let name = match (js.shape, js.name) {
+        let name = match (coarse_shape, js.name) {
             (Shape::Index | Shape::IndexSet | Shape::Has | Shape::ComputedMethod, None) => {
                 String::new()
             }
@@ -638,25 +885,11 @@ impl<'a> ParsedDecl<'a> {
             ));
         }
 
-        // `global` is a root, so it replaces the block's module rather than sitting beside it: a
-        // browser global inside a block that names a package is exactly what the dashboard
-        // declares.
-        let root_spec = if js.global {
-            RootSpec::Global
-        } else {
-            let resolved = js.module.as_deref().unwrap_or(self.module);
-            if resolved.is_empty() {
-                RootSpec::Default
-            } else {
-                RootSpec::Module(resolved.to_owned())
-            }
-        };
+        let target = RootTarget::resolve_decl(js.root.as_ref(), self.block_module);
+        let op = js.shape.into_js_op(target);
 
         let descriptor = Descriptor {
-            shape: js.shape,
-            return_kind,
-            root_spec,
-            variadic: js.variadic,
+            op,
             name,
             slots: self.slots,
         };
@@ -673,7 +906,7 @@ impl<'a> ParsedDecl<'a> {
         let arguments = signature.inputs.len();
         let required = descriptor.required_arguments();
         if arguments < required {
-            let takes = match (descriptor.acts_on_argument(), js.shape) {
+            let takes = match (descriptor.acts_on_argument(), coarse_shape) {
                 (true, Shape::Index) => "the value it indexes and the key",
                 (true, Shape::IndexSet) => "the value it indexes, the key and the value to write",
                 (true, Shape::Has | Shape::ComputedMethod) => "the receiver and the key",
@@ -691,19 +924,19 @@ impl<'a> ParsedDecl<'a> {
             ));
         }
         let passed = arguments - required;
-        if js.variadic && passed == 0 {
+        if variadic && passed == 0 {
             return Err(syn::Error::new(
                 signature.inputs.span(),
                 "`#[js(variadic)]` requires at least one trailing argument to spread",
             ));
         }
-        if js.shape == Shape::Has && passed != 0 {
+        if coarse_shape == Shape::Has && passed != 0 {
             return Err(syn::Error::new(
                 signature.inputs.span(),
                 "a `has` declaration takes only its receiver and key",
             ));
         }
-        if js.shape == Shape::ComputedMethod && !js.variadic && passed > 2 {
+        if coarse_shape == Shape::ComputedMethod && !variadic && passed > 2 {
             return Err(syn::Error::new(
                 signature.inputs.span(),
                 "a `computed_method` declaration takes at most two method arguments",
@@ -795,12 +1028,12 @@ fn emit_marker(
 
 /// One declaration, as the marker function that carries its descriptor.
 pub(crate) fn marker(
-    module: &str,
+    block_module: Option<&ModuleSpecifier>,
     attrs: &[Attribute],
     visibility: &Visibility,
     signature: &Signature,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let decl = ParsedDecl::from_parts(module, attrs, visibility, signature)?;
+    let decl = ParsedDecl::from_parts(block_module, attrs, visibility, signature)?;
     let kept_attrs = decl.kept_attrs.clone();
     let visibility = decl.visibility;
     let cleaned_signature = decl.signature.clone();
@@ -816,13 +1049,13 @@ pub(crate) fn marker(
 /// Validates a pre-built [`JsAttr`] against `signature` and emits a private marker function item
 /// suitable for embedding inside an inherent `impl` method body.
 pub(crate) fn inline_marker(
-    module: &str,
+    block_module: Option<&ModuleSpecifier>,
     js: JsAttr,
     signature: &Signature,
     display_name: &str,
 ) -> syn::Result<proc_macro2::TokenStream> {
     let vis = Visibility::Inherited;
-    let decl = ParsedDecl::from_js_attr(module, js, Vec::new(), &vis, signature)?;
+    let decl = ParsedDecl::from_js_attr(block_module, js, Vec::new(), &vis, signature)?;
     let cleaned_signature = decl.signature.clone();
     let descriptor = decl.into_descriptor()?;
     Ok(emit_marker_fn(
@@ -897,7 +1130,8 @@ mod tests {
             ForeignItem::Fn(function) => function,
             _ => panic!("the fixture declares a function"),
         };
-        marker(module, &function.attrs, &function.vis, &function.sig)
+        let spec = ModuleSpecifier::new(module);
+        marker(spec.as_ref(), &function.attrs, &function.vis, &function.sig)
             .map(|tokens| {
                 let text = tokens.to_string();
                 let start = text.find("rcgjs.ext.").expect("the section is written");
@@ -1274,7 +1508,8 @@ mod tests {
         let ForeignItem::Fn(function) = &block.items[0] else {
             panic!()
         };
-        let error = marker("m.js", &function.attrs, &function.vis, &function.sig)
+        let spec = ModuleSpecifier::new("m.js");
+        let error = marker(spec.as_ref(), &function.attrs, &function.vis, &function.sig)
             .unwrap_err()
             .to_string();
         assert!(error.contains("needs a `#[js(..)]`"), "{error}");
@@ -1375,7 +1610,8 @@ mod tests {
         let ForeignItem::Fn(function) = &block.items[0] else {
             panic!()
         };
-        let text = marker("chart.js", &function.attrs, &function.vis, &function.sig)
+        let spec = ModuleSpecifier::new("chart.js");
+        let text = marker(spec.as_ref(), &function.attrs, &function.vis, &function.sig)
             .unwrap()
             .to_string();
         assert!(
@@ -1540,7 +1776,7 @@ mod tests {
                 .strip_prefix(mires_marker_abi::descriptor::PREFIX)
                 .expect("descriptor prefix");
             let decoded = Descriptor::decode(body).expect("descriptor decodes cleanly");
-            assert!(decoded.variadic, "{source}");
+            assert!(decoded.is_variadic(), "{source}");
         }
 
         // Also verify `js_bindings!` accepts `variadic` cleanly.

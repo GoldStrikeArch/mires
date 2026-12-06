@@ -2,27 +2,29 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::Func;
 use mires_jsast::jsast::{self, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr,
-    JsFacts, LayoutFacts, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
-    RepresentationCandidate, TransparentField, TypeDescriptor, TypeId, TypeKind, TypeMeta,
-    VariantDescriptor,
+    AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts,
+    LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, RepresentationCandidate,
+    TransparentField, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
 };
 
 use crate::analysis::heap::HeapPlan;
 
-use super::classify::{classify, classify_return, ConvertMode, Dir, MarshalPlan, ReturnPlan};
+use super::classify::{
+    classify, classify_return, CodecHostKind, ConvertMode, Dir, MarshalPlan, ReturnPlan,
+};
 use super::helpers::MarshalEmitter;
 use super::{
-    build_js_export_wrapper, build_js_export_wrapper_with_checks,
-    build_js_export_wrapper_with_pool, lower_codec_from_js_body, lower_codec_to_js_body,
-    lower_export_out_body, lower_marshal_from_js_body, lower_marshal_to_js_body,
-    needs_js_export_wrapper, needs_js_export_wrapper_with_checks, needs_js_to_rust,
-    needs_rust_to_js, BoundaryCx, MarshalPool,
+    build_js_export_wrapper, build_js_export_wrapper_with_checks, lower_codec_from_js_body,
+    lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
+    lower_marshal_to_js_body, needs_js_export_wrapper, needs_js_export_wrapper_with_checks,
+    needs_js_to_rust, needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -33,55 +35,61 @@ fn wrap_js_export(
     formal_params: &[String],
     body: &mut Vec<Stmt>,
 ) -> HashSet<String> {
-    let mut pool = MarshalPool::new();
+    let mut recorder = MarshalRecorder::new();
     if func.sig.abi.spread.is_none() {
-        let in_mode = ConvertMode::export(Dir::JsToRust, false);
+        let in_mode = ConvertMode::export_in(false, false);
         for &arg_ty in &func.sig.arguments {
-            pool.record_type(cx, arg_ty, in_mode);
+            recorder.record_type(cx, arg_ty, in_mode);
         }
     }
-    let out_mode = ConvertMode::export(Dir::RustToJs, false);
+    let out_mode = ConvertMode::export_out(false);
     match classify_return(cx, func.sig.result) {
         ReturnPlan::Result(res) => {
             if !cx.table.is_zst(res.ok_ty) {
-                pool.record_type(cx, res.ok_ty, out_mode);
+                recorder.record_type(cx, res.ok_ty, out_mode);
             }
             if !cx.table.is_zst(res.err_ty) {
-                pool.record_type(cx, res.err_ty, out_mode);
+                recorder.record_type(cx, res.err_ty, out_mode);
             }
         }
         ReturnPlan::Zst => {}
-        ReturnPlan::Value(ty) => pool.record_type(cx, ty, out_mode),
+        ReturnPlan::Value(ty) => recorder.record_type(cx, ty, out_mode),
     }
 
-    let mut emitter = MarshalEmitter::new_in_place(cx, &mut pool);
+    let mut pool = recorder.finalize();
     let mut reassigned = HashSet::new();
+    {
+        let mut emitter = MarshalEmitter::new_in_place(cx, &mut pool);
 
-    if func.sig.abi.spread.is_none() {
-        let mut prelude = Vec::new();
-        for (param_name, &arg_ty) in formal_params.iter().zip(&func.sig.arguments) {
-            if needs_js_to_rust(cx, arg_ty) {
-                let converted = emitter.js_to_rust(jsast::id(param_name), arg_ty);
-                prelude.push(jsast::assign_stmt(jsast::id(param_name), converted));
-                reassigned.insert(param_name.clone());
+        if func.sig.abi.spread.is_none() {
+            let mut prelude = Vec::new();
+            for (param_name, &arg_ty) in formal_params.iter().zip(&func.sig.arguments) {
+                if needs_js_to_rust(cx, arg_ty) {
+                    let converted = emitter.js_to_rust(jsast::id(param_name), arg_ty);
+                    prelude.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(param_name),
+                        converted,
+                    ));
+                    reassigned.insert(param_name.clone());
+                }
+            }
+            if !prelude.is_empty() {
+                prelude.append(body);
+                *body = prelude;
             }
         }
-        if !prelude.is_empty() {
-            prelude.append(body);
-            *body = prelude;
+
+        match classify_return(cx, func.sig.result) {
+            ReturnPlan::Result(res) => emitter.rewrite_returns_result(body, &res),
+            ReturnPlan::Zst => {}
+            ReturnPlan::Value(ret_ty) if needs_rust_to_js(cx, ret_ty) => {
+                emitter.rewrite_returns_value(body, ret_ty);
+            }
+            ReturnPlan::Value(_) => {}
         }
     }
 
-    match classify_return(cx, func.sig.result) {
-        ReturnPlan::Result(res) => emitter.rewrite_returns_result(body, &res),
-        ReturnPlan::Zst => {}
-        ReturnPlan::Value(ret_ty) if needs_rust_to_js(cx, ret_ty) => {
-            emitter.rewrite_returns_value(body, ret_ty);
-        }
-        ReturnPlan::Value(_) => {}
-    }
-
-    let helpers = pool.take_helpers();
+    let helpers = pool.finish();
     if !helpers.is_empty() {
         let mut combined: Vec<Stmt> = helpers.into_iter().map(|(_, stmt)| stmt).collect();
         combined.append(body);
@@ -133,15 +141,7 @@ impl TestTypes {
             id,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
-            layout: LayoutFacts {
-                size: Some(0),
-                align: Some(1),
-                sized: true,
-                zst: true,
-                one_zst: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::zst(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -151,7 +151,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -165,13 +164,7 @@ impl TestTypes {
             id,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                align: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -181,7 +174,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -191,28 +183,15 @@ impl TestTypes {
 
     fn int(&mut self, signed: bool, bits: u32) -> TypeId {
         let id = self.id();
-        let bytes = u64::from(bits / 8);
+        let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let bytes = u64::from(width.bytes());
         self.insert(TypeDescriptor {
             id,
             name: None,
-            kind: TypeKind::Integer { signed, bits },
-            layout: LayoutFacts {
-                size: Some(bytes),
-                align: Some(bytes),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
             js: JsFacts {
-                int: Some(IntFacts {
-                    signed,
-                    bits,
-                    repr: if bits > 32 {
-                        IntRepr::BigInt
-                    } else {
-                        IntRepr::Number
-                    },
-                }),
+                int: Some(IntFacts { signed, width }),
                 is_indirect: false,
                 needs_clone: false,
                 crosses_transparent_union: false,
@@ -220,12 +199,51 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
-                byte_element: bits == 8,
+                byte_element: width == rcgjs_object::jir::types::IntWidth::W8,
                 fields: Vec::new(),
             },
         })
+    }
+
+    fn split_enum_repr(
+        repr: EnumRepr,
+    ) -> (
+        rcgjs_object::jir::types::WireEnumRepr,
+        Option<rcgjs_object::jir::types::SpecializedEnumRepr>,
+    ) {
+        use rcgjs_object::jir::types::{SpecializedEnumRepr, WireEnumRepr};
+        match repr {
+            EnumRepr::Number { width, signed } => (WireEnumRepr::Number { width, signed }, None),
+            EnumRepr::Tag { fieldless } => (WireEnumRepr::Tag { fieldless }, None),
+            EnumRepr::State => (WireEnumRepr::State, None),
+            EnumRepr::IntTag { fieldless } => (
+                WireEnumRepr::Tag { fieldless },
+                Some(SpecializedEnumRepr::IntTag { fieldless }),
+            ),
+            EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                }),
+            ),
+            EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::SentinelNiche {
+                    none_variant,
+                    some_variant,
+                    some_field,
+                }),
+            ),
+        }
     }
 
     fn host_value(&mut self, u32_ty: TypeId) -> TypeId {
@@ -244,29 +262,18 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::HostAny,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: BoundaryKind::HostAny,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -279,7 +286,6 @@ impl TestTypes {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -294,7 +300,6 @@ impl TestTypes {
             name: None,
             kind: TypeKind::Str,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -304,7 +309,6 @@ impl TestTypes {
                 peeled: str_id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -318,13 +322,7 @@ impl TestTypes {
                 pointee: str_id,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -334,7 +332,6 @@ impl TestTypes {
                 peeled: ref_id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(PointerForm::Str),
                 byte_element: false,
                 fields: Vec::new(),
@@ -349,7 +346,6 @@ impl TestTypes {
             name: None,
             kind: TypeKind::Slice(elem),
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -359,7 +355,6 @@ impl TestTypes {
                 peeled: slice_id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -373,13 +368,7 @@ impl TestTypes {
                 pointee: slice_id,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -389,7 +378,6 @@ impl TestTypes {
                 peeled: ref_id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(PointerForm::FatSlice),
                 byte_element: false,
                 fields: Vec::new(),
@@ -403,47 +391,40 @@ impl TestTypes {
         let s_none = self.interns.intern_str("None");
         let s_some = self.interns.intern_str("Some");
         let s_0 = self.interns.intern_str("_0");
+        let (wire_repr, spec_repr) = Self::split_enum_repr(repr);
         self.insert(TypeDescriptor {
             id,
             name: None,
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_none,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_some,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(s_0),
-                            ty: inner,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::Option,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: !repr.is_null_or_sentinel_niche(),
@@ -452,13 +433,16 @@ impl TestTypes {
                 transparent: None,
                 peeled: id,
                 unsized_tail: None,
-                enum_repr: Some(repr),
-                is_primitive_enum: false,
+                enum_repr: Some(wire_repr),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
             },
-        })
+        });
+        if let Some(spec) = spec_repr {
+            self.interns.types.set_specialized_enum_repr(id, spec);
+        }
+        id
     }
 
     fn result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
@@ -473,45 +457,37 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![ok, err],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_ok,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(s_0),
-                            ty: ok,
-                            offset: 0,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: true,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_err,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(s_0),
-                            ty: err,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: ok,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: err,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::Result,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(16),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::Result,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -520,8 +496,7 @@ impl TestTypes {
                 transparent: None,
                 peeled: id,
                 unsized_tail: None,
-                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-                is_primitive_enum: false,
+                enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -538,13 +513,7 @@ impl TestTypes {
                 pointee: elem,
                 mutable: true,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -554,7 +523,6 @@ impl TestTypes {
                 peeled: ptr_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
                 fields: Vec::new(),
@@ -588,30 +556,19 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_vec,
                     fields: fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    boundary_kind: BoundaryKind::Vec,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                candidate: RepresentationCandidate::Vec,
-                allocator: AllocatorIdentity::Global,
-                boundary_kind: BoundaryKind::Vec,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -621,7 +578,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields,
@@ -646,30 +602,19 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_string,
                     fields: fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    candidate: RepresentationCandidate::String,
+                    allocator: AllocatorIdentity::Global,
+                    boundary_kind: BoundaryKind::String,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                candidate: RepresentationCandidate::String,
-                allocator: AllocatorIdentity::Global,
-                boundary_kind: BoundaryKind::String,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -679,7 +624,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields,
@@ -706,24 +650,16 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_name,
                     fields: fds.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some((fields.len().max(1) * 4) as u64),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(
+                (fields.len().max(1) * 4) as u64,
+                std::num::NonZeroU64::new(4).unwrap(),
+            ),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -733,7 +669,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: fds,
@@ -756,13 +691,10 @@ impl TestTypes {
             id,
             name: None,
             kind: TypeKind::Tuple(elems.clone()),
-            layout: LayoutFacts {
-                size: Some((elems.len().max(1) * 4) as u64),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(
+                (elems.len().max(1) * 4) as u64,
+                std::num::NonZeroU64::new(4).unwrap(),
+            ),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -772,7 +704,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields,
@@ -789,13 +720,7 @@ impl TestTypes {
                 pointee,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -805,7 +730,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(form),
                 byte_element: false,
                 fields: Vec::new(),
@@ -822,13 +746,7 @@ impl TestTypes {
                 pointee,
                 mutable: true,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -838,7 +756,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
                 fields: Vec::new(),
@@ -863,29 +780,18 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::TypedPromise,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: BoundaryKind::TypedPromise,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -898,7 +804,6 @@ impl TestTypes {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -930,34 +835,23 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: v_name,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
-            },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: if variant_name == "JsBTreeMapEntries" {
-                    BoundaryKind::JsBTreeMapEntries
-                } else {
-                    BoundaryKind::JsMapEntries
                 },
-                ..TypeMeta::default()
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: if variant_name == "JsBTreeMapEntries" {
+                        BoundaryKind::JsBTreeMapEntries
+                    } else {
+                        BoundaryKind::JsMapEntries
+                    },
+                    ..Default::default()
+                },
             },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -970,7 +864,6 @@ impl TestTypes {
                 peeled: vec_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -1001,58 +894,47 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def: slot_def,
                 args: vec![key_ty, val_ty],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_empty,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_tomb,
-                        fields: Vec::new(),
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_occ,
-                        fields: vec![
-                            FieldDescriptor {
-                                key: FieldKey::Name(s_hash),
-                                ty: u64_ty,
-                                offset: 0,
-                            },
-                            FieldDescriptor {
-                                key: FieldKey::Name(s_key),
-                                ty: key_ty,
-                                offset: 8,
-                            },
-                            FieldDescriptor {
-                                key: FieldKey::Name(s_val),
-                                ty: val_ty,
-                                offset: 16,
-                            },
-                        ],
-                        logical_discr: 2,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_empty,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_tomb,
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                        VariantDescriptor {
+                            name: s_occ,
+                            fields: vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_hash),
+                                    ty: u64_ty,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_key),
+                                    ty: key_ty,
+                                    offset: 8,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_val),
+                                    ty: val_ty,
+                                    offset: 16,
+                                },
+                            ],
+                            logical_discr: 2,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(24),
-                align: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1061,13 +943,15 @@ impl TestTypes {
                 transparent: None,
                 peeled: slot_id,
                 unsized_tail: None,
-                enum_repr: Some(slot_repr),
-                is_primitive_enum: false,
+                enum_repr: Some(Self::split_enum_repr(slot_repr).0),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
             },
         });
+        if let Some(spec) = Self::split_enum_repr(slot_repr).1 {
+            self.interns.types.set_specialized_enum_repr(slot_id, spec);
+        }
         let slots_vec = self.vec(slot_id, usize_ty, unit_ty);
         let id = self.id();
         let def = self.def();
@@ -1104,28 +988,17 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty, unit_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_hm,
                     fields: fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::StdHashMap,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(24),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::StdHashMap,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1135,7 +1008,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields,
@@ -1160,29 +1032,18 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![key_ty, val_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_hm,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::HostHashMap,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: BoundaryKind::HostHashMap,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1195,7 +1056,6 @@ impl TestTypes {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -1219,30 +1079,19 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![inner],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_box,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    allocator: AllocatorIdentity::Global,
+                    boundary_kind: BoundaryKind::Box,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                allocator: AllocatorIdentity::Global,
-                boundary_kind: BoundaryKind::Box,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1255,7 +1104,6 @@ impl TestTypes {
                 peeled: ptr_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: Some(PointerForm::Slot),
                 byte_element: false,
                 fields: vec![field],
@@ -1285,34 +1133,23 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: v_name,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
-            },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: if variant_name == "JsBTreeSetEntries" {
-                    BoundaryKind::JsBTreeSetEntries
-                } else {
-                    BoundaryKind::JsSetEntries
                 },
-                ..TypeMeta::default()
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: if variant_name == "JsBTreeSetEntries" {
+                        BoundaryKind::JsBTreeSetEntries
+                    } else {
+                        BoundaryKind::JsSetEntries
+                    },
+                    ..Default::default()
+                },
             },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1325,7 +1162,6 @@ impl TestTypes {
                 peeled: vec_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -1357,28 +1193,17 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty, unit_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_hs,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::StdHashSet,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(24),
-                align: Some(4),
-                sized: true,
-                needs_drop: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::StdHashSet,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(rcgjs_object::jir::types::DropKind::Structural),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1388,7 +1213,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -1413,29 +1237,18 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: vec![elem_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_hs,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::HostHashSet,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: BoundaryKind::HostHashSet,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1448,7 +1261,6 @@ impl TestTypes {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -1471,27 +1283,16 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def: cell_def,
                 args: vec![opt_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_cell,
                     fields: vec![cell_field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1504,7 +1305,6 @@ impl TestTypes {
                 peeled: opt_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![cell_field],
@@ -1526,27 +1326,16 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def: entry_def,
                 args: vec![val_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_entry,
                     fields: vec![entry_field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary: PinnedBoundary::Host,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary: PinnedBoundary::Host,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1556,7 +1345,6 @@ impl TestTypes {
                 peeled: entry_id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![entry_field],
@@ -1582,7 +1370,6 @@ fn dummy_func(args: Vec<TypeId>, result: TypeId) -> Func {
                 ..AbiSignature::default()
             },
         },
-        params: Vec::new(),
         values: rcgjs_object::index_vec::IndexVec::new(),
         cells: rcgjs_object::index_vec::IndexVec::new(),
         blocks: rcgjs_object::index_vec::IndexVec::new(),
@@ -1632,8 +1419,7 @@ fn identity_types_emit_zero_wrapper_overhead() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     for ty in [unit, b, i32_ty, js_val, str_ref, point] {
         assert!(!needs_js_to_rust(&cx, ty));
@@ -1671,8 +1457,7 @@ fn option_tagged_and_niche_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
 
     // Tagged Option<i32>: JS undefined/null <-> { TAG: "None" }, 42 <-> { TAG: "Some", _0: 42 }
@@ -1752,8 +1537,7 @@ fn result_ok_and_err_throw_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let func = dummy_func(vec![bool_ty, str_ty], res_ty);
@@ -1848,8 +1632,11 @@ fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            bstr,
-            fat_str: false,
+            str_repr: if bstr {
+                crate::lower::StrWireRepr::Bytes
+            } else {
+                crate::lower::StrWireRepr::Utf16
+            },
         };
         let func = dummy_func(vec![str_ty], str_ty);
         let mut body = vec![jsast::ret(jsast::id("s"))];
@@ -1870,13 +1657,12 @@ fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &raw_heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     let f_drop = dummy_func(vec![str_ty], unit);
     let mut b_drop = vec![
         jsast::expr_stmt(jsast::rt_call(
-            "dealloc",
+            ShimHelper::Dealloc.name(),
             vec![
                 jsast::member(
                     jsast::member(
@@ -1926,8 +1712,11 @@ fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap,
-            bstr,
-            fat_str: false,
+            str_repr: if bstr {
+                crate::lower::StrWireRepr::Bytes
+            } else {
+                crate::lower::StrWireRepr::Utf16
+            },
         };
         let func = dummy_func(vec![ty], ty);
         let mut body = vec![jsast::ret(jsast::id("v"))];
@@ -1946,17 +1735,13 @@ fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &native_heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     let f_slice = dummy_func(vec![slice_i32], i32_ty);
     let mut b_slice = vec![jsast::ret(jsast::binary(
         jsast::BinOp::Add,
-        jsast::member(jsast::id("xs"), "$l"),
-        jsast::index(
-            jsast::member(jsast::id("xs"), "$b"),
-            jsast::member(jsast::id("xs"), "$o"),
-        ),
+        ptr::slot_len(jsast::id("xs")),
+        ptr::slot_element(jsast::id("xs")),
     ))];
     let reassigned = wrap_js_export(&cx_slice, &f_slice, &["xs".to_owned()], &mut b_slice);
     assert!(reassigned.contains("xs"));
@@ -1994,8 +1779,7 @@ fn parse_options_struct_with_optional_bools_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     assert!(needs_js_to_rust(&cx, opts_struct));
     assert!(needs_rust_to_js(&cx, opts_struct));
@@ -2078,50 +1862,39 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
         kind: TypeKind::Adt {
             def: action_def,
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: s_empty,
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: s_rename,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(s_0),
-                        ty: str_ty,
-                        offset: 0,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: s_set_flag,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(s_flag),
-                        ty: opt_bool,
-                        offset: 0,
-                    }],
-                    logical_discr: 2,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_empty,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_rename,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: str_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: s_set_flag,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_flag),
+                            ty: opt_bool,
+                            offset: 0,
+                        }],
+                        logical_discr: 2,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(16),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -2130,8 +1903,7 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
             transparent: None,
             peeled: action_id,
             unsized_tail: None,
-            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-            is_primitive_enum: false,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2159,8 +1931,7 @@ fn structured_result_error_and_payload_enum_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let f_struct_err = dummy_func(vec![bool_ty, err_struct], res_struct_err);
@@ -2289,8 +2060,7 @@ fn export_out_body_handles_unit_plain_and_result_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     // TypedPromise and raw *mut T are identity at the JS export boundary.
@@ -2385,15 +2155,13 @@ fn map_entries_and_hashmap_marshaling_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &native_heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let cx_raw = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &raw_heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
 
     assert!(needs_js_to_rust(&cx_native, entries_str_i32));
@@ -2547,8 +2315,8 @@ fn map_entries_and_hashmap_marshaling_in_node() {
 fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{
-        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
-        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+        BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee, DirectItemRef, FnBody,
+        Local, LocalId, LocalRole, Place, Terminator, Unwind,
     };
 
     let mut tt = TestTypes::new();
@@ -2564,7 +2332,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
     // `JsValue::undefined()`). `BodySemantic::JsExportOut` MUST short-circuit before lowering
     // this MIR so `never_emit_dummy_callee` is absent from both JS and `refs`, while `__rt`
     // (needed for `bstr_out` / `bytes_str`) IS recorded in `refs`.
-    let body = Body {
+    let body = Body::Function(FnBody {
         item: ItemId {
             definition: DefinitionId {
                 crate_id: 1,
@@ -2572,60 +2340,49 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
             },
             instantiation: 1,
         },
-        kind: BodyKind::Function {
-            locals: rcgjs_object::index_vec::IndexVec::from(vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: js_val,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: str_ty,
-                },
-            ]),
-            blocks: rcgjs_object::index_vec::IndexVec::from(vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: unit,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Direct {
-                            item: ItemId {
-                                definition: DefinitionId {
-                                    crate_id: 1,
-                                    local_hash: 100,
-                                },
-                                instantiation: 1,
+        locals: rcgjs_object::index_vec::IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: js_val,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: str_ty,
+            },
+        ]),
+        blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 100,
                             },
-                            link_name: dummy_callee,
+                            instantiation: 1,
                         },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: Vec::new(),
-                        destination: Place {
-                            local: LocalId(0),
-                            projection: Vec::new(),
-                            ty: js_val,
-                        },
-                        target: Some(BlockId(1)),
-                        unwind: Unwind::Continue,
-                        track_caller: rcgjs_object::jir::origin::CallerLocation::None,
-                        host: None,
+                        link_name: dummy_callee,
                     }),
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                },
-            ]),
-        },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: Vec::new(),
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: js_val,
+                    },
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
         semantic: BodySemantic::JsExportOut,
         signature: Signature {
             arguments: vec![str_ty],
@@ -2636,7 +2393,7 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
                 ..AbiSignature::default()
             },
         },
-    };
+    });
 
     let heap = HeapPlan {
         typed_heap_enabled: true,
@@ -2646,31 +2403,11 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
     };
     let opts = crate::opts::Opts::default();
     let name = JsName::new("__mires_export_out$h0123456789abcdef".to_owned());
-    let summary = rcgjs_object::jir::summary::ItemSummary {
-        key: rcgjs_object::jir::summary::SemanticKey {
-            link_name: name.as_str().to_owned(),
-            item: Some(body.item),
-        },
-        body_hash: None,
-        semantic_hash: None,
-        availability: rcgjs_object::jir::summary::Availability::Available,
-        deps: Vec::new(),
-        abi: Some(body.signature.abi),
-        physical: None,
-        kind: rcgjs_object::object::ItemKind::Fn,
-        linkage: rcgjs_object::object::Linkage::internal(),
-        order: None,
-        dts: false,
-        fallback: rcgjs_object::object::BlobRef {
-            offset: 0,
-            clen: 0,
-            ulen: 0,
-        },
-        body: None,
-        origin: None,
-        estimated_bytes: 0,
-        class: rcgjs_object::jir::summary::ItemClass::empty(),
-    };
+    let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+        name.clone(),
+        Some(body.item()),
+    )
+    .with_abi(Some(body.as_fn().unwrap().signature.abi));
     let input = crate::lower::LowerInput {
         name: &name,
         body: &body,
@@ -2682,16 +2419,16 @@ fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
         items: crate::lower::js::host::EMPTY_ITEMS,
         drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
         vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-        spills: &[],
-        abi: None,
+        phase: crate::lower::LoweringPhase::Final {
+            abi: None,
+            bigints: None,
+        },
         call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-        bigints: None,
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: Some(&heap),
         nested_clone: crate::lower::NestedClone::default(),
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
         track_panic_unwind: false,
-        final_lowering: true,
     };
     let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
     let printed = jsast::stmt_to_string(&lowered.decl);
@@ -2740,15 +2477,13 @@ fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_default,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     let cx_bstr = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_native,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     // Identity-only signature under UTF-16 emits zero wrapper (None).
@@ -2863,62 +2598,51 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
         kind: TypeKind::Adt {
             def: expr_def,
             args: Vec::new(),
-            form: NominalForm::Enum,
-            variants: vec![
-                VariantDescriptor {
-                    name: s_lit,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(s_0),
-                        ty: i32_ty,
-                        offset: 0,
-                    }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: s_neg,
-                    fields: vec![FieldDescriptor {
-                        key: FieldKey::Name(s_0),
-                        ty: box_expr,
-                        offset: 0,
-                    }],
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: s_add,
-                    fields: vec![
-                        FieldDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_lit,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: i32_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_neg,
+                        fields: vec![FieldDescriptor {
                             key: FieldKey::Name(s_0),
                             ty: box_expr,
                             offset: 0,
-                        },
-                        FieldDescriptor {
-                            key: FieldKey::Name(s_1),
-                            ty: box_expr,
-                            offset: 4,
-                        },
-                    ],
-                    logical_discr: 2,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ],
-            niche: None,
+                        }],
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: s_add,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: box_expr,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_1),
+                                ty: box_expr,
+                                offset: 4,
+                            },
+                        ],
+                        logical_discr: 2,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(12),
-            align: Some(4),
-            sized: true,
-            needs_drop: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(rcgjs_object::jir::types::DropKind::Structural),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -2927,8 +2651,7 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
             transparent: None,
             peeled: expr_id,
             unsized_tail: None,
-            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-            is_primitive_enum: false,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2964,30 +2687,27 @@ fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            bstr: typed_heap,
-            fat_str: false,
+            str_repr: if typed_heap {
+                crate::lower::StrWireRepr::Bytes
+            } else {
+                crate::lower::StrWireRepr::Utf16
+            },
         };
-        let mut pool = MarshalPool::new();
-        pool.record_signature(&cx, &sig);
-        pool.record_signature(&cx, &zst_sig);
+        let mut recorder = MarshalRecorder::new();
+        recorder.record_signature(&cx, &sig);
+        recorder.record_signature(&cx, &zst_sig);
+        let mut pool = recorder.finalize();
         let export_name = format!("roundtrip_{label}");
         let inner_name = format!("inner_{label}");
-        let decl = build_js_export_wrapper_with_pool(
-            &cx,
-            &export_name,
-            &inner_name,
-            &sig,
-            None,
-            &mut pool,
-        )
-        .expect("recursive ExprTree wrapper emitted");
+        let decl = pool
+            .build_export_wrapper(&cx, &export_name, &inner_name, &sig, None)
+            .expect("recursive ExprTree wrapper emitted");
         let zst_name = format!("zst_{label}");
         let zst_inner = format!("zst_inner_{label}");
-        let zst_decl = build_js_export_wrapper_with_pool(
-            &cx, &zst_name, &zst_inner, &zst_sig, None, &mut pool,
-        )
-        .expect("Box<()> wrapper emitted");
-        let helpers = pool.take_helpers();
+        let zst_decl = pool
+            .build_export_wrapper(&cx, &zst_name, &zst_inner, &zst_sig, None)
+            .expect("Box<()> wrapper emitted");
+        let helpers = pool.finish();
         assert!(
             helpers.iter().any(|(n, _)| n.starts_with("$m_in_")),
             "expected recursive JS->Rust helper for ExprTree ({label})"
@@ -3080,8 +2800,7 @@ fn set_entries_std_hashset_and_host_hashset_roundtrip_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_native,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let set_str_sig = Signature {
@@ -3192,8 +2911,7 @@ fn shared_marshal_pool_deduplicates_helpers_across_exports() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let sig = Signature {
         arguments: vec![user],
@@ -3204,17 +2922,21 @@ fn shared_marshal_pool_deduplicates_helpers_across_exports() {
         },
     };
 
-    let mut pool = MarshalPool::new();
-    pool.record_signature(&cx, &sig);
-    pool.record_signature(&cx, &sig);
-    pool.record_signature(&cx, &sig);
-    let w1 = build_js_export_wrapper_with_pool(&cx, "export_a", "id_rs", &sig, None, &mut pool)
+    let mut recorder = MarshalRecorder::new();
+    recorder.record_signature(&cx, &sig);
+    recorder.record_signature(&cx, &sig);
+    recorder.record_signature(&cx, &sig);
+    let mut pool = recorder.finalize();
+    let w1 = pool
+        .build_export_wrapper(&cx, "export_a", "id_rs", &sig, None)
         .expect("export_a");
-    let w2 = build_js_export_wrapper_with_pool(&cx, "export_b", "id_rs", &sig, None, &mut pool)
+    let w2 = pool
+        .build_export_wrapper(&cx, "export_b", "id_rs", &sig, None)
         .expect("export_b");
-    let w3 = build_js_export_wrapper_with_pool(&cx, "export_c", "id_rs", &sig, None, &mut pool)
+    let w3 = pool
+        .build_export_wrapper(&cx, "export_c", "id_rs", &sig, None)
         .expect("export_c");
-    let helpers = pool.take_helpers();
+    let helpers = pool.finish();
     let in_helpers: Vec<_> = helpers
         .iter()
         .filter(|(n, _)| n.starts_with("$m_in_"))
@@ -3314,13 +3036,12 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
-    let in_utf16 = ConvertMode::export(Dir::JsToRust, false);
-    let in_bstr = ConvertMode::export(Dir::JsToRust, true);
-    let out_bstr = ConvertMode::export(Dir::RustToJs, true);
+    let in_utf16 = ConvertMode::export_in(false, false);
+    let in_bstr = ConvertMode::export_in(true, false);
+    let out_bstr = ConvertMode::export_out(true);
 
     assert!(classify(&cx, unit, in_utf16).1.is_identity());
     assert!(classify(&cx, id_struct, in_utf16).1.is_identity());
@@ -3489,8 +3210,13 @@ fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            bstr,
-            fat_str,
+            str_repr: if fat_str {
+                crate::lower::StrWireRepr::FatSlice
+            } else if bstr {
+                crate::lower::StrWireRepr::Bytes
+            } else {
+                crate::lower::StrWireRepr::Utf16
+            },
         };
         assert!(needs_js_to_rust(&cx, host_hm));
         assert!(needs_rust_to_js(&cx, host_hm));
@@ -3576,8 +3302,7 @@ fn host_hashmap_i32_struct_null_niche_and_cross_cgu_fallback_in_node() {
         table: &tt_niche.interns.types,
         interns: &tt_niche.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let sig_niche = Signature {
         arguments: vec![hm_niche],
@@ -3606,8 +3331,7 @@ fn host_hashmap_i32_struct_null_niche_and_cross_cgu_fallback_in_node() {
         table: &tt_fb.interns.types,
         interns: &tt_fb.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let sig_fb = Signature {
         arguments: vec![hm_fb],
@@ -3728,8 +3452,13 @@ fn host_hashset_string_and_i32_js_to_rust_in_node() {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap,
-            bstr,
-            fat_str,
+            str_repr: if fat_str {
+                crate::lower::StrWireRepr::FatSlice
+            } else if bstr {
+                crate::lower::StrWireRepr::Bytes
+            } else {
+                crate::lower::StrWireRepr::Utf16
+            },
         };
         assert!(needs_js_to_rust(&cx, hs_str));
         assert!(needs_js_to_rust(&cx, hs_i32));
@@ -3825,8 +3554,7 @@ fn host_hashmap_and_hashset_nested_in_struct_option_and_hoisted_pool_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     assert!(needs_js_to_rust(&cx, config));
@@ -3859,28 +3587,23 @@ fn host_hashmap_and_hashset_nested_in_struct_option_and_hoisted_pool_in_node() {
         },
     };
 
-    let mut pool = MarshalPool::new();
-    pool.record_signature(&cx, &cfg_sig);
-    pool.record_signature(&cx, &opt_sig);
-    pool.record_signature(&cx, &set_pair_sig);
+    let mut recorder = MarshalRecorder::new();
+    recorder.record_signature(&cx, &cfg_sig);
+    recorder.record_signature(&cx, &opt_sig);
+    recorder.record_signature(&cx, &set_pair_sig);
 
-    let w_cfg =
-        build_js_export_wrapper_with_pool(&cx, "echo_cfg", "id_rs", &cfg_sig, None, &mut pool)
-            .expect("cfg wrapper");
-    let w_opt =
-        build_js_export_wrapper_with_pool(&cx, "echo_opt_hm", "id_rs", &opt_sig, None, &mut pool)
-            .expect("opt_hm wrapper");
-    let w_set = build_js_export_wrapper_with_pool(
-        &cx,
-        "first_set",
-        "first_rs",
-        &set_pair_sig,
-        None,
-        &mut pool,
-    )
-    .expect("set_pair wrapper");
+    let mut pool = recorder.finalize();
+    let w_cfg = pool
+        .build_export_wrapper(&cx, "echo_cfg", "id_rs", &cfg_sig, None)
+        .expect("cfg wrapper");
+    let w_opt = pool
+        .build_export_wrapper(&cx, "echo_opt_hm", "id_rs", &opt_sig, None)
+        .expect("opt_hm wrapper");
+    let w_set = pool
+        .build_export_wrapper(&cx, "first_set", "first_rs", &set_pair_sig, None)
+        .expect("set_pair wrapper");
 
-    let helpers = pool.take_helpers();
+    let helpers = pool.finish();
     let in_helpers: Vec<_> = helpers
         .iter()
         .filter(|(n, _)| n.starts_with("$m_in_"))
@@ -3980,8 +3703,7 @@ fn marshal_to_js_handles_thin_and_slot_refs_and_preserves_result_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let emit_fn = |name: &str, ty: TypeId| -> String {
@@ -4097,25 +3819,14 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
         kind: TypeKind::Adt {
             def: node_def,
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: s_node,
                 fields: node_fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(16),
-            align: Some(4),
-            sized: true,
-            needs_drop: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(rcgjs_object::jir::types::DropKind::Structural),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -4125,7 +3836,6 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
             peeled: node_id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: node_fields,
@@ -4143,8 +3853,7 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let fn_unit_in = jsast::stmt_to_string(&jsast::function(
@@ -4221,8 +3930,8 @@ fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in
 fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{
-        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
-        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+        BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee, DirectItemRef, FnBody,
+        Local, LocalId, LocalRole, Place, Terminator, Unwind,
     };
 
     let mut tt = TestTypes::new();
@@ -4239,7 +3948,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
     let dummy_callee = tt.interns.intern_str("never_emit_marshal_dummy");
 
     let make_body = |semantic: BodySemantic, arg_ty: TypeId, ret_ty: TypeId, hash: u64| -> Body {
-        Body {
+        Body::Function(FnBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -4247,60 +3956,49 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Function {
-                locals: rcgjs_object::index_vec::IndexVec::from(vec![
-                    Local {
-                        id: LocalId(0),
-                        role: LocalRole::Return,
-                        ty: ret_ty,
-                    },
-                    Local {
-                        id: LocalId(1),
-                        role: LocalRole::Argument,
-                        ty: arg_ty,
-                    },
-                ]),
-                blocks: rcgjs_object::index_vec::IndexVec::from(vec![
-                    BasicBlock {
-                        id: BlockId(0),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Call(Call {
-                            function: Operand {
-                                ty: unit,
-                                kind: OperandKind::Constant(Constant::ZeroSized),
-                            },
-                            callee: Callee::Direct {
-                                item: ItemId {
-                                    definition: DefinitionId {
-                                        crate_id: 1,
-                                        local_hash: 200,
-                                    },
-                                    instantiation: 1,
+            locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: ret_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: arg_ty,
+                },
+            ]),
+            blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 200,
                                 },
-                                link_name: dummy_callee,
+                                instantiation: 1,
                             },
-                            semantic: CallSemantic::Ordinary,
-                            arguments: Vec::new(),
-                            destination: Place {
-                                local: LocalId(0),
-                                projection: Vec::new(),
-                                ty: ret_ty,
-                            },
-                            target: Some(BlockId(1)),
-                            unwind: Unwind::Continue,
-                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
-                            host: None,
+                            link_name: dummy_callee,
                         }),
-                    },
-                    BasicBlock {
-                        id: BlockId(1),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Return,
-                    },
-                ]),
-            },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: ret_ty,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
             semantic,
             signature: Signature {
                 arguments: vec![arg_ty],
@@ -4311,7 +4009,7 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
                     ..AbiSignature::default()
                 },
             },
-        }
+        })
     };
 
     let heap = HeapPlan {
@@ -4324,31 +4022,11 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
 
     let lower_case = |fn_name: &str, body: &Body| {
         let name = JsName::new(fn_name.to_owned());
-        let summary = rcgjs_object::jir::summary::ItemSummary {
-            key: rcgjs_object::jir::summary::SemanticKey {
-                link_name: name.as_str().to_owned(),
-                item: Some(body.item),
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: rcgjs_object::jir::summary::Availability::Available,
-            deps: Vec::new(),
-            abi: Some(body.signature.abi),
-            physical: None,
-            kind: rcgjs_object::object::ItemKind::Fn,
-            linkage: rcgjs_object::object::Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: rcgjs_object::object::BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: rcgjs_object::jir::summary::ItemClass::empty(),
-        };
+        let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+            name.clone(),
+            Some(body.item()),
+        )
+        .with_abi(Some(body.as_fn().unwrap().signature.abi));
         let input = crate::lower::LowerInput {
             name: &name,
             body,
@@ -4360,16 +4038,16 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
             items: crate::lower::js::host::EMPTY_ITEMS,
             drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
             vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-            spills: &[],
-            abi: None,
+            phase: crate::lower::LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            bigints: None,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
             track_panic_unwind: false,
-            final_lowering: true,
         };
         crate::lower::lower_item(&input).expect("marshal intrinsic lowers cleanly")
     };
@@ -4425,18 +4103,13 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
 impl TestTypes {
     fn float_ty(&mut self, bits: u32) -> TypeId {
         let id = self.id();
-        let bytes = u64::from(bits / 8);
+        let width = rcgjs_object::jir::types::FloatWidth::from_bits(bits).unwrap();
+        let bytes = u64::from(width.bytes());
         self.insert(TypeDescriptor {
             id,
             name: None,
-            kind: TypeKind::Float { bits },
-            layout: LayoutFacts {
-                size: Some(bytes),
-                align: Some(bytes),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            kind: TypeKind::Float(width),
+            layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -4446,7 +4119,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -4460,13 +4132,7 @@ impl TestTypes {
             id,
             name: None,
             kind: TypeKind::Char,
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -4476,7 +4142,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -4490,13 +4155,7 @@ impl TestTypes {
             id,
             name: None,
             kind: TypeKind::Array { element, length },
-            layout: LayoutFacts {
-                size: Some(length * 4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(length * 4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -4506,7 +4165,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![FieldDescriptor {
@@ -4528,26 +4186,13 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_name,
                     fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(0),
-                align: Some(1),
-                sized: true,
-                zst: true,
-                one_zst: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::zst(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -4557,7 +4202,6 @@ impl TestTypes {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -4595,31 +4239,24 @@ impl TestTypes {
                     })
                     .collect(),
                 logical_discr: v_idx as i128,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
             })
             .collect();
+        let (wire_repr, spec_repr) = Self::split_enum_repr(repr);
         self.insert(TypeDescriptor {
             id,
             name: None,
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vds,
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vds,
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(16),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                tag_key,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: !fieldless,
@@ -4628,13 +4265,16 @@ impl TestTypes {
                 transparent: None,
                 peeled: id,
                 unsized_tail: None,
-                enum_repr: Some(repr),
-                is_primitive_enum: fieldless,
+                enum_repr: Some(wire_repr),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
             },
-        })
+        });
+        if let Some(spec) = spec_repr {
+            self.interns.types.set_specialized_enum_repr(id, spec);
+        }
+        id
     }
 
     fn host_kind(&mut self, kind: BoundaryKind, u32_ty: TypeId) -> TypeId {
@@ -4653,29 +4293,18 @@ impl TestTypes {
             kind: TypeKind::Adt {
                 def,
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name,
                     fields: vec![field.clone()],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: kind,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                abi: NominalAbi::Transparent,
-                boundary: PinnedBoundary::Host,
-                boundary_kind: kind,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -4688,7 +4317,6 @@ impl TestTypes {
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![field],
@@ -4712,7 +4340,7 @@ impl TestTypes {
 
 #[test]
 fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
-    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+    use rcgjs_object::jir::types::{ExportFieldDefault, ExportFieldPolicy, ExportSchema};
 
     let mut tt = TestTypes::new();
     let u32_ty = tt.int(false, 32);
@@ -4739,36 +4367,35 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                 (
                     0,
                     0,
-                    ExportFieldSchema {
-                        js_name: Some(k_width),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_width),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     1,
-                    ExportFieldSchema {
-                        default: true,
-                        default_fn: Some(def_retries),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: None,
+                        default: ExportFieldDefault::Default(Some(def_retries)),
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     2,
-                    ExportFieldSchema {
-                        js_name: Some(k_coupon),
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_coupon),
+                        default: ExportFieldDefault::Required,
                         skip_if_none: true,
-                        ..ExportFieldSchema::default()
                     },
                 ),
                 (
                     0,
                     3,
-                    ExportFieldSchema {
-                        skip: true,
+                    ExportFieldPolicy::Omit {
                         default_fn: Some(def_cache),
-                        ..ExportFieldSchema::default()
                     },
                 ),
             ],
@@ -4816,26 +4443,26 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
                 (
                     1,
                     0,
-                    ExportFieldSchema {
-                        js_name: Some(k_ev_width),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_ev_width),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     1,
                     1,
-                    ExportFieldSchema {
+                    ExportFieldPolicy::Wire {
+                        rename: None,
+                        default: ExportFieldDefault::Required,
                         skip_if_none: true,
-                        ..ExportFieldSchema::default()
                     },
                 ),
                 (
                     1,
                     2,
-                    ExportFieldSchema {
-                        skip: true,
+                    ExportFieldPolicy::Omit {
                         default_fn: Some(def_cache),
-                        ..ExportFieldSchema::default()
                     },
                 ),
             ],
@@ -4847,8 +4474,7 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
 
     assert!(needs_js_to_rust(&cx, cfg_ty));
@@ -4946,7 +4572,7 @@ fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
 fn build_order_request_codec_fixture(
     tt: &mut TestTypes,
 ) -> (TypeId, TypeId, TypeId, TypeId, TypeId) {
-    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+    use rcgjs_object::jir::types::{ExportFieldDefault, ExportFieldPolicy, ExportSchema};
 
     let unit = tt.unit();
     let unit_tag = tt.unit_struct("UnitTag");
@@ -5005,7 +4631,7 @@ fn build_order_request_codec_fixture(
     let k_item = tt.interns.intern_str("itemName");
     let k_qty = tt.interns.intern_str("qty");
     let k_coupon = tt.interns.intern_str("couponCode");
-    let k_local = tt.interns.intern_str("localOnly");
+    let _k_local = tt.interns.intern_str("localOnly");
     let k_oid = tt.interns.intern_str("orderId");
     let k_delta = tt.interns.intern_str("signedDelta");
     tt.interns.intern_export_schema(
@@ -5016,63 +4642,62 @@ fn build_order_request_codec_fixture(
                 (
                     0,
                     0,
-                    ExportFieldSchema {
-                        js_name: Some(k_item),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_item),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     1,
-                    ExportFieldSchema {
-                        js_name: Some(k_qty),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_qty),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     2,
-                    ExportFieldSchema {
-                        js_name: Some(k_coupon),
-                        default: true,
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_coupon),
+                        default: ExportFieldDefault::Default(Some(def_opt)),
                         skip_if_none: true,
-                        default_fn: Some(def_opt),
-                        ..ExportFieldSchema::default()
                     },
                 ),
                 (
                     0,
                     3,
-                    ExportFieldSchema {
-                        default: true,
-                        default_fn: Some(def_i32),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: None,
+                        default: ExportFieldDefault::Default(Some(def_i32)),
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     4,
-                    ExportFieldSchema {
-                        js_name: Some(k_local),
-                        skip: true,
+                    ExportFieldPolicy::Omit {
                         default_fn: Some(def_usize),
-                        ..ExportFieldSchema::default()
                     },
                 ),
                 (
                     0,
                     5,
-                    ExportFieldSchema {
-                        js_name: Some(k_oid),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_oid),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     6,
-                    ExportFieldSchema {
-                        js_name: Some(k_delta),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_delta),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
             ],
@@ -5107,8 +4732,7 @@ fn json_codec_primitives_containers_structs_and_error_paths_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let fns = [
@@ -5283,24 +4907,13 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
         kind: TypeKind::Adt {
             def: node_def,
             args: Vec::new(),
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: node_name,
                 fields: node_fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(16),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -5310,7 +4923,6 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
             peeled: node_id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: node_fields,
@@ -5320,7 +4932,7 @@ fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
 
 #[test]
 fn json_codec_enums_result_and_recursive_types_in_node() {
-    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+    use rcgjs_object::jir::types::{ExportFieldDefault, ExportFieldPolicy, ExportSchema};
 
     let mut tt = TestTypes::new();
     let unit = tt.unit();
@@ -5355,9 +4967,10 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
             fields: vec![(
                 3,
                 0,
-                ExportFieldSchema {
-                    js_name: Some(k_uname),
-                    ..ExportFieldSchema::default()
+                ExportFieldPolicy::Wire {
+                    rename: Some(k_uname),
+                    default: ExportFieldDefault::Required,
+                    skip_if_none: false,
                 },
             )],
         },
@@ -5383,17 +4996,19 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
                 (
                     1,
                     0,
-                    ExportFieldSchema {
-                        js_name: Some(k_vw),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: Some(k_vw),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
                     },
                 ),
                 (
                     1,
                     1,
-                    ExportFieldSchema {
+                    ExportFieldPolicy::Wire {
+                        rename: None,
+                        default: ExportFieldDefault::Required,
                         skip_if_none: true,
-                        ..ExportFieldSchema::default()
                     },
                 ),
             ],
@@ -5444,8 +5059,7 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
 
     let fns = [
@@ -5578,10 +5192,10 @@ fn json_codec_enums_result_and_recursive_types_in_node() {
 fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_default_fn_refs() {
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::semantic::{
-        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
-        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+        BasicBlock, BlockId, Body, BodySemantic, Call, CallSemantic, Callee, DirectItemRef, FnBody,
+        Local, LocalId, LocalRole, Place, Terminator, Unwind,
     };
-    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+    use rcgjs_object::jir::types::{ExportFieldDefault, ExportFieldPolicy, ExportSchema};
 
     let mut tt = TestTypes::new();
     let unit = tt.unit();
@@ -5604,19 +5218,17 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 (
                     0,
                     1,
-                    ExportFieldSchema {
-                        default: true,
-                        default_fn: Some(def_count),
-                        ..ExportFieldSchema::default()
+                    ExportFieldPolicy::Wire {
+                        rename: None,
+                        default: ExportFieldDefault::Default(Some(def_count)),
+                        skip_if_none: false,
                     },
                 ),
                 (
                     0,
                     2,
-                    ExportFieldSchema {
-                        skip: true,
+                    ExportFieldPolicy::Omit {
                         default_fn: Some(def_cached),
-                        ..ExportFieldSchema::default()
                     },
                 ),
             ],
@@ -5628,7 +5240,7 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
     let dummy_callee = tt.interns.intern_str("never_emit_codec_fallback");
 
     let make_body = |semantic: BodySemantic, arg_ty: TypeId, ret_ty: TypeId, hash: u64| -> Body {
-        Body {
+        Body::Function(FnBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -5636,60 +5248,49 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Function {
-                locals: rcgjs_object::index_vec::IndexVec::from(vec![
-                    Local {
-                        id: LocalId(0),
-                        role: LocalRole::Return,
-                        ty: ret_ty,
-                    },
-                    Local {
-                        id: LocalId(1),
-                        role: LocalRole::Argument,
-                        ty: arg_ty,
-                    },
-                ]),
-                blocks: rcgjs_object::index_vec::IndexVec::from(vec![
-                    BasicBlock {
-                        id: BlockId(0),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Call(Call {
-                            function: Operand {
-                                ty: unit,
-                                kind: OperandKind::Constant(Constant::ZeroSized),
-                            },
-                            callee: Callee::Direct {
-                                item: ItemId {
-                                    definition: DefinitionId {
-                                        crate_id: 1,
-                                        local_hash: 201,
-                                    },
-                                    instantiation: 1,
+            locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: ret_ty,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: arg_ty,
+                },
+            ]),
+            blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 201,
                                 },
-                                link_name: dummy_callee,
+                                instantiation: 1,
                             },
-                            semantic: CallSemantic::Ordinary,
-                            arguments: Vec::new(),
-                            destination: Place {
-                                local: LocalId(0),
-                                projection: Vec::new(),
-                                ty: ret_ty,
-                            },
-                            target: Some(BlockId(1)),
-                            unwind: Unwind::Continue,
-                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
-                            host: None,
+                            link_name: dummy_callee,
                         }),
-                    },
-                    BasicBlock {
-                        id: BlockId(1),
-                        cleanup: false,
-                        statements: Vec::new(),
-                        terminator: Terminator::Return,
-                    },
-                ]),
-            },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: ret_ty,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
             semantic,
             signature: Signature {
                 arguments: vec![arg_ty],
@@ -5700,7 +5301,7 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                     ..AbiSignature::default()
                 },
             },
-        }
+        })
     };
 
     let heap = HeapPlan {
@@ -5711,40 +5312,20 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
     };
 
     for optimizer in [
-        rcgjs_object::opts::OptimizerMode::Off,
-        rcgjs_object::opts::OptimizerMode::On,
+        rcgjs_object::opts::OptimizerConfig::default(),
+        rcgjs_object::opts::OptimizerConfig::on(),
     ] {
-        let opts = crate::opts::Opts {
+        let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
             optimizer,
-            ..crate::opts::Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let lower_one = |fn_name: &str, body: &Body| {
             let name = JsName::new(fn_name.to_owned());
-            let summary = rcgjs_object::jir::summary::ItemSummary {
-                key: rcgjs_object::jir::summary::SemanticKey {
-                    link_name: name.as_str().to_owned(),
-                    item: Some(body.item),
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: rcgjs_object::jir::summary::Availability::Available,
-                deps: Vec::new(),
-                abi: Some(body.signature.abi),
-                physical: None,
-                kind: rcgjs_object::object::ItemKind::Fn,
-                linkage: rcgjs_object::object::Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: rcgjs_object::object::BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: rcgjs_object::jir::summary::ItemClass::empty(),
-            };
+            let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                name.clone(),
+                Some(body.item()),
+            )
+            .with_abi(Some(body.as_fn().unwrap().signature.abi));
             let input = crate::lower::LowerInput {
                 name: &name,
                 body,
@@ -5756,16 +5337,16 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
                 items: crate::lower::js::host::EMPTY_ITEMS,
                 drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
                 vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
-                spills: &[],
-                abi: None,
+                phase: crate::lower::LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: Some(&heap),
                 nested_clone: crate::lower::NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
-                final_lowering: true,
             };
             crate::lower::lower_item(&input).expect("codec item lowers cleanly")
         };
@@ -5865,15 +5446,13 @@ fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_native,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let cx_utf16_raw = BoundaryCx {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &HeapPlan::default(),
-        bstr: false,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Utf16,
     };
     let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
         abi: AbiSignature {
@@ -5926,18 +5505,19 @@ fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
         ("fn_opt", "inner_id", mk_sig(vec![opt_i32], opt_i32)),
         ("fn_host", "inner_5", host_sig),
     ];
-    let mut pool = MarshalPool::new().with_boundary_checks(true);
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(true);
     for (_, _, sig) in &specs {
-        pool.record_signature(&cx, sig);
+        recorder.record_signature(&cx, sig);
     }
+    let mut pool = recorder.finalize();
     let decls: Vec<Stmt> = specs
         .iter()
         .map(|(name, inner, sig)| {
-            build_js_export_wrapper_with_pool(&cx, name, inner, sig, None, &mut pool)
+            pool.build_export_wrapper(&cx, name, inner, sig, None)
                 .unwrap_or_else(|| panic!("expected checked wrapper for {name}"))
         })
         .collect();
-    let mut all_stmts: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    let mut all_stmts: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();
     all_stmts.extend(decls);
 
     let raw_vec_u8_decl = build_js_export_wrapper_with_checks(
@@ -6101,7 +5681,7 @@ fn boundary_checks_guards_structs_and_enums_in_node() {
     let fieldless_num = tt.tagged_enum(
         EnumRepr::Number {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         None,
         &[("Zero", &[]), ("One", &[])],
@@ -6117,8 +5697,7 @@ fn boundary_checks_guards_structs_and_enums_in_node() {
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap_native,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
         abi: AbiSignature {
@@ -6160,18 +5739,19 @@ fn boundary_checks_guards_structs_and_enums_in_node() {
             mk_sig(vec![fieldless_num], fieldless_num),
         ),
     ];
-    let mut pool = MarshalPool::new().with_boundary_checks(true);
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(true);
     for (_, _, sig) in &specs {
-        pool.record_signature(&cx, sig);
+        recorder.record_signature(&cx, sig);
     }
+    let mut pool = recorder.finalize();
     let decls: Vec<Stmt> = specs
         .iter()
         .map(|(name, inner, sig)| {
-            build_js_export_wrapper_with_pool(&cx, name, inner, sig, None, &mut pool)
+            pool.build_export_wrapper(&cx, name, inner, sig, None)
                 .unwrap_or_else(|| panic!("expected checked wrapper for {name}"))
         })
         .collect();
-    let mut all_stmts: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    let mut all_stmts: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();
     all_stmts.extend(decls);
     let program_src = jsast::program_to_string(&all_stmts);
 
@@ -6253,8 +5833,7 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
         table: &tt.interns.types,
         interns: &tt.interns,
         heap: &heap,
-        bstr: true,
-        fat_str: false,
+        str_repr: crate::lower::StrWireRepr::Bytes,
     };
     let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
         abi: AbiSignature {
@@ -6265,7 +5844,7 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
         result,
     };
 
-    let mut pool = MarshalPool::new();
+    let mut recorder = MarshalRecorder::new();
     let cases = [
         ("rt_vec_str", mk_sig(vec![vec_str_ty], vec_str_ty)),
         ("rt_set_i32", mk_sig(vec![set_i32_ty], set_i32_ty)),
@@ -6281,9 +5860,10 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
         ("rt_node", mk_sig(vec![node_ty], node_ty)),
     ];
     for (_, sig) in &cases {
-        pool.record_signature(&cx, sig);
+        recorder.record_signature(&cx, sig);
     }
 
+    let mut pool = recorder.finalize();
     let mut stmts = Vec::new();
     let mut wrappers = Vec::new();
     for (name, sig) in &cases {
@@ -6293,11 +5873,12 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
             vec!["a".to_owned()],
             vec![jsast::ret(jsast::id("a"))],
         ));
-        let wrapper = build_js_export_wrapper_with_pool(&cx, name, &inner, sig, None, &mut pool)
+        let wrapper = pool
+            .build_export_wrapper(&cx, name, &inner, sig, None)
             .expect("wrapper stmt");
         wrappers.push(wrapper);
     }
-    let helpers: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    let helpers: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();
     let helpers_js: String = helpers.iter().map(jsast::stmt_to_string).collect();
     let wrappers_js: String = wrappers.iter().map(jsast::stmt_to_string).collect();
     let all_js = format!("{helpers_js}\n{wrappers_js}");
@@ -6364,4 +5945,190 @@ fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node(
         "#
     );
     run_node_script(&script);
+}
+
+#[test]
+fn marshal_recorder_typestate_and_transparent_disposable_callback() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+
+    // Transparent `DisposableCallback` (single JS function handle, no `active: bool` wrapper).
+    let cb_ty = tt.id();
+    let cb_name = tt.interns.intern_str("DisposableCallback");
+    let func_name = tt.interns.intern_str("func");
+    let js_fn_ty = tt.host_kind(BoundaryKind::JsFn, usize_ty);
+    tt.interns.intern_type(TypeDescriptor {
+        id: cb_ty,
+        name: Some(cb_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: cb_ty.0 as u64,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: cb_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(func_name),
+                    ty: js_fn_ty,
+                    offset: 0,
+                }],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta {
+                boundary_kind: BoundaryKind::DisposableCallback,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: Some(TransparentField {
+                field: 0,
+                ty: js_fn_ty,
+            }),
+            peeled: js_fn_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let heap = HeapPlan {
+        native_string_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+
+    // Unchecked Export: DisposableCallback is pure Identity in both directions.
+    assert!(classify(&cx, cb_ty, ConvertMode::export_in(true, false))
+        .1
+        .is_identity());
+    assert!(classify(&cx, cb_ty, ConvertMode::export_out(true))
+        .1
+        .is_identity());
+    // Checked Export input: validates `typeof v === "function"`.
+    assert!(matches!(
+        classify(&cx, cb_ty, ConvertMode::export_in(true, true)).1,
+        MarshalPlan::CodecHostCheck(CodecHostKind::Fn)
+    ));
+
+    // Move-consumed typestate: MarshalRecorder -> finalize() -> FinalizedMarshalPool -> finish().
+    let sig = Signature {
+        arguments: vec![str_ty, cb_ty],
+        result: cb_ty,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(true);
+    recorder.record_signature(&cx, &sig);
+    recorder.record_signature(&cx, &sig);
+    let mut pool = recorder.finalize();
+    let w1 = pool
+        .build_export_wrapper(&cx, "reg_a", "reg_a$rs", &sig, None)
+        .expect("wrapper a");
+    let w2 = pool
+        .build_export_wrapper(&cx, "reg_b", "reg_b$rs", &sig, None)
+        .expect("wrapper b");
+    let helpers = pool.finish();
+    assert!(!helpers.is_empty(), "shared inputs must hoist");
+    let helpers_js: String = helpers
+        .iter()
+        .map(|(_, stmt)| jsast::stmt_to_string(stmt))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let w1_js = jsast::stmt_to_string(&w1);
+    let w2_js = jsast::stmt_to_string(&w2);
+    assert!(
+        helpers_js.contains("expected function"),
+        "checked DisposableCallback helper must validate function type:\n{helpers_js}"
+    );
+    assert!(
+        w1_js.contains("$m_in_0(") && w1_js.contains("$m_in_1("),
+        "{w1_js}"
+    );
+    assert!(
+        w2_js.contains("$m_in_0(") && w2_js.contains("$m_in_1("),
+        "{w2_js}"
+    );
+}
+
+#[test]
+fn marshal_recorder_two_phase_typestate_respects_reserved_names_and_empty_finish() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let rec_ty = tt.plain_struct("Record", &[("a", str_ty), ("b", str_ty)]);
+    let heap = HeapPlan {
+        native_string_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+
+    // Empty recorder transitions cleanly through finalize() -> finish() with zero helpers.
+    let empty_pool: FinalizedMarshalPool = MarshalRecorder::new().finalize();
+    assert!(!empty_pool.boundary_checks());
+    assert!(empty_pool.finish().is_empty());
+
+    // Reserved names `$m_in_0` / `$m_out_0` are skipped deterministically during Phase 2 emission.
+    let sig = Signature {
+        arguments: vec![rec_ty],
+        result: rec_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let mut recorder =
+        MarshalRecorder::with_reserved(["$m_in_0".to_owned(), "$m_out_0".to_owned()]);
+    recorder.record_signature(&cx, &sig);
+    recorder.record_signature(&cx, &sig);
+    let mut pool: FinalizedMarshalPool = recorder.finalize();
+    let w1 = pool
+        .build_export_wrapper(&cx, "exp1", "exp1$rs", &sig, None)
+        .expect("wrapper 1");
+    let w2 = pool
+        .build_export_wrapper(&cx, "exp2", "exp2$rs", &sig, None)
+        .expect("wrapper 2");
+    let helpers = pool.finish();
+    let names: Vec<&str> = helpers.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        !names.contains(&"$m_in_0") && !names.contains(&"$m_out_0"),
+        "reserved helper names must never be allocated: {names:?}"
+    );
+    assert!(
+        names.contains(&"$m_in_1") && names.contains(&"$m_out_1"),
+        "expected next available helper slots after reserved names: {names:?}"
+    );
+    let w1_js = jsast::stmt_to_string(&w1);
+    let w2_js = jsast::stmt_to_string(&w2);
+    assert!(
+        w1_js.contains("$m_in_1(") && w1_js.contains("$m_out_1("),
+        "{w1_js}"
+    );
+    assert!(
+        w2_js.contains("$m_in_1(") && w2_js.contains("$m_out_1("),
+        "{w2_js}"
+    );
 }

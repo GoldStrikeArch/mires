@@ -18,7 +18,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
     let orig_fn = item_fn.clone();
     let support_tokens;
     let js_export_attr;
-    let can_flatten;
+    let is_flattened;
     {
         let params = extract_params(&item_fn)?;
         validate_export_arity(&parsed_attr, &item_fn, &params)?;
@@ -34,62 +34,67 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             .filter(|a| a.path().is_ident("cfg"))
             .collect();
 
-        can_flatten = !parsed_attr.is_exported()
+        let param_tys: Vec<&Type> = params.iter().map(|p| p.ty).collect();
+        let (ssr_plan, ssr_companion) = if crate::ssr::is_ssr_eligible(&orig_fn) {
+            let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
+            let register_root_ssr = crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
+            let companion = crate::ssr::generate_ssr_companion(&orig_fn, &ssr_fn_ident, &cfg_attrs);
+            (
+                Some(SsrPlan {
+                    register_root_ssr,
+                    ssr_fn_ident,
+                }),
+                companion,
+            )
+        } else {
+            (None, quote! {})
+        };
+
+        let can_flatten = !parsed_attr.is_exported()
             && !parsed_attr.no_memo
             && !orig_fn.block.stmts.is_empty()
             && !crate::memo::block_has_hook(&orig_fn.block)
             && !crate::memo::contains_early_return(&orig_fn.block)
             && !crate::memo::is_diverging_tail(&orig_fn.block.stmts);
 
-        let param_tys: Vec<&Type> = params.iter().map(|p| p.ty).collect();
-        let ssr_eligible = crate::ssr::is_ssr_eligible(&orig_fn);
-        let register_root_ssr = crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
-        let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
-        let ssr_companion = if ssr_eligible {
-            crate::ssr::generate_ssr_companion(&orig_fn, &ssr_fn_ident, &cfg_attrs)
-        } else {
-            quote! {}
-        };
-
-        let mut cached_companion = quote! {};
-        let mut sub_cache_count = 0usize;
-        let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
-        if can_flatten {
+        let (flatten_plan, cached_companion) = if can_flatten {
             let mut cached_block = orig_fn.block.clone();
             let count = crate::memo::rewrite_keyed_lists_with_caches(&mut cached_block);
-            if count > 0 && count <= 14 {
-                sub_cache_count = count;
-                cached_companion = emit_cached_companion(
+            let (sub_caches, companion) = if count > 0 && count <= 14 {
+                let cached_fn_ident = format_ident!("__mires_cached_{fn_raw_name}");
+                let companion = emit_cached_companion(
                     &orig_fn,
                     &cached_fn_ident,
                     *cached_block,
                     count,
                     &cfg_attrs,
                 );
-            }
-        }
-
-        let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
-        let leaf_deps = if can_flatten {
-            crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block)
+                (
+                    Some(SubCachePlan {
+                        count,
+                        cached_fn_ident,
+                    }),
+                    companion,
+                )
+            } else {
+                (None, quote! {})
+            };
+            let param_idents_owned: Vec<Ident> = params.iter().map(|p| p.ident.clone()).collect();
+            let leaf_deps =
+                crate::memo::collect_param_leaf_deps(&param_idents_owned, &orig_fn.block);
+            let fresh_html_tail = crate::memo::block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
+            (
+                Some(FlattenPlan {
+                    fresh_html_tail,
+                    leaf_deps,
+                    sub_caches,
+                }),
+                companion,
+            )
         } else {
-            Vec::new()
+            (None, quote! {})
         };
-        let fresh_html_tail =
-            can_flatten && crate::memo::block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
-
-        let flatten_plan = FlattenPlan {
-            can_flatten,
-            fresh_html_tail,
-            leaf_deps,
-            sub_cache_count,
-            cached_fn_ident,
-        };
-        let ssr_plan = SsrPlan {
-            ssr_eligible,
-            register_root_ssr,
-            ssr_fn_ident,
-        };
+        is_flattened = flatten_plan.is_some();
 
         js_export_attr = build_js_export_attr(&parsed_attr, &fn_raw_name);
         let main_support = if params.is_empty() {
@@ -100,8 +105,8 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 &display_name,
                 &refresh_suffix,
                 &cfg_attrs,
-                &flatten_plan,
-                &ssr_plan,
+                flatten_plan.as_ref(),
+                ssr_plan.as_ref(),
             )
         } else {
             emit_props_support(
@@ -112,8 +117,8 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
                 &refresh_suffix,
                 &params,
                 &cfg_attrs,
-                &flatten_plan,
-                &ssr_plan,
+                flatten_plan.as_ref(),
+                ssr_plan.as_ref(),
             )
         };
         support_tokens = quote! {
@@ -123,7 +128,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
         };
     }
 
-    if !parsed_attr.no_memo && !can_flatten {
+    if !parsed_attr.no_memo && !is_flattened {
         crate::memo::apply_auto_memo(&mut item_fn);
     }
 
@@ -142,10 +147,47 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
 /// Export and optimization configuration parsed from `#[component(...)]`.
 #[derive(Default)]
 struct ComponentAttr {
-    export: Option<ExportSpec>,
-    chunk: Option<(Span, LitStr)>,
-    role: Option<(Span, LitStr)>,
+    export: Option<ComponentExport>,
     no_memo: bool,
+}
+
+struct ComponentExport {
+    spec: ExportSpec,
+    chunk: Option<ChunkSpec>,
+}
+
+struct ChunkSpec {
+    name: LitStr,
+    role: Option<ChunkRole>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkRole {
+    Main,
+    Island,
+    Worker,
+    Procedure,
+}
+
+impl ChunkRole {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "main" => Some(Self::Main),
+            "island" => Some(Self::Island),
+            "worker" => Some(Self::Worker),
+            "procedure" => Some(Self::Procedure),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Island => "island",
+            Self::Worker => "worker",
+            Self::Procedure => "procedure",
+        }
+    }
 }
 
 enum ExportSpec {
@@ -159,7 +201,7 @@ impl ComponentAttr {
     }
 
     fn display_name(&self, fn_name: &str) -> String {
-        match &self.export {
+        match self.export.as_ref().map(|e| &e.spec) {
             Some(ExportSpec::Named(Some(lit))) => lit.value(),
             _ => fn_name.to_owned(),
         }
@@ -170,7 +212,7 @@ enum AttrEntry {
     Export(Span, Option<LitStr>),
     ExportDefault(Span),
     Chunk(Span, LitStr),
-    Role(Span, LitStr),
+    Role(Span, ChunkRole),
     NoMemo(Span),
 }
 
@@ -230,13 +272,23 @@ impl Parse for AttrEntry {
                 }
                 input.parse::<Token![=]>()?;
                 let lit: LitStr = input.parse()?;
-                if lit.value().is_empty() {
+                let raw = lit.value();
+                if raw.is_empty() {
                     return Err(syn::Error::new(
                         lit.span(),
                         "`role` in `#[component(...)]` must not be empty",
                     ));
                 }
-                Ok(Self::Role(key.span(), lit))
+                let parsed = ChunkRole::parse(&raw).ok_or_else(|| {
+                    syn::Error::new(
+                        lit.span(),
+                        format!(
+                            "unknown `#[component]` role `{raw}`; expected `\"main\"`, \
+                             `\"island\"`, `\"worker\"`, or `\"procedure\"`"
+                        ),
+                    )
+                })?;
+                Ok(Self::Role(key.span(), parsed))
             }
             "no_memo" => {
                 if input.peek(Token![=]) {
@@ -261,15 +313,19 @@ impl Parse for AttrEntry {
 
 impl Parse for ComponentAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut out = Self::default();
         if input.is_empty() {
-            return Ok(out);
+            return Ok(Self::default());
         }
+
+        let mut export_spec: Option<ExportSpec> = None;
+        let mut chunk: Option<(Span, LitStr)> = None;
+        let mut role: Option<(Span, ChunkRole)> = None;
+        let mut no_memo = false;
 
         for entry in Punctuated::<AttrEntry, Token![,]>::parse_terminated(input)? {
             match entry {
                 AttrEntry::Export(span, custom_name) => {
-                    if let Some(existing) = &out.export {
+                    if let Some(existing) = &export_spec {
                         let msg = match existing {
                             ExportSpec::Named(_) => "duplicate `export` in `#[component(...)]`",
                             ExportSpec::Default => {
@@ -278,10 +334,10 @@ impl Parse for ComponentAttr {
                         };
                         return Err(syn::Error::new(span, msg));
                     }
-                    out.export = Some(ExportSpec::Named(custom_name));
+                    export_spec = Some(ExportSpec::Named(custom_name));
                 }
                 AttrEntry::ExportDefault(span) => {
-                    if let Some(existing) = &out.export {
+                    if let Some(existing) = &export_spec {
                         let msg = match existing {
                             ExportSpec::Default => {
                                 "duplicate `export_default` in `#[component(...)]`"
@@ -292,58 +348,76 @@ impl Parse for ComponentAttr {
                         };
                         return Err(syn::Error::new(span, msg));
                     }
-                    out.export = Some(ExportSpec::Default);
+                    export_spec = Some(ExportSpec::Default);
                 }
                 AttrEntry::Chunk(span, lit) => {
-                    if out.chunk.is_some() {
+                    if chunk.is_some() {
                         return Err(syn::Error::new(
                             span,
                             "duplicate `chunk` in `#[component(...)]`",
                         ));
                     }
-                    out.chunk = Some((span, lit));
+                    chunk = Some((span, lit));
                 }
-                AttrEntry::Role(span, lit) => {
-                    if out.role.is_some() {
+                AttrEntry::Role(span, parsed_role) => {
+                    if role.is_some() {
                         return Err(syn::Error::new(
                             span,
                             "duplicate `role` in `#[component(...)]`",
                         ));
                     }
-                    out.role = Some((span, lit));
+                    role = Some((span, parsed_role));
                 }
                 AttrEntry::NoMemo(span) => {
-                    if out.no_memo {
+                    if no_memo {
                         return Err(syn::Error::new(
                             span,
                             "duplicate `no_memo` in `#[component(...)]`",
                         ));
                     }
-                    out.no_memo = true;
+                    no_memo = true;
                 }
             }
         }
 
-        if let (None, Some((chunk_span, _))) = (&out.export, &out.chunk) {
-            return Err(syn::Error::new(
-                *chunk_span,
-                "`chunk` in `#[component(...)]` requires `export` or `export_default`",
-            ));
-        }
-        if let (None, Some((role_span, _))) = (&out.export, &out.role) {
-            return Err(syn::Error::new(
-                *role_span,
-                "`role` in `#[component(...)]` requires `export` or `export_default`",
-            ));
-        }
-        if let (None, Some((role_span, _))) = (&out.chunk, &out.role) {
-            return Err(syn::Error::new(
-                *role_span,
-                "`role` in `#[component(...)]` requires `chunk = \"..\"`",
-            ));
-        }
+        let export = match export_spec {
+            None => {
+                if let Some((chunk_span, _)) = chunk {
+                    return Err(syn::Error::new(
+                        chunk_span,
+                        "`chunk` in `#[component(...)]` requires `export` or `export_default`",
+                    ));
+                }
+                if let Some((role_span, _)) = role {
+                    return Err(syn::Error::new(
+                        role_span,
+                        "`role` in `#[component(...)]` requires `export` or `export_default`",
+                    ));
+                }
+                None
+            }
+            Some(spec) => {
+                let chunk_spec = match (chunk, role) {
+                    (None, None) => None,
+                    (None, Some((role_span, _))) => {
+                        return Err(syn::Error::new(
+                            role_span,
+                            "`role` in `#[component(...)]` requires `chunk = \"..\"`",
+                        ));
+                    }
+                    (Some((_, name)), role) => Some(ChunkSpec {
+                        name,
+                        role: role.map(|(_, r)| r),
+                    }),
+                };
+                Some(ComponentExport {
+                    spec,
+                    chunk: chunk_spec,
+                })
+            }
+        };
 
-        Ok(out)
+        Ok(Self { export, no_memo })
     }
 }
 
@@ -519,7 +593,7 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
         return quote! {};
     };
     let mut parts: Vec<TokenStream> = Vec::new();
-    match export {
+    match &export.spec {
         ExportSpec::Named(Some(lit)) => {
             parts.push(quote! { name = #lit });
         }
@@ -530,11 +604,13 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
             parts.push(quote! { default });
         }
     }
-    if let Some((_, chunk_lit)) = &attr.chunk {
+    if let Some(chunk) = &export.chunk {
+        let chunk_lit = &chunk.name;
         parts.push(quote! { chunk = #chunk_lit });
-    }
-    if let Some((_, role_lit)) = &attr.role {
-        parts.push(quote! { role = #role_lit });
+        if let Some(role) = chunk.role {
+            let role_str = role.as_str();
+            parts.push(quote! { role = #role_str });
+        }
     }
     parts.push(quote! { crate = ::mires_react::__private::mires });
 
@@ -543,16 +619,18 @@ fn build_js_export_attr(attr: &ComponentAttr, fn_raw_name: &str) -> TokenStream 
     }
 }
 
-struct FlattenPlan {
-    can_flatten: bool,
-    fresh_html_tail: bool,
-    leaf_deps: Vec<crate::memo::DepPlace>,
-    sub_cache_count: usize,
+struct SubCachePlan {
+    count: usize,
     cached_fn_ident: Ident,
 }
 
+struct FlattenPlan {
+    fresh_html_tail: bool,
+    leaf_deps: Vec<crate::memo::DepPlace>,
+    sub_caches: Option<SubCachePlan>,
+}
+
 struct SsrPlan {
-    ssr_eligible: bool,
     register_root_ssr: bool,
     ssr_fn_ident: Ident,
 }
@@ -596,14 +674,14 @@ fn emit_cached_companion(
 fn emit_keyed_cached_body(
     fn_ident: &Ident,
     param_idents: &[&Ident],
-    flatten: &FlattenPlan,
+    flatten: Option<&FlattenPlan>,
 ) -> TokenStream {
-    if !flatten.can_flatten {
+    let Some(flatten) = flatten else {
         return quote! {
             let _ = cache;
             Self::__mires_render_keyed(props, key)
         };
-    }
+    };
 
     let key_helper = if flatten.fresh_html_tail {
         quote! { ::mires_react::__private::set_fresh_element_key }
@@ -613,9 +691,9 @@ fn emit_keyed_cached_body(
 
     let call_args: Vec<TokenStream> = param_idents.iter().map(|id| quote! { props.#id }).collect();
 
-    let sub_count = flatten.sub_cache_count;
+    let sub_count = flatten.sub_caches.as_ref().map_or(0, |s| s.count);
     let dep_count = flatten.leaf_deps.len();
-    let header_slots: usize = if sub_count > 0 { 2 } else { 1 };
+    let header_slots: usize = if flatten.sub_caches.is_some() { 2 } else { 1 };
 
     // Overflow (> 16 entry slots in `arr16`): render flattened without KeyedCache entry.
     if header_slots + dep_count > 16 || sub_count > 16 {
@@ -670,8 +748,8 @@ fn emit_keyed_cached_body(
     };
 
     let arr_fn = format_ident!("arr{}", header_slots + dep_count);
-    let render_and_store = if sub_count > 0 {
-        let sub_idents: Vec<Ident> = (0..sub_count)
+    let render_and_store = if let Some(sub_plan) = &flatten.sub_caches {
+        let sub_idents: Vec<Ident> = (0..sub_plan.count)
             .map(|i| format_ident!("__mires_sub{i}", span = Span::mixed_site()))
             .collect();
         let sub_inits = sub_idents.iter().enumerate().map(|(i, sid)| {
@@ -680,8 +758,8 @@ fn emit_keyed_cached_body(
                 let #sid = ::mires_react::__private::KeyedCache::entry_child_cache(__mires_prev, #idx);
             }
         });
-        let cached_fn = &flatten.cached_fn_ident;
-        let sub_arr_fn = format_ident!("arr{sub_count}");
+        let cached_fn = &sub_plan.cached_fn_ident;
+        let sub_arr_fn = format_ident!("arr{}", sub_plan.count);
         let sub_vals = sub_idents.iter().map(|sid| quote! { #sid.as_value() });
         let store_stmt = if dep_count == 0 {
             quote! {
@@ -770,18 +848,18 @@ fn emit_zero_param_support(
     display_name: &str,
     refresh_suffix: &str,
     cfg_attrs: &[&Attribute],
-    flatten: &FlattenPlan,
-    ssr: &SsrPlan,
+    flatten: Option<&FlattenPlan>,
+    ssr: Option<&SsrPlan>,
 ) -> TokenStream {
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
-    let ssr_fn_ident = &ssr.ssr_fn_ident;
 
-    let register_call = if ssr.register_root_ssr {
+    let register_call = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
         quote! {
             let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
                 (::mires_react::__private::mires::JsValue,),
-                ::mires_react::__private::Element,
-            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident());
+                ::mires_react::__private::mires::JsValue,
+            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident().as_value());
             ::mires_react::__private::register_component_with_ssr::<()>(
                 __mires_func,
                 __mires_ssr_func,
@@ -799,90 +877,88 @@ fn emit_zero_param_support(
         }
     };
 
-    let ssr_render_body = if ssr.ssr_eligible {
+    let ssr_render_body = if let Some(ssr_plan) = ssr {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
         quote! { #ssr_fn_ident() }
     } else {
         quote! { ::mires_react::__private::ssr_bailout() }
     };
 
-    let key_helper = if flatten.fresh_html_tail {
-        quote! { ::mires_react::__private::set_fresh_element_key }
+    let (render_unkeyed_body, render_keyed_body, render_keyed_cached_body) = if let Some(flatten) =
+        flatten
+    {
+        let key_helper = if flatten.fresh_html_tail {
+            quote! { ::mires_react::__private::set_fresh_element_key }
+        } else {
+            quote! { ::mires_react::__private::clone_element_with_key }
+        };
+        (
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_unkeyed(
+                        Self::__mires_component(),
+                        ::mires_react::__private::obj0(),
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #fn_ident()
+                }
+            },
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_keyed(
+                        Self::__mires_component(),
+                        ::mires_react::__private::obj0(),
+                        key,
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #key_helper(#fn_ident(), key)
+                }
+            },
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    let _ = cache;
+                    Self::__mires_render_keyed(_props, key)
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    let __mires_prev = cache.get_prev(key);
+                    if !__mires_prev.is_undefined() {
+                        cache.put_next(key, __mires_prev);
+                        return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
+                    }
+                    let __mires_el = #key_helper(#fn_ident(), key);
+                    cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
+                    __mires_el
+                }
+            },
+        )
     } else {
-        quote! { ::mires_react::__private::clone_element_with_key }
-    };
-
-    let render_unkeyed_body = if flatten.can_flatten {
-        quote! {
-            #[cfg(debug_assertions)]
-            {
+        (
+            quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
                     Self::__mires_component(),
                     ::mires_react::__private::obj0(),
                 )
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                #fn_ident()
-            }
-        }
-    } else {
-        quote! {
-            ::mires_react::__private::jsx_component_unkeyed(
-                Self::__mires_component(),
-                ::mires_react::__private::obj0(),
-            )
-        }
-    };
-
-    let render_keyed_body = if flatten.can_flatten {
-        quote! {
-            #[cfg(debug_assertions)]
-            {
+            },
+            quote! {
                 ::mires_react::__private::jsx_component_keyed(
                     Self::__mires_component(),
                     ::mires_react::__private::obj0(),
                     key,
                 )
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                #key_helper(#fn_ident(), key)
-            }
-        }
-    } else {
-        quote! {
-            ::mires_react::__private::jsx_component_keyed(
-                Self::__mires_component(),
-                ::mires_react::__private::obj0(),
-                key,
-            )
-        }
-    };
-
-    let render_keyed_cached_body = if flatten.can_flatten {
-        quote! {
-            #[cfg(debug_assertions)]
-            {
+            },
+            quote! {
                 let _ = cache;
                 Self::__mires_render_keyed(_props, key)
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                let __mires_prev = cache.get_prev(key);
-                if !__mires_prev.is_undefined() {
-                    cache.put_next(key, __mires_prev);
-                    return ::mires_react::__private::KeyedCache::entry_element(__mires_prev);
-                }
-                let __mires_el = #key_helper(#fn_ident(), key);
-                cache.put_next(key, ::mires_react::__private::arr1(__mires_el.as_value()));
-                __mires_el
-            }
-        }
-    } else {
-        quote! {
-            let _ = cache;
-            Self::__mires_render_keyed(_props, key)
-        }
+            },
+        )
     };
 
     quote! {
@@ -956,7 +1032,7 @@ fn emit_zero_param_support(
             #[inline]
             #[allow(dead_code, reason = "called by keyed-list macro expansion")]
             pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::KeyedCache,
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
                 key: ::mires_react::__private::mires::JsValue,
                 _props: (),
             ) -> ::mires_react::__private::Element {
@@ -979,7 +1055,7 @@ fn emit_zero_param_support(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by compiled SSR expansion")]
-            pub fn __mires_ssr_render(_props: ()) -> ::mires_react::__private::Element {
+            pub fn __mires_ssr_render(_props: ()) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
         }
@@ -998,8 +1074,8 @@ fn emit_props_support(
     refresh_suffix: &str,
     params: &[ComponentParam<'_>],
     cfg_attrs: &[&Attribute],
-    flatten: &FlattenPlan,
-    ssr: &SsrPlan,
+    flatten: Option<&FlattenPlan>,
+    ssr: Option<&SsrPlan>,
 ) -> TokenStream {
     let props_ident = format_ident!("__MiresProps_{fn_raw_name}");
     let builder_ident = format_ident!("__MiresBuilder_{fn_raw_name}");
@@ -1181,22 +1257,23 @@ fn emit_props_marker_impl(
     display_name: &str,
     refresh_suffix: &str,
     cfg_attrs: &[&Attribute],
-    flatten: &FlattenPlan,
-    ssr: &SsrPlan,
+    flatten: Option<&FlattenPlan>,
+    ssr: Option<&SsrPlan>,
 ) -> TokenStream {
-    let ssr_fn_ident = &ssr.ssr_fn_ident;
-    let register_call = if ssr.register_root_ssr {
+    let register_call = if let Some(ssr_plan) = ssr.filter(|s| s.register_root_ssr) {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
         quote! {
             let __mires_ssr_func = ::mires_react::__private::mires::JsFn::<
                 (::mires_react::__private::mires::JsValue,),
-                ::mires_react::__private::Element,
+                ::mires_react::__private::mires::JsValue,
             >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
                 ::mires_react::__private::unpack_rust_props::<
                     #props_ident,
-                    ::mires_react::__private::Element,
+                    ::mires_react::__private::SsrHtml,
                 >(__mires_raw, |__mires_p: &#props_ident| {
                     #ssr_fn_ident(#(::core::clone::Clone::clone(&__mires_p.#param_idents)),*)
                 })
+                .as_value()
             });
             ::mires_react::__private::register_component_with_ssr::<#props_ident>(
                 __mires_func,
@@ -1215,7 +1292,8 @@ fn emit_props_marker_impl(
         }
     };
 
-    let ssr_render_body = if ssr.ssr_eligible {
+    let ssr_render_body = if let Some(ssr_plan) = ssr {
+        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
         quote! { #ssr_fn_ident(#(props.#param_idents),*) }
     } else {
         quote! {
@@ -1224,58 +1302,57 @@ fn emit_props_marker_impl(
         }
     };
 
-    let key_helper = if flatten.fresh_html_tail {
-        quote! { ::mires_react::__private::set_fresh_element_key }
+    let (render_unkeyed_body, render_keyed_body) = if let Some(flatten) = flatten {
+        let key_helper = if flatten.fresh_html_tail {
+            quote! { ::mires_react::__private::set_fresh_element_key }
+        } else {
+            quote! { ::mires_react::__private::clone_element_with_key }
+        };
+        (
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_unkeyed(
+                        Self::__mires_component(),
+                        ::mires_react::__private::pack_rust_props(props),
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #fn_ident(#(props.#param_idents),*)
+                }
+            },
+            quote! {
+                #[cfg(debug_assertions)]
+                {
+                    ::mires_react::__private::jsx_component_keyed(
+                        Self::__mires_component(),
+                        ::mires_react::__private::pack_rust_props(props),
+                        key,
+                    )
+                }
+                #[cfg(not(debug_assertions))]
+                {
+                    #key_helper(#fn_ident(#(props.#param_idents),*), key)
+                }
+            },
+        )
     } else {
-        quote! { ::mires_react::__private::clone_element_with_key }
-    };
-
-    let render_unkeyed_body = if flatten.can_flatten {
-        quote! {
-            #[cfg(debug_assertions)]
-            {
+        (
+            quote! {
                 ::mires_react::__private::jsx_component_unkeyed(
                     Self::__mires_component(),
                     ::mires_react::__private::pack_rust_props(props),
                 )
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                #fn_ident(#(props.#param_idents),*)
-            }
-        }
-    } else {
-        quote! {
-            ::mires_react::__private::jsx_component_unkeyed(
-                Self::__mires_component(),
-                ::mires_react::__private::pack_rust_props(props),
-            )
-        }
-    };
-
-    let render_keyed_body = if flatten.can_flatten {
-        quote! {
-            #[cfg(debug_assertions)]
-            {
+            },
+            quote! {
                 ::mires_react::__private::jsx_component_keyed(
                     Self::__mires_component(),
                     ::mires_react::__private::pack_rust_props(props),
                     key,
                 )
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                #key_helper(#fn_ident(#(props.#param_idents),*), key)
-            }
-        }
-    } else {
-        quote! {
-            ::mires_react::__private::jsx_component_keyed(
-                Self::__mires_component(),
-                ::mires_react::__private::pack_rust_props(props),
-                key,
-            )
-        }
+            },
+        )
     };
 
     let render_keyed_cached_body = emit_keyed_cached_body(fn_ident, param_idents, flatten);
@@ -1336,7 +1413,7 @@ fn emit_props_marker_impl(
             #[inline]
             #[allow(dead_code, reason = "called by keyed-list macro expansion")]
             pub fn __mires_render_keyed_cached(
-                cache: &::mires_react::__private::KeyedCache,
+                cache: &::mires_react::__private::ActiveKeyedList<'_>,
                 key: ::mires_react::__private::mires::JsValue,
                 props: #props_ident,
             ) -> ::mires_react::__private::Element {
@@ -1359,7 +1436,7 @@ fn emit_props_marker_impl(
             #[doc(hidden)]
             #[inline]
             #[allow(dead_code, reason = "called by compiled SSR expansion")]
-            pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::Element {
+            pub fn __mires_ssr_render(props: #props_ident) -> ::mires_react::__private::SsrHtml {
                 #ssr_render_body
             }
         }
@@ -1668,9 +1745,15 @@ mod tests {
             flattened.contains("__mires_render_keyed_cached"),
             "{flattened}"
         );
+        assert!(flattened.contains("ActiveKeyedList"), "{flattened}");
         assert!(flattened.contains("set_fresh_element_key"), "{flattened}");
         assert!(flattened.contains("__mires_ssr_StatCard"), "{flattened}");
-        assert!(flattened.contains("ssr_html_element"), "{flattened}");
+        assert!(flattened.contains("ssr_html_from_str"), "{flattened}");
+        assert!(flattened.contains("SsrHtml"), "{flattened}");
+        assert!(
+            !flattened.contains("ssr_html_element"),
+            "direct-tail SSR companion should return SsrHtml directly without Element wrapper:\n{flattened}"
+        );
 
         // Exported prop components are NOT flattened and keep whole-component `MemoCache::new`.
         let exported_memo = expand_ok(
@@ -1685,15 +1768,18 @@ mod tests {
             "{exported_memo}"
         );
         assert!(
-            exported_memo.contains("dep_key_changed (0u32"),
+            exported_memo
+                .contains("dep_key_changed (:: mires_react :: __private :: DepSlot :: new (0u32)"),
             "{exported_memo}"
         );
         assert!(
-            exported_memo.contains("set_element (1u32"),
+            exported_memo
+                .contains("set_element (:: mires_react :: __private :: ValueSlot :: new (1u32)"),
             "{exported_memo}"
         );
         assert!(
-            exported_memo.contains("get_element (1u32)"),
+            exported_memo
+                .contains("get_element (:: mires_react :: __private :: ValueSlot :: new (1u32))"),
             "{exported_memo}"
         );
         let bump_pos = exported_memo
@@ -2128,6 +2214,11 @@ mod tests {
             "pub fn A() -> Element { todo!() }"
         )
         .contains("must not be empty"));
+        assert!(expand_err(
+            r#"export, chunk = "a", role = "bogus""#,
+            "pub fn A() -> Element { todo!() }"
+        )
+        .contains("unknown `#[component]` role `bogus`"));
         assert!(expand_err(
             r#"export_default = "X""#,
             "pub fn A() -> Element { todo!() }"

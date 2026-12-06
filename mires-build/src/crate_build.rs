@@ -9,7 +9,8 @@ use std::{
 };
 
 use mires_config::{
-    check_cfg_expr, BuildJsonOutput, CompileJsonOutput, SafeRelPath, IPC_JSON_SCHEMA,
+    BuildJsonOutput, CfgSpec, CompileJsonOutput, Edition, EntryRole, SafeRelPath, Sha256Hex,
+    IPC_JSON_SCHEMA,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -134,14 +135,43 @@ impl CommonBuildSpec {
     fn check_cfg_directives(&self) -> Vec<String> {
         let mut directives = vec!["cargo::rustc-check-cfg=cfg(mires)".to_owned()];
         for spec in &self.cfgs {
-            if let Some(expr) = check_cfg_expr(spec) {
-                let directive = format!("cargo::rustc-check-cfg={expr}");
+            if let Ok(parsed) = CfgSpec::parse(spec) {
+                let directive = format!("cargo::rustc-check-cfg={}", parsed.check_cfg_expr());
                 if !directives.contains(&directive) {
                     directives.push(directive);
                 }
             }
         }
         directives
+    }
+
+    fn validate_cfgs(&self) -> Result<()> {
+        for spec in &self.cfgs {
+            CfgSpec::parse(spec).map_err(|err| BuildError::InvalidCfg {
+                spec: spec.clone(),
+                detail: err.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn validate_runtime_shim(&self, resolved_runtime: RuntimeMode) -> Result<()> {
+        if let Some(specifier) = &self.shim_module {
+            if specifier.trim().is_empty() {
+                return Err(BuildError::InvalidConfig {
+                    detail: "`.shim_module(...)` requires a non-empty module specifier".to_owned(),
+                });
+            }
+            if resolved_runtime == RuntimeMode::Inline {
+                return Err(BuildError::InvalidConfig {
+                    detail: format!(
+                        "`.shim_module({specifier:?})` conflicts with `RuntimeMode::Inline` \
+                         (use `RuntimeMode::External` or omit `.shim_module(...)`)"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn push_env_rerun_directives(directives: &mut Vec<String>) {
@@ -386,21 +416,86 @@ macro_rules! delegate_common_setters {
     };
 }
 
+/// Paired on-disk linker `.artifacts.json` manifest path and its raw JSON contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactManifestFile {
+    /// Path to the `.artifacts.json` manifest on disk.
+    pub path: PathBuf,
+    /// Raw JSON contents of the manifest file.
+    pub json: String,
+}
+
+/// Named code-split chunk request (`--chunk <name>:<entry>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkSpec {
+    /// Output chunk name.
+    pub name: String,
+    /// Exported Rust entry symbol rooted in this chunk.
+    pub entry: String,
+}
+
+/// Structured Cargo feature selection for [`Crate`].
+///
+/// Prevents contradictory `--all-features` + `--no-default-features` combinations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeatureSelection {
+    /// Activate all available Cargo features (`--all-features`).
+    All,
+    /// Activate default Cargo features (when `default_features` is `true`) plus `features`.
+    Selected {
+        /// Whether Cargo's `default` feature remains enabled (`false` passes `--no-default-features`).
+        default_features: bool,
+        /// Additional features passed via `--features`.
+        features: Vec<String>,
+    },
+}
+
+impl Default for FeatureSelection {
+    fn default() -> Self {
+        Self::Selected {
+            default_features: true,
+            features: Vec::new(),
+        }
+    }
+}
+
+impl FeatureSelection {
+    fn push_args(&self, args: &mut Vec<OsString>) {
+        match self {
+            Self::All => {
+                args.push(OsString::from("--all-features"));
+            }
+            Self::Selected {
+                default_features,
+                features,
+            } => {
+                if !default_features {
+                    args.push(OsString::from("--no-default-features"));
+                }
+                for feature in features {
+                    args.push(OsString::from("--features"));
+                    args.push(OsString::from(feature));
+                }
+            }
+        }
+    }
+}
+
 /// Metadata and paths for one code-split chunk emitted by [`Crate::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateChunk {
     /// Chunk name (e.g., `"counter"`, `"shared"`).
     pub name: String,
-    /// Deployment role (e.g., `"island"`, `"main"`, `"worker"`, `"procedure"`, `"shared"`).
-    pub role: String,
+    /// Deployment role (`Main`, `Worker`, `Island`, `Procedure`, or `Shared`).
+    pub role: EntryRole,
     /// Published JavaScript file path inside `out_dir`.
     pub path: PathBuf,
     /// Source map emitted beside this chunk, if present.
     pub source_map: Option<PathBuf>,
     /// TypeScript declarations emitted beside this chunk, if present.
     pub dts: Option<PathBuf>,
-    /// Lowercase hexadecimal SHA-256 digest of the chunk bytes.
-    pub sha256: String,
+    /// Validated lowercase hexadecimal SHA-256 digest of the chunk bytes.
+    pub sha256: Sha256Hex,
     /// Size of the chunk in bytes.
     pub bytes: u64,
 }
@@ -432,6 +527,18 @@ pub struct CrateArtifacts {
     pub manifest_json: Option<String>,
     /// Path to the generated Rust assets module when [`Crate::emit_rust_module`] was configured.
     pub rust_module: Option<PathBuf>,
+}
+
+impl CrateArtifacts {
+    /// Return the paired on-disk manifest path and JSON contents when a linker manifest was
+    /// emitted.
+    #[must_use]
+    pub fn manifest(&self) -> Option<ArtifactManifestFile> {
+        Some(ArtifactManifestFile {
+            path: self.manifest_path.clone()?,
+            json: self.manifest_json.clone()?,
+        })
+    }
 }
 
 /// Ergonomic builder for compiling a Cargo crate (with its own `Cargo.toml`, `std`,
@@ -470,10 +577,8 @@ pub struct Crate {
     target_dir: Option<PathBuf>,
     skip_on_clippy: bool,
     skip_on_rust_analyzer: bool,
-    features: Vec<String>,
-    all_features: bool,
-    no_default_features: bool,
-    chunks: Vec<(String, String)>,
+    features: FeatureSelection,
+    chunks: Vec<ChunkSpec>,
     islands: Vec<String>,
     shared_chunk: Option<String>,
     discover_chunks: Option<DiscoverChunks>,
@@ -498,9 +603,7 @@ impl Crate {
             target_dir: None,
             skip_on_clippy: false,
             skip_on_rust_analyzer: false,
-            features: Vec::new(),
-            all_features: false,
-            no_default_features: false,
+            features: FeatureSelection::default(),
             chunks: Vec::new(),
             islands: Vec::new(),
             shared_chunk: None,
@@ -590,31 +693,60 @@ impl Crate {
         self
     }
 
+    /// Configure Cargo feature selection explicitly via [`FeatureSelection`].
+    #[must_use]
+    pub fn feature_selection(mut self, selection: FeatureSelection) -> Self {
+        self.features = selection;
+        self
+    }
+
     /// Activate a Cargo feature (`--features`). Calls accumulate in order.
     #[must_use]
     pub fn feature(mut self, feature: impl Into<String>) -> Self {
-        self.features.push(feature.into());
+        let feature = feature.into();
+        match &mut self.features {
+            FeatureSelection::Selected { features, .. } => features.push(feature),
+            FeatureSelection::All => {}
+        }
         self
     }
 
     /// Activate all available Cargo features (`--all-features`).
     #[must_use]
     pub fn all_features(mut self, on: bool) -> Self {
-        self.all_features = on;
+        if on {
+            self.features = FeatureSelection::All;
+        } else if matches!(self.features, FeatureSelection::All) {
+            self.features = FeatureSelection::default();
+        }
         self
     }
 
     /// Disable default Cargo features (`--no-default-features`).
     #[must_use]
     pub fn no_default_features(mut self, on: bool) -> Self {
-        self.no_default_features = on;
+        match &mut self.features {
+            FeatureSelection::Selected {
+                default_features, ..
+            } => *default_features = !on,
+            FeatureSelection::All if on => {
+                self.features = FeatureSelection::Selected {
+                    default_features: false,
+                    features: Vec::new(),
+                };
+            }
+            FeatureSelection::All => {}
+        }
         self
     }
 
     /// Request a named code-split chunk (`--chunk <name>:<entry>`). Calls accumulate in order.
     #[must_use]
     pub fn chunk(mut self, name: impl Into<String>, entry: impl Into<String>) -> Self {
-        self.chunks.push((name.into(), entry.into()));
+        self.chunks.push(ChunkSpec {
+            name: name.into(),
+            entry: entry.into(),
+        });
         self
     }
 
@@ -670,7 +802,54 @@ impl Crate {
         self.build_with_env(&skip_env)
     }
 
+    fn validate(&self) -> Result<Option<SafeRelPath>> {
+        self.common.validate_cfgs()?;
+        self.common.validate_runtime_shim(self.resolved_runtime())?;
+
+        for chunk in &self.chunks {
+            if chunk.name.trim().is_empty() || chunk.entry.trim().is_empty() {
+                return Err(BuildError::InvalidConfig {
+                    detail: format!(
+                        "invalid `.chunk({:?}, {:?})` (both chunk name and entry symbol must be non-empty)",
+                        chunk.name, chunk.entry
+                    ),
+                });
+            }
+        }
+        for island in &self.islands {
+            if island.trim().is_empty() {
+                return Err(BuildError::InvalidConfig {
+                    detail: "`.island(...)` requires a non-empty island name".to_owned(),
+                });
+            }
+        }
+        if let Some(shared) = &self.shared_chunk {
+            if shared.trim().is_empty() {
+                return Err(BuildError::InvalidConfig {
+                    detail: "`.shared_chunk(...)` requires a non-empty chunk name".to_owned(),
+                });
+            }
+        }
+
+        let requests_chunks = !self.chunks.is_empty()
+            || !self.islands.is_empty()
+            || self.discover_chunks == Some(DiscoverChunks::On);
+        if requests_chunks && self.common.format == ModuleFormat::Script {
+            return Err(BuildError::InvalidConfig {
+                detail: "code-split chunks/islands (`chunk`, `island`, `discover_chunks(On)`) \
+                         require `ModuleFormat::Esm` and conflict with `ModuleFormat::Script`"
+                    .to_owned(),
+            });
+        }
+
+        self.rust_module
+            .as_deref()
+            .map(validate_relative_module_path)
+            .transpose()
+    }
+
     fn build_with_env(self, skip_env: &SkipEnv) -> Result<CrateArtifacts> {
+        let rust_module = self.validate()?;
         let out_dir = self.common.resolve_out_dir()?;
 
         for directive in self.common.check_cfg_directives() {
@@ -681,7 +860,7 @@ impl Crate {
             for directive in self.skip_env_rerun_directives() {
                 println!("{directive}");
             }
-            return self.write_stub_artifacts(&out_dir);
+            return self.write_stub_artifacts(&out_dir, rust_module.as_ref());
         }
 
         let toolchain_root = self.common.resolve_toolchain_root();
@@ -723,8 +902,8 @@ impl Crate {
 
         let mut artifacts = build_artifacts_from_json(parsed)?;
 
-        if let Some(file_name) = &self.rust_module {
-            let module_path = write_rust_module(&artifacts, file_name)?;
+        if let Some(rel) = &rust_module {
+            let module_path = write_rust_module_rel(&artifacts, rel)?;
             artifacts.rust_module = Some(module_path);
         }
 
@@ -800,7 +979,11 @@ impl Crate {
         format!("{stem}.{}", self.common.format.extension())
     }
 
-    fn write_stub_artifacts(&self, out_dir: &Path) -> Result<CrateArtifacts> {
+    fn write_stub_artifacts(
+        &self,
+        out_dir: &Path,
+        rust_module: Option<&SafeRelPath>,
+    ) -> Result<CrateArtifacts> {
         fs::create_dir_all(out_dir).map_err(|source| BuildError::Io {
             path: out_dir.to_path_buf(),
             source,
@@ -827,8 +1010,8 @@ impl Crate {
             rust_module: None,
         };
 
-        if let Some(file_name) = &self.rust_module {
-            let module_path = write_rust_module(&artifacts, file_name)?;
+        if let Some(rel) = rust_module {
+            let module_path = write_rust_module_rel(&artifacts, rel)?;
             artifacts.rust_module = Some(module_path);
         }
 
@@ -946,9 +1129,9 @@ impl Crate {
         self.common.push_panic_args(&mut args);
         self.common.push_cfg_args(&mut args);
 
-        for (name, entry) in &self.chunks {
+        for chunk in &self.chunks {
             args.push(OsString::from("--chunk"));
-            args.push(OsString::from(format!("{name}:{entry}")));
+            args.push(OsString::from(format!("{}:{}", chunk.name, chunk.entry)));
         }
 
         for name in &self.islands {
@@ -974,16 +1157,7 @@ impl Crate {
 
         CommonBuildSpec::push_mires_root_arg(&mut args, toolchain_root);
 
-        if self.no_default_features {
-            args.push(OsString::from("--no-default-features"));
-        }
-        if self.all_features {
-            args.push(OsString::from("--all-features"));
-        }
-        for feature in &self.features {
-            args.push(OsString::from("--features"));
-            args.push(OsString::from(feature));
-        }
+        self.features.push_args(&mut args);
 
         args.push(OsString::from("--message-format"));
         args.push(OsString::from("json"));
@@ -1249,21 +1423,26 @@ fn parse_cargo_mires_json(stdout: &str) -> Result<BuildJsonOutput<serde_json::Va
     parse_ipc_json(stdout, |parsed| parsed.schema)
 }
 
-fn read_optional_manifest_json(
-    manifest_path: Option<&Path>,
+fn load_artifact_manifest(
+    manifest_path: Option<PathBuf>,
     fallback_value: Option<&serde_json::Value>,
-) -> Result<Option<String>> {
+) -> Result<(Option<PathBuf>, Option<String>)> {
     if let Some(path) = manifest_path {
         if path.is_file() {
-            return Ok(Some(fs::read_to_string(path).map_err(|source| {
-                BuildError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            })?));
+            let json = fs::read_to_string(&path).map_err(|source| BuildError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let pair = ArtifactManifestFile { path, json };
+            return Ok((Some(pair.path), Some(pair.json)));
         }
+        let fallback_json = fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok());
+        return Ok((Some(path), fallback_json));
     }
-    Ok(fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok()))
+    Ok((
+        None,
+        fallback_value.and_then(|v| serde_json::to_string_pretty(v).ok()),
+    ))
 }
 
 fn build_artifacts_from_json(parsed: BuildJsonOutput<serde_json::Value>) -> Result<CrateArtifacts> {
@@ -1273,8 +1452,8 @@ fn build_artifacts_from_json(parsed: BuildJsonOutput<serde_json::Value>) -> Resu
         });
     }
 
-    let manifest_json =
-        read_optional_manifest_json(parsed.manifest_path.as_deref(), parsed.manifest.as_ref())?;
+    let (manifest_path, manifest_json) =
+        load_artifact_manifest(parsed.manifest_path, parsed.manifest.as_ref())?;
 
     let chunks = parsed
         .chunks
@@ -1299,14 +1478,19 @@ fn build_artifacts_from_json(parsed: BuildJsonOutput<serde_json::Value>) -> Resu
         out_dir: parsed.out_dir,
         chunks,
         external_imports: parsed.external_imports,
-        manifest_path: parsed.manifest_path,
+        manifest_path,
         manifest_json,
         rust_module: None,
     })
 }
 
+#[cfg(test)]
 fn write_rust_module(artifacts: &CrateArtifacts, file_name: &str) -> Result<PathBuf> {
     let rel = validate_relative_module_path(file_name)?;
+    write_rust_module_rel(artifacts, &rel)
+}
+
+fn write_rust_module_rel(artifacts: &CrateArtifacts, rel: &SafeRelPath) -> Result<PathBuf> {
     let module_path = rel.join_onto(&artifacts.out_dir);
     if let Some(parent) = module_path.parent() {
         fs::create_dir_all(parent).map_err(|source| BuildError::Io {
@@ -1542,9 +1726,9 @@ fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<
              \x20       dts: {dts_expr},\n\
              \x20   }},",
             rust_str_lit(&chunk.name),
-            rust_str_lit(&chunk.role),
+            rust_str_lit(chunk.role.as_str()),
             rust_str_lit(&chunk_file),
-            rust_str_lit(&chunk.sha256),
+            rust_str_lit(chunk.sha256.as_str()),
             rust_str_lit(&chunk_inc),
         );
     }
@@ -1858,6 +2042,18 @@ pub struct SingleFileArtifacts {
     pub manifest_json: Option<String>,
 }
 
+impl SingleFileArtifacts {
+    /// Return the paired on-disk manifest path and JSON contents when a linker manifest was
+    /// emitted.
+    #[must_use]
+    pub fn manifest(&self) -> Option<ArtifactManifestFile> {
+        Some(ArtifactManifestFile {
+            path: self.manifest_path.clone()?,
+            json: self.manifest_json.clone()?,
+        })
+    }
+}
+
 /// Slim, zero-dependency builder for compiling a standalone `.rs` source file to JavaScript
 /// from a host `build.rs` via `cargo-mires compile --message-format=json`.
 ///
@@ -1954,15 +2150,45 @@ impl SingleFile {
         self
     }
 
+    fn validate(&self) -> Result<(Option<SafeRelPath>, Option<Edition>)> {
+        self.common.validate_cfgs()?;
+        self.common.validate_runtime_shim(self.resolved_runtime())?;
+
+        let output_name = self
+            .output_name
+            .as_deref()
+            .map(|raw| {
+                SafeRelPath::parse(raw.trim()).map_err(|_| BuildError::InvalidOutputName {
+                    path: raw.to_owned(),
+                })
+            })
+            .transpose()?;
+
+        let edition = self
+            .edition
+            .as_deref()
+            .map(|raw| {
+                Edition::parse(raw.trim()).ok_or_else(|| BuildError::InvalidEdition {
+                    value: raw.to_owned(),
+                })
+            })
+            .transpose()?;
+
+        Ok((output_name, edition))
+    }
+
     /// Compile the standalone `.rs` file via `cargo-mires compile --message-format=json`,
     /// emit Cargo rerun/check-cfg directives, and return the emitted artifacts.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if `OUT_DIR` is unset (and [`out_dir`](Self::out_dir) was not called),
-    /// if the input `.rs` file is missing, if `cargo-mires` cannot be located, if
-    /// `cargo-mires compile` fails, or if its JSON output cannot be parsed.
+    /// Returns `Err` if builder options are invalid (escaping output name, unsupported edition,
+    /// invalid cfg, or conflicting `RuntimeMode::Inline` + `shim_module`), if `OUT_DIR` is unset
+    /// (and [`out_dir`](Self::out_dir) was not called), if the input `.rs` file is missing, if
+    /// `cargo-mires` cannot be located, if `cargo-mires compile` fails, or if its JSON output
+    /// cannot be parsed.
     pub fn build(self) -> Result<SingleFileArtifacts> {
+        let (validated_output_name, validated_edition) = self.validate()?;
         let out_dir = self.common.resolve_out_dir()?;
         let toolchain_root = self.common.resolve_toolchain_root();
 
@@ -1994,8 +2220,14 @@ impl SingleFile {
 
         let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
         let profile = self.common.resolve_profile();
-        let out_path = self.resolved_output_path(&out_dir);
-        let args = self.build_args(&out_path, profile, toolchain_root.as_deref());
+        let out_path =
+            self.resolved_output_path_validated(&out_dir, validated_output_name.as_ref());
+        let args = self.build_args_with_edition(
+            &out_path,
+            profile,
+            validated_edition,
+            toolchain_root.as_deref(),
+        );
         let stdout = self.common.run_cargo_mires(
             &cargo_mires,
             &args,
@@ -2006,7 +2238,13 @@ impl SingleFile {
     }
 
     fn resolved_runtime(&self) -> RuntimeMode {
-        self.common.runtime.unwrap_or(RuntimeMode::Inline)
+        self.common.runtime.unwrap_or_else(|| {
+            if self.common.shim_module.is_some() {
+                RuntimeMode::External
+            } else {
+                RuntimeMode::Inline
+            }
+        })
     }
 
     fn resolved_dts(&self) -> bool {
@@ -2015,9 +2253,22 @@ impl SingleFile {
             .unwrap_or(self.common.format == ModuleFormat::Esm)
     }
 
+    #[cfg(test)]
     fn resolved_output_path(&self, out_dir: &Path) -> PathBuf {
-        if let Some(name) = &self.output_name {
-            return out_dir.join(name);
+        let validated = self
+            .output_name
+            .as_deref()
+            .and_then(|raw| SafeRelPath::parse(raw.trim()).ok());
+        self.resolved_output_path_validated(out_dir, validated.as_ref())
+    }
+
+    fn resolved_output_path_validated(
+        &self,
+        out_dir: &Path,
+        output_name: Option<&SafeRelPath>,
+    ) -> PathBuf {
+        if let Some(name) = output_name {
+            return name.join_onto(out_dir);
         }
         let stem = self
             .input
@@ -2043,10 +2294,25 @@ impl SingleFile {
         directives
     }
 
+    #[cfg(test)]
     fn build_args(
         &self,
         out_path: &Path,
         profile: Profile,
+        toolchain_root: Option<&Path>,
+    ) -> Vec<OsString> {
+        let edition = self
+            .edition
+            .as_deref()
+            .and_then(|raw| Edition::parse(raw.trim()));
+        self.build_args_with_edition(out_path, profile, edition, toolchain_root)
+    }
+
+    fn build_args_with_edition(
+        &self,
+        out_path: &Path,
+        profile: Profile,
+        edition: Option<Edition>,
         toolchain_root: Option<&Path>,
     ) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
@@ -2064,9 +2330,9 @@ impl SingleFile {
         );
         self.common.push_panic_args(&mut args);
 
-        if let Some(edition) = &self.edition {
+        if let Some(edition) = edition {
             args.push(OsString::from("--edition"));
-            args.push(OsString::from(edition));
+            args.push(OsString::from(edition.as_str()));
         }
 
         self.common.push_cfg_args(&mut args);
@@ -2097,7 +2363,7 @@ fn build_single_file_artifacts_from_json(parsed: CompileJsonOutput) -> Result<Si
         });
     }
 
-    let manifest_json = read_optional_manifest_json(parsed.manifest_path.as_deref(), None)?;
+    let (manifest_path, manifest_json) = load_artifact_manifest(parsed.manifest_path, None)?;
 
     Ok(SingleFileArtifacts {
         program: parsed.program,
@@ -2105,7 +2371,7 @@ fn build_single_file_artifacts_from_json(parsed: CompileJsonOutput) -> Result<Si
         dts: parsed.dts,
         runtime: parsed.runtime_file,
         out_dir: parsed.out_dir,
-        manifest_path: parsed.manifest_path,
+        manifest_path,
         manifest_json,
     })
 }
@@ -2360,7 +2626,6 @@ mod tests {
             .auto_install(true)
             .feature("feat-a")
             .feature("feat-b")
-            .all_features(true)
             .no_default_features(true);
 
         let out_dir = builder.common.out_dir.clone().unwrap();
@@ -2415,7 +2680,6 @@ mod tests {
                 "--mires-root",
                 "/custom/mires",
                 "--no-default-features",
-                "--all-features",
                 "--features",
                 "feat-a",
                 "--features",
@@ -2424,6 +2688,14 @@ mod tests {
                 "json",
             ]
         );
+
+        let all_feat_args = strings(
+            &Crate::new("workspace/client")
+                .all_features(true)
+                .build_args(&out_dir, &target_dir, Profile::Dev, None),
+        );
+        assert!(all_feat_args.contains(&"--all-features".to_owned()));
+        assert!(!all_feat_args.contains(&"--no-default-features".to_owned()));
     }
 
     #[test]
@@ -2811,10 +3083,17 @@ mod tests {
             Some(out_dir.join("demo_client.artifacts.json"))
         );
         assert_eq!(artifacts.manifest_json.as_deref(), Some(manifest_text));
+        assert_eq!(
+            artifacts.manifest(),
+            Some(ArtifactManifestFile {
+                path: out_dir.join("demo_client.artifacts.json"),
+                json: manifest_text.to_owned(),
+            })
+        );
         assert_eq!(artifacts.chunks.len(), 1);
         assert_eq!(artifacts.chunks[0].name, "counter");
-        assert_eq!(artifacts.chunks[0].role, "island");
-        assert_eq!(artifacts.chunks[0].sha256, chunk_sha);
+        assert_eq!(artifacts.chunks[0].role, EntryRole::Island);
+        assert_eq!(artifacts.chunks[0].sha256.as_str(), chunk_sha);
         assert_eq!(
             artifacts.external_imports,
             vec!["react".to_owned(), "solid-js/web".to_owned()]
@@ -3482,5 +3761,105 @@ mod tests {
         assert!(minimal_single_args
             .windows(2)
             .any(|w| w == ["--panic-fmt", "minimal"]));
+    }
+
+    #[test]
+    fn fail_fast_validation_rejects_invalid_paths_editions_cfgs_and_conflicts_before_spawn() {
+        let dir = TempDir::new("fail-fast-validation");
+        let empty_root = dir.path().join("no-cargo-mires-here");
+        fs::create_dir_all(&empty_root).unwrap();
+
+        // Escaping rust_module fails before locating cargo-mires or checking manifest.
+        let bad_mod = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .toolchain_root(&empty_root)
+            .emit_rust_module("../escape.rs")
+            .build();
+        assert!(matches!(
+            bad_mod,
+            Err(BuildError::InvalidRustModulePath { .. })
+        ));
+
+        // ChunkSpec + ModuleFormat::Script conflict fails fast.
+        let chunk_script = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .format(ModuleFormat::Script)
+            .chunk("app", "boot")
+            .build();
+        assert!(matches!(
+            chunk_script,
+            Err(BuildError::InvalidConfig { .. })
+        ));
+
+        let island_script = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .format(ModuleFormat::Script)
+            .island("counter")
+            .build();
+        assert!(matches!(
+            island_script,
+            Err(BuildError::InvalidConfig { .. })
+        ));
+
+        let discover_script = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .format(ModuleFormat::Script)
+            .discover_chunks(DiscoverChunks::On)
+            .build();
+        assert!(matches!(
+            discover_script,
+            Err(BuildError::InvalidConfig { .. })
+        ));
+
+        // RuntimeMode::Inline + shim_module conflict fails fast on Crate and SingleFile.
+        let inline_shim_crate = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .runtime(RuntimeMode::Inline)
+            .shim_module("./rt.mjs")
+            .build();
+        assert!(matches!(
+            inline_shim_crate,
+            Err(BuildError::InvalidConfig { .. })
+        ));
+
+        let inline_shim_sf = SingleFile::new(dir.path().join("missing.rs"))
+            .out_dir(dir.path().join("out"))
+            .runtime(RuntimeMode::Inline)
+            .shim_module("./rt.mjs")
+            .build();
+        assert!(matches!(
+            inline_shim_sf,
+            Err(BuildError::InvalidConfig { .. })
+        ));
+
+        // Invalid output_name and edition on SingleFile fail fast.
+        let bad_out_name = SingleFile::new(dir.path().join("missing.rs"))
+            .out_dir(dir.path().join("out"))
+            .output_name("../escape.mjs")
+            .build();
+        assert!(matches!(
+            bad_out_name,
+            Err(BuildError::InvalidOutputName { .. })
+        ));
+
+        let bad_edition = SingleFile::new(dir.path().join("missing.rs"))
+            .out_dir(dir.path().join("out"))
+            .edition("2018")
+            .build();
+        assert!(matches!(
+            bad_edition,
+            Err(BuildError::InvalidEdition { .. })
+        ));
+
+        // Invalid cfg fails fast on both builders.
+        let bad_cfg = Crate::new(dir.path().join("missing-crate"))
+            .out_dir(dir.path().join("out"))
+            .cfg("123bad")
+            .build();
+        assert!(matches!(bad_cfg, Err(BuildError::InvalidCfg { .. })));
+
+        // Typed Edition::E2024 also works with `.edition(...)`.
+        let valid_sf = SingleFile::new("hello.rs").edition(Edition::E2024);
+        assert_eq!(valid_sf.validate().unwrap().1, Some(Edition::E2024));
     }
 }

@@ -20,20 +20,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 
+use jsc_runtime::rt_helper::EffectMask;
 use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::graph::Lattice;
 use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
-use crate::descriptor::{Descriptor, Fact};
+use crate::descriptor::{Descriptor, ObservationFact};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{Func, OpKind, Proj, RTerm, ValueId};
+use crate::jir::repr::{Func, OpKind, Proj, RCallee, RTerm, ValueId};
 use crate::jir::semantic::{
-    CallSemantic, Callee, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId,
-    StandardOperation, TypeId,
+    CallSemantic, ConstTree, DropGlue, GlobalReference, HostPayload, ItemId, StandardOperation,
+    TypeId,
 };
 use crate::jir::types::{TypeKind, TypeTable};
 use crate::lower::semantic_ops;
@@ -117,37 +118,103 @@ impl Lattice for Summary {
     }
 }
 
+/// A verified non-`Top` summary guaranteed to carry at least one actionable claim
+/// (`purity != Effect || !may_unwind || !may_abort`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UsableSummary(Summary);
+
+impl UsableSummary {
+    /// Wraps `summary` when it is strictly below [`Summary::top`].
+    pub fn try_new(summary: Summary) -> Option<Self> {
+        (!summary.is_top()).then_some(Self(summary))
+    }
+
+    /// Borrows the underlying non-top [`Summary`].
+    pub fn summary(&self) -> &Summary {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for UsableSummary {
+    type Target = Summary;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Published summary state for one function in [`Summaries`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SummaryState {
+    /// Strictly below top: carries at least one usable purity/unwind/abort claim.
+    Usable(UsableSummary),
+    /// Top (`Effect`, `may_unwind = true`, `may_abort = true`): carries no actionable claim.
+    Top,
+}
+
+impl SummaryState {
+    /// Classifies `summary` into [`Self::Usable`] or [`Self::Top`].
+    pub fn from_summary(summary: Summary) -> Self {
+        match UsableSummary::try_new(summary) {
+            Some(usable) => Self::Usable(usable),
+            None => Self::Top,
+        }
+    }
+
+    /// Returns the usable summary, or `None` when [`Self::Top`].
+    pub fn usable(&self) -> Option<&Summary> {
+        match self {
+            Self::Usable(usable) => Some(usable.summary()),
+            Self::Top => None,
+        }
+    }
+
+    /// Whether this entry is [`Self::Top`].
+    pub fn is_top(&self) -> bool {
+        matches!(self, Self::Top)
+    }
+
+    /// Converts back to the lattice [`Summary`] value (for tests and diagnostics).
+    #[cfg(test)]
+    pub fn as_summary(&self) -> Summary {
+        match self {
+            Self::Usable(usable) => usable.0,
+            Self::Top => Summary::top(),
+        }
+    }
+}
+
 /// The published summaries of one lane pass, by link name.
 #[derive(Clone, Debug, Default)]
 pub struct Summaries {
-    by_name: BTreeMap<JsName, Summary>,
+    by_name: BTreeMap<JsName, SummaryState>,
 }
 
 impl Summaries {
-    /// The raw entry, top included. Prefer [`Summaries::usable`] for decisions.
+    /// The raw state (`Usable` or `Top`). Prefer [`Summaries::usable`] for optimization decisions.
     #[cfg(test)]
-    pub fn get(&self, name: &JsName) -> Option<&Summary> {
-        self.by_name.get(name)
+    pub fn get(&self, name: &JsName) -> Option<SummaryState> {
+        self.by_name.get(name).copied()
     }
 
     /// The summary a decision may rely on: `None` for a body that was never summarized or
-    /// whose summary is top.
+    /// whose summary is [`SummaryState::Top`].
     pub fn usable(&self, name: &JsName) -> Option<&Summary> {
-        self.by_name.get(name).filter(|summary| !summary.is_top())
+        self.by_name.get(name).and_then(SummaryState::usable)
     }
 
     /// The usable summary of a direct callee, resolved by its `link_name` through the calling
     /// object's interns.
     pub fn callee(&self, interns: &Interns, link_name: StrId) -> Option<&Summary> {
         let name = interns.str(link_name)?;
-        self.by_name.get(name).filter(|summary| !summary.is_top())
+        self.by_name.get(name).and_then(SummaryState::usable)
     }
 
     pub fn len(&self) -> usize {
         self.by_name.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&JsName, &Summary)> {
+    pub fn iter(&self) -> impl Iterator<Item = (&JsName, &SummaryState)> {
         self.by_name.iter()
     }
 
@@ -156,7 +223,8 @@ impl Summaries {
     pub fn dump(&self) -> String {
         use std::fmt::Write;
         let mut out = String::new();
-        for (name, summary) in &self.by_name {
+        for (name, state) in &self.by_name {
+            let summary = state.as_summary();
             let _ = writeln!(out, "{} {summary:?}", name.as_str());
         }
         out
@@ -245,9 +313,8 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
     options: EffectsOptions,
 ) -> Summaries {
     let cx = Cx::new(funcs, interns, graph, options);
-    let mut summaries: IndexVec<FuncIdx, Summary> =
-        IndexVec::from_elem(Summary::bottom(), cx.program.len());
-    let mut ready: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, cx.program.len());
+    let mut summaries: IndexVec<FuncIdx, Option<Summary>> =
+        IndexVec::from_elem(None, cx.program.len());
 
     for scc in &graph.sccs {
         let recursive = scc.len() > 1
@@ -264,8 +331,7 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
             else {
                 continue;
             };
-            summaries[idx] = summarize(&cx, idx, &summaries, &ready);
-            ready[idx] = true;
+            summaries[idx] = Some(summarize(&cx, idx, &summaries));
             continue;
         }
         let members: Vec<FuncIdx> = scc
@@ -273,15 +339,19 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
             .filter_map(|name| cx.program.idx_of(name.as_str()))
             .collect();
         for &idx in &members {
-            summaries[idx] = Summary::bottom();
-            ready[idx] = true;
+            summaries[idx] = Some(Summary::bottom());
         }
         let mut converged = false;
         for _ in 0..SCC_ROUNDS {
             let mut changed = false;
             for &idx in &members {
-                let next = summarize(&cx, idx, &summaries, &ready);
-                if Lattice::join(&mut summaries[idx], &next) {
+                let next = summarize(&cx, idx, &summaries);
+                if Lattice::join(
+                    summaries[idx]
+                        .as_mut()
+                        .expect("SCC member was seeded before fixpoint iteration"),
+                    &next,
+                ) {
                     changed = true;
                 }
             }
@@ -292,15 +362,15 @@ pub fn compute_with_options<F: std::borrow::Borrow<Func>>(
         }
         if !converged {
             for &idx in &members {
-                summaries[idx] = Summary::top();
+                summaries[idx] = Some(Summary::top());
             }
         }
     }
 
     let mut by_name = BTreeMap::new();
     for (idx, name, _) in cx.program.iter() {
-        if ready[idx] {
-            by_name.insert(name.clone(), summaries[idx]);
+        if let Some(summary) = summaries[idx] {
+            by_name.insert(name.clone(), SummaryState::from_summary(summary));
         }
     }
     Summaries { by_name }
@@ -453,16 +523,15 @@ impl<'a> Cx<'a> {
                         OpKind::Host { args, .. }
                         | OpKind::Intrinsic { args, .. }
                         | OpKind::Call {
-                            host: Some(_),
+                            semantic: CallSemantic::Host(_),
                             args,
                             ..
                         }
                         | OpKind::Call {
                             callee:
-                                Callee::Foreign { .. }
-                                | Callee::Runtime { .. }
-                                | Callee::Virtual { .. }
-                                | Callee::Intrinsic { .. },
+                                RCallee::Foreign { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Virtual { .. },
                             args,
                             ..
                         } => {
@@ -522,8 +591,7 @@ fn const_has_static_global(tree: &ConstTree) -> bool {
     visit_const_tree_refs(tree, &mut |r| {
         if matches!(
             r,
-            ConstTreeRef::Global(GlobalReference::Static { .. })
-                | ConstTreeRef::StaticAccess(GlobalReference::Static { .. })
+            ConstTreeRef::Global(GlobalReference::Static(_)) | ConstTreeRef::StaticAccess(_)
         ) {
             ControlFlow::Break(())
         } else {
@@ -549,8 +617,8 @@ fn op_const_has_fn_ptr(
 enum CallKind<'a> {
     /// `drop_in_place` of nothing: no effect at all.
     Nop,
-    /// A registry-covered standard operation: its effect contract stands in for the body.
-    Registry(StandardOperation, semantic_ops::Effects),
+    /// A registry-covered standard operation: its canonical effect mask stands in for the body.
+    Registry(StandardOperation, EffectMask),
     GlobalAllocator,
     /// A host call, with the decoded `#[js_extern]` descriptor where one exists. `None` is raw
     /// JavaScript, a marker, or an undecodable declaration: fully unknown.
@@ -571,38 +639,36 @@ struct EffectScanCx<'a> {
     interns: Option<&'a Interns>,
     types: Option<&'a TypeTable>,
     func: &'a Func,
-    local_ptrs: &'a [bool],
-    summaries: &'a IndexVec<FuncIdx, Summary>,
-    ready: &'a IndexVec<FuncIdx, bool>,
+    local_ptrs: &'a IndexVec<ValueId, bool>,
+    summaries: &'a IndexVec<FuncIdx, Option<Summary>>,
 }
 
 impl<'a> EffectScanCx<'a> {
     fn lookup(&self, name: &str) -> Option<Summary> {
         let idx = self.cx.program.idx_of(name)?;
-        self.ready[idx].then_some(self.summaries[idx])
+        self.summaries[idx]
     }
 
     fn classify(
         &self,
         result: Option<ValueId>,
         args: &[ValueId],
-        callee: &Callee,
+        callee: &RCallee,
         semantic: &CallSemantic,
-        host: &Option<HostPayload>,
     ) -> CallKind<'a> {
         if let CallSemantic::Standard(operation) = semantic {
-            if let Some(effects) =
-                semantic_ops::call_effects_entry(*operation, self.types, self.func, result, args)
+            if let Some(mask) =
+                semantic_ops::call_effect_mask(*operation, self.types, self.func, result, args)
             {
-                return CallKind::Registry(*operation, effects);
+                return CallKind::Registry(*operation, mask);
             }
         }
         if matches!(semantic, CallSemantic::GlobalAllocator) {
             return CallKind::GlobalAllocator;
         }
-        if host.is_some() || matches!(semantic, CallSemantic::Host | CallSemantic::RawJavaScript) {
+        if let CallSemantic::Host(host) = semantic {
             let descriptor = match host {
-                Some(HostPayload::Extern(bytes)) => self
+                HostPayload::Extern(bytes) => self
                     .interns
                     .and_then(|interns| interns.bytes(*bytes))
                     .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -612,26 +678,39 @@ impl<'a> EffectScanCx<'a> {
             return CallKind::Host(descriptor);
         }
         match callee {
-            Callee::Direct { link_name, .. } => {
+            RCallee::Direct { link_name, .. } => {
                 CallKind::Direct(self.interns.and_then(|interns| interns.str(*link_name)))
             }
-            Callee::Nop => CallKind::Nop,
-            Callee::Indirect { signature } => {
+            RCallee::Nop => CallKind::Nop,
+            RCallee::Indirect { signature, .. } => {
                 CallKind::Indirect(self.cx.graph.fn_pointer_targets.get(signature))
             }
-            Callee::Virtual { .. } => CallKind::Virtual,
-            Callee::Intrinsic { name, .. } => {
-                if self
-                    .interns
-                    .and_then(|interns| interns.str(*name))
-                    .is_some_and(is_pure_scalar_intrinsic)
-                {
-                    CallKind::Nop
-                } else {
-                    CallKind::Opaque
-                }
-            }
-            Callee::Foreign { .. } | Callee::Runtime { .. } => CallKind::Opaque,
+            RCallee::Virtual { .. } => CallKind::Virtual,
+            RCallee::Foreign { .. } | RCallee::Runtime { .. } => CallKind::Opaque,
+        }
+    }
+}
+
+/// Three-state lattice for local-pointer provenance inside one function frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LocalPtrState {
+    Unvisited,
+    Local,
+    Escaping,
+}
+
+impl LocalPtrState {
+    fn join(&mut self, incoming: Self) -> bool {
+        let next = match (*self, incoming) {
+            (Self::Unvisited, x) | (x, Self::Unvisited) => x,
+            (Self::Local, Self::Local) => Self::Local,
+            (Self::Escaping, _) | (_, Self::Escaping) => Self::Escaping,
+        };
+        if next != *self {
+            *self = next;
+            true
+        } else {
+            false
         }
     }
 }
@@ -640,23 +719,12 @@ impl<'a> EffectScanCx<'a> {
 /// borrow of a local value or cell, propagated through `Copy`/`Move`/`Cast`/`SliceView`/`Offset`
 /// and block-parameter joins (logical AND). A read or store through such a pointer touches nothing
 /// caller-visible.
-fn compute_local_ptrs(func: &Func) -> Vec<bool> {
-    let mut locals: Vec<Option<bool>> = vec![None; func.values.len()];
-    for param in &func.params {
-        locals[param.0 as usize] = Some(false);
+fn compute_local_ptrs(func: &Func) -> IndexVec<ValueId, bool> {
+    let mut locals: IndexVec<ValueId, LocalPtrState> =
+        IndexVec::from_elem(LocalPtrState::Unvisited, func.values.len());
+    for &param in func.params() {
+        locals[param] = LocalPtrState::Escaping;
     }
-    let join = |slot: &mut Option<bool>, incoming: Option<bool>| -> bool {
-        let next = match (*slot, incoming) {
-            (None, x) | (x, None) => x,
-            (Some(a), Some(b)) => Some(a && b),
-        };
-        if next != *slot {
-            *slot = next;
-            true
-        } else {
-            false
-        }
-    };
     loop {
         let mut changed = false;
         for block in &func.blocks {
@@ -668,23 +736,39 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
                     OpKind::Copy(v)
                     | OpKind::Move(v)
                     | OpKind::Cast { v, .. }
-                    | OpKind::SliceView { ptr: v, .. } => Some(locals[v.0 as usize] == Some(true)),
+                    | OpKind::SliceView { ptr: v, .. } => {
+                        if locals[*v] == LocalPtrState::Local {
+                            LocalPtrState::Local
+                        } else {
+                            LocalPtrState::Escaping
+                        }
+                    }
                     OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
-                        Some(!path.iter().any(|proj| matches!(proj, Proj::Deref)))
+                        if path.iter().any(|proj| matches!(proj, Proj::Deref)) {
+                            LocalPtrState::Escaping
+                        } else {
+                            LocalPtrState::Local
+                        }
                     }
                     OpKind::Binary {
                         op: crate::jir::semantic::BinaryOp::Offset,
                         l,
                         ..
-                    } => Some(locals[l.0 as usize] == Some(true)),
-                    _ => Some(false),
+                    } => {
+                        if locals[*l] == LocalPtrState::Local {
+                            LocalPtrState::Local
+                        } else {
+                            LocalPtrState::Escaping
+                        }
+                    }
+                    _ => LocalPtrState::Escaping,
                 };
-                changed |= join(&mut locals[result.0 as usize], incoming);
+                changed |= locals[result].join(incoming);
             }
             for (target, args) in block.term.edges() {
-                for (param, arg) in func.blocks[target].params.iter().zip(args) {
-                    let incoming = locals[arg.0 as usize];
-                    changed |= join(&mut locals[param.0 as usize], incoming);
+                for (&param, &arg) in func.blocks[target].params.iter().zip(args) {
+                    let incoming = locals[arg];
+                    changed |= locals[param].join(incoming);
                 }
             }
         }
@@ -692,17 +776,15 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
             break;
         }
     }
-    locals.into_iter().map(|l| l == Some(true)).collect()
+    locals
+        .into_iter()
+        .map(|state| state == LocalPtrState::Local)
+        .collect()
 }
 
 /// The summary of one function, given `summaries` (finished components plus this component's
-/// in-progress iterates) and `ready` (which entries have been populated).
-fn summarize(
-    cx: &Cx<'_>,
-    idx: FuncIdx,
-    summaries: &IndexVec<FuncIdx, Summary>,
-    ready: &IndexVec<FuncIdx, bool>,
-) -> Summary {
+/// in-progress iterates, with `None` for unvisited functions).
+fn summarize(cx: &Cx<'_>, idx: FuncIdx, summaries: &IndexVec<FuncIdx, Option<Summary>>) -> Summary {
     let func = cx.program.func(idx);
     let interns = cx.interns[idx];
     let types = interns.map(|interns| &interns.types);
@@ -714,7 +796,6 @@ fn summarize(
         func,
         local_ptrs: &local_ptrs,
         summaries,
-        ready,
     };
     let mut facts = Facts {
         summary: Summary::bottom(),
@@ -746,12 +827,12 @@ impl Facts {
     fn op(&mut self, scan: &EffectScanCx<'_>, op: &crate::jir::repr::Op) {
         match &op.kind {
             OpKind::Deref(ptr) => {
-                if !scan.local_ptrs[ptr.0 as usize] {
+                if !scan.local_ptrs[*ptr] {
                     self.purity(Purity::Read);
                 }
             }
             OpKind::StoreThrough { ptr, .. } => {
-                if !scan.local_ptrs[ptr.0 as usize] {
+                if !scan.local_ptrs[*ptr] {
                     self.purity(Purity::Effect);
                 }
             }
@@ -779,11 +860,10 @@ impl Facts {
             OpKind::Call {
                 callee,
                 semantic,
-                host,
                 args,
                 ..
             } => {
-                let kind = scan.classify(op.result, args, callee, semantic, host);
+                let kind = scan.classify(op.result, args, callee, semantic);
                 self.call(scan, &kind, args);
             }
             _ => {}
@@ -793,8 +873,11 @@ impl Facts {
     fn drop_glue(&mut self, scan: &EffectScanCx<'_>, glue: &DropGlue) {
         match glue {
             DropGlue::None => {}
-            DropGlue::Direct { link_name, .. } => {
-                match scan.interns.and_then(|interns| interns.str(*link_name)) {
+            DropGlue::Direct(target) => {
+                match scan
+                    .interns
+                    .and_then(|interns| interns.str(target.link_name))
+                {
                     Some(name) => self.direct(name, scan),
                     None => self.opaque(),
                 }
@@ -806,8 +889,8 @@ impl Facts {
     fn call(&mut self, scan: &EffectScanCx<'_>, kind: &CallKind<'_>, args: &[ValueId]) {
         match kind {
             CallKind::Nop => {}
-            CallKind::Registry(operation, effects) => {
-                self.purity(if effects.mutates {
+            CallKind::Registry(operation, mask) => {
+                self.purity(if mask.writes_heap() {
                     Purity::Effect
                 } else {
                     Purity::Read
@@ -816,7 +899,7 @@ impl Facts {
                     operation,
                     StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked
                 );
-                self.summary.may_unwind |= effects.can_throw
+                self.summary.may_unwind |= (mask.may_throw() || mask.diverges())
                     || (scan.cx.has_custom_allocator && allocates)
                     || registry_drop_may_unwind(*operation, scan.types, scan.func, args);
             }
@@ -829,7 +912,7 @@ impl Facts {
                             || descriptor
                                 .slots
                                 .values()
-                                .any(|facts| facts.has(Fact::Throws));
+                                .any(|facts| facts.has_observation(ObservationFact::Throws));
                     }
                     None => self.summary.may_unwind = true,
                 }
@@ -1021,21 +1104,23 @@ fn registry_drop_may_unwind(
     };
     inner_ty
         .and_then(|ty| types.get(ty))
-        .is_none_or(|d| d.layout.needs_drop)
+        .is_none_or(|d| d.layout.needs_drop())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::descriptor::{Fact as DFact, ReturnKind, RootSpec, Shape, Slot as DSlot, SlotFacts};
+    use crate::descriptor::{
+        JsOp, MemberRoot, NonEmptySlotFacts, ObservationFact, ReturnKind, Slot as DSlot,
+    };
     use crate::jir::interns::StrId;
     use crate::jir::origin::{CallerLocation, OriginId};
-    use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
+    use crate::jir::repr::{FuncBuilder, OpKind, RCallee, RTerm};
     use crate::jir::semantic::{
         AbiSignature, CastKind, ConstTree, DefinitionId, DirectItemRef, GlobalReference, Signature,
         StandardOperation, TypeId,
     };
-    use crate::jir::types::{JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta};
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
     use crate::jir::SigId;
 
     const O: OriginId = OriginId(0);
@@ -1061,15 +1146,13 @@ mod tests {
 
     fn call(callee: StrId, semantic: CallSemantic, args: Vec<crate::jir::repr::ValueId>) -> OpKind {
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: id(0),
                 link_name: callee,
             },
-            function: None,
             args,
             track_caller: CallerLocation::None,
             semantic,
-            host: None,
         }
     }
 
@@ -1306,24 +1389,29 @@ mod tests {
         let s = prog
             .compute()
             .get(&JsName::new("push".to_owned()))
-            .copied()
-            .unwrap();
+            .unwrap()
+            .as_summary();
         assert_eq!(s.purity, Purity::Effect);
         assert!(s.may_unwind);
 
         for (facts, expects_unwind) in [
-            (SlotFacts::default().with(DFact::Reads), false),
             (
-                SlotFacts::default().with(DFact::Reads).with(DFact::Throws),
+                NonEmptySlotFacts::from_observation(ObservationFact::Reads),
+                false,
+            ),
+            (
+                NonEmptySlotFacts::from_observation(ObservationFact::Reads)
+                    .with_observation(ObservationFact::Throws),
                 true,
             ),
         ] {
             let mut prog = Prog::new();
             let desc = Descriptor {
-                shape: Shape::Method,
-                return_kind: ReturnKind::Plain,
-                root_spec: RootSpec::Default,
-                variadic: false,
+                op: JsOp::Method {
+                    root: MemberRoot::Argument,
+                    return_kind: ReturnKind::Plain,
+                    variadic: false,
+                },
                 name: "write".to_owned(),
                 slots: BTreeMap::from([(DSlot::Parameter(0), facts)]),
             };
@@ -1335,15 +1423,13 @@ mod tests {
             b.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: id(60),
                         link_name: StrId(0),
                     },
-                    function: None,
                     args: vec![p],
                     track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Host,
-                    host: Some(HostPayload::Extern(bytes)),
+                    semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
                 },
                 O,
             );
@@ -1352,8 +1438,8 @@ mod tests {
             let s = prog
                 .compute()
                 .get(&JsName::new("f".to_owned()))
-                .copied()
-                .unwrap();
+                .unwrap()
+                .as_summary();
             assert_eq!(s.purity, Purity::Effect);
             assert_eq!(s.may_unwind, expects_unwind);
         }
@@ -1362,19 +1448,14 @@ mod tests {
     #[test]
     fn clone_ops_use_callee_effects_for_non_primitive_elements() {
         use crate::jir::types::{
-            AllocatorIdentity, JsFacts, LayoutFacts, NominalForm, RepresentationCandidate,
-            TypeDescriptor, TypeMeta,
+            AdtMeta, AllocatorIdentity, JsFacts, LayoutFacts, RepresentationCandidate,
+            TypeDescriptor,
         };
-        let make_ty = |id: TypeId, kind: TypeKind, meta: TypeMeta| TypeDescriptor {
+        let make_ty = |id: TypeId, kind: TypeKind| TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta,
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1384,7 +1465,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1398,10 +1478,10 @@ mod tests {
         let slice_spy = TypeId(25);
         let ref_slice_u32 = TypeId(26);
         let ref_slice_spy = TypeId(27);
-        let vec_meta = TypeMeta {
+        let vec_meta = AdtMeta {
             candidate: RepresentationCandidate::Vec,
             allocator: AllocatorIdentity::Global,
-            ..TypeMeta::default()
+            ..AdtMeta::default()
         };
 
         let run = |op: StandardOperation, arg_ty: TypeId, ret_ty: TypeId| {
@@ -1410,9 +1490,8 @@ mod tests {
                 elem_u32,
                 TypeKind::Integer {
                     signed: false,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
-                TypeMeta::default(),
             ));
             prog.interns.types.insert(make_ty(
                 elem_spy,
@@ -1422,11 +1501,12 @@ mod tests {
                         local_hash: 60,
                     },
                     args: Vec::new(),
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: AdtMeta::default(),
                 },
-                TypeMeta::default(),
             ));
             prog.interns.types.insert(make_ty(
                 vec_u32,
@@ -1436,11 +1516,12 @@ mod tests {
                         local_hash: 61,
                     },
                     args: vec![elem_u32],
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: vec_meta,
                 },
-                vec_meta,
             ));
             prog.interns.types.insert(make_ty(
                 vec_spy,
@@ -1450,29 +1531,25 @@ mod tests {
                         local_hash: 62,
                     },
                     args: vec![elem_spy],
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: vec_meta,
                 },
-                vec_meta,
             ));
-            prog.interns.types.insert(make_ty(
-                slice_u32,
-                TypeKind::Slice(elem_u32),
-                TypeMeta::default(),
-            ));
-            prog.interns.types.insert(make_ty(
-                slice_spy,
-                TypeKind::Slice(elem_spy),
-                TypeMeta::default(),
-            ));
+            prog.interns
+                .types
+                .insert(make_ty(slice_u32, TypeKind::Slice(elem_u32)));
+            prog.interns
+                .types
+                .insert(make_ty(slice_spy, TypeKind::Slice(elem_spy)));
             prog.interns.types.insert(make_ty(
                 ref_slice_u32,
                 TypeKind::Reference {
                     pointee: slice_u32,
                     mutable: false,
                 },
-                TypeMeta::default(),
             ));
             prog.interns.types.insert(make_ty(
                 ref_slice_spy,
@@ -1480,7 +1557,6 @@ mod tests {
                     pointee: slice_spy,
                     mutable: false,
                 },
-                TypeMeta::default(),
             ));
 
             // Callee performs an observable host effect (simulating user `Clone::clone`).
@@ -1497,15 +1573,15 @@ mod tests {
             callee_b.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: id(3),
                         link_name: callee_name,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
-                    semantic: CallSemantic::Host,
-                    host: None,
+                    semantic: CallSemantic::Host(HostPayload::Block(crate::jir::interns::BytesId(
+                        0,
+                    ))),
                 },
                 O,
             );
@@ -1539,8 +1615,8 @@ mod tests {
             let summaries = prog.compute();
             summaries
                 .get(&JsName::new("caller".to_owned()))
-                .cloned()
                 .expect("caller summarized")
+                .as_summary()
         };
 
         let prim = run(StandardOperation::SliceToVec, ref_slice_u32, vec_u32);
@@ -1554,32 +1630,31 @@ mod tests {
 
     #[test]
     fn registry_drop_marks_may_unwind_when_element_needs_drop() {
-        use crate::jir::types::{JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta};
-        let make_ty = |id: TypeId, kind: TypeKind, needs_drop: bool| TypeDescriptor {
-            id,
-            name: None,
-            kind,
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                needs_drop,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
-            js: JsFacts {
-                int: None,
-                is_indirect: false,
-                needs_clone: false,
-                crosses_transparent_union: false,
-                transparent: None,
-                peeled: id,
-                unsized_tail: None,
-                enum_repr: None,
-                is_primitive_enum: false,
-                pointer_form: None,
-                byte_element: false,
-                fields: Vec::new(),
-            },
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
+        let make_ty = |id: TypeId, kind: TypeKind, needs_drop: bool| {
+            let mut layout = LayoutFacts::sized(4, std::num::NonZeroU64::MIN);
+            if needs_drop {
+                layout.drop = rcgjs_object::jir::types::DropKind::Structural;
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    peeled: id,
+                    unsized_tail: None,
+                    enum_repr: None,
+                    pointer_form: None,
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+            }
         };
         let elem_plain = TypeId(10);
         let elem_drop = TypeId(11);
@@ -1594,7 +1669,7 @@ mod tests {
                 elem_plain,
                 TypeKind::Integer {
                     signed: true,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
                 false,
             ));
@@ -1606,9 +1681,11 @@ mod tests {
                         local_hash: 50,
                     },
                     args: Vec::new(),
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -1620,9 +1697,11 @@ mod tests {
                         local_hash: 51,
                     },
                     args: vec![elem_plain],
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -1634,9 +1713,11 @@ mod tests {
                         local_hash: 51,
                     },
                     args: vec![elem_drop],
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 true,
             ));
@@ -1680,6 +1761,7 @@ mod tests {
             summaries
                 .get(&JsName::new("f".to_owned()))
                 .expect("summarized")
+                .as_summary()
                 .may_unwind
         };
 
@@ -1691,19 +1773,14 @@ mod tests {
     fn indirect_call_with_unclosed_fn_ptrs_marks_may_unwind() {
         use crate::jir::interns::SigId;
         use crate::jir::semantic::{CastKind, DirectItemRef};
-        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+        use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
         let fn_def_ty = TypeId(20);
         let fn_ptr_ty = TypeId(21);
         let make_ty = |id: TypeId, kind: TypeKind| TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1713,7 +1790,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1777,14 +1853,13 @@ mod tests {
         caller.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect {
+                callee: RCallee::Indirect {
+                    function: fp,
                     signature: fn_ptr_ty,
                 },
-                function: Some(fp),
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -1794,7 +1869,8 @@ mod tests {
         let summaries = prog.compute();
         let caller_summary = summaries
             .get(&JsName::new("caller".to_owned()))
-            .expect("summarized");
+            .expect("summarized")
+            .as_summary();
         assert!(caller_summary.may_unwind);
     }
 
@@ -1810,7 +1886,6 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1820,7 +1895,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1874,13 +1948,13 @@ mod tests {
         let from_static = caller.op(
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Global {
-                target: GlobalReference::Static {
+                target: GlobalReference::Static(rcgjs_object::jir::semantic::StaticRef {
                     definition: DefinitionId {
                         crate_id: 0,
                         local_hash: 99,
                     },
                     link_name: static_name,
-                },
+                }),
                 offset: 0,
             }),
             fn_ptr_ty,
@@ -1889,14 +1963,13 @@ mod tests {
         caller.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect {
+                callee: RCallee::Indirect {
+                    function: from_static,
                     signature: fn_ptr_ty,
                 },
-                function: Some(from_static),
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -1908,6 +1981,7 @@ mod tests {
             summaries
                 .get(&JsName::new("caller".to_owned()))
                 .expect("summarized")
+                .as_summary()
                 .may_unwind
         );
     }
@@ -1923,7 +1997,6 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1933,7 +2006,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2005,14 +2077,13 @@ mod tests {
             caller.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Indirect {
+                    callee: RCallee::Indirect {
+                        function: reified,
                         signature: fn_ptr_a,
                     },
-                    function: Some(reified),
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 O,
             );
@@ -2021,6 +2092,7 @@ mod tests {
             prog.compute()
                 .get(&JsName::new("caller".to_owned()))
                 .expect("summarized")
+                .as_summary()
                 .may_unwind
         };
 
@@ -2043,11 +2115,7 @@ mod tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                needs_drop: false,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2057,7 +2125,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2074,9 +2141,11 @@ mod tests {
                     local_hash: 10,
                 },
                 args: vec![TY],
-                form: NominalForm::Struct,
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         ));
         prog.interns.types.insert(make_ty(
@@ -2112,6 +2181,7 @@ mod tests {
             !default_summaries
                 .get(&JsName::new("f".to_owned()))
                 .expect("summarized")
+                .as_summary()
                 .may_unwind
         );
 
@@ -2126,6 +2196,7 @@ mod tests {
             custom_summaries
                 .get(&JsName::new("f".to_owned()))
                 .expect("summarized")
+                .as_summary()
                 .may_unwind
         );
     }
@@ -2301,7 +2372,7 @@ mod tests {
             assert!(
                 summaries
                     .get(&JsName::new("f".to_owned()))
-                    .is_some_and(Summary::is_top),
+                    .is_some_and(|state| state.is_top()),
                 "non-pure/unsupported intrinsic `{name}` must remain opaque top"
             );
         }
@@ -2383,7 +2454,7 @@ mod tests {
                 summaries.usable(&name).is_none(),
                 "member {n} is top after the round cap"
             );
-            assert!(summaries.get(&name).is_some_and(Summary::is_top));
+            assert!(summaries.get(&name).is_some_and(|s| s.is_top()));
         }
     }
 
@@ -2631,7 +2702,7 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !body.kind.is_function() {
+            if !body.is_function() {
                 continue;
             }
             bodies.push((item.key.link_name.clone(), body, origins));
@@ -2648,9 +2719,7 @@ mod corpus {
             let Ok(func) = ssa::build(body, Some(origins), table, interns) else {
                 continue;
             };
-            funcs
-                .entry(JsName::new(name.clone()))
-                .or_insert(Ok(func.into_inner()));
+            funcs.entry(name.clone()).or_insert(Ok(func.into_inner()));
         }
         let callees: BTreeMap<StrId, &Func> = interns
             .strings
@@ -2677,14 +2746,18 @@ mod corpus {
             );
         }
         for (name, body, _) in &bodies {
-            let js_name = JsName::new(name.clone());
+            let js_name = name.clone();
             let Some(Ok(func)) = funcs.get(&js_name) else {
                 continue;
             };
-            let Some(summary) = summaries.get(&js_name) else {
+            let Some(state) = summaries.get(&js_name) else {
                 continue;
             };
-            if body.signature.abi.spread.is_some() || body.signature.abi.caller_location {
+            let summary = state.as_summary();
+            let Some(fn_body) = body.as_fn() else {
+                continue;
+            };
+            if fn_body.signature.abi.spread.is_some() || fn_body.signature.abi.caller_location {
                 // The JS parameter positions shift against the Rust arguments; the per-param
                 // checks would compare the wrong slots.
                 continue;
@@ -2694,7 +2767,7 @@ mod corpus {
             if !seen.insert(key) {
                 continue;
             }
-            let Some(sets) = ssa::check::argument_sets(&body.signature.arguments, table) else {
+            let Some(sets) = ssa::check::argument_sets(&fn_body.signature.arguments, table) else {
                 continue;
             };
             let fuzz_env = FuzzEnv {
@@ -2705,7 +2778,7 @@ mod corpus {
             };
             counts.fuzzed += 1;
             for set in sets.iter().take(SETS) {
-                fuzz_one(&fuzz_env, name.as_str(), func, summary, set, counts);
+                fuzz_one(&fuzz_env, name.as_str(), func, &summary, set, counts);
             }
         }
     }
@@ -2849,13 +2922,13 @@ mod corpus {
     #[test]
     fn direct_call_results_are_independent_of_checked_summaries() {
         use crate::jir::origin::{CallerLocation, OriginId};
-        use crate::jir::repr::{FuncBuilder, Op, OpKind, RAssertMessage, RTerm};
+        use crate::jir::repr::{
+            BlockTarget, FuncBuilder, Op, OpKind, RAssertMessage, RCallee, RTerm,
+        };
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+            AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
         };
-        use crate::jir::types::{
-            JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeMeta,
-        };
+        use crate::jir::types::{JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId};
 
         let ty = TypeId(1);
         let origin = OriginId(0);
@@ -2864,17 +2937,7 @@ mod corpus {
             id: ty,
             name: None,
             kind: TypeKind::Bool,
-            layout: LayoutFacts {
-                size: Some(1),
-                unsized_prefix: None,
-                align: Some(1),
-                sized: true,
-                zst: false,
-                one_zst: false,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2884,7 +2947,6 @@ mod corpus {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2919,15 +2981,13 @@ mod corpus {
         let result = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: callee.item,
                     link_name: name,
                 },
-                function: None,
                 args: vec![arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             ty,
             origin,
@@ -2945,8 +3005,7 @@ mod corpus {
             pointee: ty,
             mutable: true,
         };
-        pointer.layout.size = Some(4);
-        pointer.layout.align = Some(4);
+        pointer.layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
         pointer.js.peeled = pointer_ty;
         pointer.js.pointer_form = Some(PointerForm::Slot);
         interns.types.insert(pointer);
@@ -2972,15 +3031,13 @@ mod corpus {
         let result = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: writing_callee.item,
                     link_name: name,
                 },
-                function: None,
                 args: vec![pointer, value],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             ty,
             origin,
@@ -3010,28 +3067,26 @@ mod corpus {
                     callee.values.pop();
                 }
                 if write == "same" {
-                    callee.blocks[entry].plain_ops[1].kind = OpKind::StoreThrough {
-                        ptr: callee.params[0],
-                        v: saved,
-                    };
+                    let p0 = callee.params()[0];
+                    callee.blocks[entry].plain_ops[1].kind =
+                        OpKind::StoreThrough { ptr: p0, v: saved };
                 } else if write == "restore" {
+                    let p0 = callee.params()[0];
                     callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
-                        kind: OpKind::StoreThrough {
-                            ptr: callee.params[0],
-                            v: saved,
-                        },
+                        kind: OpKind::StoreThrough { ptr: p0, v: saved },
                     });
                 }
                 if exit == "throw" {
                     callee.blocks[entry].term = RTerm::Throw(None);
                 } else if exit == "assert" {
+                    let p1 = callee.params()[1];
                     callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::Assert {
-                            cond: callee.params[1],
+                            cond: p1,
                             expected: false,
                             msg: RAssertMessage::NullPointer,
                             track_caller: CallerLocation::None,
@@ -3057,20 +3112,19 @@ mod corpus {
                         result: None,
                         origin,
                         kind: OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: item(99),
                                 link_name: missing,
                             },
-                            function: None,
                             args: vec![],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     });
                 } else if exit == "steps" {
+                    let params = callee.params().to_vec();
                     callee.blocks[entry].term =
-                        RTerm::Goto(FuncBuilder::ENTRY, callee.params.clone());
+                        RTerm::Goto(BlockTarget::new(FuncBuilder::ENTRY, params));
                 }
                 callee.verify(&interns.types).unwrap();
                 let callees = BTreeMap::from([(name, &callee)]);

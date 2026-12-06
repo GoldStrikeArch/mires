@@ -5,11 +5,10 @@
 
 use super::*;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{FuncBuilder, RAssertMessage};
+use crate::jir::repr::{BlockTarget, FuncBuilder, RAssertMessage, SwitchCase};
 use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-    TypeDescriptor, TypeMeta, VariantDescriptor,
+    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
 };
 use crate::jir::StrId;
 
@@ -40,7 +39,6 @@ fn js(id: TypeId, int: Option<IntFacts>, fields: Vec<FieldDescriptor>) -> JsFact
         peeled: id,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: id == U8,
         fields,
@@ -60,11 +58,7 @@ fn scalar(id: TypeId, kind: TypeKind, int: Option<IntFacts>) -> TypeDescriptor {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: js(id, int, Vec::new()),
     }
 }
@@ -84,35 +78,25 @@ fn aggregate_type(
                 local_hash: id.0 as u64,
             },
             args,
-            form: NominalForm::Struct,
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
                 fields: fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta {
+                iterator,
+                ..Default::default()
+            },
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            iterator,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::unknown(true),
         js: js(id, None, fields),
     }
 }
 
 fn table() -> TypeTable {
-    let number = |bits| {
+    let number = |bits: u32| {
         Some(IntFacts {
             signed: false,
-            bits,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
         })
     };
     let mut table = TypeTable::new();
@@ -121,7 +105,7 @@ fn table() -> TypeTable {
         U8,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         number(8),
     ));
@@ -129,7 +113,7 @@ fn table() -> TypeTable {
         USIZE,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         number(32),
     ));
@@ -137,24 +121,23 @@ fn table() -> TypeTable {
         ISIZE,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         Some(IntFacts {
             signed: true,
-            bits: 32,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         }),
     ));
     table.insert(scalar(
         U32,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         number(32),
     ));
     let mut zst = scalar(ZST, TypeKind::Tuple(Vec::new()), None);
-    zst.layout.zst = true;
+    zst.layout = LayoutFacts::zst();
     table.insert(zst);
     table.insert(scalar(SLICE, TypeKind::Slice(U8), None));
     table.insert(scalar(
@@ -319,7 +302,7 @@ fn build_scalarized_slice_loop(
         let idx_init = constant(&mut builder, entry, 0);
         entry_args.push(idx_init);
     }
-    builder.terminate(entry, RTerm::Goto(header, entry_args));
+    builder.terminate(entry, RTerm::Goto(BlockTarget::new(header, entry_args)));
 
     let sum_param = builder.block_param(header, USIZE, O);
     let ptr_param = builder.block_param(header, raw_ty, O);
@@ -340,8 +323,8 @@ fn build_scalarized_slice_loop(
         RTerm::Switch {
             scrut: eq,
             scrut_ty: BOOL,
-            cases: vec![(0, body, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, body)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -448,7 +431,7 @@ fn build_scalarized_slice_loop(
     } else {
         vec![next_sum, next_ptr]
     };
-    builder.terminate(body, RTerm::Goto(header, back_args));
+    builder.terminate(body, RTerm::Goto(BlockTarget::new(header, back_args)));
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
     (builder.finish(), table())
 }
@@ -565,7 +548,10 @@ fn scalarized_slice_loop_using_ptr_param_inside_body_is_declined() {
         O,
     );
     let sum_init = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, raw]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![sum_init, raw])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let ptr_param = builder.block_param(header, RAW_U8, O);
@@ -585,8 +571,8 @@ fn scalarized_slice_loop_using_ptr_param_inside_body_is_declined() {
         RTerm::Switch {
             scrut: eq,
             scrut_ty: BOOL,
-            cases: vec![(0, body, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, body)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -660,7 +646,10 @@ fn scalarized_slice_loop_using_ptr_param_inside_body_is_declined() {
         USIZE,
         O,
     );
-    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        body,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -729,7 +718,10 @@ fn scalarized_slice_driver_bypass_pass_item_ref_clears_driver_term() {
         O,
     );
     let sum_init = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, raw]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![sum_init, raw])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let ptr_param = builder.block_param(header, RAW_U8, O);
@@ -749,8 +741,8 @@ fn scalarized_slice_driver_bypass_pass_item_ref_clears_driver_term() {
         RTerm::Switch {
             scrut: eq,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -776,7 +768,7 @@ fn scalarized_slice_driver_bypass_pass_item_ref_clears_driver_term() {
         REF_U8,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(body, vec![item_ref]));
+    builder.terminate(driver, RTerm::Goto(BlockTarget::new(body, vec![item_ref])));
 
     let item_param = builder.block_param(body, REF_U8, O);
     let elem = builder.op(body, OpKind::Deref(item_param), U8, O);
@@ -802,7 +794,10 @@ fn scalarized_slice_driver_bypass_pass_item_ref_clears_driver_term() {
         USIZE,
         O,
     );
-    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        body,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -883,7 +878,10 @@ fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
         O,
     );
     let init1 = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header1, vec![init1, raw]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header1, vec![init1, raw])),
+    );
 
     let sum1 = builder.block_param(header1, USIZE, O);
     let ptr1 = builder.block_param(header1, RAW_U8, O);
@@ -903,8 +901,8 @@ fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
         RTerm::Switch {
             scrut: eq1,
             scrut_ty: BOOL,
-            cases: vec![(0, body1, Vec::new())],
-            default: (between, Vec::new()),
+            cases: vec![SwitchCase::bare(0, body1)],
+            default: BlockTarget::bare(between),
         },
     );
     let one1 = constant(&mut builder, body1, 1);
@@ -952,9 +950,15 @@ fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
         USIZE,
         O,
     );
-    builder.terminate(body1, RTerm::Goto(header1, vec![next_sum1, next_ptr1]));
+    builder.terminate(
+        body1,
+        RTerm::Goto(BlockTarget::new(header1, vec![next_sum1, next_ptr1])),
+    );
 
-    builder.terminate(between, RTerm::Goto(header2, vec![sum1, raw]));
+    builder.terminate(
+        between,
+        RTerm::Goto(BlockTarget::new(header2, vec![sum1, raw])),
+    );
 
     let sum2 = builder.block_param(header2, USIZE, O);
     let ptr2 = builder.block_param(header2, RAW_U8, O);
@@ -974,8 +978,8 @@ fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
         RTerm::Switch {
             scrut: eq2,
             scrut_ty: BOOL,
-            cases: vec![(0, body2, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, body2)],
+            default: BlockTarget::bare(exit),
         },
     );
     let one2 = constant(&mut builder, body2, 1);
@@ -1023,7 +1027,10 @@ fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
         USIZE,
         O,
     );
-    builder.terminate(body2, RTerm::Goto(header2, vec![next_sum2, next_ptr2]));
+    builder.terminate(
+        body2,
+        RTerm::Goto(BlockTarget::new(header2, vec![next_sum2, next_ptr2])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum2)));
 
     let mut func = builder.finish();
@@ -1073,15 +1080,13 @@ fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers()
     let source = builder.op(
         entry,
         OpKind::Call {
-            callee: rcgjs_object::jir::Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: StrId(0),
                 sysroot: true,
             },
-            function: None,
             args: vec![buf_ptr, slice_len],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::RawParts,
-            host: None,
         },
         REF_SLICE,
         O,
@@ -1120,7 +1125,10 @@ fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers()
         O,
     );
     let sum_init = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, init_nn]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![sum_init, init_nn])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let nn_param = builder.block_param(header, NON_NULL_U8, O);
@@ -1151,8 +1159,8 @@ fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers()
         RTerm::Switch {
             scrut: eq,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1190,7 +1198,7 @@ fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers()
         REF_U8,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(body, vec![item_ref]));
+    builder.terminate(driver, RTerm::Goto(BlockTarget::new(body, vec![item_ref])));
 
     let item_param = builder.block_param(body, REF_U8, O);
     let elem = builder.op(body, OpKind::Deref(item_param), U8, O);
@@ -1216,7 +1224,10 @@ fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers()
         USIZE,
         O,
     );
-    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_nn]));
+    builder.terminate(
+        body,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_nn])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -1294,7 +1305,10 @@ fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
         USIZE,
         O,
     );
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, start_ptr, end_ptr]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, start_ptr, end_ptr])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let cur_param = builder.block_param(header, RAW_U8, O);
@@ -1317,8 +1331,8 @@ fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1374,7 +1388,10 @@ fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
     );
     builder.terminate(
         driver,
-        RTerm::Goto(header, vec![next_sum, next_ptr, end_param]),
+        RTerm::Goto(BlockTarget::new(
+            header,
+            vec![next_sum, next_ptr, end_param],
+        )),
     );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
@@ -1450,7 +1467,10 @@ fn scalarized_truncated_int_cast_u8_compare_does_not_lower() {
         O,
     );
     let zero = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, raw])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let cur_param = builder.block_param(header, RAW_U8, O);
@@ -1514,8 +1534,8 @@ fn scalarized_truncated_int_cast_u8_compare_does_not_lower() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1564,7 +1584,10 @@ fn scalarized_truncated_int_cast_u8_compare_does_not_lower() {
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -1645,7 +1668,10 @@ fn scalarized_wrong_stride_zst_ptr_offset_does_not_lower() {
         O,
     );
     let zero = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, start_u]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, start_u])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let cur_param = builder.block_param(header, RAW_ZST, O);
@@ -1665,8 +1691,8 @@ fn scalarized_wrong_stride_zst_ptr_offset_does_not_lower() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1726,7 +1752,10 @@ fn scalarized_wrong_stride_zst_ptr_offset_does_not_lower() {
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_u]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_u])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -1746,7 +1775,7 @@ fn transparent_unsized_bytes_wrapper_does_not_lower() {
         vec![field(SLICE, 0)],
         IteratorIdentity::None,
     );
-    bytes_desc.layout.sized = false;
+    bytes_desc.layout = LayoutFacts::unknown(false);
     bytes_desc.js.peeled = SLICE;
     tbl.insert(bytes_desc);
     let mut ref_bytes = scalar(
@@ -1825,7 +1854,10 @@ fn transparent_unsized_bytes_wrapper_does_not_lower() {
         O,
     );
     let zero = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw_u8]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, raw_u8])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let cur_param = builder.block_param(header, RAW_U8, O);
@@ -1845,8 +1877,8 @@ fn transparent_unsized_bytes_wrapper_does_not_lower() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1895,7 +1927,10 @@ fn transparent_unsized_bytes_wrapper_does_not_lower() {
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -1925,7 +1960,7 @@ fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
     let source = builder.op(
         entry,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 1,
@@ -1935,11 +1970,9 @@ fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
                 },
                 link_name: StrId(1),
             },
-            function: None,
             args: vec![ptr_arg, len_arg],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::RawParts,
-            host: None,
         },
         REF_SLICE,
         O,
@@ -1966,7 +1999,10 @@ fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
         O,
     );
     let zero = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, raw])),
+    );
 
     let sum_param = builder.block_param(header, USIZE, O);
     let cur_param = builder.block_param(header, RAW_U8, O);
@@ -1986,8 +2022,8 @@ fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -2036,7 +2072,10 @@ fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -2122,15 +2161,18 @@ fn scalarized_spliced_iter_new_single_edge_lowers() {
         RAW_U8,
         O,
     );
-    builder.terminate(b_new, RTerm::Goto(b_after_new, vec![start_raw, end_cast]));
+    builder.terminate(
+        b_new,
+        RTerm::Goto(BlockTarget::new(b_after_new, vec![start_raw, end_cast])),
+    );
 
     // `b_after_new` forwards via `Goto(preheader, [])`.
-    builder.terminate(b_after_new, RTerm::Goto(preheader, Vec::new()));
+    builder.terminate(b_after_new, RTerm::Goto(BlockTarget::bare(preheader)));
 
     let zero = constant(&mut builder, preheader, 0);
     builder.terminate(
         preheader,
-        RTerm::Goto(header, vec![zero, start_param_after]),
+        RTerm::Goto(BlockTarget::new(header, vec![zero, start_param_after])),
     );
 
     let done = builder.op(
@@ -2149,8 +2191,8 @@ fn scalarized_spliced_iter_new_single_edge_lowers() {
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -2199,7 +2241,10 @@ fn scalarized_spliced_iter_new_single_edge_lowers() {
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -2222,7 +2267,7 @@ enum ParamSourceKind {
 }
 
 fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<SliceIteratorLoop>) {
-    use crate::jir::semantic::{CallSemantic, Callee};
+    use crate::jir::semantic::CallSemantic;
 
     const STR: TypeId = TypeId(23);
     const REF_STR: TypeId = TypeId(24);
@@ -2370,15 +2415,13 @@ fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<Sl
             let slice = builder.op(
                 entry,
                 OpKind::Call {
-                    callee: Callee::Runtime {
+                    callee: RCallee::Runtime {
                         member: StrId(0),
                         sysroot: matches!(kind, ParamSourceKind::RawPartsSysrootTrue),
                     },
-                    function: None,
                     args: vec![ptr_arg, len_arg],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::RawParts,
-                    host: None,
                 },
                 REF_SLICE,
                 O,
@@ -2426,21 +2469,22 @@ fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<Sl
     };
 
     let zero = constant(&mut builder, entry, 0);
-    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw_pre]));
+    builder.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, raw_pre])),
+    );
 
     if let (Some(p), Some(l)) = (raw_ptr_opt, raw_len_opt) {
         let _in_loop_src = builder.op(
             header,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: StrId(0),
                     sysroot: true,
                 },
-                function: None,
                 args: vec![p, l],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
-                host: None,
             },
             REF_SLICE,
             O,
@@ -2463,8 +2507,8 @@ fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<Sl
         RTerm::Switch {
             scrut: done,
             scrut_ty: BOOL,
-            cases: vec![(0, driver, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(0, driver)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -2513,7 +2557,10 @@ fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<Sl
         USIZE,
         O,
     );
-    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(
+        driver,
+        RTerm::Goto(BlockTarget::new(header, vec![next_sum, next_ptr])),
+    );
     builder.terminate(exit, RTerm::Return(Some(sum_param)));
 
     let mut func = builder.finish();
@@ -2577,13 +2624,7 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
             element: U8,
             length: 4,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            align: Some(1),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -2593,7 +2634,6 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
             peeled: ARR_U8,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2608,7 +2648,9 @@ fn translation_validation_slice_iter_lowering_preserves_semantics() {
         Box::new(move |heap| {
             let fields = bytes
                 .iter()
-                .map(|&b| rcgjs_interp::Value::int(u128::from(b), 8, false))
+                .map(|&b| {
+                    rcgjs_interp::Value::from_int(u128::from(b), rcgjs_interp::IntWidth::W8, false)
+                })
                 .collect();
             let id = heap.alloc(rcgjs_interp::Value::Aggregate {
                 ty: ARR_U8,

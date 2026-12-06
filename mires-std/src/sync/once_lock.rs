@@ -19,14 +19,17 @@ impl OnceState {
     }
 }
 
-const ONCE_INCOMPLETE: u8 = 0;
-const ONCE_RUNNING: u8 = 1;
-const ONCE_COMPLETE: u8 = 2;
-const ONCE_POISONED: u8 = 3;
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OncePhase {
+    Incomplete,
+    Running,
+    Complete,
+    Poisoned,
+}
 
 /// A synchronization primitive for running a one-time global initialization.
 pub struct Once {
-    state: Cell<u8>,
+    state: Cell<OncePhase>,
 }
 
 /// Initialization value for static [`Once`] values.
@@ -44,7 +47,7 @@ impl Once {
     #[inline]
     pub const fn new() -> Once {
         Once {
-            state: Cell::new(ONCE_INCOMPLETE),
+            state: Cell::new(OncePhase::Incomplete),
         }
     }
 
@@ -54,7 +57,7 @@ impl Once {
     where
         F: FnOnce(),
     {
-        if self.state.get() == ONCE_COMPLETE {
+        if self.state.get() == OncePhase::Complete {
             return;
         }
         self.call_once_slow(false, |_| f());
@@ -66,7 +69,7 @@ impl Once {
     where
         F: FnOnce(&OnceState),
     {
-        if self.state.get() == ONCE_COMPLETE {
+        if self.state.get() == OncePhase::Complete {
             return;
         }
         self.call_once_slow(true, f);
@@ -77,26 +80,26 @@ impl Once {
     where
         F: FnOnce(&OnceState),
     {
-        let current = self.state.get();
-        if current == ONCE_RUNNING {
-            panic!("Once instance cannot be re-entered recursively");
-        }
-        let poisoned = current == ONCE_POISONED;
-        if poisoned && !ignore_poisoning {
-            panic!("Once instance has previously been poisoned");
-        }
+        let poisoned = match self.state.get() {
+            OncePhase::Running => panic!("Once instance cannot be re-entered recursively"),
+            OncePhase::Poisoned if !ignore_poisoning => {
+                panic!("Once instance has previously been poisoned")
+            }
+            OncePhase::Poisoned => true,
+            OncePhase::Incomplete | OncePhase::Complete => false,
+        };
         struct FinishGuard<'a> {
-            state: &'a Cell<u8>,
+            state: &'a Cell<OncePhase>,
             done: bool,
         }
         impl Drop for FinishGuard<'_> {
             fn drop(&mut self) {
                 if !self.done {
-                    self.state.set(ONCE_POISONED);
+                    self.state.set(OncePhase::Poisoned);
                 }
             }
         }
-        self.state.set(ONCE_RUNNING);
+        self.state.set(OncePhase::Running);
         let mut guard = FinishGuard {
             state: &self.state,
             done: false,
@@ -104,14 +107,14 @@ impl Once {
         let once_state = OnceState { poisoned };
         f(&once_state);
         guard.done = true;
-        self.state.set(ONCE_COMPLETE);
+        self.state.set(OncePhase::Complete);
     }
 
     /// Returns `true` if some `call_once` call has completed successfully.
     #[must_use]
     #[inline]
     pub fn is_completed(&self) -> bool {
-        self.state.get() == ONCE_COMPLETE
+        self.state.get() == OncePhase::Complete
     }
 }
 
@@ -128,10 +131,15 @@ impl fmt::Debug for Once {
     }
 }
 
+enum OnceLockState<T> {
+    Uninit,
+    Initializing,
+    Init(T),
+}
+
 /// A synchronization primitive which can nominally be written to only once.
 pub struct OnceLock<T> {
-    initializing: Cell<bool>,
-    value: UnsafeCell<Option<T>>,
+    state: UnsafeCell<OnceLockState<T>>,
 }
 
 // SAFETY: `mires` targets single-threaded JS (`singlethread = true`); `OnceLock`
@@ -146,23 +154,30 @@ impl<T> OnceLock<T> {
     #[inline]
     pub const fn new() -> OnceLock<T> {
         OnceLock {
-            initializing: Cell::new(false),
-            value: UnsafeCell::new(None),
+            state: UnsafeCell::new(OnceLockState::Uninit),
         }
     }
 
     /// Gets a reference to the underlying value, if initialized.
     #[inline]
     pub fn get(&self) -> Option<&T> {
-        // SAFETY: Single-threaded; no mutable reference exists while `initializing` is false,
-        // and when `initializing` is true `value` is `None`.
-        unsafe { (*self.value.get()).as_ref() }
+        // SAFETY: Single-threaded; once initialized the `OnceLockState::Init` payload is never
+        // mutated through `&self`, and no mutable reference exists during reads.
+        unsafe {
+            match &*self.state.get() {
+                OnceLockState::Init(val) => Some(val),
+                OnceLockState::Uninit | OnceLockState::Initializing => None,
+            }
+        }
     }
 
     /// Gets a mutable reference to the underlying value, if initialized.
     #[inline]
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        self.value.get_mut().as_mut()
+        match self.state.get_mut() {
+            OnceLockState::Init(val) => Some(val),
+            OnceLockState::Uninit | OnceLockState::Initializing => None,
+        }
     }
 
     /// Sets the contents of this cell to `value`.
@@ -226,32 +241,58 @@ impl<T> OnceLock<T> {
     where
         F: FnOnce() -> T,
     {
-        if self.initializing.get() {
-            crate::panicking::panic_with_static_str(reentry_msg);
+        // SAFETY: Single-threaded execution; no live references into `state` exist before
+        // `OnceLockState::Init` is entered.
+        unsafe {
+            match &*self.state.get() {
+                OnceLockState::Initializing => {
+                    crate::panicking::panic_with_static_str(reentry_msg);
+                }
+                OnceLockState::Init(val) => return val,
+                OnceLockState::Uninit => {}
+            }
+            *self.state.get() = OnceLockState::Initializing;
         }
-        struct ResetGuard<'a>(&'a Cell<bool>);
-        impl Drop for ResetGuard<'_> {
+        struct ResetGuard<'a, T>(&'a UnsafeCell<OnceLockState<T>>);
+        impl<T> Drop for ResetGuard<'_, T> {
             fn drop(&mut self) {
-                self.0.set(false);
+                // SAFETY: Single-threaded; only runs if `f()` unwinds before completion, resetting
+                // `Initializing` back to `Uninit` so initialization can be retried.
+                unsafe {
+                    *self.0.get() = OnceLockState::Uninit;
+                }
             }
         }
-        self.initializing.set(true);
-        let _guard = ResetGuard(&self.initializing);
+        let guard = ResetGuard(&self.state);
         let val = f();
-        // SAFETY: Single-threaded and guarded against re-entry; no reference into `value` exists yet.
-        unsafe { (*self.value.get()).insert(val) }
+        crate::mem::forget(guard);
+        // SAFETY: Single-threaded and guarded against re-entry (`Initializing`); no reference into
+        // `state` exists yet.
+        unsafe {
+            *self.state.get() = OnceLockState::Init(val);
+            match &*self.state.get() {
+                OnceLockState::Init(val) => val,
+                OnceLockState::Uninit | OnceLockState::Initializing => unreachable!(),
+            }
+        }
     }
 
     /// Takes the value out of this `OnceLock`, moving it back to an uninitialized state.
     #[inline]
     pub fn take(&mut self) -> Option<T> {
-        self.value.get_mut().take()
+        match crate::mem::replace(self.state.get_mut(), OnceLockState::Uninit) {
+            OnceLockState::Init(val) => Some(val),
+            OnceLockState::Uninit | OnceLockState::Initializing => None,
+        }
     }
 
     /// Consumes the `OnceLock`, returning the wrapped value.
     #[inline]
     pub fn into_inner(self) -> Option<T> {
-        self.value.into_inner()
+        match self.state.into_inner() {
+            OnceLockState::Init(val) => Some(val),
+            OnceLockState::Uninit | OnceLockState::Initializing => None,
+        }
     }
 }
 
@@ -288,8 +329,7 @@ impl<T> From<T> for OnceLock<T> {
     #[inline]
     fn from(value: T) -> Self {
         OnceLock {
-            initializing: Cell::new(false),
-            value: UnsafeCell::new(Some(value)),
+            state: UnsafeCell::new(OnceLockState::Init(value)),
         }
     }
 }

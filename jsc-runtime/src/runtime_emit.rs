@@ -11,10 +11,12 @@
 //!   self-contained module resolves `__rt.<name>` lexically with zero global mutation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use mires_jsast::artifact::{Artifact, ArtifactKind, ArtifactManifest};
+use mires_jsast::artifact::{Artifact, ArtifactKind, ArtifactManifest, VerifiedManifest};
 use rcgjs_object::ident;
 use rcgjs_object::jslex::{self, TokenKind};
 
@@ -29,6 +31,179 @@ pub enum RuntimeFormat {
     EsmModule,
     /// Lexical inline prelude ending with `const __rt = { ... };` for directly referenced members.
     InlinePrelude,
+}
+
+/// Lexical output variant for [`ShimMode::Lexical`], partitioning the three non-script layouts so
+/// rendering and minification dispatch exhaustively with zero unreachable branches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LexicalFormat {
+    /// Standalone ES module exporting `$rt_<name> as <name>`.
+    EsmModule,
+    /// Inline prelude terminating in `const __rt = { <direct>: $rt_<direct>, ... };`.
+    InlineNamespace,
+    /// Inline prelude exposing direct mangled lexical bindings with no `const __rt` object.
+    InlineDirect,
+}
+
+/// Complete rendering mode for a generated runtime shim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShimMode {
+    /// Plain script installing members on `globalThis.__rt`.
+    Script,
+    /// Lexical mode with dead-feature elisions and zero global mutation.
+    Lexical(LexicalFormat),
+}
+
+impl From<RuntimeFormat> for ShimMode {
+    fn from(format: RuntimeFormat) -> Self {
+        match format {
+            RuntimeFormat::Script => Self::Script,
+            RuntimeFormat::EsmModule => Self::Lexical(LexicalFormat::EsmModule),
+            RuntimeFormat::InlinePrelude => Self::Lexical(LexicalFormat::InlineNamespace),
+        }
+    }
+}
+
+/// Structured error produced by runtime shim trimming and manifest-driven runtime emission.
+#[derive(Debug)]
+pub enum RuntimeEmitError {
+    /// One or more directly or transitively reached runtime members are absent from `runtime/shim.js`.
+    MissingMembers(Vec<String>),
+    /// Reading, verifying, or traversing the artifact manifest failed.
+    Manifest(String),
+    /// Filesystem I/O failure with human-readable context.
+    Io {
+        /// Optional operation prefix (empty for bare canonicalize errors).
+        context: String,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
+    /// The requested runtime output path is invalid or outside the artifact package directory.
+    InvalidOutputPath(&'static str),
+    /// The runtime output path collides with a non-runtime compiler artifact.
+    OutputCollision,
+    /// A program artifact's scanned `__rt.*` references disagree with its manifest declaration.
+    MembersDisagree {
+        /// Program artifact name.
+        artifact: String,
+    },
+    /// The manifest's recorded `runtime/shim.js` SHA-256 differs from the bundled shim.
+    SourceHashMismatch,
+    /// `--module` disagrees with a program artifact's manifest runtime module specifier.
+    ModuleModeMismatch {
+        /// Program artifact name.
+        artifact: String,
+    },
+    /// Module mode was requested for a program artifact that declares external host `__rt.*`
+    /// members not present in the canonical shim.
+    ExternalInModuleMode {
+        /// Program artifact name.
+        artifact: String,
+        /// Sorted external member names.
+        members: Vec<String>,
+    },
+    /// A canonical `runtime/shim.js` helper was declared under `runtime.external`.
+    CanonicalDeclaredExternal {
+        /// Program artifact name.
+        artifact: String,
+    },
+    /// The output path does not resolve to the relative runtime module specifier declared in the
+    /// program artifact.
+    OutputDoesNotSupplyModule {
+        /// Program artifact name.
+        artifact: String,
+        /// Declared module specifier (e.g. `"./shim.js"`).
+        specifier: String,
+    },
+    /// Recomputed transitive closure differs from the manifest's `runtime.closure`.
+    ClosureMismatch {
+        /// Program artifact name.
+        artifact: String,
+    },
+    /// Re-reading and verifying the updated manifest on disk failed.
+    VerificationFailed(String),
+}
+
+impl RuntimeEmitError {
+    fn io(context: impl Into<String>, source: io::Error) -> Self {
+        Self::Io {
+            context: context.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for RuntimeEmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingMembers(missing) => write!(
+                f,
+                "the program reaches missing runtime members: {}",
+                missing.join(", ")
+            ),
+            Self::Manifest(msg) => f.write_str(msg),
+            Self::Io { context, source } => {
+                if context.is_empty() {
+                    write!(f, "{source}")
+                } else {
+                    write!(f, "{context}: {source}")
+                }
+            }
+            Self::InvalidOutputPath(msg) => f.write_str(msg),
+            Self::OutputCollision => {
+                f.write_str("runtime output collides with a compiler artifact")
+            }
+            Self::MembersDisagree { artifact } => {
+                write!(
+                    f,
+                    "{artifact}: runtime members disagree with linker manifest"
+                )
+            }
+            Self::SourceHashMismatch => {
+                f.write_str("canonical runtime source differs from compiler manifest")
+            }
+            Self::ModuleModeMismatch { artifact } => {
+                write!(f, "{artifact}: runtime module mode disagrees with manifest")
+            }
+            Self::ExternalInModuleMode { artifact, members } => write!(
+                f,
+                "{artifact}: canonical runtime cannot supply external host members ({}); \
+                 use an application provider with shim(false)",
+                members.join(", ")
+            ),
+            Self::CanonicalDeclaredExternal { artifact } => {
+                write!(
+                    f,
+                    "{artifact}: canonical runtime helper declared as external"
+                )
+            }
+            Self::OutputDoesNotSupplyModule {
+                artifact,
+                specifier,
+            } => write!(
+                f,
+                "{artifact}: output does not supply declared runtime {specifier}"
+            ),
+            Self::ClosureMismatch { artifact } => {
+                write!(f, "{artifact}: runtime closure differs from manifest")
+            }
+            Self::VerificationFailed(msg) => {
+                write!(
+                    f,
+                    "artifact verification after runtime emission failed: {msg}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for RuntimeEmitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
 }
 
 /// Minified inline runtime prelude with direct lexical helper bindings (no `const __rt = { ... }`
@@ -59,6 +234,16 @@ pub struct EmitRuntimeOptions {
     pub minify: bool,
 }
 
+/// Typed variant of [`emit_minimal_shim_with_minify`] returning [`RuntimeEmitError`].
+pub fn try_emit_minimal_shim(
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    minify: bool,
+) -> Result<String, RuntimeEmitError> {
+    emit_minimal_shim_from(runtime_shim::shim(), direct, format, minify)
+        .map(|emitted| emitted.source)
+}
+
 /// Emits the smallest closed subset of the bundled `runtime/shim.js` needed by `direct`.
 ///
 /// Member statements are emitted in original `runtime/shim.js` declaration order. Returns an error
@@ -76,8 +261,15 @@ pub fn emit_minimal_shim_with_minify(
     format: RuntimeFormat,
     minify: bool,
 ) -> Result<String, String> {
-    emit_minimal_shim_from(runtime_shim::shim(), direct, format, minify)
-        .map(|emitted| emitted.source)
+    try_emit_minimal_shim(direct, format, minify).map_err(|err| err.to_string())
+}
+
+/// Typed variant of [`emit_inline_direct_prelude`] returning [`RuntimeEmitError`].
+pub fn try_emit_inline_direct_prelude(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &HashSet<String>,
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
+    emit_inline_direct_prelude_from(runtime_shim::shim(), direct, forbidden_idents)
 }
 
 /// Emits a minified inline prelude with direct lexical runtime bindings (omitting
@@ -87,7 +279,7 @@ pub fn emit_inline_direct_prelude(
     direct: &BTreeSet<String>,
     forbidden_idents: &HashSet<String>,
 ) -> Result<DirectInlinePrelude, String> {
-    emit_inline_direct_prelude_from(runtime_shim::shim(), direct, forbidden_idents)
+    try_emit_inline_direct_prelude(direct, forbidden_idents).map_err(|err| err.to_string())
 }
 
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
@@ -125,20 +317,28 @@ pub fn emit_runtime_from_manifest_with_options(
     out_path: &Path,
     options: EmitRuntimeOptions,
 ) -> Result<(), String> {
+    try_emit_runtime_from_manifest(manifest_path, out_path, options).map_err(|err| err.to_string())
+}
+
+/// Typed variant of [`emit_runtime_from_manifest_with_options`] returning [`RuntimeEmitError`].
+pub fn try_emit_runtime_from_manifest(
+    manifest_path: &Path,
+    out_path: &Path,
+    options: EmitRuntimeOptions,
+) -> Result<(), RuntimeEmitError> {
     let EmitRuntimeOptions {
         module,
         full,
         minify,
     } = options;
-    let mut manifest = ArtifactManifest::read(manifest_path).map_err(|err| err.to_string())?;
     let manifest_dir = manifest_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    manifest
-        .verify(manifest_dir)
-        .map_err(|err| err.to_string())?;
-    let directory = fs::canonicalize(manifest_dir).map_err(|err| err.to_string())?;
+    let verified = VerifiedManifest::read_and_verify(manifest_path, manifest_dir)
+        .map_err(|err| RuntimeEmitError::Manifest(err.to_string()))?;
+    let directory = verified.directory().to_path_buf();
+    let mut manifest = verified.into_inner();
 
     let (output_identity, provider_name) =
         resolve_provider_output(&directory, out_path, &manifest)?;
@@ -147,7 +347,7 @@ pub fn emit_runtime_from_manifest_with_options(
     for entry_name in manifest.entries.keys() {
         let reachable = manifest
             .reachable(entry_name)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| RuntimeEmitError::Manifest(err.to_string()))?;
         resources.extend(reachable);
     }
     // Include every `ArtifactKind::Program` artifact present in the manifest (for example, the
@@ -183,11 +383,13 @@ pub fn emit_runtime_from_manifest_with_options(
     };
 
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("error creating `{}`: {err}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            RuntimeEmitError::io(format!("error creating `{}`", parent.display()), err)
+        })?;
     }
-    fs::write(out_path, emitted.source.as_bytes())
-        .map_err(|err| format!("error writing `{}`: {err}", out_path.display()))?;
+    fs::write(out_path, emitted.source.as_bytes()).map_err(|err| {
+        RuntimeEmitError::io(format!("error writing `{}`", out_path.display()), err)
+    })?;
 
     for name in &requirements {
         if let Some(artifact) = manifest.artifacts.get_mut(name) {
@@ -208,12 +410,14 @@ pub fn emit_runtime_from_manifest_with_options(
     }
     manifest.artifacts.insert(provider_name, runtime_artifact);
 
-    manifest
-        .write(manifest_path)
-        .map_err(|err| format!("error writing `{}`: {err}", manifest_path.display()))?;
-    ArtifactManifest::read(manifest_path)
-        .and_then(|reloaded| reloaded.verify(manifest_dir))
-        .map_err(|err| format!("artifact verification after runtime emission failed: {err}"))?;
+    manifest.write(manifest_path).map_err(|err| {
+        RuntimeEmitError::Manifest(format!(
+            "error writing `{}`: {err}",
+            manifest_path.display()
+        ))
+    })?;
+    VerifiedManifest::read_and_verify(manifest_path, manifest_dir)
+        .map_err(|err| RuntimeEmitError::VerificationFailed(err.to_string()))?;
     Ok(())
 }
 
@@ -221,13 +425,14 @@ fn resolve_provider_output(
     directory: &Path,
     out_path: &Path,
     manifest: &ArtifactManifest,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, String), RuntimeEmitError> {
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("error creating `{}`: {err}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            RuntimeEmitError::io(format!("error creating `{}`", parent.display()), err)
+        })?;
     }
     let output_identity = if out_path.exists() {
-        fs::canonicalize(out_path).map_err(|err| err.to_string())?
+        fs::canonicalize(out_path).map_err(|err| RuntimeEmitError::io("", err))?
     } else {
         let out_parent = out_path
             .parent()
@@ -235,32 +440,42 @@ fn resolve_provider_output(
             .unwrap_or_else(|| Path::new("."));
         let file_name = out_path
             .file_name()
-            .ok_or_else(|| "runtime output must name a file".to_owned())?;
+            .ok_or(RuntimeEmitError::InvalidOutputPath(
+                "runtime output must name a file",
+            ))?;
         fs::canonicalize(out_parent)
-            .map_err(|err| err.to_string())?
+            .map_err(|err| RuntimeEmitError::io("", err))?
             .join(file_name)
     };
 
-    let rel = output_identity
-        .strip_prefix(directory)
-        .map_err(|_| "runtime output must be inside the artifact package".to_owned())?;
+    let rel = output_identity.strip_prefix(directory).map_err(|_| {
+        RuntimeEmitError::InvalidOutputPath("runtime output must be inside the artifact package")
+    })?;
     let mut parts = Vec::new();
     for component in rel.components() {
         match component {
             Component::Normal(part) => {
-                let text = part
-                    .to_str()
-                    .ok_or_else(|| "runtime output path must be valid UTF-8".to_owned())?;
+                let text = part.to_str().ok_or(RuntimeEmitError::InvalidOutputPath(
+                    "runtime output path must be valid UTF-8",
+                ))?;
                 if text.is_empty() || text.contains('\\') {
-                    return Err("runtime output must be inside the artifact package".to_owned());
+                    return Err(RuntimeEmitError::InvalidOutputPath(
+                        "runtime output must be inside the artifact package",
+                    ));
                 }
                 parts.push(text);
             }
-            _ => return Err("runtime output must be inside the artifact package".to_owned()),
+            _ => {
+                return Err(RuntimeEmitError::InvalidOutputPath(
+                    "runtime output must be inside the artifact package",
+                ));
+            }
         }
     }
     if parts.is_empty() {
-        return Err("runtime output must be inside the artifact package".to_owned());
+        return Err(RuntimeEmitError::InvalidOutputPath(
+            "runtime output must be inside the artifact package",
+        ));
     }
     let provider_name = parts.join("/");
 
@@ -269,7 +484,7 @@ fn resolve_provider_output(
         .get(&provider_name)
         .is_some_and(|existing| existing.kind != ArtifactKind::Runtime)
     {
-        return Err("runtime output collides with a compiler artifact".to_owned());
+        return Err(RuntimeEmitError::OutputCollision);
     }
 
     Ok((output_identity, provider_name))
@@ -283,7 +498,7 @@ fn collect_manifest_requirements(
     canonical_sha256: &str,
     output_identity: &Path,
     module: bool,
-) -> Result<(BTreeSet<String>, Vec<String>), String> {
+) -> Result<(BTreeSet<String>, Vec<String>), RuntimeEmitError> {
     let mut direct = BTreeSet::new();
     let mut requirements = Vec::new();
 
@@ -294,8 +509,9 @@ fn collect_manifest_requirements(
         if artifact.kind != ArtifactKind::Program {
             continue;
         }
-        let program_text = fs::read_to_string(directory.join(name))
-            .map_err(|err| format!("{name}: error reading program artifact: {err}"))?;
+        let program_text = fs::read_to_string(directory.join(name)).map_err(|err| {
+            RuntimeEmitError::io(format!("{name}: error reading program artifact"), err)
+        })?;
         let observed = runtime_shim::runtime_members(&program_text);
         let declared: BTreeSet<String> = artifact
             .runtime
@@ -309,61 +525,53 @@ fn collect_manifest_requirements(
             })
             .unwrap_or_default();
         if observed != declared {
-            return Err(format!(
-                "{name}: runtime members disagree with linker manifest"
-            ));
+            return Err(RuntimeEmitError::MembersDisagree {
+                artifact: name.clone(),
+            });
         }
         let Some(runtime) = &artifact.runtime else {
             continue;
         };
         if runtime.source_sha256 != canonical_sha256 {
-            return Err("canonical runtime source differs from compiler manifest".to_owned());
+            return Err(RuntimeEmitError::SourceHashMismatch);
         }
         if module != runtime.module.is_some() {
-            return Err(format!(
-                "{name}: runtime module mode disagrees with manifest"
-            ));
+            return Err(RuntimeEmitError::ModuleModeMismatch {
+                artifact: name.clone(),
+            });
         }
         if module && !runtime.external.is_empty() {
-            let ext: Vec<&str> = runtime.external.iter().map(String::as_str).collect();
-            return Err(format!(
-                "{name}: canonical runtime cannot supply external host members ({}); \
-                 use an application provider with shim(false)",
-                ext.join(", ")
-            ));
+            return Err(RuntimeEmitError::ExternalInModuleMode {
+                artifact: name.clone(),
+                members: runtime.external.iter().cloned().collect(),
+            });
         }
         if runtime
             .external
             .iter()
             .any(|member| index.members.contains_key(member))
         {
-            return Err(format!(
-                "{name}: canonical runtime helper declared as external"
-            ));
+            return Err(RuntimeEmitError::CanonicalDeclaredExternal {
+                artifact: name.clone(),
+            });
         }
         if let Some(mod_spec) = &runtime.module {
             if !mod_spec.starts_with("./")
                 || lexical_join(directory, Path::new(mod_spec)) != output_identity
             {
-                return Err(format!(
-                    "{name}: output does not supply declared runtime {mod_spec}"
-                ));
+                return Err(RuntimeEmitError::OutputDoesNotSupplyModule {
+                    artifact: name.clone(),
+                    specifier: mod_spec.clone(),
+                });
             }
         }
-        let closed = index.closure(&runtime.direct);
-        let missing: Vec<&str> = closed
-            .iter()
-            .filter(|member| !index.members.contains_key(member.as_str()))
-            .map(String::as_str)
-            .collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "the program reaches missing runtime members: {}",
-                missing.join(", ")
-            ));
-        }
+        let closed = index
+            .try_closure(&runtime.direct)
+            .map_err(RuntimeEmitError::MissingMembers)?;
         if closed != runtime.closure {
-            return Err(format!("{name}: runtime closure differs from manifest"));
+            return Err(RuntimeEmitError::ClosureMismatch {
+                artifact: name.clone(),
+            });
         }
         direct.extend(runtime.direct.iter().cloned());
         requirements.push(name.clone());
@@ -389,39 +597,22 @@ fn lexical_join(base: &Path, relative: &Path) -> PathBuf {
     normalized
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RenderKind {
-    Script,
-    EsmModule,
-    InlineNamespace,
-    InlineDirect,
-}
-
 type MinimalShimSubset = (Vec<String>, BTreeSet<String>, BTreeMap<String, String>);
 
 fn resolve_minimal_subset(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     prune_dead_branches: bool,
-) -> Result<MinimalShimSubset, String> {
-    let mut needed = index.closure(direct);
-    let missing: Vec<&str> = needed
-        .iter()
-        .filter(|name| !index.members.contains_key(name.as_str()))
-        .map(String::as_str)
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "the program reaches missing runtime members: {}",
-            missing.join(", ")
-        ));
-    }
+) -> Result<MinimalShimSubset, RuntimeEmitError> {
+    let mut needed = index
+        .try_closure(direct)
+        .map_err(RuntimeEmitError::MissingMembers)?;
 
     let mut pruned_stmts: BTreeMap<String, String> = BTreeMap::new();
     if prune_dead_branches {
         let mut all_false_flags: BTreeSet<String> = BTreeSet::new();
         for _ in 0..6 {
-            let flags = ShimElisionFlags::from_needed(&needed);
+            let plan = ElisionPlan::from_needed(&needed);
             let round_false_flags = collect_dead_false_flags(needed.iter().map(|name| {
                 pruned_stmts
                     .get(name)
@@ -431,7 +622,7 @@ fn resolve_minimal_subset(
             all_false_flags.extend(round_false_flags);
             let mut next_pruned: BTreeMap<String, String> = BTreeMap::new();
             for name in &needed {
-                let raw = prepare_member_stmt(index, name, &flags, &all_false_flags, true);
+                let raw = prepare_member_stmt(index, name, &plan, &all_false_flags, true);
                 next_pruned.insert(name.clone(), raw);
             }
             let changed = next_pruned != pruned_stmts;
@@ -458,7 +649,7 @@ fn emit_minimal_shim_from(
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
     minify: bool,
-) -> Result<EmittedShim, String> {
+) -> Result<EmittedShim, RuntimeEmitError> {
     if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
         return Ok(EmittedShim {
             names: Vec::new(),
@@ -466,39 +657,37 @@ fn emit_minimal_shim_from(
         });
     }
 
-    let prune_dead_branches = minify && format != RuntimeFormat::Script;
+    let mode = ShimMode::from(format);
+    let prune_dead_branches = minify && matches!(mode, ShimMode::Lexical(_));
     let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, prune_dead_branches)?;
-    let kind = match format {
-        RuntimeFormat::Script => RenderKind::Script,
-        RuntimeFormat::EsmModule => RenderKind::EsmModule,
-        RuntimeFormat::InlinePrelude => RenderKind::InlineNamespace,
-    };
     let raw_source = render_shim(
         index,
         &names,
         &needed,
         direct,
-        kind,
+        mode,
         if prune_dead_branches {
             Some(&pruned_stmts)
         } else {
             None
         },
     );
-    let source = finalize_shim(raw_source, kind, minify);
+    let source = finalize_shim(raw_source, mode, minify);
     Ok(EmittedShim { names, source })
 }
 
-fn finalize_shim(raw_source: String, kind: RenderKind, minify: bool) -> String {
+fn finalize_shim(raw_source: String, mode: ShimMode, minify: bool) -> String {
     if !minify {
         return raw_source;
     }
-    let mangled = match kind {
-        RenderKind::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
-        RenderKind::InlineNamespace | RenderKind::InlineDirect => {
+    let mangled = match mode {
+        ShimMode::Script => raw_source,
+        ShimMode::Lexical(LexicalFormat::EsmModule) => {
+            mangle_shim_js(&raw_source, MangleScope::Module)
+        }
+        ShimMode::Lexical(LexicalFormat::InlineNamespace | LexicalFormat::InlineDirect) => {
             mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
         }
-        RenderKind::Script => raw_source,
     };
     minify_shim_js(&mangled)
 }
@@ -507,7 +696,7 @@ fn emit_inline_direct_prelude_from(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     forbidden_idents: &HashSet<String>,
-) -> Result<DirectInlinePrelude, String> {
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     if direct.is_empty() {
         return Ok(DirectInlinePrelude {
             source: String::new(),
@@ -516,12 +705,12 @@ fn emit_inline_direct_prelude_from(
     }
 
     let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, true)?;
-    let raw_source = render_shim(
+    let raw_source = render_lexical_shim(
         index,
         &names,
         &needed,
         direct,
-        RenderKind::InlineDirect,
+        LexicalFormat::InlineDirect,
         Some(&pruned_stmts),
     );
     let mangled = mangle_shim_js_with_options(
@@ -546,136 +735,242 @@ fn emit_inline_direct_prelude_from(
 fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> EmittedShim {
     let names = index.order.clone();
     let needed: BTreeSet<String> = names.iter().cloned().collect();
-    let kind = if module {
-        RenderKind::EsmModule
+    let mode = if module {
+        ShimMode::Lexical(LexicalFormat::EsmModule)
     } else {
-        RenderKind::Script
+        ShimMode::Script
     };
-    let raw_source = render_shim(index, &names, &needed, &needed, kind, None);
-    let source = finalize_shim(raw_source, kind, minify);
+    let raw_source = render_shim(index, &names, &needed, &needed, mode, None);
+    let source = finalize_shim(raw_source, mode, minify);
     EmittedShim { names, source }
 }
 
-struct ShimElisionFlags {
-    elide_rc: bool,
-    elide_tail_ref_boxes: bool,
-    elide_boxes: bool,
-    elide_blocks: bool,
-    null_flags: BTreeSet<&'static str>,
+/// Evaluation rule combining an [`ElidableTable`]'s `kept_by` list with cross-table dependencies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableKeepRule {
+    /// Kept iff at least one member in `kept_by` is present in `needed`.
+    AnyPresent,
+    /// Kept iff `_blocks` is live AND at least one member in `kept_by` is present in `needed`.
+    BlocksAndAnyPresent,
+    /// Kept iff at least one member in `kept_by` is present, OR `tail_ref` is present with a live
+    /// `_boxes` reader, OR `tail_slice` is present alongside `retype_rc`.
+    BoxesTable,
 }
 
-impl ShimElisionFlags {
-    fn from_needed(needed: &BTreeSet<String>) -> Self {
-        let has = |name: &str| needed.contains(name);
-        let elide_rc = !has("retype_rc");
-        let elide_tail_ref_boxes = elide_rc
-            && !has("box")
-            && !has("_addr_resolve")
-            && !has("resolve_addr")
-            && !has("ptr_eq")
-            && !has("dyn_from_raw")
-            && !has("erase_indirect")
-            && !has("erase_array")
-            && !has("_bv_enable")
-            && !has("_extract_field_back")
-            && !has("unproject_field")
-            && !has("unproject_field_or");
-        let elide_boxes = !has("box")
-            && !has("erase_indirect")
-            && !has("erase_array")
-            && (!has("tail_ref") || elide_tail_ref_boxes)
-            && !has("field_ptr")
-            && !has("nv_box_track_slot")
-            && !has("nv_box_track_arr")
-            && !has("nv_zeroed_arr_fn_tracked")
-            && !has("nv_zeroed_arr_fn_tracked_p")
-            && !has("t_box_new_tracked")
-            && !has("t_box_new_blk_tracked")
-            && !has("t_alloc_arr")
-            && !has("t_alloc_z")
-            && !has("_put_tracked")
-            && (!has("tail_slice") || elide_rc);
-        let elide_blocks = !has("_register")
-            && !has("t_box_new_blk")
-            && !has("t_box_new_blk_tracked")
-            && !has("t_alloc_ta_blk")
-            && !has("t_alloc_arr_blk");
-
-        let mut null_flags = BTreeSet::new();
-        if elide_boxes {
-            null_flags.insert("_boxes");
-        }
-        if !has("_bv_enable") {
-            null_flags.insert("_bv");
-        }
-        if !has("_element_view") && !has("chunk_slice") {
-            null_flags.insert("_element_view_of");
-        }
-        if !has("_flatten_view") {
-            null_flags.insert("_flatten_view_of");
-        }
-        if !has("chunk_slice") {
-            null_flags.insert("_chunk_view_of");
-        }
-        if !has("_field_view") {
-            null_flags.insert("_field_view_of");
-        }
-        if !has("scale") {
-            null_flags.insert("_fm_of");
-        }
-        if !has("_addr_mint") {
-            null_flags.insert("_live_addrs");
-        }
-        if !has("note_prefix") {
-            null_flags.insert("_offset0_of");
-        }
-        if !has("_pod_elem_view") {
-            null_flags.insert("_pod_elem_view_of");
-        }
-        if !has("pod_unbyte_view") {
-            null_flags.insert("_pod_unbyte_of");
-            null_flags.insert("_unbyte_elem_of");
-        }
-        if !has("pod_unelem_view") {
-            null_flags.insert("_pod_unelem_of");
-            null_flags.insert("_unelem_elem_of");
-        }
-        if !has("pod_view")
-            && !has("pod_stride_view")
-            && !has("pod_byte_array_view")
-            && !has("pod_elem_array_view")
-        {
-            null_flags.insert("_pod_view_of");
-        }
-        if !has("byte_sign") {
-            null_flags.insert("_sign_view_of");
-        }
-        if !has("_scalar_view") {
-            null_flags.insert("_scalar_view_of");
-        }
-        if !has("_unscale_refuse_view") {
-            null_flags.insert("_unscale_refuse_of");
-        }
-        if elide_blocks || !has("_split_init") {
-            null_flags.insert("_split_of");
-        }
-        if !has("bstr_bytes") {
-            null_flags.insert("_bsub_prop");
-        }
-        if !has("detach_str_memo") {
-            null_flags.insert("_str_memo_tag");
-        }
-
-        Self {
-            elide_rc,
-            elide_tail_ref_boxes,
-            elide_boxes,
-            elide_blocks,
-            null_flags,
-        }
-    }
+/// Single-source declarative description of a dead-feature runtime table in `runtime/shim.js`
+/// that collapses to `null` whenever none of its writer/trigger members are reachable.
+struct ElidableTable {
+    table_member: &'static str,
+    kept_by: &'static [&'static str],
+    rule: TableKeepRule,
+    /// Whether `table_member === null` / `!== null` checks are eligible for dead-branch pruning.
+    prune_null_checks: bool,
+    /// Whether unpruned lexical emission explicitly replaces this table's declaration with `null`.
+    replace_with_null: bool,
 }
 
+/// Members whose presence requires `tail_ref` to keep registering records in `_boxes`.
+const TAIL_REF_BOXES_READERS: &[&str] = &[
+    "retype_rc",
+    "box",
+    "_addr_resolve",
+    "resolve_addr",
+    "ptr_eq",
+    "dyn_from_raw",
+    "erase_indirect",
+    "erase_array",
+    "_bv_enable",
+    "_extract_field_back",
+    "unproject_field",
+    "unproject_field_or",
+];
+
+/// Canonical declarative table of all elidable dead-feature runtime tables in `runtime/shim.js`.
+///
+/// Every `table_member` and `kept_by` entry is verified against `runtime/shim.js` by unit tests.
+const ELIDABLE_TABLES: &[ElidableTable] = &[
+    ElidableTable {
+        table_member: "_blocks",
+        kept_by: &[
+            "_register",
+            "t_box_new_blk",
+            "t_box_new_blk_tracked",
+            "t_alloc_ta_blk",
+            "t_alloc_arr_blk",
+        ],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: false,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_boxes",
+        kept_by: &[
+            "box",
+            "erase_indirect",
+            "erase_array",
+            "field_ptr",
+            "nv_box_track_slot",
+            "nv_box_track_arr",
+            "nv_zeroed_arr_fn_tracked",
+            "nv_zeroed_arr_fn_tracked_p",
+            "t_box_new_tracked",
+            "t_box_new_blk_tracked",
+            "t_alloc_arr",
+            "t_alloc_z",
+            "_put_tracked",
+        ],
+        rule: TableKeepRule::BoxesTable,
+        prune_null_checks: true,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_bv",
+        kept_by: &["_bv_enable"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_element_view_of",
+        kept_by: &["_element_view", "chunk_slice"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_flatten_view_of",
+        kept_by: &["_flatten_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: true,
+    },
+    ElidableTable {
+        table_member: "_chunk_view_of",
+        kept_by: &["chunk_slice"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_field_view_of",
+        kept_by: &["_field_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_fm_of",
+        kept_by: &["scale"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_live_addrs",
+        kept_by: &["_addr_mint"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_offset0_of",
+        kept_by: &["note_prefix"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_pod_elem_view_of",
+        kept_by: &["_pod_elem_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_pod_unbyte_of",
+        kept_by: &["pod_unbyte_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_unbyte_elem_of",
+        kept_by: &["pod_unbyte_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_pod_unelem_of",
+        kept_by: &["pod_unelem_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_unelem_elem_of",
+        kept_by: &["pod_unelem_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_pod_view_of",
+        kept_by: &[
+            "pod_view",
+            "pod_stride_view",
+            "pod_byte_array_view",
+            "pod_elem_array_view",
+        ],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_sign_view_of",
+        kept_by: &["byte_sign"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_scalar_view_of",
+        kept_by: &["_scalar_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_unscale_refuse_of",
+        kept_by: &["_unscale_refuse_view"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_split_of",
+        kept_by: &["_split_init"],
+        rule: TableKeepRule::BlocksAndAnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_bsub_prop",
+        kept_by: &["bstr_bytes"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: false,
+    },
+    ElidableTable {
+        table_member: "_str_memo_tag",
+        kept_by: &["detach_str_memo"],
+        rule: TableKeepRule::AnyPresent,
+        prune_null_checks: true,
+        replace_with_null: true,
+    },
+];
+
+#[derive(Clone, Copy)]
 enum ElidedMember {
     Null,
     BlockFn {
@@ -690,8 +985,8 @@ enum ElidedMember {
 }
 
 impl ElidedMember {
-    fn to_global_stmt(&self, name: &str) -> String {
-        match *self {
+    fn to_global_stmt(self, name: &str) -> String {
+        match self {
             Self::Null => format!("globalThis.__rt.{name} = null;"),
             Self::BlockFn { params, body } => {
                 format!("globalThis.__rt.{name} = {params} => {{ {body} }};")
@@ -710,8 +1005,8 @@ impl ElidedMember {
         }
     }
 
-    fn to_lexical_stmt(&self, name: &str) -> String {
-        match *self {
+    fn to_lexical_stmt(self, name: &str) -> String {
+        match self {
             Self::Null => format!("const $rt_{name} = null;"),
             Self::BlockFn { params, body } => format!("function $rt_{name}{params} {{ {body} }}"),
             Self::ExprFn { params, expr, .. } => {
@@ -721,55 +1016,150 @@ impl ElidedMember {
     }
 }
 
-/// Canonical dead-feature replacement table shared by pruning (`prepare_member_stmt`) and
-/// lexical rendering (`render_shim`).
-fn elided_member_replacement(name: &str, flags: &ShimElisionFlags) -> Option<ElidedMember> {
-    match name {
-        "_boxes" if flags.elide_boxes => Some(ElidedMember::Null),
-        "_bv" | "_element_view_of" | "_flatten_view_of" | "_str_memo_tag"
-            if flags.null_flags.contains(name) =>
-        {
-            Some(ElidedMember::Null)
-        }
-        "_blocks" if flags.elide_blocks => Some(ElidedMember::Null),
-        "tail_ref" if flags.elide_tail_ref_boxes => Some(ElidedMember::BlockFn {
+#[derive(Clone, Copy)]
+enum SpecializationGuard {
+    TailRefBoxes,
+    Rc,
+    Blocks,
+}
+
+struct ElidedSpecialization {
+    member: &'static str,
+    guard: SpecializationGuard,
+    replacement: ElidedMember,
+}
+
+const ELIDED_SPECIALIZATIONS: &[ElidedSpecialization] = &[
+    ElidedSpecialization {
+        member: "tail_ref",
+        guard: SpecializationGuard::TailRefBoxes,
+        replacement: ElidedMember::BlockFn {
             params: "(p)",
             body: "const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m };",
-        }),
-        "tail_slice" if flags.elide_rc => Some(ElidedMember::ExprFn {
+        },
+    },
+    ElidedSpecialization {
+        member: "tail_slice",
+        guard: SpecializationGuard::Rc,
+        replacement: ElidedMember::ExprFn {
             params: "(record, key, len)",
             expr: "{ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }",
             paren_in_arrow: true,
-        }),
-        "tail_slice_raw" if flags.elide_rc => Some(ElidedMember::BlockFn {
+        },
+    },
+    ElidedSpecialization {
+        member: "tail_slice_raw",
+        guard: SpecializationGuard::Rc,
+        replacement: ElidedMember::BlockFn {
             params: "(p, key)",
             body: "const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m };",
-        }),
-        "_blk_get" if flags.elide_blocks => Some(ElidedMember::ExprFn {
+        },
+    },
+    ElidedSpecialization {
+        member: "_blk_get",
+        guard: SpecializationGuard::Blocks,
+        replacement: ElidedMember::ExprFn {
             params: "()",
             expr: "undefined",
             paren_in_arrow: false,
-        }),
-        _ => None,
+        },
+    },
+];
+
+struct ElisionPlan {
+    elide_rc: bool,
+    elide_tail_ref_boxes: bool,
+    elide_boxes: bool,
+    elide_blocks: bool,
+    null_flags: BTreeSet<&'static str>,
+    null_replacements: BTreeSet<&'static str>,
+}
+
+impl ElisionPlan {
+    fn from_needed(needed: &BTreeSet<String>) -> Self {
+        let has = |name: &str| needed.contains(name);
+        let elide_rc = !has("retype_rc");
+        let elide_tail_ref_boxes = !TAIL_REF_BOXES_READERS.iter().any(|name| has(name));
+
+        let mut elide_blocks = true;
+        let mut elide_boxes = true;
+        let mut null_flags = BTreeSet::new();
+        let mut null_replacements = BTreeSet::new();
+
+        for table in ELIDABLE_TABLES {
+            let any_kept_by = table.kept_by.iter().any(|name| has(name));
+            let kept = match table.rule {
+                TableKeepRule::AnyPresent => any_kept_by,
+                TableKeepRule::BlocksAndAnyPresent => !elide_blocks && any_kept_by,
+                TableKeepRule::BoxesTable => {
+                    any_kept_by
+                        || (has("tail_ref") && !elide_tail_ref_boxes)
+                        || (has("tail_slice") && !elide_rc)
+                }
+            };
+            let elided = !kept;
+            if table.table_member == "_blocks" {
+                elide_blocks = elided;
+            } else if table.table_member == "_boxes" {
+                elide_boxes = elided;
+            }
+            if elided {
+                if table.prune_null_checks {
+                    null_flags.insert(table.table_member);
+                }
+                if table.replace_with_null {
+                    null_replacements.insert(table.table_member);
+                }
+            }
+        }
+
+        Self {
+            elide_rc,
+            elide_tail_ref_boxes,
+            elide_boxes,
+            elide_blocks,
+            null_flags,
+            null_replacements,
+        }
+    }
+
+    fn guard_active(&self, guard: SpecializationGuard) -> bool {
+        match guard {
+            SpecializationGuard::TailRefBoxes => self.elide_tail_ref_boxes,
+            SpecializationGuard::Rc => self.elide_rc,
+            SpecializationGuard::Blocks => self.elide_blocks,
+        }
+    }
+
+    /// Canonical dead-feature replacement lookup shared by pruning (`prepare_member_stmt`) and
+    /// lexical rendering (`render_lexical_shim`).
+    fn replacement(&self, name: &str) -> Option<ElidedMember> {
+        if self.null_replacements.contains(name) {
+            return Some(ElidedMember::Null);
+        }
+        ELIDED_SPECIALIZATIONS
+            .iter()
+            .find(|spec| spec.member == name && self.guard_active(spec.guard))
+            .map(|spec| spec.replacement)
     }
 }
 
 fn prepare_member_stmt(
     index: &ShimIndex,
     name: &str,
-    flags: &ShimElisionFlags,
+    plan: &ElisionPlan,
     false_flags: &BTreeSet<String>,
     prune_branches: bool,
 ) -> String {
-    if let Some(elided) = elided_member_replacement(name, flags) {
+    if let Some(elided) = plan.replacement(name) {
         return elided.to_global_stmt(name);
     }
     let mut stmt = index.members[name].clone();
-    if flags.elide_boxes && name == "_put" {
+    if plan.elide_boxes && name == "_put" {
         stmt = strip_put_boxes_block(&stmt);
     }
-    if prune_branches && (!flags.null_flags.is_empty() || !false_flags.is_empty()) {
-        stmt = prune_elided_branches(&stmt, &flags.null_flags, false_flags);
+    if prune_branches && (!plan.null_flags.is_empty() || !false_flags.is_empty()) {
+        stmt = prune_elided_branches(&stmt, &plan.null_flags, false_flags);
     } else if !false_flags.is_empty() {
         stmt = prune_elided_branches(&stmt, &BTreeSet::new(), false_flags);
     }
@@ -1670,34 +2060,49 @@ fn render_shim(
     names: &[String],
     needed: &BTreeSet<String>,
     direct: &BTreeSet<String>,
-    kind: RenderKind,
+    mode: ShimMode,
     pruned_stmts: Option<&BTreeMap<String, String>>,
 ) -> String {
-    if kind == RenderKind::Script {
-        let mut lines = Vec::with_capacity(names.len() + 3);
-        lines
-            .push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
-        lines.push("globalThis.__rt = globalThis.__rt || {};");
-        for name in names {
-            lines.push(index.members[name].as_str());
+    match mode {
+        ShimMode::Script => render_script_shim(index, names),
+        ShimMode::Lexical(format) => {
+            render_lexical_shim(index, names, needed, direct, format, pruned_stmts)
         }
-        lines.push("");
-        return lines.join("\n");
     }
+}
 
-    let flags = ShimElisionFlags::from_needed(needed);
+fn render_script_shim(index: &ShimIndex, names: &[String]) -> String {
+    let mut lines = Vec::with_capacity(names.len() + 3);
+    lines.push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
+    lines.push("globalThis.__rt = globalThis.__rt || {};");
+    for name in names {
+        lines.push(index.members[name].as_str());
+    }
+    lines.push("");
+    lines.join("\n")
+}
+
+fn render_lexical_shim(
+    index: &ShimIndex,
+    names: &[String],
+    needed: &BTreeSet<String>,
+    direct: &BTreeSet<String>,
+    format: LexicalFormat,
+    pruned_stmts: Option<&BTreeMap<String, String>>,
+) -> String {
+    let plan = ElisionPlan::from_needed(needed);
     let empty_false_flags = BTreeSet::new();
     let mut prepared = Vec::with_capacity(names.len());
     for name in names {
-        let entry = if let Some(elided) = elided_member_replacement(name, &flags) {
+        let entry = if let Some(elided) = plan.replacement(name) {
             PreparedMember::Direct(elided.to_lexical_stmt(name))
         } else {
             let stmt = if let Some(map) = pruned_stmts {
                 map.get(name).cloned().unwrap_or_else(|| {
-                    prepare_member_stmt(index, name, &flags, &empty_false_flags, true)
+                    prepare_member_stmt(index, name, &plan, &empty_false_flags, true)
                 })
             } else {
-                prepare_member_stmt(index, name, &flags, &empty_false_flags, false)
+                prepare_member_stmt(index, name, &plan, &empty_false_flags, false)
             };
             if let Some((decl_name, rhs)) = split_leading_assignment(&stmt) {
                 PreparedMember::Assignment {
@@ -1757,7 +2162,7 @@ fn render_shim(
     let (body, has_err_helper) = dedup_err_prefix(&var_body);
 
     let mut output = Vec::new();
-    if kind == RenderKind::EsmModule {
+    if format == LexicalFormat::EsmModule {
         output.push(
             "// The subset of runtime/shim.js this program reaches. Generated; do not edit."
                 .to_owned(),
@@ -1772,8 +2177,8 @@ fn render_shim(
         output.push(body);
     }
 
-    match kind {
-        RenderKind::EsmModule => {
+    match format {
+        LexicalFormat::EsmModule => {
             if names.is_empty() {
                 output.push("export {};".to_owned());
             } else {
@@ -1785,7 +2190,7 @@ fn render_shim(
             }
             output.push(String::new());
         }
-        RenderKind::InlineNamespace => {
+        LexicalFormat::InlineNamespace => {
             let bindings: Vec<String> = names
                 .iter()
                 .filter(|name| direct.contains(*name))
@@ -1794,10 +2199,9 @@ fn render_shim(
             output.push(format!("const __rt = {{ {} }};", bindings.join(", ")));
             output.push(String::new());
         }
-        RenderKind::InlineDirect => {
+        LexicalFormat::InlineDirect => {
             output.push(String::new());
         }
-        RenderKind::Script => unreachable!(),
     }
 
     output.join("\n")
@@ -3974,10 +4378,10 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3), [...__rt.yes4]);
             emit_runtime_from_manifest(&manifest_path, &out_path, module, full)
                 .expect("emit_runtime_from_manifest");
 
-            let reloaded = ArtifactManifest::read(&manifest_path).expect("read updated manifest");
-            reloaded.verify(&dir).expect("verify updated manifest");
+            let reloaded = VerifiedManifest::read_and_verify(&manifest_path, &dir)
+                .expect("read and verify updated manifest");
 
-            let prog = &reloaded.artifacts[program_name];
+            let prog = &reloaded.manifest().artifacts[program_name];
             let rt = prog.runtime.as_ref().expect("program runtime requirement");
             assert_eq!(rt.artifact.as_deref(), Some("shim.js"));
             if module {
@@ -3986,7 +4390,7 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3), [...__rt.yes4]);
                     Some("shim.js")
                 );
             }
-            let rt_artifact = &reloaded.artifacts["shim.js"];
+            let rt_artifact = &reloaded.manifest().artifacts["shim.js"];
             assert_eq!(rt_artifact.kind, ArtifactKind::Runtime);
             if module {
                 assert!(rt_artifact.exports.contains("js_catch_unwind"));
@@ -4187,9 +4591,7 @@ export { demo as demo, a as a, b as b, };
         );
         assert!(!minified_text.contains("// The subset of runtime/shim.js"));
 
-        let reloaded = ArtifactManifest::read(&manifest_path).expect("read manifest");
-        reloaded
-            .verify(&dir)
+        VerifiedManifest::read_and_verify(&manifest_path, &dir)
             .expect("verify manifest with minified shim");
 
         let _ = fs::remove_dir_all(&dir);
@@ -5156,5 +5558,127 @@ function $rt_tricky(helperFn, items) {\n\
             !mangled.contains("helperFn"),
             "call before block left helperFn unmangled: {mangled}"
         );
+    }
+
+    #[test]
+    fn elidable_tables_and_specializations_match_runtime_shim() {
+        let shim = runtime_shim::shim();
+        let mut seen_tables = BTreeSet::new();
+
+        for table in ELIDABLE_TABLES {
+            assert!(
+                seen_tables.insert(table.table_member),
+                "duplicate table_member `{}` in ELIDABLE_TABLES",
+                table.table_member
+            );
+            let stmt = shim.members.get(table.table_member).unwrap_or_else(|| {
+                panic!(
+                    "ELIDABLE_TABLES table_member `{}` is missing from runtime/shim.js",
+                    table.table_member
+                )
+            });
+            assert!(
+                !table.kept_by.is_empty(),
+                "ELIDABLE_TABLES `{}` must list at least one kept_by trigger",
+                table.table_member
+            );
+            for &trigger in table.kept_by {
+                assert!(
+                    shim.members.contains_key(trigger),
+                    "ELIDABLE_TABLES `{}` kept_by trigger `{trigger}` is missing from runtime/shim.js",
+                    table.table_member
+                );
+            }
+            if !table.replace_with_null {
+                let expected_null_decl = format!("globalThis.__rt.{} = null;", table.table_member);
+                assert_eq!(
+                    stmt.trim(),
+                    expected_null_decl,
+                    "ELIDABLE_TABLES `{}` has replace_with_null=false, so runtime/shim.js must initialize it to `null`",
+                    table.table_member
+                );
+            }
+        }
+
+        // `_blocks` must precede any `BlocksAndAnyPresent` rule (such as `_split_of`).
+        let blocks_pos = ELIDABLE_TABLES
+            .iter()
+            .position(|t| t.table_member == "_blocks")
+            .expect("_blocks in ELIDABLE_TABLES");
+        for (idx, table) in ELIDABLE_TABLES.iter().enumerate() {
+            if table.rule == TableKeepRule::BlocksAndAnyPresent {
+                assert!(
+                    idx > blocks_pos,
+                    "`{}` uses BlocksAndAnyPresent and must appear after `_blocks` in ELIDABLE_TABLES",
+                    table.table_member
+                );
+            }
+        }
+
+        for &reader in TAIL_REF_BOXES_READERS {
+            assert!(
+                shim.members.contains_key(reader),
+                "TAIL_REF_BOXES_READERS member `{reader}` is missing from runtime/shim.js"
+            );
+        }
+
+        for spec in ELIDED_SPECIALIZATIONS {
+            assert!(
+                shim.members.contains_key(spec.member),
+                "ELIDED_SPECIALIZATIONS member `{}` is missing from runtime/shim.js",
+                spec.member
+            );
+        }
+    }
+
+    #[test]
+    fn strip_put_boxes_block_matches_real_put_in_runtime_shim() {
+        let put_stmt = runtime_shim::shim()
+            .members
+            .get("_put")
+            .expect("_put must exist in runtime/shim.js");
+        let span = find_put_boxes_block(put_stmt)
+            .expect("strip_put_boxes_block must match the _boxes block in runtime/shim.js::_put");
+        assert!(span.1 > span.0);
+        let stripped = strip_put_boxes_block(put_stmt);
+        assert!(
+            stripped.len() < put_stmt.len(),
+            "strip_put_boxes_block must strictly shrink `_put`"
+        );
+        assert!(
+            !stripped.contains("_boxes.set(") && !stripped.contains("_boxes.has("),
+            "stripped `_put` must not retain `_boxes` registration:\n{stripped}"
+        );
+        assert!(
+            stripped.contains("globalThis.__rt._put ="),
+            "stripped `_put` must preserve its declaration header:\n{stripped}"
+        );
+    }
+
+    #[test]
+    fn runtime_emit_error_and_shim_mode_conversions() {
+        assert_eq!(ShimMode::from(RuntimeFormat::Script), ShimMode::Script);
+        assert_eq!(
+            ShimMode::from(RuntimeFormat::EsmModule),
+            ShimMode::Lexical(LexicalFormat::EsmModule)
+        );
+        assert_eq!(
+            ShimMode::from(RuntimeFormat::InlinePrelude),
+            ShimMode::Lexical(LexicalFormat::InlineNamespace)
+        );
+
+        let err = try_emit_minimal_shim(
+            &set(&["no_such_helper", "js_log_i32"]),
+            RuntimeFormat::EsmModule,
+            false,
+        )
+        .expect_err("must fail with typed MissingMembers error");
+        match &err {
+            RuntimeEmitError::MissingMembers(missing) => {
+                assert_eq!(missing, &vec!["no_such_helper".to_owned()]);
+            }
+            other => panic!("expected MissingMembers, got {other:?}"),
+        }
+        assert!(err.to_string().contains("no_such_helper"));
     }
 }

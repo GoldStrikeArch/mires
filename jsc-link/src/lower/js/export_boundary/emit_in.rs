@@ -1,6 +1,8 @@
 //! JS → Rust value marshaling driven exhaustively by [`MarshalPlan`].
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId, TypeKind, TypeTable};
 
 use super::classify::{
@@ -13,16 +15,55 @@ use super::helpers::{
     is_nullish_loose, is_plain_object_expr, is_proto_of, is_uint8_array_expr, or_all, typeof_is,
     typeof_ne, MarshalEmitter,
 };
-use crate::lower::js::ast_util::TA_CTORS;
+use super::{rt_call, rt_member};
+use crate::lower::bstr::HostStrExpr;
+use crate::lower::js::ast_util::TypedArrayKind;
 use crate::lower::js::value;
+
+/// Exhaustive backing storage representation for native `Vec<T, Global>` elements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeVecStorage {
+    Zst,
+    TypedArray(TypedArrayKind),
+    JsArray { tracked: bool },
+}
+
+impl NativeVecStorage {
+    const fn is_zst(self) -> bool {
+        matches!(self, Self::Zst)
+    }
+
+    const fn typed_array(self) -> Option<TypedArrayKind> {
+        match self {
+            Self::TypedArray(kind) => Some(kind),
+            Self::Zst | Self::JsArray { .. } => None,
+        }
+    }
+
+    const fn is_tracked(self) -> bool {
+        matches!(self, Self::JsArray { tracked: true })
+    }
+
+    fn empty_buf(self) -> Expr {
+        match self {
+            Self::TypedArray(kind) => kind.new_expr(jsast::num(0)),
+            Self::JsArray { .. } | Self::Zst => jsast::array(Vec::new()),
+        }
+    }
+
+    fn alloc_buf(self, len: Expr) -> Expr {
+        match self {
+            Self::TypedArray(kind) => kind.new_expr(len),
+            Self::JsArray { .. } | Self::Zst => jsast::new(jsast::id("Array"), vec![len]),
+        }
+    }
+}
 
 /// Precomputed element layout facts for native `Vec<T, Global>` JS→Rust conversion.
 struct NativeVecElem {
     elem_ty: TypeId,
-    is_zst: bool,
     elem_needs: bool,
-    ta_kind: Option<u8>,
-    tracked: bool,
+    storage: NativeVecStorage,
 }
 
 impl MarshalEmitter<'_, '_> {
@@ -30,35 +71,6 @@ impl MarshalEmitter<'_, '_> {
         match plan {
             MarshalPlan::Identity | MarshalPlan::StdHashMap(_) | MarshalPlan::StdHashSet(_) => expr,
             MarshalPlan::CodecUnit => self.codec_unit_js_to_rust(expr),
-            MarshalPlan::DisposableCallback {
-                func_key,
-                active_key,
-            } => {
-                let func_name = self.cx.interns.str(*func_key).unwrap_or("func").to_owned();
-                let active_name = self
-                    .cx
-                    .interns
-                    .str(*active_key)
-                    .unwrap_or("active")
-                    .to_owned();
-                let build = |f: Expr| {
-                    jsast::object(vec![
-                        (func_name.clone(), f),
-                        (active_name.clone(), jsast::boolean(true)),
-                    ])
-                };
-                if self.is_export_checked() {
-                    self.guarded_iife(
-                        "cb",
-                        expr,
-                        |v| typeof_ne(v, "function"),
-                        "expected function",
-                        |_, f| build(f),
-                    )
-                } else {
-                    build(expr)
-                }
-            }
             MarshalPlan::CodecBool => self.codec_bool_js_to_rust(expr),
             MarshalPlan::CodecInt {
                 signed,
@@ -176,9 +188,9 @@ impl MarshalEmitter<'_, '_> {
             && value::is_slot_pointee(self.cx.table, peeled_inner);
         if self.cx.heap.typed_heap_enabled {
             return if tracked {
-                jsast::rt_call("t_box_new_tracked", vec![val])
+                rt_call(ShimHelper::TBoxNewTracked, vec![val])
             } else {
-                mires_jsast::ptr::slot(jsast::array(vec![val]), jsast::num(0))
+                ptr::slot(jsast::array(vec![val]), jsast::num(0))
             };
         }
         self.iife_block("x", val, |this, x_id| {
@@ -192,8 +204,8 @@ impl MarshalEmitter<'_, '_> {
                 jsast::const_(b_name, jsast::array(vec![x_id.clone()])),
                 jsast::const_(
                     p_name,
-                    jsast::rt_call(
-                        "_register",
+                    rt_call(
+                        ShimHelper::Register,
                         vec![
                             b_id.clone(),
                             jsast::num(info.elem_size as f64),
@@ -203,42 +215,34 @@ impl MarshalEmitter<'_, '_> {
                 ),
                 jsast::const_(
                     m_name,
-                    jsast::method_call(
-                        jsast::member(jsast::id("__rt"), "_blocks"),
-                        "get",
-                        vec![b_id],
-                    ),
+                    jsast::method_call(rt_member(ShimHelper::Blocks), "get", vec![b_id]),
                 ),
             ];
             if info.elem_size != 1 {
                 stmts.push(jsast::assign_stmt(
-                    jsast::member(m_id.clone(), "es"),
+                    jsast::AssignTarget::member(m_id.clone(), "es"),
                     jsast::num(info.elem_size as f64),
                 ));
             } else if is_indirect {
                 stmts.push(jsast::assign_stmt(
-                    jsast::member(m_id.clone(), "ind1"),
+                    jsast::AssignTarget::member(m_id.clone(), "ind1"),
                     jsast::boolean(true),
                 ));
             }
             stmts.push(jsast::assign_stmt(
-                jsast::member(m_id, "fresh"),
+                jsast::AssignTarget::member(m_id, "fresh"),
                 jsast::boolean(false),
             ));
             if tracked {
                 let cond = and_all([
                     jsast::binary(BinOp::StrictNe, x_id.clone(), jsast::null()),
                     typeof_is(x_id.clone(), "object"),
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(jsast::id("__rt"), "_boxes"),
-                        jsast::null(),
-                    ),
+                    jsast::binary(BinOp::StrictNe, rt_member(ShimHelper::Boxes), jsast::null()),
                 ]);
                 stmts.push(jsast::if_(
                     cond,
                     vec![jsast::expr_stmt(jsast::method_call(
-                        jsast::member(jsast::id("__rt"), "_boxes"),
+                        rt_member(ShimHelper::Boxes),
                         "set",
                         vec![x_id, p_id.clone()],
                     ))],
@@ -300,7 +304,10 @@ impl MarshalEmitter<'_, '_> {
                 let s_name = this.fresh("s");
                 let s_id = jsast::id(s_name.clone());
                 vec![
-                    jsast::const_(s_name, jsast::rt_call("bstr_in", vec![v_id])),
+                    jsast::const_(
+                        s_name,
+                        HostStrExpr::from_host(v_id).encode_to_bytes().into_expr(),
+                    ),
                     jsast::ret(jsast::object_of(vec![
                         ("s", s_id.clone()),
                         ("cap", jsast::member(s_id, "length")),
@@ -311,13 +318,13 @@ impl MarshalEmitter<'_, '_> {
 
         let (vec_key, vec_ty_opt, str_extras) =
             string_vec_field(self.cx.table, self.cx.interns, str_ty);
-        let bytes_call = if self.cx.bstr {
-            jsast::rt_call(
-                "bstr_bytes_mut",
-                vec![jsast::rt_call("bstr_in", vec![expr])],
+        let bytes_call = if self.cx.str_repr.is_bytes() {
+            rt_call(
+                ShimHelper::BstrBytesMut,
+                vec![HostStrExpr::from_host(expr).encode_to_bytes().into_expr()],
             )
         } else {
-            jsast::rt_call("str_bytes_mut", vec![expr])
+            rt_call(ShimHelper::StrBytesMut, vec![expr])
         };
 
         let use_native_vec = self.cx.heap.native_vec_enabled
@@ -325,45 +332,35 @@ impl MarshalEmitter<'_, '_> {
                 self.cx
                     .table
                     .get(self.cx.table.peeled(vt))
-                    .is_none_or(|d| d.meta.allocator != AllocatorIdentity::Custom)
+                    .is_none_or(|d| d.allocator() != AllocatorIdentity::Custom)
             });
 
         let b_name = self.fresh("b");
         let b_id = jsast::id(b_name.clone());
         let vec_expr = if use_native_vec {
-            let buf_expr = if self.cx.bstr {
+            let buf_expr = if self.cx.str_repr.is_bytes() {
                 // `bstr_bytes_mut` already returns a fresh `Uint8Array`.
-                jsast::member(b_id.clone(), mires_jsast::ptr::BUF)
+                ptr::slot_buf(b_id.clone())
             } else {
                 // `str_bytes_mut` returns a fresh plain JS `Array`; native `Vec<u8>` uses `Uint8Array`.
-                jsast::new(
-                    jsast::id("Uint8Array"),
-                    vec![jsast::member(b_id.clone(), mires_jsast::ptr::BUF)],
-                )
+                TypedArrayKind::U8.new_expr(ptr::slot_buf(b_id.clone()))
             };
-            jsast::object_of(vec![
-                ("buf", buf_expr),
-                ("len", jsast::member(b_id, mires_jsast::ptr::LEN)),
-            ])
+            jsast::object_of(vec![("buf", buf_expr), ("len", ptr::slot_len(b_id))])
         } else {
             let layout =
                 raw_vec_layout(self.cx.table, self.cx.interns, vec_ty_opt.unwrap_or(str_ty));
-            let len_expr = jsast::member(b_id.clone(), mires_jsast::ptr::LEN);
-            let buf_expr = if self.cx.bstr && !self.cx.heap.typed_heap_enabled {
+            let len_expr = ptr::slot_len(b_id.clone());
+            let buf_expr = if self.cx.str_repr.is_bytes() && !self.cx.heap.typed_heap_enabled {
                 // RawVec debug `realloc` sets `active.length`, which requires a plain JS `Array`.
-                jsast::method_call(
-                    jsast::id("Array"),
-                    "from",
-                    vec![jsast::member(b_id, mires_jsast::ptr::BUF)],
-                )
+                jsast::method_call(jsast::id("Array"), "from", vec![ptr::slot_buf(b_id)])
             } else {
-                jsast::member(b_id, mires_jsast::ptr::BUF)
+                ptr::slot_buf(b_id)
             };
             let non_empty_ptr = if self.cx.heap.typed_heap_enabled {
-                mires_jsast::ptr::slot(buf_expr, jsast::num(0))
+                ptr::slot(buf_expr, jsast::num(0))
             } else {
-                jsast::rt_call(
-                    "_register",
+                rt_call(
+                    ShimHelper::Register,
                     vec![buf_expr, len_expr.clone(), jsast::boolean(false)],
                 )
             };
@@ -433,7 +430,7 @@ impl MarshalEmitter<'_, '_> {
             stmts.push(jsast::const_(n_name, jsast::member(a_id.clone(), "length")));
 
             if native {
-                if info.is_zst {
+                if info.storage.is_zst() {
                     if policy.wrap_field_errors {
                         let (loop_stmts, _) =
                             this.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, false);
@@ -461,7 +458,7 @@ impl MarshalEmitter<'_, '_> {
             }
 
             let layout = raw_vec_layout(this.cx.table, this.cx.interns, vec_ty);
-            if info.is_zst {
+            if info.storage.is_zst() {
                 if policy.wrap_field_errors {
                     let (loop_stmts, _) =
                         this.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, false);
@@ -477,7 +474,7 @@ impl MarshalEmitter<'_, '_> {
 
             let p_name = this.fresh("p");
             let p_id = jsast::id(p_name.clone());
-            stmts.push(jsast::let_(p_name, jsast::num(elem_align as f64)));
+            stmts.push(jsast::let_(p_name.clone(), jsast::num(elem_align as f64)));
             let mut init_stmts = Vec::new();
             let b_id = this.emit_vec_buf(
                 &mut init_stmts,
@@ -490,7 +487,7 @@ impl MarshalEmitter<'_, '_> {
             this.append_raw_vec_buf_register(
                 &mut init_stmts,
                 b_id,
-                p_id.clone(),
+                &p_name,
                 n_id.clone(),
                 elem_size,
             );
@@ -512,12 +509,12 @@ impl MarshalEmitter<'_, '_> {
         a_id: Expr,
         n_id: Expr,
         elem_ty: TypeId,
-        ta_ctor: Option<&'static str>,
+        ta_kind: Option<TypedArrayKind>,
     ) -> Expr {
         let b_name = self.fresh("b");
         let b_id = jsast::id(b_name.clone());
-        let init = match ta_ctor {
-            Some(ctor) => jsast::new(jsast::id(ctor), vec![n_id.clone()]),
+        let init = match ta_kind {
+            Some(kind) => kind.new_expr(n_id.clone()),
             None => jsast::array(Vec::new()),
         };
         stmts.push(jsast::const_(b_name, init));
@@ -525,8 +522,11 @@ impl MarshalEmitter<'_, '_> {
             let e_name = this.fresh("e");
             let e_id = jsast::id(e_name.clone());
             let converted = this.js_to_rust(e_id, elem_ty);
-            let store = if ta_ctor.is_some() {
-                jsast::assign_stmt(jsast::index(b_id.clone(), i_id.clone()), converted)
+            let store = if ta_kind.is_some() {
+                jsast::assign_stmt(
+                    jsast::AssignTarget::index(b_id.clone(), i_id.clone()),
+                    converted,
+                )
             } else {
                 jsast::expr_stmt(jsast::method_call(b_id.clone(), "push", vec![converted]))
             };
@@ -544,20 +544,17 @@ impl MarshalEmitter<'_, '_> {
         u8_flag: Option<&str>,
         allow_typed_array: bool,
     ) -> Expr {
-        let ta_ctor = allow_typed_array
-            .then(|| info.ta_kind.map(|k| TA_CTORS[k as usize]))
+        let ta_kind = allow_typed_array
+            .then(|| info.storage.typed_array())
             .flatten();
         let b_id = if self.input_policy().wrap_field_errors {
             let (loop_stmts, out_id) = self.decode_array_loop_codec(a_id, n_id, info.elem_ty, true);
             stmts.extend(loop_stmts);
             let mapped = out_id.expect("collect_out is true");
-            match ta_ctor {
-                Some(ctor) => {
+            match ta_kind {
+                Some(kind) => {
                     let b_name = self.fresh("b");
-                    stmts.push(jsast::const_(
-                        b_name.clone(),
-                        jsast::new(jsast::id(ctor), vec![mapped]),
-                    ));
+                    stmts.push(jsast::const_(b_name.clone(), kind.new_expr(mapped)));
                     jsast::id(b_name)
                 }
                 None => mapped,
@@ -565,37 +562,43 @@ impl MarshalEmitter<'_, '_> {
         } else if let Some(u8_name) = u8_flag {
             let b_name = self.fresh("b");
             let b_id = jsast::id(b_name.clone());
-            let from_u8 = if ta_ctor.is_some() {
-                jsast::new(jsast::id("Uint8Array"), vec![a_id.clone()])
+            let from_u8 = if ta_kind.is_some() {
+                TypedArrayKind::U8.new_expr(a_id.clone())
             } else {
                 jsast::method_call(jsast::id("Array"), "from", vec![a_id.clone()])
             };
             let mut else_stmts = Vec::new();
             let tmp_id =
-                self.emit_mapped_vec_buf(&mut else_stmts, a_id, n_id, info.elem_ty, ta_ctor);
-            else_stmts.push(jsast::assign_stmt(b_id.clone(), tmp_id));
-            stmts.push(jsast::let_(b_name, jsast::undefined()));
+                self.emit_mapped_vec_buf(&mut else_stmts, a_id, n_id, info.elem_ty, ta_kind);
+            else_stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(b_name.clone()),
+                tmp_id,
+            ));
+            stmts.push(jsast::let_(b_name.clone(), jsast::undefined()));
             stmts.push(jsast::if_else(
                 jsast::id(u8_name.to_owned()),
-                vec![jsast::assign_stmt(b_id.clone(), from_u8)],
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident(b_name),
+                    from_u8,
+                )],
                 else_stmts,
             ));
             b_id
         } else if info.elem_needs {
-            self.emit_mapped_vec_buf(stmts, a_id, n_id, info.elem_ty, ta_ctor)
+            self.emit_mapped_vec_buf(stmts, a_id, n_id, info.elem_ty, ta_kind)
         } else {
             let b_name = self.fresh("b");
-            let buf_init = match ta_ctor {
-                Some(ctor) => jsast::new(jsast::id(ctor), vec![a_id]),
+            let buf_init = match ta_kind {
+                Some(kind) => kind.new_expr(a_id),
                 None if allow_typed_array => jsast::method_call(a_id, "slice", Vec::new()),
                 None => jsast::method_call(jsast::id("Array"), "from", vec![a_id]),
             };
             stmts.push(jsast::const_(b_name.clone(), buf_init));
             jsast::id(b_name)
         };
-        if info.tracked {
-            stmts.push(jsast::expr_stmt(jsast::rt_call(
-                "nv_box_track_arr",
+        if info.storage.is_tracked() {
+            stmts.push(jsast::expr_stmt(rt_call(
+                ShimHelper::NvBoxTrackArr,
                 vec![b_id.clone()],
             )));
         }
@@ -606,14 +609,14 @@ impl MarshalEmitter<'_, '_> {
         &mut self,
         init_stmts: &mut Vec<Stmt>,
         b_id: Expr,
-        p_id: Expr,
+        p_name: &str,
         n_id: Expr,
         elem_size: u64,
     ) {
         if self.cx.heap.typed_heap_enabled {
             init_stmts.push(jsast::assign_stmt(
-                p_id,
-                mires_jsast::ptr::slot(b_id, jsast::num(0)),
+                jsast::AssignTarget::ident(p_name),
+                ptr::slot(b_id, jsast::num(0)),
             ));
             return;
         }
@@ -623,9 +626,9 @@ impl MarshalEmitter<'_, '_> {
             jsast::binary(BinOp::Mul, n_id, jsast::num(elem_size as f64))
         };
         init_stmts.push(jsast::assign_stmt(
-            p_id,
-            jsast::rt_call(
-                "_register",
+            jsast::AssignTarget::ident(p_name),
+            rt_call(
+                ShimHelper::Register,
                 vec![b_id.clone(), total_bytes, jsast::boolean(false)],
             ),
         ));
@@ -633,80 +636,66 @@ impl MarshalEmitter<'_, '_> {
         let m_id = jsast::id(m_name.clone());
         init_stmts.push(jsast::const_(
             m_name,
-            jsast::method_call(
-                jsast::member(jsast::id("__rt"), "_blocks"),
-                "get",
-                vec![b_id],
-            ),
+            jsast::method_call(rt_member(ShimHelper::Blocks), "get", vec![b_id]),
         ));
         if elem_size != 1 {
             init_stmts.push(jsast::assign_stmt(
-                jsast::member(m_id.clone(), "es"),
+                jsast::AssignTarget::member(m_id.clone(), "es"),
                 jsast::num(elem_size as f64),
             ));
         }
         init_stmts.push(jsast::assign_stmt(
-            jsast::member(m_id, "fresh"),
+            jsast::AssignTarget::member(m_id, "fresh"),
             jsast::boolean(false),
         ));
     }
 
     fn vec_elem_layout(&self, elem_ty: TypeId) -> (NativeVecElem, u64, u64) {
         let elem_desc = self.cx.table.get(elem_ty);
-        let is_zst = elem_desc.is_some_and(|d| d.layout.zst);
-        let elem_size = elem_desc.and_then(|d| d.layout.size).unwrap_or(1).max(1);
-        let elem_align = elem_desc.and_then(|d| d.layout.align).unwrap_or(1).max(1);
+        let is_zst = elem_desc.is_some_and(|d| d.layout.is_zst());
+        let elem_size = elem_desc.and_then(|d| d.layout.size()).unwrap_or(1).max(1);
+        let elem_align = elem_desc.and_then(|d| d.layout.align()).unwrap_or(1).max(1);
         let elem_needs = !is_zst && self.needs_js_to_rust_value(elem_ty);
-        let ta_kind = if is_zst {
-            None
+        let storage = if is_zst {
+            NativeVecStorage::Zst
+        } else if let Some(kind) =
+            TypedArrayKind::from_native_vec_elem(self.cx.table, self.cx.interns, elem_ty)
+        {
+            NativeVecStorage::TypedArray(kind)
         } else {
-            crate::analysis::heap::native_vec_ta_kind(self.cx.table, self.cx.interns, elem_ty)
+            let peeled_elem = self.cx.table.peeled(elem_ty);
+            let tracked = self.cx.heap.needs_box_tracking(self.cx.table, elem_ty)
+                && self.cx.table.is_indirect(peeled_elem)
+                && value::is_slot_pointee(self.cx.table, peeled_elem);
+            NativeVecStorage::JsArray { tracked }
         };
-        let peeled_elem = self.cx.table.peeled(elem_ty);
-        let tracked = !is_zst
-            && ta_kind.is_none()
-            && self.cx.heap.needs_box_tracking(self.cx.table, elem_ty)
-            && self.cx.table.is_indirect(peeled_elem)
-            && value::is_slot_pointee(self.cx.table, peeled_elem);
         (
             NativeVecElem {
                 elem_ty,
-                is_zst,
                 elem_needs,
-                ta_kind,
-                tracked,
+                storage,
             },
             elem_size,
             elem_align,
         )
     }
 
-    fn native_vec_empty_buf(ta_kind: Option<u8>) -> Expr {
-        match ta_kind {
-            Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![jsast::num(0)]),
-            None => jsast::array(Vec::new()),
-        }
-    }
-
-    fn native_vec_alloc_buf(ta_kind: Option<u8>, len: Expr) -> Expr {
-        match ta_kind {
-            Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![len]),
-            None => jsast::new(jsast::id("Array"), vec![len]),
-        }
-    }
-
     fn native_vec_js_to_rust(&mut self, expr: Expr, info: NativeVecElem) -> Expr {
-        if !info.is_zst && info.elem_needs {
+        if !info.storage.is_zst() && info.elem_needs {
             return self.iife_block("a", expr, |this, a_id| {
                 let n_name = this.fresh("n");
                 let n_id = jsast::id(n_name.clone());
                 let mut stmts = vec![jsast::const_(n_name, jsast::member(a_id.clone(), "length"))];
-                let ta_ctor = info.ta_kind.map(|k| TA_CTORS[k as usize]);
-                let b_id =
-                    this.emit_mapped_vec_buf(&mut stmts, a_id, n_id.clone(), info.elem_ty, ta_ctor);
-                if info.tracked {
-                    stmts.push(jsast::expr_stmt(jsast::rt_call(
-                        "nv_box_track_arr",
+                let b_id = this.emit_mapped_vec_buf(
+                    &mut stmts,
+                    a_id,
+                    n_id.clone(),
+                    info.elem_ty,
+                    info.storage.typed_array(),
+                );
+                if info.storage.is_tracked() {
+                    stmts.push(jsast::expr_stmt(rt_call(
+                        ShimHelper::NvBoxTrackArr,
                         vec![b_id.clone()],
                     )));
                 }
@@ -718,20 +707,19 @@ impl MarshalEmitter<'_, '_> {
             });
         }
         self.bind_once(expr, "a", |_this, a| {
-            if info.is_zst {
-                return jsast::object_of(vec![
-                    ("buf", jsast::undefined()),
-                    ("len", jsast::member(a, "length")),
-                ]);
-            }
             let len = jsast::member(a.clone(), "length");
-            let mut buf = match info.ta_kind {
-                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a]),
-                None => jsast::method_call(a, "slice", Vec::new()),
+            let buf = match info.storage {
+                NativeVecStorage::Zst => jsast::undefined(),
+                NativeVecStorage::TypedArray(kind) => kind.new_expr(a),
+                NativeVecStorage::JsArray { tracked } => {
+                    let sliced = jsast::method_call(a, "slice", Vec::new());
+                    if tracked {
+                        rt_call(ShimHelper::NvBoxTrackArr, vec![sliced])
+                    } else {
+                        sliced
+                    }
+                }
             };
-            if info.tracked {
-                buf = jsast::rt_call("nv_box_track_arr", vec![buf]);
-            }
             jsast::object_of(vec![("buf", buf), ("len", len)])
         })
     }
@@ -740,29 +728,25 @@ impl MarshalEmitter<'_, '_> {
     fn emit_native_vec_fill_return(
         &mut self,
         len_expr: Expr,
-        ta_kind: Option<u8>,
-        tracked: bool,
+        storage: NativeVecStorage,
         build_fill: impl FnOnce(&mut Self, Expr, Expr) -> Vec<Stmt>,
     ) -> Vec<Stmt> {
         let n_name = self.fresh("n");
         let n_id = jsast::id(n_name.clone());
         let out_name = self.fresh("out");
         let out_id = jsast::id(out_name.clone());
-        let empty = jsast::object_of(vec![
-            ("buf", Self::native_vec_empty_buf(ta_kind)),
-            ("len", jsast::num(0)),
-        ]);
+        let empty = jsast::object_of(vec![("buf", storage.empty_buf()), ("len", jsast::num(0))]);
         let mut stmts = vec![
             jsast::const_(n_name, len_expr),
             jsast::if_(
                 jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
                 vec![jsast::ret(empty)],
             ),
-            jsast::const_(out_name, Self::native_vec_alloc_buf(ta_kind, n_id.clone())),
+            jsast::const_(out_name, storage.alloc_buf(n_id.clone())),
         ];
         stmts.extend(build_fill(self, out_id.clone(), n_id.clone()));
-        let buf = if tracked {
-            jsast::rt_call("nv_box_track_arr", vec![out_id])
+        let buf = if storage.is_tracked() {
+            rt_call(ShimHelper::NvBoxTrackArr, vec![out_id])
         } else {
             out_id
         };
@@ -845,11 +829,13 @@ impl MarshalEmitter<'_, '_> {
             ])
         };
 
+        let pair_storage = NativeVecStorage::JsArray {
+            tracked: pair_info.storage.is_tracked(),
+        };
         self.iife_block("m", expr, |this, m_id| {
             let map_branch = this.emit_native_vec_fill_return(
                 jsast::member(m_id.clone(), "size"),
-                None,
-                pair_info.tracked,
+                pair_storage,
                 |inner, out_id, _| {
                     let i_name = inner.fresh("i");
                     let i_id = jsast::id(i_name.clone());
@@ -858,15 +844,18 @@ impl MarshalEmitter<'_, '_> {
                     let pair =
                         convert_pair(inner, jsast::id(k_name.clone()), jsast::id(v_name.clone()));
                     vec![
-                        jsast::let_(i_name, jsast::num(0)),
+                        jsast::let_(i_name.clone(), jsast::num(0)),
                         jsast::expr_stmt(jsast::method_call(
                             m_id.clone(),
                             "forEach",
                             vec![jsast::arrow_block(
                                 vec![v_name, k_name],
                                 vec![
-                                    jsast::assign_stmt(jsast::index(out_id, i_id.clone()), pair),
-                                    super::helpers::inc_stmt(i_id),
+                                    jsast::assign_stmt(
+                                        jsast::AssignTarget::index(out_id, i_id),
+                                        pair,
+                                    ),
+                                    super::helpers::inc_stmt(&i_name),
                                 ],
                             )],
                         )),
@@ -892,8 +881,7 @@ impl MarshalEmitter<'_, '_> {
                 ));
                 stmts.extend(this.emit_native_vec_fill_return(
                     jsast::member(ks_id.clone(), "length"),
-                    None,
-                    pair_info.tracked,
+                    pair_storage,
                     |inner, out_id, n_id| {
                         let mut loop_stmts = Vec::new();
                         inner.emit_index_loop(&mut loop_stmts, jsast::num(0), n_id, |s, i_id| {
@@ -903,7 +891,10 @@ impl MarshalEmitter<'_, '_> {
                                 convert_pair(s, k_id.clone(), jsast::index(m_id.clone(), k_id));
                             vec![
                                 jsast::const_(k_name, jsast::index(ks_id.clone(), i_id.clone())),
-                                jsast::assign_stmt(jsast::index(out_id.clone(), i_id), pair),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::index(out_id.clone(), i_id),
+                                    pair,
+                                ),
                             ]
                         });
                         loop_stmts
@@ -922,8 +913,7 @@ impl MarshalEmitter<'_, '_> {
                 ));
                 stmts.extend(this.emit_native_vec_fill_return(
                     jsast::member(arr_id.clone(), "length"),
-                    None,
-                    pair_info.tracked,
+                    pair_storage,
                     |inner, out_id, n_id| {
                         let mut loop_stmts = Vec::new();
                         inner.emit_index_loop(&mut loop_stmts, jsast::num(0), n_id, |s, i_id| {
@@ -936,7 +926,10 @@ impl MarshalEmitter<'_, '_> {
                             );
                             vec![
                                 jsast::const_(p_name, jsast::index(arr_id.clone(), i_id.clone())),
-                                jsast::assign_stmt(jsast::index(out_id.clone(), i_id), pair),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::index(out_id.clone(), i_id),
+                                    pair,
+                                ),
                             ]
                         });
                         loop_stmts
@@ -1011,23 +1004,25 @@ impl MarshalEmitter<'_, '_> {
         self.iife_block("s", expr, |this, s_id| {
             let set_branch = this.emit_native_vec_fill_return(
                 jsast::member(s_id.clone(), "size"),
-                elem_info.ta_kind,
-                elem_info.tracked,
+                elem_info.storage,
                 |inner, out_id, _| {
                     let i_name = inner.fresh("i");
                     let i_id = jsast::id(i_name.clone());
                     let e_name = inner.fresh("e");
                     let elem = convert_elem(inner, jsast::id(e_name.clone()));
                     vec![
-                        jsast::let_(i_name, jsast::num(0)),
+                        jsast::let_(i_name.clone(), jsast::num(0)),
                         jsast::expr_stmt(jsast::method_call(
                             s_id.clone(),
                             "forEach",
                             vec![jsast::arrow_block(
                                 vec![e_name],
                                 vec![
-                                    jsast::assign_stmt(jsast::index(out_id, i_id.clone()), elem),
-                                    super::helpers::inc_stmt(i_id),
+                                    jsast::assign_stmt(
+                                        jsast::AssignTarget::index(out_id, i_id),
+                                        elem,
+                                    ),
+                                    super::helpers::inc_stmt(&i_name),
                                 ],
                             )],
                         )),
@@ -1040,7 +1035,7 @@ impl MarshalEmitter<'_, '_> {
                 jsast::if_(
                     is_nullish_loose(s_id.clone()),
                     vec![jsast::ret(jsast::object_of(vec![
-                        ("buf", Self::native_vec_empty_buf(elem_info.ta_kind)),
+                        ("buf", elem_info.storage.empty_buf()),
                         ("len", jsast::num(0)),
                     ]))],
                 ),
@@ -1056,13 +1051,15 @@ impl MarshalEmitter<'_, '_> {
             ];
             stmts.extend(this.emit_native_vec_fill_return(
                 jsast::member(arr_id.clone(), "length"),
-                elem_info.ta_kind,
-                elem_info.tracked,
+                elem_info.storage,
                 |inner, out_id, n_id| {
                     let mut loop_stmts = Vec::new();
                     inner.emit_index_loop(&mut loop_stmts, jsast::num(0), n_id, |s, i_id| {
                         let elem = convert_elem(s, jsast::index(arr_id.clone(), i_id.clone()));
-                        vec![jsast::assign_stmt(jsast::index(out_id.clone(), i_id), elem)]
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::index(out_id.clone(), i_id),
+                            elem,
+                        )]
                     });
                     loop_stmts
                 },
@@ -1092,8 +1089,10 @@ impl MarshalEmitter<'_, '_> {
             } else {
                 raw_key
             };
-            if self.cx.bstr {
-                jsast::rt_call("bstr_in", vec![key_expr])
+            if self.cx.str_repr.is_bytes() {
+                HostStrExpr::from_host(key_expr)
+                    .encode_to_bytes()
+                    .into_expr()
             } else {
                 key_expr
             }
@@ -1150,8 +1149,8 @@ impl MarshalEmitter<'_, '_> {
                             jsast::binary(BinOp::Add, k_id.clone(), jsast::string(": "));
                         let v_id =
                             s.maybe_wrap_field_err(&mut loop_body, "v", key_prefix, conv, true);
-                        let rkey = if s.cx.bstr {
-                            jsast::rt_call("bstr_in", vec![k_id])
+                        let rkey = if s.cx.str_repr.is_bytes() {
+                            HostStrExpr::from_host(k_id).encode_to_bytes().into_expr()
                         } else {
                             k_id
                         };
@@ -1406,7 +1405,7 @@ fn is_u8_ty(table: &TypeTable, ty: TypeId) -> bool {
         table.get(table.peeled(ty)).map(|d| &d.kind),
         Some(TypeKind::Integer {
             signed: false,
-            bits: 8
+            width: rcgjs_object::jir::types::IntWidth::W8,
         })
     )
 }
@@ -1468,11 +1467,11 @@ mod tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, Signature};
     use rcgjs_object::jir::types::{
-        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
-        NominalForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
+        TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
     };
 
-    use super::super::classify::{classify, ConvertMode, Dir, MarshalPlan};
+    use super::super::classify::{classify, ConvertMode, MarshalPlan};
     use super::super::{build_js_export_wrapper, needs_js_to_rust, needs_rust_to_js, BoundaryCx};
     use crate::analysis::heap::HeapPlan;
 
@@ -1483,20 +1482,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -1505,7 +1497,6 @@ mod tests {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1528,41 +1519,33 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: vec![inner],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_none,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_some,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(s_0),
-                            ty: inner,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::Option,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1571,8 +1554,7 @@ mod tests {
                 transparent: None,
                 peeled: ty,
                 unsized_tail: None,
-                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-                is_primitive_enum: false,
+                enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1605,11 +1587,47 @@ mod tests {
                     })
                     .collect(),
                 logical_discr: idx as i128,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
             })
             .collect();
+        let (wire_repr, spec_repr) = match repr {
+            EnumRepr::Number { width, signed } => (
+                rcgjs_object::jir::types::WireEnumRepr::Number { width, signed },
+                None,
+            ),
+            EnumRepr::Tag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                None,
+            ),
+            EnumRepr::State => (rcgjs_object::jir::types::WireEnumRepr::State, None),
+            EnumRepr::IntTag { fieldless } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless }),
+            ),
+            EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                }),
+            ),
+            EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => (
+                rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false },
+                Some(
+                    rcgjs_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+                        none_variant,
+                        some_variant,
+                        some_field,
+                    },
+                ),
+            ),
+        };
         interns.intern_type(TypeDescriptor {
             id: ty,
             name: None,
@@ -1619,20 +1637,15 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vds,
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vds,
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                tag_key,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1641,13 +1654,15 @@ mod tests {
                 transparent: None,
                 peeled: ty,
                 unsized_tail: None,
-                enum_repr: Some(repr),
-                is_primitive_enum: false,
+                enum_repr: Some(wire_repr),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
             },
         });
+        if let Some(spec) = spec_repr {
+            interns.types.set_specialized_enum_repr(ty, spec);
+        }
         ty
     }
 
@@ -1672,24 +1687,13 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_name,
                     fields: fds.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1699,7 +1703,6 @@ mod tests {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: fds,
@@ -1754,8 +1757,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            bstr: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Utf16,
         };
 
         assert!(needs_js_to_rust(&cx, custom_ev));
@@ -1769,7 +1771,7 @@ mod tests {
         assert!(!needs_js_to_rust(&cx, explicit_tag_ev));
         assert!(!needs_rust_to_js(&cx, explicit_tag_ev));
 
-        let in_mode = ConvertMode::export(Dir::JsToRust, false);
+        let in_mode = ConvertMode::export_in(false, false);
         assert!(matches!(
             classify(&cx, custom_ev, in_mode).1,
             MarshalPlan::EnumTagged { js_tag: "kind", .. }
@@ -1831,8 +1833,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            bstr: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Utf16,
         };
         let sig = Signature {
             arguments: vec![ev_ty],

@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
+use rcgjs_object::index_vec::{Idx, IndexVec};
 
 use super::witness::{self, InvokePruneReason, InvokePrunedSite};
 use crate::analysis::refs::{self, RefScan};
@@ -21,11 +22,11 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
-    Carrier, CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+    Carrier, CellId, Func, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, DropGlue, HostPayload,
-    ItemId, StandardOperation, UnaryOp, VtableEntry,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DropGlue, HostPayload, ItemId,
+    StandardOperation, UnaryOp, VtableMethod,
 };
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
 use crate::rt_helper::RtHelper;
@@ -70,11 +71,18 @@ pub(crate) fn type_contains_fn_ptr(
             type_contains_fn_ptr(*elem, types, seen)
         }
         TypeKind::Tuple(fields) => fields.iter().any(|f| type_contains_fn_ptr(*f, types, seen)),
-        TypeKind::Adt { variants, .. } => variants.iter().any(|v| {
-            v.fields
+        TypeKind::Adt { kind, .. } => match kind {
+            crate::jir::types::AdtKind::Struct { fields, .. }
+            | crate::jir::types::AdtKind::Union { fields, .. } => fields
                 .iter()
-                .any(|f| type_contains_fn_ptr(f.ty, types, seen))
-        }),
+                .any(|f| type_contains_fn_ptr(f.ty, types, seen)),
+            crate::jir::types::AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| type_contains_fn_ptr(f.ty, types, seen))
+            }),
+            crate::jir::types::AdtKind::Opaque => false,
+        },
         _ => false,
     }
 }
@@ -97,11 +105,7 @@ pub(crate) fn program_has_unwinding_panic<F: Borrow<Func> + Sync>(
 ) -> bool {
     table.iter().any(|(name, item)| {
         item.kind == ItemKind::Fn
-            && item
-                .jir
-                .body
-                .as_ref()
-                .is_some_and(|body| body.semantic == BodySemantic::PanicImpl)
+            && item.jir.body().and_then(|body| body.semantic()) == Some(BodySemantic::PanicImpl)
             && panic_impl_reaches_js_panic_error(table, funcs, name.as_str())
     })
 }
@@ -129,10 +133,10 @@ pub(crate) fn program_uses_js_panic_error<F: Borrow<Func> + Sync>(
                     return false;
                 };
                 match callee {
-                    Callee::Runtime { member, .. } => {
+                    RCallee::Runtime { member, .. } => {
                         interns.str(*member) == Some(RtHelper::JsPanicError.js_name())
                     }
-                    Callee::Foreign { symbol, .. } => {
+                    RCallee::Foreign { symbol, .. } => {
                         interns.str(*symbol) == Some(RtHelper::JsPanicError.js_name())
                     }
                     _ => false,
@@ -167,12 +171,12 @@ fn panic_impl_reaches_js_panic_error<F: Borrow<Func>>(
                         continue;
                     };
                     match callee {
-                        Callee::Runtime { member, .. } => {
+                        RCallee::Runtime { member, .. } => {
                             if interns.str(*member) == Some(RtHelper::JsPanicError.js_name()) {
                                 return true;
                             }
                         }
-                        Callee::Foreign { symbol, .. } => {
+                        RCallee::Foreign { symbol, .. } => {
                             if let Some(sym) = interns.str(*symbol) {
                                 if sym == RtHelper::JsPanicError.js_name() {
                                     return true;
@@ -182,15 +186,8 @@ fn panic_impl_reaches_js_panic_error<F: Borrow<Func>>(
                                 }
                             }
                         }
-                        Callee::Direct { link_name, .. } => {
+                        RCallee::Direct { link_name, .. } => {
                             if let Some(sym) = interns.str(*link_name) {
-                                work.push(sym);
-                            }
-                        }
-                        Callee::Intrinsic {
-                            fallback: Some(d), ..
-                        } => {
-                            if let Some(sym) = interns.str(d.link_name) {
                                 work.push(sym);
                             }
                         }
@@ -316,7 +313,6 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DirectThrowReason<'a> {
     HostPayload,
-    CallSemantic(CallSemantic),
     UnresolvableStr { label: &'static str, id: StrId },
     IntrinsicCatchUnwind,
     ConstEvalSelectMissingArg,
@@ -335,7 +331,6 @@ impl fmt::Display for DirectThrowReason<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HostPayload => f.write_str("host payload may throw"),
-            Self::CallSemantic(semantic) => write!(f, "call semantic {semantic:?} may throw"),
             Self::UnresolvableStr { label, id } => {
                 write!(f, "unresolvable {label} str#{}", id.0)
             }
@@ -386,7 +381,7 @@ pub(crate) enum OpThrow<'a> {
     /// Operation performs a dynamic drop across all live vtable drop glues.
     DynamicDrop,
     /// Operation performs a virtual call through vtable `slot`.
-    VirtualCall { slot: u32 },
+    VirtualCall { slot: VtableSlot },
     /// Operation performs an indirect call through a function pointer of `signature`.
     IndirectCall { signature: TypeId },
 }
@@ -467,25 +462,21 @@ pub(crate) fn classify_op_throw<'a>(
         } => classify_intrinsic_without_fallback(func, *name, args, interns),
         OpKind::Drop { glue, .. } => match glue {
             DropGlue::None => OpThrow::CannotThrow,
-            DropGlue::Direct { link_name, .. } => resolve(*link_name, "direct drop"),
+            DropGlue::Direct(target) => resolve(target.link_name, "direct drop"),
             DropGlue::Dynamic => OpThrow::DynamicDrop,
         },
         OpKind::Call {
             callee,
             args,
             semantic,
-            host,
             ..
         } => {
-            if let Some(hp) = host {
+            if let CallSemantic::Host(hp) = semantic {
                 return if host_payload_cannot_throw(hp, interns) {
                     OpThrow::CannotThrow
                 } else {
                     OpThrow::DirectThrow(DirectThrowReason::HostPayload)
                 };
-            }
-            if matches!(semantic, CallSemantic::Host | CallSemantic::RawJavaScript) {
-                return OpThrow::DirectThrow(DirectThrowReason::CallSemantic(*semantic));
             }
             if let CallSemantic::Standard(std_op) = semantic {
                 if is_committed_fmt_kernel_call(func, op, *std_op, args) {
@@ -493,8 +484,8 @@ pub(crate) fn classify_op_throw<'a>(
                 }
             }
             match callee {
-                Callee::Nop => OpThrow::CannotThrow,
-                Callee::Direct { link_name, .. } => {
+                RCallee::Nop => OpThrow::CannotThrow,
+                RCallee::Direct { link_name, .. } => {
                     let Some(s) = interns.str(*link_name) else {
                         return OpThrow::DirectThrow(DirectThrowReason::UnresolvableStr {
                             label: "direct call",
@@ -506,15 +497,7 @@ pub(crate) fn classify_op_throw<'a>(
                     }
                     OpThrow::DirectCallee(s)
                 }
-                Callee::Intrinsic {
-                    fallback: Some(d), ..
-                } => resolve(d.link_name, "intrinsic fallback"),
-                Callee::Intrinsic {
-                    name,
-                    fallback: None,
-                    ..
-                } => classify_intrinsic_without_fallback(func, *name, args, interns),
-                Callee::Runtime { member, sysroot } => {
+                RCallee::Runtime { member, sysroot } => {
                     if !*sysroot {
                         let m = interns.str(*member).unwrap_or("<invalid>");
                         return OpThrow::DirectThrow(DirectThrowReason::NonSysrootRuntime(m));
@@ -531,15 +514,17 @@ pub(crate) fn classify_op_throw<'a>(
                         OpThrow::DirectThrow(DirectThrowReason::ThrowingSysrootRuntime(m))
                     }
                 }
-                Callee::Foreign { symbol, .. } => match interns.str(*symbol) {
+                RCallee::Foreign { symbol, .. } => match interns.str(*symbol) {
                     Some(sym) => OpThrow::ForeignCallee(sym),
                     None => OpThrow::DirectThrow(DirectThrowReason::UnresolvableStr {
                         label: "foreign symbol",
                         id: *symbol,
                     }),
                 },
-                Callee::Virtual { slot, .. } => OpThrow::VirtualCall { slot: *slot },
-                Callee::Indirect { signature } => OpThrow::IndirectCall {
+                RCallee::Virtual { slot, .. } => OpThrow::VirtualCall {
+                    slot: VtableSlot(*slot),
+                },
+                RCallee::Indirect { signature, .. } => OpThrow::IndirectCall {
                     signature: *signature,
                 },
             }
@@ -565,17 +550,17 @@ pub(crate) fn op_fn_ptr_boundary_args<'a>(
     match &op.kind {
         OpKind::Host { args, .. }
         | OpKind::Call {
-            host: Some(_),
+            semantic: CallSemantic::Host(_),
             args,
             ..
         } => Some(args.as_slice()),
         OpKind::Call {
-            callee: Callee::Runtime { sysroot: false, .. },
+            callee: RCallee::Runtime { sysroot: false, .. },
             args,
             ..
         } => Some(args.as_slice()),
         OpKind::Call {
-            callee: Callee::Foreign { symbol, .. },
+            callee: RCallee::Foreign { symbol, .. },
             args,
             ..
         } => {
@@ -628,10 +613,8 @@ pub(crate) fn is_empty_return_func(func: &Func) -> bool {
                     glue: DropGlue::None,
                     ..
                 } | OpKind::Call {
-                    callee: Callee::Nop,
+                    callee: RCallee::Nop,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
-                    function: None,
                     ..
                 }
             )
@@ -642,49 +625,82 @@ const PRUNE_PAR_FUNC_THRESHOLD: usize = 32;
 const PRUNE_VERIFY_PAR_THRESHOLD: usize = 4;
 const PRUNE_SCAN_CHUNK_SIZE: usize = 128;
 
-struct VtableScope<'a> {
-    drops: Vec<&'a str>,
-    methods: HashMap<u32, Vec<&'a str>>,
-    unknown: bool,
-}
+/// Dense index into [`ThrowAnalysis::ok_entries`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct FuncIdx(u32);
 
-struct IndirectScope<'a> {
-    unbounded: bool,
-    scan: RefScan,
-    by_item: HashMap<ItemId, Vec<&'a str>>,
-    static_fn_refs: Vec<&'a str>,
-}
-
-impl IndirectScope<'_> {
-    fn unbounded() -> Self {
-        Self {
-            unbounded: true,
-            scan: RefScan::default(),
-            by_item: HashMap::new(),
-            static_fn_refs: Vec::new(),
-        }
+impl FuncIdx {
+    /// Every function occupies the matching leading node in [`ThrowSolver`] / [`SolvedMayThrow`].
+    const fn throw_node(self) -> ThrowNodeIdx {
+        ThrowNodeIdx(self.0)
     }
 }
 
+impl Idx for FuncIdx {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("function count exceeds u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Method slot index within a trait-object vtable.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct VtableSlot(pub(crate) u32);
+
+/// Node index in the throw-reachability dependency graph (`0..ok_entries.len()` are functions;
+/// higher indices are aggregate nodes for dynamic drop, virtual slots, and indirect signatures).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct ThrowNodeIdx(u32);
+
+impl Idx for ThrowNodeIdx {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("throw graph node count exceeds u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+enum VtableScope<'a> {
+    Unknown,
+    Closed {
+        drops: Vec<&'a str>,
+        methods: HashMap<VtableSlot, Vec<&'a str>>,
+    },
+}
+
+enum IndirectScope<'a> {
+    Unbounded,
+    Bounded {
+        scan: RefScan,
+        by_item: HashMap<ItemId, Vec<&'a str>>,
+        static_fn_refs: Vec<&'a str>,
+    },
+}
+
 pub(crate) struct SolvedMayThrow {
-    node_throws: Vec<bool>,
-    dyn_drop_node: Option<u32>,
-    virtual_nodes: HashMap<u32, u32>,
-    indirect_sig_nodes: HashMap<TypeId, u32>,
+    node_throws: IndexVec<ThrowNodeIdx, bool>,
+    dyn_drop_node: Option<ThrowNodeIdx>,
+    virtual_nodes: HashMap<VtableSlot, ThrowNodeIdx>,
+    indirect_sig_nodes: HashMap<TypeId, ThrowNodeIdx>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ThrowDep {
-    Func(u32),
+    Func(FuncIdx),
     DynamicDrop,
-    Virtual(u32),
+    Virtual(VtableSlot),
     Indirect(TypeId),
 }
 
 enum TargetRes {
     CannotThrow,
     AlwaysThrows,
-    Func(u32),
+    Func(FuncIdx),
 }
 
 enum OpOutcome {
@@ -699,14 +715,14 @@ enum InitFunc {
     Pending {
         direct_deps: Vec<ThrowDep>,
         pending_unwinds: Vec<(ThrowDep, RBlockId)>,
-        visited: Vec<bool>,
+        visited: IndexVec<RBlockId, bool>,
     },
 }
 
 #[derive(Clone, Copy)]
 enum ThrowListener {
-    Propagate(u32),
-    Unwind { fid: u32, block: RBlockId },
+    Propagate(ThrowNodeIdx),
+    Unwind { fid: FuncIdx, block: RBlockId },
 }
 
 fn merge_ref_scan(dst: &mut RefScan, src: RefScan) {
@@ -724,9 +740,9 @@ pub(crate) struct ThrowAnalysis<'a, F> {
     live: &'a BTreeSet<JsName>,
     extra_roots: &'a [String],
     table_map: HashMap<&'a str, &'a LinkItem>,
-    ok_entries: Vec<(&'a JsName, &'a Func, Option<&'a Interns>)>,
-    name_to_id: HashMap<&'a str, u32>,
-    invoke_candidates: Vec<u32>,
+    ok_entries: IndexVec<FuncIdx, (&'a JsName, &'a Func, Option<&'a Interns>)>,
+    name_to_id: HashMap<&'a str, FuncIdx>,
+    invoke_candidates: Vec<FuncIdx>,
     noop_funcs: HashSet<&'a str>,
     has_custom_allocator: bool,
     aborting_panic_impls: HashSet<&'a str>,
@@ -754,11 +770,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
                 has_custom_allocator = true;
             }
             if item.kind == ItemKind::Fn
-                && item
-                    .jir
-                    .body
-                    .as_ref()
-                    .is_some_and(|body| body.semantic == BodySemantic::PanicImpl)
+                && item.jir.body().and_then(|body| body.semantic()) == Some(BodySemantic::PanicImpl)
             {
                 panic_impls.push(name.as_str());
             }
@@ -773,19 +785,19 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             }
         }
 
-        let mut ok_entries: Vec<(&'a JsName, &'a Func, Option<&'a Interns>)> =
-            Vec::with_capacity(funcs.len());
-        let mut name_to_id: HashMap<&'a str, u32> = HashMap::with_capacity(funcs.len());
+        let mut ok_entries: IndexVec<FuncIdx, (&'a JsName, &'a Func, Option<&'a Interns>)> =
+            IndexVec::with_capacity(funcs.len());
+        let mut name_to_id: HashMap<&'a str, FuncIdx> = HashMap::with_capacity(funcs.len());
         let mut invoke_candidates = Vec::new();
         let mut noop_funcs: HashSet<&'a str> = HashSet::new();
         for (name, res) in funcs {
             let Ok(func) = res else { continue };
             let func: &'a Func = func.borrow();
-            let id = u32::try_from(ok_entries.len()).expect("function count exceeds u32");
             let interns = table_map
                 .get(name.as_str())
                 .copied()
                 .and_then(|item| item.jir.interns());
+            let id = ok_entries.push((name, func, interns));
             name_to_id.insert(name.as_str(), id);
             if interns.is_some() && func.has_invoke() {
                 invoke_candidates.push(id);
@@ -793,7 +805,6 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             if is_empty_return_func(func) {
                 noop_funcs.insert(name.as_str());
             }
-            ok_entries.push((name, func, interns));
         }
 
         Self {
@@ -817,8 +828,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
     fn vtables(&self) -> &VtableScope<'a> {
         self.vtable_scope.get_or_init(|| {
             let mut drops: Vec<&'a str> = Vec::new();
-            let mut methods: HashMap<u32, Vec<&'a str>> = HashMap::new();
-            let mut unknown = false;
+            let mut methods: HashMap<VtableSlot, Vec<&'a str>> = HashMap::new();
             for name in self.live {
                 let Some(&item) = self.table_map.get(name.as_str()) else {
                     continue;
@@ -826,32 +836,24 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
                 if item.kind != ItemKind::Vtable {
                     continue;
                 }
-                let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns())
-                else {
-                    unknown = true;
-                    continue;
+                let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+                    return VtableScope::Unknown;
                 };
-                let BodyKind::Vtable { entries, .. } = &body.kind else {
-                    unknown = true;
-                    continue;
+                let Some(vtable) = body.as_vtable() else {
+                    return VtableScope::Unknown;
                 };
-                for (slot, entry) in entries.iter().enumerate() {
-                    match entry {
-                        VtableEntry::Drop(Some(d)) => {
-                            if let Some(s) = interns.str(d.link_name) {
-                                drops.push(s);
-                            } else {
-                                unknown = true;
-                            }
-                        }
-                        VtableEntry::Method(m) => {
-                            if let Some(s) = interns.str(m.link_name) {
-                                methods.entry(slot as u32).or_default().push(s);
-                            } else {
-                                unknown = true;
-                            }
-                        }
-                        _ => {}
+                if let Some(d) = vtable.drop_in_place {
+                    let Some(s) = interns.str(d.link_name) else {
+                        return VtableScope::Unknown;
+                    };
+                    drops.push(s);
+                }
+                for (slot, entry) in vtable.enumerated_methods() {
+                    if let VtableMethod::Method(m) = entry {
+                        let Some(s) = interns.str(m.link_name) else {
+                            return VtableScope::Unknown;
+                        };
+                        methods.entry(VtableSlot(slot)).or_default().push(s);
                     }
                 }
             }
@@ -861,11 +863,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
                 targets.sort_unstable();
                 targets.dedup();
             }
-            VtableScope {
-                drops,
-                methods,
-                unknown,
-            }
+            VtableScope::Closed { drops, methods }
         })
     }
 
@@ -883,7 +881,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             match item.kind {
                 ItemKind::Fn => {
                     if !self.name_to_id.contains_key(name.as_str()) {
-                        return IndirectScope::unbounded();
+                        return IndirectScope::Unbounded;
                     }
                 }
                 ItemKind::Vtable | ItemKind::Alloc | ItemKind::Import => {}
@@ -909,14 +907,14 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             let (Some(&item), Some(interns)) = (self.table_map.get(name.as_str()), interns) else {
                 continue;
             };
-            let is_root = item.linkage.root || extra_roots_set.contains(name.as_str());
+            let is_root = item.linkage.is_root() || extra_roots_set.contains(name.as_str());
             if is_root
                 && func.sig.arguments.iter().any(|&arg_ty| {
                     seen.clear();
                     type_contains_fn_ptr(arg_ty, &interns.types, &mut seen)
                 })
             {
-                return IndirectScope::unbounded();
+                return IndirectScope::Unbounded;
             }
         }
 
@@ -956,21 +954,22 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
                 Some(local_scan)
             };
 
-        let scan = if self.ok_entries.len() >= PRUNE_PAR_FUNC_THRESHOLD {
+        let entries_slice = self.ok_entries.as_slice();
+        let scan = if entries_slice.len() >= PRUNE_PAR_FUNC_THRESHOLD {
             let chunks: Vec<&[(&'a JsName, &'a Func, Option<&'a Interns>)]> =
-                self.ok_entries.chunks(PRUNE_SCAN_CHUNK_SIZE).collect();
+                entries_slice.chunks(PRUNE_SCAN_CHUNK_SIZE).collect();
             let partials = crate::par::map(&chunks, |&chunk| scan_chunk(chunk));
             let mut merged = RefScan::default();
             for part in partials {
                 let Some(local_scan) = part else {
-                    return IndirectScope::unbounded();
+                    return IndirectScope::Unbounded;
                 };
                 merge_ref_scan(&mut merged, local_scan);
             }
             merged
         } else {
-            let Some(local_scan) = scan_chunk(&self.ok_entries) else {
-                return IndirectScope::unbounded();
+            let Some(local_scan) = scan_chunk(entries_slice) else {
+                return IndirectScope::Unbounded;
             };
             local_scan
         };
@@ -981,8 +980,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             by_item.entry(func.item).or_default().push(name.as_str());
         }
 
-        IndirectScope {
-            unbounded: false,
+        IndirectScope::Bounded {
             scan,
             by_item,
             static_fn_refs,
@@ -1044,15 +1042,15 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         // Traverse only reachable blocks from entry, following an `Invoke` unwind edge only when
         // the protected op can actually throw; otherwise dead `RTerm::Throw(None)` cleanup pads
         // would falsely taint non-throwing callers and block transitive pruning.
-        let mut visited = vec![false; func.blocks.len()];
+        let mut visited: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
         let mut work = vec![RBlockId(0)];
         let mut direct_deps = Vec::new();
         let mut pending_unwinds = Vec::new();
         while let Some(bi) = work.pop() {
-            if visited.get(bi.0 as usize).copied().unwrap_or(true) {
+            if visited.get(bi).copied().unwrap_or(true) {
                 continue;
             }
-            visited[bi.0 as usize] = true;
+            visited[bi] = true;
             let block = &func.blocks[bi];
             if matches!(block.term, RTerm::Throw(_)) {
                 return InitFunc::AlwaysThrows;
@@ -1066,11 +1064,11 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             }
             match &block.term {
                 RTerm::Invoke { op, normal, unwind } => {
-                    work.push(normal.0);
+                    work.push(normal.block);
                     match self.classify_op_dep(func, op, interns) {
                         OpOutcome::CannotThrow => {}
-                        OpOutcome::AlwaysThrows => work.push(unwind.0),
-                        OpOutcome::Dep(dep) => pending_unwinds.push((dep, unwind.0)),
+                        OpOutcome::AlwaysThrows => work.push(unwind.block),
+                        OpOutcome::Dep(dep) => pending_unwinds.push((dep, unwind.block)),
                     }
                 }
                 other => {
@@ -1080,7 +1078,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
                 }
             }
         }
-        pending_unwinds.retain(|(_, bb)| !visited.get(bb.0 as usize).copied().unwrap_or(true));
+        pending_unwinds.retain(|(_, bb)| !visited.get(*bb).copied().unwrap_or(true));
         if direct_deps.is_empty() && pending_unwinds.is_empty() {
             return InitFunc::NeverThrows;
         }
@@ -1089,7 +1087,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         pending_unwinds.sort_unstable();
         pending_unwinds.dedup();
         if pending_unwinds.is_empty() {
-            visited = Vec::new();
+            visited = IndexVec::new();
         }
         InitFunc::Pending {
             direct_deps,
@@ -1100,10 +1098,11 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
 
     pub(crate) fn solve_may_throw(&self) -> SolvedMayThrow {
         let n = self.ok_entries.len();
-        let init_results: Vec<InitFunc> = if n >= PRUNE_PAR_FUNC_THRESHOLD {
-            crate::par::map(&self.ok_entries, |&(name, func, interns)| {
-                self.init_func(name, func, interns)
-            })
+        let init_results: IndexVec<FuncIdx, InitFunc> = if n >= PRUNE_PAR_FUNC_THRESHOLD {
+            IndexVec::from(crate::par::map(
+                self.ok_entries.as_slice(),
+                |&(name, func, interns)| self.init_func(name, func, interns),
+            ))
         } else {
             self.ok_entries
                 .iter()
@@ -1113,23 +1112,28 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
 
         let mut solver = ThrowSolver {
             analysis: self,
-            node_throws: vec![false; n],
-            listeners: vec![Vec::new(); n],
+            node_throws: IndexVec::from_elem(false, n),
+            listeners: IndexVec::from_elem(Vec::new(), n),
             queue: Vec::new(),
-            visited_by_func: vec![Vec::new(); n],
+            visited_by_func: IndexVec::from_elem(IndexVec::new(), n),
             dyn_drop_node: None,
             virtual_nodes: HashMap::new(),
             indirect_base_node: None,
             indirect_sig_nodes: HashMap::new(),
         };
 
-        for (fid, init) in init_results.iter().enumerate() {
+        for (fid, init) in init_results.iter_enumerated() {
             if matches!(init, InitFunc::AlwaysThrows) {
-                solver.mark_node_throws(fid as u32);
+                solver.mark_node_throws(fid.throw_node());
             }
         }
 
-        for (fid, init) in init_results.into_iter().enumerate() {
+        for (fid, init) in init_results
+            .into_vec()
+            .into_iter()
+            .enumerate()
+            .map(|(i, init)| (FuncIdx::new(i), init))
+        {
             let InitFunc::Pending {
                 direct_deps,
                 pending_unwinds,
@@ -1138,39 +1142,36 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             else {
                 continue;
             };
-            let fid_u32 = fid as u32;
+            let fnode = fid.throw_node();
             solver.visited_by_func[fid] = visited;
             let mut already_throws = false;
             for dep in direct_deps {
                 let dep_node = solver.ensure_dep_node(dep);
-                if solver.node_throws[dep_node as usize] {
+                if solver.node_throws[dep_node] {
                     already_throws = true;
                     break;
                 }
-                solver.listeners[dep_node as usize].push(ThrowListener::Propagate(fid_u32));
+                solver.listeners[dep_node].push(ThrowListener::Propagate(fnode));
             }
             if already_throws {
-                solver.visited_by_func[fid] = Vec::new();
-                solver.mark_node_throws(fid_u32);
+                solver.visited_by_func[fid] = IndexVec::new();
+                solver.mark_node_throws(fnode);
                 continue;
             }
             let mut immediate_unwinds = Vec::new();
             for (dep, block) in pending_unwinds {
                 let dep_node = solver.ensure_dep_node(dep);
-                if solver.node_throws[dep_node as usize] {
+                if solver.node_throws[dep_node] {
                     immediate_unwinds.push(block);
                 } else {
-                    solver.listeners[dep_node as usize].push(ThrowListener::Unwind {
-                        fid: fid_u32,
-                        block,
-                    });
+                    solver.listeners[dep_node].push(ThrowListener::Unwind { fid, block });
                 }
             }
             for block in immediate_unwinds {
-                if solver.node_throws[fid] {
+                if solver.node_throws[fnode] {
                     break;
                 }
-                solver.activate_unwind(fid_u32, block);
+                solver.activate_unwind(fid, block);
             }
         }
 
@@ -1188,7 +1189,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         match self.resolve_target(target) {
             TargetRes::CannotThrow => false,
             TargetRes::AlwaysThrows => true,
-            TargetRes::Func(id) => solved.node_throws[id as usize],
+            TargetRes::Func(id) => solved.node_throws[id.throw_node()],
         }
     }
 
@@ -1208,52 +1209,54 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             }
             OpThrow::DynamicDrop => {
                 if let Some(nid) = solved.dyn_drop_node {
-                    return solved.node_throws[nid as usize];
+                    return solved.node_throws[nid];
                 }
-                let vtables = self.vtables();
-                vtables.unknown
-                    || vtables
-                        .drops
-                        .iter()
-                        .any(|&n| self.target_throws_solved(n, solved))
+                match self.vtables() {
+                    VtableScope::Unknown => true,
+                    VtableScope::Closed { drops, .. } => {
+                        drops.iter().any(|&n| self.target_throws_solved(n, solved))
+                    }
+                }
             }
             OpThrow::VirtualCall { slot } => {
                 if let Some(&nid) = solved.virtual_nodes.get(&slot) {
-                    return solved.node_throws[nid as usize];
+                    return solved.node_throws[nid];
                 }
-                let vtables = self.vtables();
-                vtables.unknown
-                    || vtables
-                        .methods
+                match self.vtables() {
+                    VtableScope::Unknown => true,
+                    VtableScope::Closed { methods, .. } => methods
                         .get(&slot)
-                        .is_none_or(|ms| ms.iter().any(|&m| self.target_throws_solved(m, solved)))
+                        .is_none_or(|ms| ms.iter().any(|&m| self.target_throws_solved(m, solved))),
+                }
             }
             OpThrow::IndirectCall { signature } => {
                 if let Some(&nid) = solved.indirect_sig_nodes.get(&signature) {
-                    return solved.node_throws[nid as usize];
+                    return solved.node_throws[nid];
                 }
-                let indirect = self.indirect();
-                indirect.unbounded
-                    || indirect
-                        .static_fn_refs
-                        .iter()
-                        .any(|&n| self.target_throws_solved(n, solved))
-                    || indirect.scan.named.iter().any(|it| {
-                        indirect.by_item.get(it).is_none_or(|names| {
-                            names.iter().any(|&n| self.target_throws_solved(n, solved))
-                        })
-                    })
-                    || indirect
-                        .scan
-                        .fn_pointer_targets
-                        .get(&signature)
-                        .is_none_or(|items| {
-                            items.iter().any(|it| {
-                                indirect.by_item.get(it).is_none_or(|names| {
+                match self.indirect() {
+                    IndirectScope::Unbounded => true,
+                    IndirectScope::Bounded {
+                        scan,
+                        by_item,
+                        static_fn_refs,
+                    } => {
+                        static_fn_refs
+                            .iter()
+                            .any(|&n| self.target_throws_solved(n, solved))
+                            || scan.named.iter().any(|it| {
+                                by_item.get(it).is_none_or(|names| {
                                     names.iter().any(|&n| self.target_throws_solved(n, solved))
                                 })
                             })
-                        })
+                            || scan.fn_pointer_targets.get(&signature).is_none_or(|items| {
+                                items.iter().any(|it| {
+                                    by_item.get(it).is_none_or(|names| {
+                                        names.iter().any(|&n| self.target_throws_solved(n, solved))
+                                    })
+                                })
+                            })
+                    }
+                }
             }
         }
     }
@@ -1265,17 +1268,16 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         solved: &SolvedMayThrow,
     ) -> Vec<InvokePrunedSite> {
         let mut pruned_sites = Vec::new();
-        for (bi, block) in pre_func.blocks.iter().enumerate() {
+        for (block_id, block) in pre_func.blocks.iter_enumerated() {
             let RTerm::Invoke { unwind, .. } = &block.term else {
                 continue;
             };
-            let block_id = RBlockId(bi as u32);
             let block_throws = block
                 .all_ops()
                 .any(|op| self.op_throws_solved(pre_func, op, interns, solved));
             let reason = if !block_throws {
                 Some(InvokePruneReason::ProtectedOpCannotThrow)
-            } else if is_noop_unwind_chain(pre_func, interns, unwind.0, &self.noop_funcs) {
+            } else if is_noop_unwind_chain(pre_func, interns, unwind.block, &self.noop_funcs) {
                 Some(InvokePruneReason::NoopUnwindChain)
             } else {
                 None
@@ -1289,24 +1291,26 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         }
         pruned_sites
     }
+}
 
-    fn plan_and_verify_prunes<S>(
+impl<S> ThrowAnalysis<'_, VerifiedFunc<S>> {
+    fn plan_and_verify_prunes(
         &self,
         solved: &SolvedMayThrow,
     ) -> (Vec<(JsName, VerifiedFunc<S>)>, PruneInvokeStats) {
-        let plan_one = |&fid: &u32| -> Option<(u32, Vec<InvokePrunedSite>)> {
-            let (_, pre_func, interns) = self.ok_entries[fid as usize];
+        let plan_one = |&fid: &FuncIdx| -> Option<(FuncIdx, Vec<InvokePrunedSite>)> {
+            let (_, pre_func, interns) = self.ok_entries[fid];
             let interns = interns.expect("invoke_candidates all have interns");
             let sites = self.plan_prunable_invokes(pre_func, interns, solved);
             (!sites.is_empty()).then_some((fid, sites))
         };
-        let planned_opts: Vec<Option<(u32, Vec<InvokePrunedSite>)>> =
+        let planned_opts: Vec<Option<(FuncIdx, Vec<InvokePrunedSite>)>> =
             if self.invoke_candidates.len() >= PRUNE_PAR_FUNC_THRESHOLD {
                 crate::par::map(&self.invoke_candidates, plan_one)
             } else {
                 self.invoke_candidates.iter().map(plan_one).collect()
             };
-        let planned: Vec<(u32, Vec<InvokePrunedSite>)> =
+        let planned: Vec<(FuncIdx, Vec<InvokePrunedSite>)> =
             planned_opts.into_iter().flatten().collect();
         if planned.is_empty() {
             return (Vec::new(), PruneInvokeStats::default());
@@ -1316,7 +1320,7 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
             witness::InvokeCheckProgram::new(self.table, self.funcs, self.live, self.extra_roots);
         if witness::enabled() {
             check_program.prepare_for_sites(planned.iter().map(|(fid, sites)| {
-                let (_, pre_func, interns) = self.ok_entries[*fid as usize];
+                let (_, pre_func, interns) = self.ok_entries[*fid];
                 (
                     pre_func,
                     interns.expect("invoke_candidates all have interns"),
@@ -1328,8 +1332,8 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         let mut order: Vec<usize> = (0..planned.len()).collect();
         if planned.len() >= PRUNE_VERIFY_PAR_THRESHOLD {
             order.sort_unstable_by(|&a, &b| {
-                let fa = self.ok_entries[planned[a].0 as usize].1;
-                let fb = self.ok_entries[planned[b].0 as usize].1;
+                let fa = self.ok_entries[planned[a].0].1;
+                let fb = self.ok_entries[planned[b].0].1;
                 fb.blocks
                     .len()
                     .cmp(&fa.blocks.len())
@@ -1339,10 +1343,13 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
 
         let verify_one = |&plan_idx: &usize| {
             let (fid, pruned_sites) = &planned[plan_idx];
-            let (name, pre_func, interns) = self.ok_entries[*fid as usize];
+            let (name, pre_func, interns) = self.ok_entries[*fid];
             let interns = interns.expect("invoke_candidates all have interns");
-            let outcome = super::tx::try_rewrite_func::<_, S>(
-                pre_func,
+            let pre_verified = self.funcs[name]
+                .as_ref()
+                .expect("ok_entries only contains Ok funcs");
+            let outcome = super::tx::try_rewrite_func(
+                pre_verified,
                 &interns.types,
                 |rewritten| {
                     Some(apply_pruned_invokes_and_dce(
@@ -1377,7 +1384,10 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
         for (_, name, outcome) in outcomes {
             match outcome {
                 super::tx::TxOutcome::Unchanged => {}
-                super::tx::TxOutcome::RolledBack => {
+                super::tx::TxOutcome::RolledBack(
+                    super::tx::RollbackReason::VerifyFailed(_)
+                    | super::tx::RollbackReason::WitnessFailed,
+                ) => {
                     stats.witnesses_failed += 1;
                 }
                 super::tx::TxOutcome::Committed {
@@ -1394,33 +1404,32 @@ impl<'a, F: Borrow<Func> + Sync> ThrowAnalysis<'a, F> {
 
 struct ThrowSolver<'a, 'b, F> {
     analysis: &'b ThrowAnalysis<'a, F>,
-    node_throws: Vec<bool>,
-    listeners: Vec<Vec<ThrowListener>>,
-    queue: Vec<u32>,
-    visited_by_func: Vec<Vec<bool>>,
-    dyn_drop_node: Option<u32>,
-    virtual_nodes: HashMap<u32, u32>,
-    indirect_base_node: Option<u32>,
-    indirect_sig_nodes: HashMap<TypeId, u32>,
+    node_throws: IndexVec<ThrowNodeIdx, bool>,
+    listeners: IndexVec<ThrowNodeIdx, Vec<ThrowListener>>,
+    queue: Vec<ThrowNodeIdx>,
+    visited_by_func: IndexVec<FuncIdx, IndexVec<RBlockId, bool>>,
+    dyn_drop_node: Option<ThrowNodeIdx>,
+    virtual_nodes: HashMap<VtableSlot, ThrowNodeIdx>,
+    indirect_base_node: Option<ThrowNodeIdx>,
+    indirect_sig_nodes: HashMap<TypeId, ThrowNodeIdx>,
 }
 
 impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
-    fn alloc_node(&mut self) -> u32 {
-        let id = u32::try_from(self.node_throws.len()).expect("throw graph node count exceeds u32");
-        self.node_throws.push(false);
-        self.listeners.push(Vec::new());
+    fn alloc_node(&mut self) -> ThrowNodeIdx {
+        let id = self.node_throws.push(false);
+        let listener_id = self.listeners.push(Vec::new());
+        debug_assert_eq!(id, listener_id);
         id
     }
 
-    fn mark_node_throws(&mut self, id: u32) {
-        let idx = id as usize;
-        if !self.node_throws[idx] {
-            self.node_throws[idx] = true;
+    fn mark_node_throws(&mut self, id: ThrowNodeIdx) {
+        if !self.node_throws[id] {
+            self.node_throws[id] = true;
             self.queue.push(id);
         }
     }
 
-    fn wire_target_to_aggregate(&mut self, agg_node: u32, target: &str) -> bool {
+    fn wire_target_to_aggregate(&mut self, agg_node: ThrowNodeIdx, target: &str) -> bool {
         match self.analysis.resolve_target(target) {
             TargetRes::CannotThrow => false,
             TargetRes::AlwaysThrows => {
@@ -1428,36 +1437,40 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
                 true
             }
             TargetRes::Func(tfid) => {
-                if self.node_throws[tfid as usize] {
+                let tnode = tfid.throw_node();
+                if self.node_throws[tnode] {
                     self.mark_node_throws(agg_node);
                     true
                 } else {
-                    self.listeners[tfid as usize].push(ThrowListener::Propagate(agg_node));
+                    self.listeners[tnode].push(ThrowListener::Propagate(agg_node));
                     false
                 }
             }
         }
     }
 
-    fn ensure_indirect_base_node(&mut self) -> u32 {
+    fn ensure_indirect_base_node(&mut self) -> ThrowNodeIdx {
         if let Some(id) = self.indirect_base_node {
             return id;
         }
         let id = self.alloc_node();
         self.indirect_base_node = Some(id);
-        let analysis = self.analysis;
-        let indirect = analysis.indirect();
-        if indirect.unbounded {
+        let IndirectScope::Bounded {
+            scan,
+            by_item,
+            static_fn_refs,
+        } = self.analysis.indirect()
+        else {
             self.mark_node_throws(id);
             return id;
-        }
-        for &name in &indirect.static_fn_refs {
+        };
+        for &name in static_fn_refs {
             if self.wire_target_to_aggregate(id, name) {
                 return id;
             }
         }
-        for item_id in &indirect.scan.named {
-            let Some(names) = indirect.by_item.get(item_id) else {
+        for item_id in &scan.named {
+            let Some(names) = by_item.get(item_id) else {
                 self.mark_node_throws(id);
                 return id;
             };
@@ -1470,22 +1483,20 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
         id
     }
 
-    fn ensure_dep_node(&mut self, dep: ThrowDep) -> u32 {
+    fn ensure_dep_node(&mut self, dep: ThrowDep) -> ThrowNodeIdx {
         match dep {
-            ThrowDep::Func(fid) => fid,
+            ThrowDep::Func(fid) => fid.throw_node(),
             ThrowDep::DynamicDrop => {
                 if let Some(id) = self.dyn_drop_node {
                     return id;
                 }
                 let id = self.alloc_node();
                 self.dyn_drop_node = Some(id);
-                let analysis = self.analysis;
-                let vtables = analysis.vtables();
-                if vtables.unknown {
+                let VtableScope::Closed { drops, .. } = self.analysis.vtables() else {
                     self.mark_node_throws(id);
                     return id;
-                }
-                for &drop_name in &vtables.drops {
+                };
+                for &drop_name in drops {
                     if self.wire_target_to_aggregate(id, drop_name) {
                         return id;
                     }
@@ -1498,13 +1509,11 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
                 }
                 let id = self.alloc_node();
                 self.virtual_nodes.insert(slot, id);
-                let analysis = self.analysis;
-                let vtables = analysis.vtables();
-                if vtables.unknown {
+                let VtableScope::Closed { methods, .. } = self.analysis.vtables() else {
                     self.mark_node_throws(id);
                     return id;
-                }
-                let Some(targets) = vtables.methods.get(&slot) else {
+                };
+                let Some(targets) = methods.get(&slot) else {
                     self.mark_node_throws(id);
                     return id;
                 };
@@ -1522,19 +1531,21 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
                 let base_id = self.ensure_indirect_base_node();
                 let id = self.alloc_node();
                 self.indirect_sig_nodes.insert(signature, id);
-                if self.node_throws[base_id as usize] {
+                if self.node_throws[base_id] {
                     self.mark_node_throws(id);
                     return id;
                 }
-                self.listeners[base_id as usize].push(ThrowListener::Propagate(id));
-                let analysis = self.analysis;
-                let indirect = analysis.indirect();
-                let Some(targets) = indirect.scan.fn_pointer_targets.get(&signature) else {
+                self.listeners[base_id].push(ThrowListener::Propagate(id));
+                let IndirectScope::Bounded { scan, by_item, .. } = self.analysis.indirect() else {
+                    self.mark_node_throws(id);
+                    return id;
+                };
+                let Some(targets) = scan.fn_pointer_targets.get(&signature) else {
                     self.mark_node_throws(id);
                     return id;
                 };
                 for item_id in targets {
-                    let Some(names) = indirect.by_item.get(item_id) else {
+                    let Some(names) = by_item.get(item_id) else {
                         self.mark_node_throws(id);
                         return id;
                     };
@@ -1549,62 +1560,63 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
         }
     }
 
-    fn activate_unwind(&mut self, fid: u32, start_block: RBlockId) {
-        if self.node_throws[fid as usize] {
+    fn activate_unwind(&mut self, fid: FuncIdx, start_block: RBlockId) {
+        let fnode = fid.throw_node();
+        if self.node_throws[fnode] {
             return;
         }
-        let mut visited = std::mem::take(&mut self.visited_by_func[fid as usize]);
-        if visited.get(start_block.0 as usize).copied().unwrap_or(true) {
-            self.visited_by_func[fid as usize] = visited;
+        let mut visited = std::mem::take(&mut self.visited_by_func[fid]);
+        if visited.get(start_block).copied().unwrap_or(true) {
+            self.visited_by_func[fid] = visited;
             return;
         }
-        let (_, func, interns) = self.analysis.ok_entries[fid as usize];
+        let (_, func, interns) = self.analysis.ok_entries[fid];
         let Some(interns) = interns else {
-            self.mark_node_throws(fid);
+            self.mark_node_throws(fnode);
             return;
         };
         let mut work = vec![start_block];
         while let Some(bi) = work.pop() {
-            if visited.get(bi.0 as usize).copied().unwrap_or(true) {
+            if visited.get(bi).copied().unwrap_or(true) {
                 continue;
             }
-            visited[bi.0 as usize] = true;
+            visited[bi] = true;
             let block = &func.blocks[bi];
             if matches!(block.term, RTerm::Throw(_)) {
-                self.mark_node_throws(fid);
+                self.mark_node_throws(fnode);
                 return;
             }
             for op in &block.plain_ops {
                 match self.analysis.classify_op_dep(func, op, interns) {
                     OpOutcome::CannotThrow => {}
                     OpOutcome::AlwaysThrows => {
-                        self.mark_node_throws(fid);
+                        self.mark_node_throws(fnode);
                         return;
                     }
                     OpOutcome::Dep(dep) => {
                         let dep_node = self.ensure_dep_node(dep);
-                        if self.node_throws[dep_node as usize] {
-                            self.mark_node_throws(fid);
+                        if self.node_throws[dep_node] {
+                            self.mark_node_throws(fnode);
                             return;
                         }
-                        self.listeners[dep_node as usize].push(ThrowListener::Propagate(fid));
+                        self.listeners[dep_node].push(ThrowListener::Propagate(fnode));
                     }
                 }
             }
             match &block.term {
                 RTerm::Invoke { op, normal, unwind } => {
-                    work.push(normal.0);
+                    work.push(normal.block);
                     match self.analysis.classify_op_dep(func, op, interns) {
                         OpOutcome::CannotThrow => {}
-                        OpOutcome::AlwaysThrows => work.push(unwind.0),
+                        OpOutcome::AlwaysThrows => work.push(unwind.block),
                         OpOutcome::Dep(dep) => {
                             let dep_node = self.ensure_dep_node(dep);
-                            if self.node_throws[dep_node as usize] {
-                                work.push(unwind.0);
+                            if self.node_throws[dep_node] {
+                                work.push(unwind.block);
                             } else {
-                                self.listeners[dep_node as usize].push(ThrowListener::Unwind {
+                                self.listeners[dep_node].push(ThrowListener::Unwind {
                                     fid,
-                                    block: unwind.0,
+                                    block: unwind.block,
                                 });
                             }
                         }
@@ -1617,12 +1629,12 @@ impl<F: Borrow<Func> + Sync> ThrowSolver<'_, '_, F> {
                 }
             }
         }
-        self.visited_by_func[fid as usize] = visited;
+        self.visited_by_func[fid] = visited;
     }
 
     fn drain_queue(&mut self) {
         while let Some(node) = self.queue.pop() {
-            let node_listeners = std::mem::take(&mut self.listeners[node as usize]);
+            let node_listeners = std::mem::take(&mut self.listeners[node]);
             for listener in node_listeners {
                 match listener {
                     ThrowListener::Propagate(target) => self.mark_node_throws(target),
@@ -1645,14 +1657,10 @@ fn apply_pruned_invokes_and_dce(
         else {
             unreachable!("checked Invoke in plan_prunable_invokes");
         };
-        block.plain_ops.push(*op);
-        block.term = RTerm::Goto(normal.0, normal.1);
+        block.plain_ops.push(op.into_op());
+        block.term = RTerm::Goto(normal);
     }
-    let dce_opts = crate::opt::dce::Options {
-        no_constant_params: false,
-        no_deletions: false,
-        pure_call: None,
-    };
+    let dce_opts = crate::opt::dce::Options::with_policy(true, true, None);
     let mut dce_witnesses = Vec::new();
     let _ = crate::opt::dce::run_with(rewritten, &interns.types, &dce_opts, &mut dce_witnesses);
     dce_witnesses
@@ -1677,7 +1685,7 @@ pub(crate) fn run_checked<S>(
             return PruneInvokeStats::default();
         }
         let solved = analysis.solve_may_throw();
-        analysis.plan_and_verify_prunes::<S>(&solved)
+        analysis.plan_and_verify_prunes(&solved)
     };
     for (name, rewritten) in approved {
         funcs.insert(name, Ok(rewritten));
@@ -1703,7 +1711,7 @@ fn collect_escaped_cells(func: &Func) -> BTreeSet<CellId> {
                 }
                 | OpKind::Drop {
                     root: Root::Cell(cell),
-                    glue: DropGlue::Direct { .. } | DropGlue::Dynamic,
+                    glue: DropGlue::Direct(_) | DropGlue::Dynamic,
                     ..
                 } => {
                     escaped.insert(*cell);
@@ -1773,21 +1781,29 @@ where
     };
     let mut escaped_cells: Option<BTreeSet<CellId>> = None;
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum DfsColor {
+        Visiting,
+        Finished,
+    }
+
     // 3-color iterative DFS over the cleanup subgraph starting at `start`:
-    // absent = unvisited, 1 = visiting (on active path), 2 = finished (acyclic, all live paths
-    // terminate in `RTerm::Throw(None)`). Any back-edge (color == 1) rejects cycles.
-    let mut color: BTreeMap<RBlockId, u8> = BTreeMap::new();
+    // absent = unvisited, Visiting = on active path, Finished = acyclic with all live paths
+    // terminating in `RTerm::Throw(None)`. Any back-edge (`Visiting`) rejects cycles.
+    let mut color: BTreeMap<RBlockId, DfsColor> = BTreeMap::new();
     let mut stack: Vec<(RBlockId, bool)> = vec![(start, false)];
     let mut saw_throw = false;
     while let Some((cur, exiting)) = stack.pop() {
         if exiting {
-            color.insert(cur, 2);
+            color.insert(cur, DfsColor::Finished);
             continue;
         }
         match color.get(&cur).copied() {
-            Some(2) => continue,
-            Some(1) => return Err(format!("noop unwind DAG cycles at bb{}", cur.0)),
-            _ => {}
+            Some(DfsColor::Finished) => continue,
+            Some(DfsColor::Visiting) => {
+                return Err(format!("noop unwind DAG cycles at bb{}", cur.0))
+            }
+            None => {}
         }
         if color.len() >= MAX_NOOP_UNWIND_BLOCKS {
             return Err("noop unwind DAG exceeds 64-block bound".to_owned());
@@ -1879,16 +1895,14 @@ where
                 ) => {}
                 OpKind::Drop { glue, .. } => match glue {
                     DropGlue::None => {}
-                    DropGlue::Direct { link_name, .. } => check_empty_callee(*link_name)?,
+                    DropGlue::Direct(target) => check_empty_callee(target.link_name)?,
                     DropGlue::Dynamic => {
                         return Err(format!("dynamic drop in unwind block bb{}", cur.0));
                     }
                 },
                 OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
+                    callee: RCallee::Direct { link_name, .. },
                     semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
-                    host: None,
-                    function: None,
                     ..
                 } => {
                     if let Some(res) = op.result {
@@ -1899,10 +1913,8 @@ where
                     check_empty_callee(*link_name)?;
                 }
                 OpKind::Call {
-                    callee: Callee::Nop,
+                    callee: RCallee::Nop,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
-                    function: None,
                     ..
                 } => {
                     if let Some(res) = op.result {
@@ -1916,36 +1928,35 @@ where
                 }
             }
         }
-        color.insert(cur, 1);
+        color.insert(cur, DfsColor::Visiting);
         stack.push((cur, true));
         match &block.term {
             RTerm::Throw(None) => {
                 saw_throw = true;
             }
             RTerm::Unreachable => {}
-            RTerm::Goto(next, _)
-            | RTerm::Invoke {
-                normal: (next, _), ..
-            } => {
+            RTerm::Goto(target) | RTerm::Invoke { normal: target, .. } => {
                 // For `RTerm::Invoke`, `block.all_ops()` above already proved the embedded op
                 // is a pure non-throwing no-op (e.g. `DropGlue::None` or an empty callee), so
-                // its unwind edge is unreachable and control always continues to `normal.0`.
-                if color.get(next).copied() == Some(1) {
+                // its unwind edge is unreachable and control always continues to `normal.block`.
+                let next = target.block;
+                if color.get(&next).copied() == Some(DfsColor::Visiting) {
                     return Err(format!("noop unwind DAG cycles at bb{}", next.0));
                 }
-                if !color.contains_key(next) {
-                    stack.push((*next, false));
+                if !color.contains_key(&next) {
+                    stack.push((next, false));
                 }
             }
             RTerm::Switch { cases, default, .. } => {
-                if color.get(&default.0).copied() == Some(1) {
-                    return Err(format!("noop unwind DAG cycles at bb{}", default.0 .0));
+                if color.get(&default.block).copied() == Some(DfsColor::Visiting) {
+                    return Err(format!("noop unwind DAG cycles at bb{}", default.block.0));
                 }
-                if !color.contains_key(&default.0) {
-                    stack.push((default.0, false));
+                if !color.contains_key(&default.block) {
+                    stack.push((default.block, false));
                 }
-                for &(_, target, _) in cases {
-                    if color.get(&target).copied() == Some(1) {
+                for case in cases {
+                    let target = case.target.block;
+                    if color.get(&target).copied() == Some(DfsColor::Visiting) {
                         return Err(format!("noop unwind DAG cycles at bb{}", target.0));
                     }
                     if !color.contains_key(&target) {

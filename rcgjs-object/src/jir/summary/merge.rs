@@ -1,6 +1,7 @@
 //! The link-time item identity rule: duplicate, alias, and object header merging (W4).
 
 use super::{ItemClass, ItemSummary};
+use crate::ident::JsName;
 use crate::jir::decline::{Decline, MergeDecline};
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::ItemId;
@@ -55,12 +56,12 @@ pub enum MergeError {
     /// definitions of `name` reached the same program". The likeliest cause is objects compiled
     /// with different emit-affecting options, which [`merge_headers`] catches first.
     NameCollision {
-        link_name: String,
+        link_name: JsName,
         left: Option<ItemId>,
         right: Option<ItemId>,
     },
     /// The caller grouped two summaries that do not even share a name.
-    DifferentNames { left: String, right: String },
+    DifferentNames { left: JsName, right: JsName },
     /// The objects were not written by the same compiler, target, or options.
     Header(Decline),
 }
@@ -135,13 +136,13 @@ pub fn merge_aliases(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
 /// on the order objects were read in, and folding it over several copies keeps the same one
 /// whatever the order.
 fn choose_body(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
-    match (a.semantic_hash, b.semantic_hash) {
+    match (a.semantic_hash(), b.semantic_hash()) {
         (None, None) => MergeDecision::Merge,
         (Some(_), None) => MergeDecision::Available(Side::Left),
         (None, Some(_)) => MergeDecision::Available(Side::Right),
         (Some(left), Some(right)) if left == right => MergeDecision::Merge,
         (Some(left), Some(right)) => {
-            let cleanup = |summary: &ItemSummary| summary.class.contains(ItemClass::UNWIND);
+            let cleanup = |summary: &ItemSummary| summary.class().contains(ItemClass::UNWIND);
             let keep_left = match (cleanup(a), cleanup(b)) {
                 (true, false) => true,
                 (false, true) => false,

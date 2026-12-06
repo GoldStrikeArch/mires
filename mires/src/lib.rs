@@ -81,12 +81,12 @@ pub use mires_js::{
     marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js, spawn_local,
     spawn_local_catch, spawn_local_scoped, spawn_local_scoped_catch, throw_value, to_json_js,
     to_json_string, try_host, web, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once,
-    yield_task, DisposableCallback, FromJs, HostBox, HostCallReturn, HostHandle, HostReturn,
-    HostValue, IntoJsCallback, IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback,
-    IntoScopedJsMutCallback, IntoScopedJsOnceCallback, JsArray, JsBTreeMapEntries,
-    JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries,
-    JsString, JsUint8Array, JsValue, Promise, PromiseFuture, SpawnScope, ToJs, TypedPromise,
-    YieldTask,
+    yield_task, DisposableCallback, DisposableFn, FromJs, HostBox, HostBoxError, HostCallReturn,
+    HostHandle, HostReturn, HostValue, InitialPoll, IntoJsCallback, IntoJsMutCallback,
+    IntoJsOnceCallback, IntoScopedJsCallback, IntoScopedJsMutCallback, IntoScopedJsOnceCallback,
+    JsArray, JsArrayGetError, JsBTreeMapEntries, JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs,
+    JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array, JsValue, Promise, PromiseFuture,
+    ReactiveOwner, SpawnScope, ToJs, TypedPromise, TypedPromiseFuture, YieldTask,
 };
 
 /// Fast pure-AST JS object/array/slot/property and raw opaque value primitives lowered directly by

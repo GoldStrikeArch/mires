@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub use mires_config::{
-    check_cfg_expr, is_valid_cfg_ident, DiscoverChunks, MinifyMode, Modules as OutputFormat,
-    PanicFmt, PanicMode, Profile, RuntimeMode,
+    is_valid_cfg_ident, CfgSpec, DiscoverChunks, Edition, EntryRole, MinifyMode,
+    Modules as OutputFormat, PanicFmt, PanicMode, Profile, RuntimeMode, Sha256Hex,
 };
 
 use crate::error::{MiresError, Result};
@@ -42,66 +42,249 @@ impl fmt::Display for MessageFormat {
     }
 }
 
-/// Rust edition for single-file compilation (`cargo mires compile --edition`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Edition {
-    #[default]
-    E2021,
-    E2024,
+/// Combined `--release` / `--profile <PROFILE>` CLI selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileSelection {
+    /// `--release` passed without an explicit `--profile`.
+    Release,
+    /// Explicit `--profile <PROFILE>` (with `cargo_release = true` when `--release` was also
+    /// passed or `profile.is_release()`).
+    Explicit {
+        profile: Profile,
+        cargo_release: bool,
+    },
 }
 
-impl Edition {
-    pub const fn as_str(self) -> &'static str {
+impl ProfileSelection {
+    /// Record `--release` into a CLI profile selection slot.
+    pub fn merge_release(slot: &mut Option<Self>) {
+        *slot = Some(match *slot {
+            None | Some(Self::Release) => Self::Release,
+            Some(Self::Explicit { profile, .. }) => Self::Explicit {
+                profile,
+                cargo_release: true,
+            },
+        });
+    }
+
+    /// Record `--profile <profile>` into a CLI profile selection slot.
+    pub fn merge_profile(slot: &mut Option<Self>, profile: Profile) {
+        let had_release = matches!(
+            *slot,
+            Some(
+                Self::Release
+                    | Self::Explicit {
+                        cargo_release: true,
+                        ..
+                    }
+            )
+        );
+        *slot = Some(Self::Explicit {
+            profile,
+            cargo_release: had_release || profile.is_release(),
+        });
+    }
+
+    /// Resolve `(effective_profile, cargo_release)` against optional `[package.metadata.mires]`
+    /// profile metadata.
+    #[must_use]
+    pub fn resolve_with_metadata(
+        selection: Option<Self>,
+        meta_profile: Option<Profile>,
+    ) -> (Profile, bool) {
+        match selection {
+            Some(Self::Explicit {
+                profile,
+                cargo_release,
+            }) => (profile, cargo_release || profile.is_release()),
+            Some(Self::Release) => {
+                let profile = match meta_profile {
+                    Some(p) if p.is_release() => p,
+                    _ => Profile::ReleaseSpeed,
+                };
+                (profile, true)
+            }
+            None => {
+                let profile = meta_profile.unwrap_or(Profile::Dev);
+                (profile, profile.is_release())
+            }
+        }
+    }
+
+    /// Resolve a concrete profile with a default fallback when neither `--release` nor `--profile`
+    /// was supplied (used by `compile`).
+    #[must_use]
+    pub fn resolve_with_default(selection: Option<Self>, default: Profile) -> Profile {
+        match selection {
+            Some(Self::Explicit { profile, .. }) => profile,
+            Some(Self::Release) => Profile::ReleaseSpeed,
+            None => default,
+        }
+    }
+
+    /// Resolve an optional profile override (used by `link`).
+    #[must_use]
+    pub fn resolve_optional(selection: Option<Self>) -> Option<Profile> {
+        match selection {
+            Some(Self::Explicit { profile, .. }) => Some(profile),
+            Some(Self::Release) => Some(Profile::ReleaseSpeed),
+            None => None,
+        }
+    }
+}
+
+/// Resolved runtime delivery mode pairing `External` with its resolved module specifier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResolvedRuntime {
+    /// Inline the minimal transitive runtime prelude into each emitted unit.
+    Inline,
+    /// Expect host-supplied global `__rt` with no import or inline prelude.
+    None,
+    /// Import `__rt` from `shim_module` (or emit it locally when `./...`).
+    External { shim_module: String },
+}
+
+impl ResolvedRuntime {
+    /// Resolve runtime delivery mode and default shim specifier (`./shim.mjs` for ESM,
+    /// `./shim.js` for script) when `mode == RuntimeMode::External`.
+    #[must_use]
+    pub fn resolve(mode: RuntimeMode, format: OutputFormat, shim_module: Option<String>) -> Self {
+        match mode {
+            RuntimeMode::Inline => Self::Inline,
+            RuntimeMode::None => Self::None,
+            RuntimeMode::External => Self::External {
+                shim_module: shim_module.unwrap_or_else(|| match format {
+                    OutputFormat::Esm => "./shim.mjs".to_owned(),
+                    OutputFormat::Script => "./shim.js".to_owned(),
+                }),
+            },
+        }
+    }
+
+    /// Underlying [`RuntimeMode`] enum variant.
+    #[must_use]
+    pub const fn mode(&self) -> RuntimeMode {
         match self {
-            Self::E2021 => "2021",
-            Self::E2024 => "2024",
+            Self::Inline => RuntimeMode::Inline,
+            Self::None => RuntimeMode::None,
+            Self::External { .. } => RuntimeMode::External,
         }
     }
 
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "2021" => Some(Self::E2021),
-            "2024" => Some(Self::E2024),
-            _ => None,
+    /// External shim module specifier when [`Self::External`], otherwise `None`.
+    #[must_use]
+    pub fn shim_module(&self) -> Option<&str> {
+        match self {
+            Self::External { shim_module } => Some(shim_module.as_str()),
+            Self::Inline | Self::None => None,
         }
     }
 }
 
-impl fmt::Display for Edition {
+impl fmt::Display for ResolvedRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.mode().as_str())
     }
 }
 
-/// Validate and normalize a `--cfg <SPEC>` value (e.g. `client_mode` or `foo="bar"`).
-pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(MiresError::Cli(
-            "option `--cfg` requires a non-empty cfg specification".to_owned(),
-        ));
-    }
-    if let Some((key, value)) = trimmed.split_once('=') {
-        let key = key.trim();
-        let value = value.trim();
-        if !is_valid_cfg_ident(key) || value.is_empty() {
+/// Parsed `--chunk <name>:<entry>` or `--island <name>[:<entry>]` argument.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkArg {
+    pub name: String,
+    pub entry: String,
+}
+
+impl ChunkArg {
+    /// Parse a strict `<name>:<entry>` chunk specification.
+    pub fn parse_chunk(raw: &str) -> Result<Self> {
+        let Some((name, entry)) = raw.split_once(':') else {
             return Err(MiresError::Cli(format!(
-                "invalid value `{raw}` for `--cfg` (expected `<ident>` or `<ident>=\"<value>\"`)"
+                "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
+            )));
+        };
+        if name.trim().is_empty() || entry.trim().is_empty() {
+            return Err(MiresError::Cli(format!(
+                "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
             )));
         }
-        if value.chars().any(char::is_whitespace) {
+        Ok(Self {
+            name: name.to_owned(),
+            entry: entry.to_owned(),
+        })
+    }
+
+    /// Parse a CLI `--island <name>[:<entry>]` specification (default entry `__island_<name>`).
+    pub fn parse_island_cli(raw: &str) -> Result<Self> {
+        match raw.split_once(':') {
+            Some((name, entry)) => {
+                if name.trim().is_empty() || entry.trim().is_empty() {
+                    return Err(MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--island` (expected `<name>` or `<name>:<entry>`)"
+                    )));
+                }
+                Ok(Self {
+                    name: name.to_owned(),
+                    entry: entry.to_owned(),
+                })
+            }
+            None => {
+                if raw.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "option `--island` requires a non-empty island name (`<name>` or `<name>:<entry>`)"
+                            .to_owned(),
+                    ));
+                }
+                Ok(Self {
+                    name: raw.to_owned(),
+                    entry: format!("__island_{raw}"),
+                })
+            }
+        }
+    }
+}
+
+impl fmt::Display for ChunkArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.name, self.entry)
+    }
+}
+
+/// Parsed `--extern <name>=<path>` argument for `cargo mires compile`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExternArg {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl ExternArg {
+    /// Parse and validate `<name>=<path>`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let Some((name, path)) = raw.split_once('=') else {
             return Err(MiresError::Cli(format!(
-                "invalid value `{raw}` for `--cfg`: whitespace inside cfg value is not supported"
+                "invalid value `{raw}` for `--extern` (expected `<name>=<path>`)"
+            )));
+        };
+        if !is_valid_cfg_ident(name.trim()) || path.trim().is_empty() {
+            return Err(MiresError::Cli(format!(
+                "invalid value `{raw}` for `--extern` (expected `<name>=<path>`)"
             )));
         }
-        Ok(format!("{key}={value}"))
-    } else if is_valid_cfg_ident(trimmed) {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(MiresError::Cli(format!(
-            "invalid value `{raw}` for `--cfg` (expected `<ident>` or `<ident>=\"<value>\"`)"
-        )))
+        Ok(Self {
+            name: name.trim().to_owned(),
+            path: PathBuf::from(path),
+        })
     }
+}
+
+impl fmt::Display for ExternArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.name, self.path.display())
+    }
+}
+
+/// Validate and parse a `--cfg <SPEC>` value (e.g. `client_mode` or `foo="bar"`) into [`CfgSpec`].
+pub fn parse_cfg_spec(raw: &str) -> Result<CfgSpec> {
+    CfgSpec::parse(raw).map_err(|err| MiresError::Cli(format!("option `--cfg`: {err}")))
 }
 
 /// Validate and normalize a `--reexport <CRATE>` / `[package.metadata.mires].reexport` crate name.
@@ -126,13 +309,70 @@ pub enum TargetSelection {
     Bin(String),
 }
 
+/// Package selection scope for `cargo mires test` (makes `--workspace` + `-p` unrepresentable).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PackageScope {
+    #[default]
+    Default,
+    Package(String),
+    Workspace,
+}
+
+impl PackageScope {
+    pub fn package_name(&self) -> Option<&str> {
+        match self {
+            Self::Package(name) => Some(name.as_str()),
+            Self::Default | Self::Workspace => None,
+        }
+    }
+}
+
+/// Differential parity testing mode for `cargo mires test` (makes `--compare-stdout` imply `--diff`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DiffMode {
+    #[default]
+    None,
+    Outcomes,
+    OutcomesAndStdout,
+}
+
+/// Source for `cargo mires setup` (makes `--from-archive` + `--url` unrepresentable).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SetupSource {
+    Download { url: Option<String> },
+    LocalArchive(PathBuf),
+}
+
+impl Default for SetupSource {
+    fn default() -> Self {
+        Self::Download { url: None }
+    }
+}
+
+/// Cleanup scope for `cargo mires toolchain clean` (makes `--all` + `--version` unrepresentable).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CleanScope {
+    #[default]
+    TempOnly,
+    All,
+    Version(String),
+}
+
+/// Binding target scope for `cargo mires bindgen` (makes `--global` + `--module` unrepresentable).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BindgenTarget {
+    #[default]
+    Auto,
+    Global,
+    Module(String),
+}
+
 /// CLI options shared by `build`, `check`, and `watch`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildCliOptions {
     pub package: Option<String>,
     pub manifest_path: Option<PathBuf>,
-    pub release: bool,
-    pub profile: Option<Profile>,
+    pub profile: Option<ProfileSelection>,
     pub debug_names: bool,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
@@ -148,10 +388,10 @@ pub struct BuildCliOptions {
     pub no_default_features: bool,
     pub target_dir: Option<PathBuf>,
     pub target_selection: TargetSelection,
-    pub cfgs: Vec<String>,
+    pub cfgs: Vec<CfgSpec>,
     pub reexport: Vec<String>,
-    pub chunks: Vec<String>,
-    pub islands: Vec<String>,
+    pub chunks: Vec<ChunkArg>,
+    pub islands: Vec<ChunkArg>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<DiscoverChunks>,
     pub shim_module: Option<String>,
@@ -172,11 +412,9 @@ pub struct TestTargetFilter {
 /// CLI options for `cargo mires test`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TestCliOptions {
-    pub package: Option<String>,
-    pub workspace: bool,
+    pub scope: PackageScope,
     pub manifest_path: Option<PathBuf>,
-    pub release: bool,
-    pub profile: Option<Profile>,
+    pub profile: Option<ProfileSelection>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
@@ -186,8 +424,7 @@ pub struct TestCliOptions {
     pub target_dir: Option<PathBuf>,
     pub targets: TestTargetFilter,
     pub no_run: bool,
-    pub diff: bool,
-    pub compare_stdout: bool,
+    pub diff_mode: DiffMode,
     pub verbose: bool,
     pub filters: Vec<String>,
     pub harness_args: Vec<String>,
@@ -197,8 +434,7 @@ pub struct TestCliOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SysrootCliOptions {
     pub clean: bool,
-    pub release: bool,
-    pub profile: Option<Profile>,
+    pub profile: Option<ProfileSelection>,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
@@ -211,9 +447,8 @@ pub struct SysrootCliOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SetupCliOptions {
     pub version: Option<String>,
-    pub from_archive: Option<PathBuf>,
-    pub url: Option<String>,
-    pub sha256: Option<String>,
+    pub source: SetupSource,
+    pub sha256: Option<Sha256Hex>,
     pub no_rustup: bool,
     pub force: bool,
     pub verbose: bool,
@@ -228,8 +463,7 @@ pub struct ToolchainPathOptions {
 /// CLI options for `cargo mires toolchain clean`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ToolchainCleanOptions {
-    pub all: bool,
-    pub version: Option<String>,
+    pub scope: CleanScope,
 }
 
 /// CLI options for `cargo mires toolchain package`.
@@ -258,8 +492,7 @@ pub enum ToolchainCliCommand {
 pub struct CompileCliOptions {
     pub input: PathBuf,
     pub out: Option<PathBuf>,
-    pub release: bool,
-    pub profile: Option<Profile>,
+    pub profile: Option<ProfileSelection>,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
     pub shim_module: Option<String>,
@@ -268,10 +501,10 @@ pub struct CompileCliOptions {
     pub debug_names: bool,
     pub panic: Option<PanicMode>,
     pub panic_fmt: Option<PanicFmt>,
-    pub externs: Vec<String>,
+    pub externs: Vec<ExternArg>,
     pub search_dirs: Vec<PathBuf>,
     pub edition: Option<Edition>,
-    pub cfgs: Vec<String>,
+    pub cfgs: Vec<CfgSpec>,
     pub crate_name: Option<String>,
     pub mires_root: Option<PathBuf>,
     pub message_format: Option<MessageFormat>,
@@ -285,12 +518,11 @@ pub struct LinkCliOptions {
     pub objects: Vec<PathBuf>,
     pub rlibs: Vec<PathBuf>,
     pub roots: Vec<String>,
-    pub chunks: Vec<String>,
+    pub chunks: Vec<ChunkArg>,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
     pub shim_module: Option<String>,
-    pub release: bool,
-    pub profile: Option<Profile>,
+    pub profile: Option<ProfileSelection>,
     pub opt: Option<bool>,
     pub minify: Option<MinifyMode>,
     pub dts: Option<bool>,
@@ -305,8 +537,7 @@ pub struct LinkCliOptions {
 pub struct BindgenCliOptions {
     pub input: String,
     pub output: Option<PathBuf>,
-    pub module: Option<String>,
-    pub global: bool,
+    pub target: BindgenTarget,
     pub include: Vec<String>,
     pub use_mires_web: bool,
     pub no_follow: bool,
@@ -468,8 +699,7 @@ impl<'a> ArgParser<'a> {
 struct CommonBuildFlags<'a> {
     package: Option<&'a mut Option<String>>,
     manifest_path: Option<&'a mut Option<PathBuf>>,
-    release: Option<&'a mut bool>,
-    profile: Option<&'a mut Option<Profile>>,
+    profile: Option<&'a mut Option<ProfileSelection>>,
     debug_names: Option<&'a mut bool>,
     format: Option<&'a mut Option<OutputFormat>>,
     runtime: Option<&'a mut Option<RuntimeMode>>,
@@ -483,8 +713,8 @@ struct CommonBuildFlags<'a> {
     all_features: Option<&'a mut bool>,
     no_default_features: Option<&'a mut bool>,
     target_dir: Option<&'a mut Option<PathBuf>>,
-    cfgs: Option<&'a mut Vec<String>>,
-    chunks: Option<&'a mut Vec<String>>,
+    cfgs: Option<&'a mut Vec<CfgSpec>>,
+    chunks: Option<&'a mut Vec<ChunkArg>>,
     message_format: Option<&'a mut Option<MessageFormat>>,
     verbose: Option<&'a mut bool>,
 }
@@ -497,119 +727,185 @@ impl CommonBuildFlags<'_> {
         inline_value: Option<&str>,
     ) -> Result<bool> {
         match flag {
-            "-p" | "--package" if self.package.is_some() => {
-                *self.package.unwrap() = Some(parser.take_value(flag, inline_value)?);
+            "-p" | "--package" => {
+                let Some(slot) = self.package else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_value(flag, inline_value)?);
             }
-            "--manifest-path" if self.manifest_path.is_some() => {
-                *self.manifest_path.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            "--manifest-path" => {
+                let Some(slot) = self.manifest_path else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_path(flag, inline_value)?);
             }
-            "--release" if self.release.is_some() => {
+            "--release" => {
+                let Some(slot) = self.profile else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.release.unwrap() = true;
+                ProfileSelection::merge_release(slot);
             }
-            "--profile" if self.profile.is_some() => {
-                *self.profile.unwrap() = Some(parser.take_enum(
+            "--profile" => {
+                let Some(slot) = self.profile else {
+                    return Ok(false);
+                };
+                let parsed = parser.take_enum(
                     flag,
                     inline_value,
                     Profile::parse,
                     "`dev`, `release`, `release-speed`, or `release-size`",
-                )?);
+                )?;
+                ProfileSelection::merge_profile(slot, parsed);
             }
-            "--debug-names" if self.debug_names.is_some() => {
+            "--debug-names" => {
+                let Some(slot) = self.debug_names else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.debug_names.unwrap() = true;
+                *slot = true;
             }
-            "--format" if self.format.is_some() => {
-                *self.format.unwrap() = Some(parser.take_enum(
+            "--format" => {
+                let Some(slot) = self.format else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
                     flag,
                     inline_value,
                     OutputFormat::parse,
                     "`esm` or `script`",
                 )?);
             }
-            "--runtime" if self.runtime.is_some() => {
-                *self.runtime.unwrap() = Some(parser.take_enum(
+            "--runtime" => {
+                let Some(slot) = self.runtime else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
                     flag,
                     inline_value,
                     RuntimeMode::parse,
                     "`inline`, `external`, or `none`",
                 )?);
             }
-            "--shim-module" if self.shim_module.is_some() => {
-                *self.shim_module.unwrap() =
-                    Some(parser.take_non_empty(flag, inline_value, "module specifier")?);
+            "--shim-module" => {
+                let Some(slot) = self.shim_module else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_non_empty(flag, inline_value, "module specifier")?);
             }
-            "--dts" if self.dts.is_some() => {
+            "--dts" => {
+                let Some(slot) = self.dts else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.dts.unwrap() = Some(true);
+                *slot = Some(true);
             }
-            "--no-dts" if self.dts.is_some() => {
+            "--no-dts" => {
+                let Some(slot) = self.dts else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.dts.unwrap() = Some(false);
+                *slot = Some(false);
             }
-            "--source-map" if self.source_map.is_some() => {
+            "--source-map" => {
+                let Some(slot) = self.source_map else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.source_map.unwrap() = Some(true);
+                *slot = Some(true);
             }
-            "--no-source-map" if self.source_map.is_some() => {
+            "--no-source-map" => {
+                let Some(slot) = self.source_map else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.source_map.unwrap() = Some(false);
+                *slot = Some(false);
             }
-            "--panic" if self.panic.is_some() => {
-                *self.panic.unwrap() = Some(parser.take_enum(
+            "--panic" => {
+                let Some(slot) = self.panic else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
                     flag,
                     inline_value,
                     PanicMode::parse,
                     "`unwind` or `abort`",
                 )?);
             }
-            "--panic-fmt" if self.panic_fmt.is_some() => {
-                *self.panic_fmt.unwrap() = Some(parser.take_enum(
+            "--panic-fmt" => {
+                let Some(slot) = self.panic_fmt else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
                     flag,
                     inline_value,
                     PanicFmt::parse,
                     "`minimal` or `full`",
                 )?);
             }
-            "--mires-root" if self.mires_root.is_some() => {
-                *self.mires_root.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            "--mires-root" => {
+                let Some(slot) = self.mires_root else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_path(flag, inline_value)?);
             }
-            "-F" | "--features" if self.features.is_some() => {
-                self.features
-                    .unwrap()
-                    .push(parser.take_value(flag, inline_value)?);
+            "-F" | "--features" => {
+                let Some(slot) = self.features else {
+                    return Ok(false);
+                };
+                slot.push(parser.take_value(flag, inline_value)?);
             }
-            "--all-features" if self.all_features.is_some() => {
+            "--all-features" => {
+                let Some(slot) = self.all_features else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.all_features.unwrap() = true;
+                *slot = true;
             }
-            "--no-default-features" if self.no_default_features.is_some() => {
+            "--no-default-features" => {
+                let Some(slot) = self.no_default_features else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.no_default_features.unwrap() = true;
+                *slot = true;
             }
-            "--target-dir" if self.target_dir.is_some() => {
-                *self.target_dir.unwrap() = Some(parser.take_path(flag, inline_value)?);
+            "--target-dir" => {
+                let Some(slot) = self.target_dir else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_path(flag, inline_value)?);
             }
-            "--cfg" if self.cfgs.is_some() => {
+            "--cfg" => {
+                let Some(slot) = self.cfgs else {
+                    return Ok(false);
+                };
                 let raw = parser.take_value(flag, inline_value)?;
-                self.cfgs.unwrap().push(normalize_cfg_spec(&raw)?);
+                slot.push(parse_cfg_spec(&raw)?);
             }
-            "--chunk" if self.chunks.is_some() => {
+            "--chunk" => {
+                let Some(slot) = self.chunks else {
+                    return Ok(false);
+                };
                 let raw = parser.take_value(flag, inline_value)?;
-                validate_chunk_arg(&raw)?;
-                self.chunks.unwrap().push(raw);
+                slot.push(ChunkArg::parse_chunk(&raw)?);
             }
-            "--message-format" if self.message_format.is_some() => {
-                *self.message_format.unwrap() = Some(parser.take_enum(
+            "--message-format" => {
+                let Some(slot) = self.message_format else {
+                    return Ok(false);
+                };
+                *slot = Some(parser.take_enum(
                     flag,
                     inline_value,
                     MessageFormat::parse,
                     "`human` or `json`",
                 )?);
             }
-            "-v" | "--verbose" if self.verbose.is_some() => {
+            "-v" | "--verbose" => {
+                let Some(slot) = self.verbose else {
+                    return Ok(false);
+                };
                 reject_value(flag, inline_value)?;
-                *self.verbose.unwrap() = true;
+                *slot = true;
             }
             _ => return Ok(false),
         }
@@ -630,7 +926,6 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
         if (CommonBuildFlags {
             package: Some(&mut opts.package),
             manifest_path: Some(&mut opts.manifest_path),
-            release: Some(&mut opts.release),
             profile: Some(&mut opts.profile),
             debug_names: Some(&mut opts.debug_names),
             format: Some(&mut opts.format),
@@ -687,17 +982,16 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             }
             "--reexport" => {
                 let raw = parser.take_value(flag, inline_value)?;
-                if normalize_reexport_crate(&raw).is_none() {
-                    return Err(MiresError::Cli(format!(
+                let normalized = normalize_reexport_crate(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
                         "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
-                    )));
-                }
-                opts.reexport.push(raw.trim().to_owned());
+                    ))
+                })?;
+                opts.reexport.push(normalized);
             }
             "--island" => {
                 let raw = parser.take_value(flag, inline_value)?;
-                validate_island_arg(&raw)?;
-                opts.islands.push(raw);
+                opts.islands.push(ChunkArg::parse_island_cli(&raw)?);
             }
             "--shared-chunk" => {
                 opts.shared_chunk =
@@ -732,7 +1026,6 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
 
         let (flag, inline_value) = split_flag(arg);
         if (CommonBuildFlags {
-            release: Some(&mut opts.release),
             profile: Some(&mut opts.profile),
             debug_names: Some(&mut opts.debug_names),
             format: Some(&mut opts.format),
@@ -759,8 +1052,7 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
             }
             "--extern" => {
                 let raw = parser.take_value(flag, inline_value)?;
-                validate_extern_arg(&raw)?;
-                opts.externs.push(raw);
+                opts.externs.push(ExternArg::parse(&raw)?);
             }
             "--search" => {
                 let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
@@ -821,7 +1113,6 @@ fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
             format: Some(&mut opts.format),
             runtime: Some(&mut opts.runtime),
             shim_module: Some(&mut opts.shim_module),
-            release: Some(&mut opts.release),
             profile: Some(&mut opts.profile),
             dts: Some(&mut opts.dts),
             source_map: Some(&mut opts.source_map),
@@ -886,57 +1177,10 @@ fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
     Ok(ParsedSubcommand::Opts(opts))
 }
 
-fn validate_extern_arg(raw: &str) -> Result<()> {
-    let Some((name, path)) = raw.split_once('=') else {
-        return Err(MiresError::Cli(format!(
-            "invalid value `{raw}` for `--extern` (expected `<name>=<path>`)"
-        )));
-    };
-    if !is_valid_cfg_ident(name.trim()) || path.trim().is_empty() {
-        return Err(MiresError::Cli(format!(
-            "invalid value `{raw}` for `--extern` (expected `<name>=<path>`)"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_chunk_arg(raw: &str) -> Result<()> {
-    let Some((name, entry)) = raw.split_once(':') else {
-        return Err(MiresError::Cli(format!(
-            "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
-        )));
-    };
-    if name.trim().is_empty() || entry.trim().is_empty() {
-        return Err(MiresError::Cli(format!(
-            "invalid value `{raw}` for `--chunk` (expected `<name>:<entry>`)"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_island_arg(raw: &str) -> Result<()> {
-    match raw.split_once(':') {
-        Some((name, entry)) => {
-            if name.trim().is_empty() || entry.trim().is_empty() {
-                return Err(MiresError::Cli(format!(
-                    "invalid value `{raw}` for `--island` (expected `<name>` or `<name>:<entry>`)"
-                )));
-            }
-        }
-        None => {
-            if raw.trim().is_empty() {
-                return Err(MiresError::Cli(
-                    "option `--island` requires a non-empty island name (`<name>` or `<name>:<entry>`)"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
     let mut opts = TestCliOptions::default();
+    let mut package: Option<String> = None;
+    let mut workspace = false;
     let mut parser = ArgParser::new(args);
 
     while let Some(arg) = parser.next_arg() {
@@ -950,9 +1194,8 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
 
         let (flag, inline_value) = split_flag(arg);
         if (CommonBuildFlags {
-            package: Some(&mut opts.package),
+            package: Some(&mut package),
             manifest_path: Some(&mut opts.manifest_path),
-            release: Some(&mut opts.release),
             profile: Some(&mut opts.profile),
             panic: Some(&mut opts.panic),
             panic_fmt: Some(&mut opts.panic_fmt),
@@ -972,7 +1215,7 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
         match flag {
             "--workspace" => {
                 reject_value(flag, inline_value)?;
-                opts.workspace = true;
+                workspace = true;
             }
             "--lib" => {
                 reject_value(flag, inline_value)?;
@@ -1002,11 +1245,13 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
             }
             "--diff" => {
                 reject_value(flag, inline_value)?;
-                opts.diff = true;
+                if opts.diff_mode == DiffMode::None {
+                    opts.diff_mode = DiffMode::Outcomes;
+                }
             }
             "--compare-stdout" => {
                 reject_value(flag, inline_value)?;
-                opts.compare_stdout = true;
+                opts.diff_mode = DiffMode::OutcomesAndStdout;
             }
             other if other.starts_with('-') => {
                 return Err(MiresError::Cli(format!(
@@ -1019,11 +1264,16 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
         }
     }
 
-    if opts.workspace && opts.package.is_some() {
-        return Err(MiresError::Cli(
-            "cannot pass both `--workspace` and `--package` to `test`".to_owned(),
-        ));
-    }
+    opts.scope = match (workspace, package) {
+        (true, Some(_)) => {
+            return Err(MiresError::Cli(
+                "cannot pass both `--workspace` and `--package` to `test`".to_owned(),
+            ));
+        }
+        (true, None) => PackageScope::Workspace,
+        (false, Some(pkg)) => PackageScope::Package(pkg),
+        (false, None) => PackageScope::Default,
+    };
 
     Ok(ParsedSubcommand::Opts(opts))
 }
@@ -1039,7 +1289,6 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
 
         let (flag, inline_value) = split_flag(arg);
         if (CommonBuildFlags {
-            release: Some(&mut opts.release),
             profile: Some(&mut opts.profile),
             panic: Some(&mut opts.panic),
             panic_fmt: Some(&mut opts.panic_fmt),
@@ -1072,6 +1321,8 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
 
 fn parse_setup(args: &[String]) -> Result<ParsedSubcommand<SetupCliOptions>> {
     let mut opts = SetupCliOptions::default();
+    let mut from_archive: Option<PathBuf> = None;
+    let mut url: Option<String> = None;
     let mut parser = ArgParser::new(args);
 
     while let Some(arg) = parser.next_arg() {
@@ -1085,13 +1336,20 @@ fn parse_setup(args: &[String]) -> Result<ParsedSubcommand<SetupCliOptions>> {
                 opts.version = Some(parser.take_value(flag, inline_value)?);
             }
             "--from-archive" => {
-                opts.from_archive = Some(parser.take_path(flag, inline_value)?);
+                from_archive = Some(parser.take_path(flag, inline_value)?);
             }
             "--url" => {
-                opts.url = Some(parser.take_value(flag, inline_value)?);
+                url = Some(parser.take_value(flag, inline_value)?);
             }
             "--sha256" => {
-                opts.sha256 = Some(parser.take_value(flag, inline_value)?);
+                let raw = parser.take_value(flag, inline_value)?;
+                let digest = Sha256Hex::parse_normalized(&raw).map_err(|_| {
+                    MiresError::Cli(format!(
+                        "invalid `--sha256` value `{}` (expected 64 hex characters)",
+                        raw.trim()
+                    ))
+                })?;
+                opts.sha256 = Some(digest);
             }
             "--no-rustup" => {
                 reject_value(flag, inline_value)?;
@@ -1112,6 +1370,16 @@ fn parse_setup(args: &[String]) -> Result<ParsedSubcommand<SetupCliOptions>> {
             }
         }
     }
+
+    opts.source = match (from_archive, url) {
+        (Some(_), Some(_)) => {
+            return Err(MiresError::Cli(
+                "cannot pass both `--from-archive` and `--url` to `setup`".to_owned(),
+            ));
+        }
+        (Some(archive), None) => SetupSource::LocalArchive(archive),
+        (None, url) => SetupSource::Download { url },
+    };
 
     Ok(ParsedSubcommand::Opts(opts))
 }
@@ -1170,7 +1438,8 @@ fn parse_toolchain_path(args: &[String]) -> Result<ParsedSubcommand<ToolchainCli
 }
 
 fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCliCommand>> {
-    let mut opts = ToolchainCleanOptions::default();
+    let mut all = false;
+    let mut version: Option<String> = None;
     let mut parser = ArgParser::new(args);
 
     while let Some(arg) = parser.next_arg() {
@@ -1181,10 +1450,10 @@ fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCl
         match flag {
             "--all" => {
                 reject_value(flag, inline_value)?;
-                opts.all = true;
+                all = true;
             }
             "--version" => {
-                opts.version = Some(parser.take_value(flag, inline_value)?);
+                version = Some(parser.take_value(flag, inline_value)?);
             }
             other => {
                 return Err(MiresError::Cli(format!(
@@ -1194,13 +1463,20 @@ fn parse_toolchain_clean(args: &[String]) -> Result<ParsedSubcommand<ToolchainCl
         }
     }
 
-    if opts.all && opts.version.is_some() {
-        return Err(MiresError::Cli(
-            "cannot pass both `--all` and `--version` to `toolchain clean`".to_owned(),
-        ));
-    }
+    let scope = match (all, version) {
+        (true, Some(_)) => {
+            return Err(MiresError::Cli(
+                "cannot pass both `--all` and `--version` to `toolchain clean`".to_owned(),
+            ));
+        }
+        (true, None) => CleanScope::All,
+        (false, Some(ver)) => CleanScope::Version(ver),
+        (false, None) => CleanScope::TempOnly,
+    };
 
-    Ok(ParsedSubcommand::Opts(ToolchainCliCommand::Clean(opts)))
+    Ok(ParsedSubcommand::Opts(ToolchainCliCommand::Clean(
+        ToolchainCleanOptions { scope },
+    )))
 }
 
 fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<ToolchainCliCommand>> {
@@ -1270,6 +1546,8 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
 
 fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>> {
     let mut input: Option<String> = None;
+    let mut module: Option<String> = None;
+    let mut global = false;
     let mut opts = BindgenCliOptions::default();
     let mut parser = ArgParser::new(args);
 
@@ -1283,12 +1561,11 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 opts.output = Some(parser.take_path(flag, inline_value)?);
             }
             "--module" => {
-                opts.module =
-                    Some(parser.take_non_empty(flag, inline_value, "ES module specifier")?);
+                module = Some(parser.take_non_empty(flag, inline_value, "ES module specifier")?);
             }
             "--global" => {
                 reject_value(flag, inline_value)?;
-                opts.global = true;
+                global = true;
             }
             "--include" => {
                 let value = parser.take_value(flag, inline_value)?;
@@ -1327,11 +1604,16 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
         }
     }
 
-    if opts.global && opts.module.is_some() {
-        return Err(MiresError::Cli(
-            "`--global` cannot be combined with `--module`".to_owned(),
-        ));
-    }
+    opts.target = match (global, module) {
+        (true, Some(_)) => {
+            return Err(MiresError::Cli(
+                "`--global` cannot be combined with `--module`".to_owned(),
+            ));
+        }
+        (true, None) => BindgenTarget::Global,
+        (false, Some(spec)) => BindgenTarget::Module(spec),
+        (false, None) => BindgenTarget::Auto,
+    };
 
     opts.input = input.ok_or_else(|| {
         MiresError::Cli(
@@ -1600,6 +1882,8 @@ pub fn version_text() -> String {
 
 #[cfg(test)]
 mod tests {
+    use mires_config::check_cfg_expr;
+
     use super::*;
 
     #[test]
@@ -1612,7 +1896,7 @@ mod tests {
         let Command::Build(opts) = via_cargo else {
             panic!("expected Build command");
         };
-        assert!(opts.release);
+        assert_eq!(opts.profile, Some(ProfileSelection::Release));
         assert_eq!(opts.format, Some(OutputFormat::Esm));
     }
 
@@ -1661,8 +1945,13 @@ mod tests {
             opts.manifest_path,
             Some(PathBuf::from("crates/demo/Cargo.toml"))
         );
-        assert!(opts.release);
-        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(
+            opts.profile,
+            Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            })
+        );
         assert!(opts.debug_names);
         assert_eq!(opts.format, Some(OutputFormat::Script));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
@@ -1731,6 +2020,8 @@ mod tests {
 
     #[test]
     fn parses_setup_and_toolchain_subcommands() {
+        let valid_sha = "0123456789abcdef".repeat(4);
+        let upper_sha = valid_sha.to_ascii_uppercase();
         assert_eq!(
             parse_args([
                 "cargo-mires",
@@ -1739,10 +2030,8 @@ mod tests {
                 "--version",
                 "0.2.0",
                 "--from-archive=/tmp/tc.tar.gz",
-                "--url",
-                "https://example.invalid/releases",
                 "--sha256",
-                "deadbeef",
+                upper_sha.as_str(),
                 "--no-rustup",
                 "--force",
                 "--verbose",
@@ -1750,14 +2039,38 @@ mod tests {
             .unwrap(),
             Command::Setup(SetupCliOptions {
                 version: Some("0.2.0".to_owned()),
-                from_archive: Some(PathBuf::from("/tmp/tc.tar.gz")),
-                url: Some("https://example.invalid/releases".to_owned()),
-                sha256: Some("deadbeef".to_owned()),
+                source: SetupSource::LocalArchive(PathBuf::from("/tmp/tc.tar.gz")),
+                sha256: Some(Sha256Hex::parse(&valid_sha).unwrap()),
                 no_rustup: true,
                 force: true,
                 verbose: true,
             })
         );
+        assert_eq!(
+            parse_args([
+                "cargo-mires",
+                "setup",
+                "--url",
+                "https://example.invalid/releases",
+            ])
+            .unwrap(),
+            Command::Setup(SetupCliOptions {
+                source: SetupSource::Download {
+                    url: Some("https://example.invalid/releases".to_owned()),
+                },
+                ..Default::default()
+            })
+        );
+        assert!(parse_args([
+            "cargo-mires",
+            "setup",
+            "--from-archive",
+            "/tmp/tc.tar.gz",
+            "--url",
+            "https://example.invalid/releases",
+        ])
+        .is_err());
+        assert!(parse_args(["cargo-mires", "setup", "--sha256", "deadbeef"]).is_err());
 
         assert_eq!(
             parse_args(["cargo-mires", "mires", "toolchain", "list"]).unwrap(),
@@ -1779,15 +2092,13 @@ mod tests {
         assert_eq!(
             parse_args(["cargo-mires", "toolchain", "clean", "--all"]).unwrap(),
             Command::Toolchain(ToolchainCliCommand::Clean(ToolchainCleanOptions {
-                all: true,
-                version: None,
+                scope: CleanScope::All,
             }))
         );
         assert_eq!(
             parse_args(["cargo-mires", "toolchain", "clean", "--version=0.1.0"]).unwrap(),
             Command::Toolchain(ToolchainCliCommand::Clean(ToolchainCleanOptions {
-                all: false,
-                version: Some("0.1.0".to_owned()),
+                scope: CleanScope::Version("0.1.0".to_owned()),
             }))
         );
         assert_eq!(
@@ -1866,7 +2177,7 @@ mod tests {
         let Command::Test(opts) = cmd else {
             panic!("expected Test command");
         };
-        assert_eq!(opts.package.as_deref(), Some("shared"));
+        assert_eq!(opts.scope, PackageScope::Package("shared".to_owned()));
         assert_eq!(
             opts.manifest_path,
             Some(PathBuf::from("examples/fullstack-workspace/Cargo.toml"))
@@ -1875,15 +2186,19 @@ mod tests {
         assert!(opts.targets.tests);
         assert_eq!(opts.targets.test_names, vec!["integ_a".to_owned()]);
         assert_eq!(opts.targets.bin_names, vec!["cli".to_owned()]);
-        assert!(opts.release);
-        assert_eq!(opts.profile, Some(Profile::ReleaseSpeed));
+        assert_eq!(
+            opts.profile,
+            Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSpeed,
+                cargo_release: true,
+            })
+        );
         assert_eq!(opts.features, vec!["extra".to_owned()]);
         assert!(opts.all_features);
         assert!(opts.no_default_features);
         assert_eq!(opts.target_dir, Some(PathBuf::from("tmp/t")));
         assert!(opts.no_run);
-        assert!(opts.diff);
-        assert!(opts.compare_stdout);
+        assert_eq!(opts.diff_mode, DiffMode::OutcomesAndStdout);
         assert!(opts.verbose);
         assert_eq!(opts.filters, vec!["my_filter".to_owned()]);
         assert_eq!(
@@ -1894,7 +2209,7 @@ mod tests {
         let Command::Test(default_opts) = parse_args(["cargo-mires", "test"]).unwrap() else {
             panic!("expected Test command");
         };
-        assert!(!default_opts.compare_stdout);
+        assert_eq!(default_opts.diff_mode, DiffMode::None);
         assert!(parse_args(["cargo-mires", "test", "--compare-stdout=yes"]).is_err());
 
         assert_eq!(
@@ -1970,16 +2285,37 @@ mod tests {
         };
         assert_eq!(
             opts.cfgs,
-            vec!["topcoat_client".to_owned(), "mode=\"hydrate\"".to_owned()]
+            vec![
+                CfgSpec::Flag("topcoat_client".to_owned()),
+                CfgSpec::KeyValue {
+                    key: "mode".to_owned(),
+                    value: "\"hydrate\"".to_owned(),
+                },
+            ]
         );
         assert_eq!(
             opts.reexport,
-            vec!["shared-models".to_owned(), "ui_kit".to_owned()]
+            vec!["shared_models".to_owned(), "ui_kit".to_owned()]
         );
-        assert_eq!(opts.chunks, vec!["app:boot".to_owned()]);
+        assert_eq!(
+            opts.chunks,
+            vec![ChunkArg {
+                name: "app".to_owned(),
+                entry: "boot".to_owned(),
+            }]
+        );
         assert_eq!(
             opts.islands,
-            vec!["counter".to_owned(), "search:init_search".to_owned()]
+            vec![
+                ChunkArg {
+                    name: "counter".to_owned(),
+                    entry: "__island_counter".to_owned(),
+                },
+                ChunkArg {
+                    name: "search".to_owned(),
+                    entry: "init_search".to_owned(),
+                },
+            ]
         );
         assert_eq!(opts.shared_chunk.as_deref(), Some("common"));
         assert_eq!(opts.discover_chunks, Some(DiscoverChunks::On));
@@ -2060,8 +2396,13 @@ mod tests {
         };
         assert_eq!(opts.input, PathBuf::from("src/hello.rs"));
         assert_eq!(opts.out, Some(PathBuf::from("dist/hello.mjs")));
-        assert!(opts.release);
-        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(
+            opts.profile,
+            Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            })
+        );
         assert_eq!(opts.format, Some(OutputFormat::Script));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
         assert_eq!(opts.shim_module.as_deref(), Some("./rt.js"));
@@ -2072,8 +2413,14 @@ mod tests {
         assert_eq!(
             opts.externs,
             vec![
-                "foo=deps/libfoo.rlib".to_owned(),
-                "bar=deps/libbar.rlib".to_owned(),
+                ExternArg {
+                    name: "foo".to_owned(),
+                    path: PathBuf::from("deps/libfoo.rlib"),
+                },
+                ExternArg {
+                    name: "bar".to_owned(),
+                    path: PathBuf::from("deps/libbar.rlib"),
+                },
             ]
         );
         assert_eq!(
@@ -2081,7 +2428,7 @@ mod tests {
             vec![PathBuf::from("deps"), PathBuf::from("more_deps")]
         );
         assert_eq!(opts.edition, Some(Edition::E2024));
-        assert_eq!(opts.cfgs, vec!["client_mode".to_owned()]);
+        assert_eq!(opts.cfgs, vec![CfgSpec::Flag("client_mode".to_owned())]);
         assert_eq!(opts.crate_name.as_deref(), Some("hello_mod"));
         assert_eq!(opts.mires_root, Some(PathBuf::from("/opt/mires")));
         assert_eq!(opts.message_format, Some(MessageFormat::Json));
@@ -2176,12 +2523,23 @@ mod tests {
             ]
         );
         assert_eq!(opts.roots, vec!["entry".to_owned()]);
-        assert_eq!(opts.chunks, vec!["app:entry".to_owned()]);
+        assert_eq!(
+            opts.chunks,
+            vec![ChunkArg {
+                name: "app".to_owned(),
+                entry: "entry".to_owned(),
+            }]
+        );
         assert_eq!(opts.format, Some(OutputFormat::Esm));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
         assert_eq!(opts.shim_module.as_deref(), Some("./rt.mjs"));
-        assert!(opts.release);
-        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(
+            opts.profile,
+            Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            })
+        );
         assert_eq!(opts.opt, Some(false));
         assert_eq!(opts.minify, Some(MinifyMode::Locals));
         assert_eq!(opts.dts, Some(true));
@@ -2284,13 +2642,12 @@ mod tests {
             panic!("expected Bindgen command");
         };
         assert_eq!(opts.input, "node_modules/chart.js/dist/index.d.ts");
-        assert_eq!(opts.module.as_deref(), Some("chart.js"));
+        assert_eq!(opts.target, BindgenTarget::Module("chart.js".to_owned()));
         assert_eq!(opts.output, Some(PathBuf::from("src/chart.rs")));
         assert_eq!(opts.include, vec!["Chart", "ChartOptions", "Plugin"]);
         assert!(opts.use_mires_web);
         assert!(opts.no_follow);
         assert!(opts.no_header);
-        assert!(!opts.global);
 
         assert_eq!(
             parse_args(["cargo-mires", "bindgen", "--help"]).unwrap(),
@@ -2321,8 +2678,7 @@ mod tests {
         assert_eq!(opts.input, "@scope/pkg");
         assert_eq!(opts.output, Some(PathBuf::from("src/pkg.rs")));
         assert!(!opts.no_follow);
-        assert!(!opts.global);
-        assert!(opts.module.is_none());
+        assert_eq!(opts.target, BindgenTarget::Auto);
     }
 
     #[test]

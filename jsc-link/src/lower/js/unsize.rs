@@ -6,7 +6,7 @@
 //! `&T as &dyn Trait` needs the **name** of the vtable item `T as Trait` is emitted under, which
 //! v1 asked `namer.vtable_name(ty, trait_ref)` for. A link-time lowering has no namer and no
 //! printed type paths, so the driver hands over an index built from the vtable items the program
-//! already contains: every `BodyKind::Vtable` body carries the `concrete` type and the trait it
+//! already contains: every `Body::Vtable` body carries the `concrete` type and the trait it
 //! implements, which is exactly the key. See [`VtableIndex`].
 //!
 //! A `dyn` to `dyn` upcast is declined rather than guessed: which supertrait slot to read is
@@ -22,14 +22,16 @@
 
 use std::collections::BTreeMap;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::DefinitionId;
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, IntRepr, NominalForm, RepresentationCandidate, TypeId, TypeKind,
+    AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, RepresentationCandidate, TypeId, TypeKind,
 };
 
+use super::ast_util::{call_rt, rt_member_expr};
 use super::{decline, value, JsCx, Res};
 
 /// The target's pointer width in bits, which `wasm32-unknown-unknown` makes 32.
@@ -121,36 +123,31 @@ impl JsCx<'_> {
             (
                 Some(TypeKind::Adt {
                     def: def_a,
-                    form: NominalForm::Struct,
-                    variants: va,
+                    kind: AdtKind::Struct { fields: fa, .. },
                     ..
                 }),
                 Some(TypeKind::Adt {
                     def: def_b,
-                    form: NominalForm::Struct,
-                    variants: vb,
+                    kind: AdtKind::Struct { fields: fb, .. },
                     ..
                 }),
             ) if def_a == def_b => {
-                let (Some(var_a), Some(var_b)) = (va.first(), vb.first()) else {
-                    return Ok(value);
-                };
-                if var_a.fields.len() != var_b.fields.len() {
+                if fa.len() != fb.len() {
                     return Err(decline(
                         OpClass::Unsize,
                         "`dyn` upcast struct field count mismatch",
                     ));
                 }
-                let mut key_names = Vec::with_capacity(var_a.fields.len());
-                for field in &var_a.fields {
+                let mut key_names = Vec::with_capacity(fa.len());
+                for field in fa {
                     if let Some(name) = value::key_name(self.interns, field.key) {
                         key_names.push(name);
                     }
                 }
                 let read_refs: Vec<&str> = key_names.iter().map(String::as_str).collect();
                 let (setup, src) = self.reread(value, &read_refs);
-                let mut entries = Vec::with_capacity(var_a.fields.len());
-                for (fa, fb) in var_a.fields.iter().zip(&var_b.fields) {
+                let mut entries = Vec::with_capacity(fa.len());
+                for (fa, fb) in fa.iter().zip(fb) {
                     let Some(key) = value::key_name(self.interns, fa.key) else {
                         continue;
                     };
@@ -502,11 +499,11 @@ impl JsCx<'_> {
                 }
             }
             // A thin pointer and a pointer sized integer.
-            (ReprClass::Pointer(true), ReprClass::Int(b)) if b.bits == POINTER_BITS => {
+            (ReprClass::Pointer(PtrWidth::Thin), ReprClass::Int(b)) if b.bits == POINTER_BITS => {
                 let address = self.thin_ptr_addr(from, value);
                 value::mask(b.repr, b.signed, b.bits, address)
             }
-            (ReprClass::Int(a), ReprClass::Pointer(true)) if a.bits == POINTER_BITS => {
+            (ReprClass::Int(a), ReprClass::Pointer(PtrWidth::Thin)) if a.bits == POINTER_BITS => {
                 if a.signed {
                     value::mask(a.repr, false, a.bits, value)
                 } else {
@@ -515,7 +512,7 @@ impl JsCx<'_> {
             }
             // A thin pointer and a pointer-sized scalar array (`*const () <-> [u8; 4]`, reached
             // when MIR folds `ptr.addr().to_ne_bytes()` in `core::any::TypeId::as_u128`).
-            (ReprClass::Pointer(true), ReprClass::Other) => {
+            (ReprClass::Pointer(PtrWidth::Thin), ReprClass::Other) => {
                 if let Some(info) = scalar_array_info(table, to)
                     .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
                 {
@@ -533,7 +530,7 @@ impl JsCx<'_> {
                     return self.try_transmute_fallback(from, to, value, depth);
                 }
             }
-            (ReprClass::Other, ReprClass::Pointer(true)) => {
+            (ReprClass::Other, ReprClass::Pointer(PtrWidth::Thin)) => {
                 if let Some(info) = scalar_array_info(table, from)
                     .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
                 {
@@ -661,8 +658,7 @@ impl JsCx<'_> {
                     | RepresentationCandidate::BTreeMap
             )
         };
-        if is_native_carrier(from_desc.meta.candidate) || is_native_carrier(to_desc.meta.candidate)
-        {
+        if is_native_carrier(from_desc.candidate()) || is_native_carrier(to_desc.candidate()) {
             return Ok(None);
         }
 
@@ -707,15 +703,9 @@ impl JsCx<'_> {
         fn shape_of(desc: &rcgjs_object::jir::types::TypeDescriptor) -> Option<AggShape<'_>> {
             match &desc.kind {
                 TypeKind::Adt {
-                    form: NominalForm::Struct,
-                    variants,
+                    kind: AdtKind::Struct { fields, .. },
                     ..
-                } => {
-                    let [v] = variants.as_slice() else {
-                        return None;
-                    };
-                    Some(AggShape::Struct { fields: &v.fields })
-                }
+                } => Some(AggShape::Struct { fields }),
                 TypeKind::Tuple(elems) => {
                     if desc.js.fields.len() != elems.len() {
                         return None;
@@ -888,10 +878,10 @@ impl JsCx<'_> {
         let from_class = ReprClass::of(table, from);
         let to_class = ReprClass::of(table, to);
         match (from_class, to_class) {
-            (ReprClass::Pointer(false), ReprClass::Other) => {
+            (ReprClass::Pointer(PtrWidth::Wide), ReprClass::Other) => {
                 self.fat_ptr_to_pair_agg(from, to, value, depth)
             }
-            (ReprClass::Other, ReprClass::Pointer(false)) => {
+            (ReprClass::Other, ReprClass::Pointer(PtrWidth::Wide)) => {
                 self.pair_agg_to_fat_ptr(from, to, value, depth)
             }
             _ => Ok(None),
@@ -923,7 +913,7 @@ impl JsCx<'_> {
             Some(TypeKind::Dynamic { .. }) => {
                 let d = jsast::member(p_id.clone(), mires_jsast::ptr::PTR);
                 let d = if fat_is_ref {
-                    jsast::rt_call("unref", vec![d])
+                    call_rt(ShimHelper::Unref, vec![d])
                 } else {
                     d
                 };
@@ -932,7 +922,7 @@ impl JsCx<'_> {
             _ if table.unsized_tail(pointee_peeled).is_some() => {
                 let d = jsast::member(p_id.clone(), mires_jsast::ptr::PTR);
                 let d = if fat_is_ref {
-                    jsast::rt_call("box", vec![d])
+                    call_rt(ShimHelper::Box, vec![d])
                 } else {
                     d
                 };
@@ -1054,7 +1044,7 @@ impl JsCx<'_> {
                 self.ptr_addr(pointee, raw)
             }
             None if matches!(value::kind(table, from), Some(TypeKind::FnPtr { .. })) => {
-                jsast::rt_call("addr", vec![value, jsast::num(1.0)])
+                call_rt(ShimHelper::Addr, vec![value, jsast::num(1.0)])
             }
             None => value,
         }
@@ -1065,12 +1055,12 @@ impl JsCx<'_> {
     /// (such as `$n._0` from `niche_to_scalar` or a wrapper field) as the pointee's container.
     fn ref_value_to_raw(&self, pointee: TypeId, reference: Expr) -> Expr {
         if self.table.unsized_tail(pointee).is_some() {
-            return jsast::rt_call("tail_raw", vec![reference]);
+            return call_rt(ShimHelper::TailRaw, vec![reference]);
         }
         if !value::is_slot_pointee(self.table, pointee) || !self.table.is_indirect(pointee) {
             return reference;
         }
-        jsast::rt_call("box", vec![reference])
+        call_rt(ShimHelper::Box, vec![reference])
     }
 
     /// Strips every single-non-ZST-field wrapper off a value.
@@ -1152,9 +1142,12 @@ impl JsCx<'_> {
         };
         let peeled = table.peeled(to);
         let Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            niche: Some(niche),
+            kind:
+                AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Niche(niche),
+                    ..
+                },
             ..
         }) = value::kind(table, peeled)
         else {
@@ -1243,9 +1236,12 @@ impl JsCx<'_> {
         };
         let peeled = table.peeled(from);
         let Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            niche: Some(niche),
+            kind:
+                AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Niche(niche),
+                    ..
+                },
             ..
         }) = value::kind(table, peeled)
         else {
@@ -1331,7 +1327,7 @@ enum PairAggKind {
 
 fn is_word_scalar_or_thin_ptr(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> bool {
     match ReprClass::of(table, ty) {
-        ReprClass::Pointer(true) => true,
+        ReprClass::Pointer(PtrWidth::Thin) => true,
         ReprClass::Int(r) => r.bits == POINTER_BITS,
         _ => false,
     }
@@ -1339,7 +1335,7 @@ fn is_word_scalar_or_thin_ptr(table: &rcgjs_object::jir::types::TypeTable, ty: T
 
 fn word_slot_can_unpack(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> bool {
     match ReprClass::of(table, ty) {
-        ReprClass::Pointer(true) => {
+        ReprClass::Pointer(PtrWidth::Thin) => {
             value::is_raw(table, ty)
                 || matches!(
                     value::kind(table, table.peeled(ty)),
@@ -1357,7 +1353,7 @@ fn pair_word_aggregate(
 ) -> Option<PairWordAggregate> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.meta.candidate.is_special_repr() {
+    if desc.candidate().is_special_repr() {
         return None;
     }
     let word_bytes = u64::from(POINTER_BITS / 8);
@@ -1407,16 +1403,12 @@ fn pair_word_aggregate(
             })
         }
         TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { fields, .. },
             ..
         } => {
-            let [variant] = variants.as_slice() else {
-                return None;
-            };
             let mut live = Vec::new();
             let mut zst_keys = Vec::new();
-            for f in &variant.fields {
+            for f in fields {
                 if table.is_zst(f.ty) {
                     zst_keys.push(f.key);
                 } else {
@@ -1460,7 +1452,7 @@ fn convert_word_from_ptr(
             r.repr,
             r.signed,
             r.bits,
-            jsast::rt_call("addr", vec![expr, jsast::num(elem_size as f64)]),
+            call_rt(ShimHelper::Addr, vec![expr, jsast::num(elem_size as f64)]),
         ),
         _ => expr,
     }
@@ -1476,7 +1468,7 @@ fn convert_word_from_meta(
             r.repr,
             r.signed,
             r.bits,
-            jsast::rt_call("addr", vec![expr, jsast::num(1.0)]),
+            call_rt(ShimHelper::Addr, vec![expr, jsast::num(1.0)]),
         ),
         _ => expr,
     }
@@ -1557,7 +1549,7 @@ fn is_zombie_expr(expr: &Expr) -> bool {
 /// (`value.rs::direct_tag`).
 fn direct_tag(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> Option<(u32, bool)> {
     match table.enum_repr(table.peeled(ty))? {
-        EnumRepr::Number { bits, signed } => Some((bits, signed)),
+        EnumRepr::Number { width, signed } => Some((width.bits(), signed)),
         _ => None,
     }
 }
@@ -1635,7 +1627,7 @@ fn scalar_array_info(
             },
         }),
         TypeKind::RawPointer { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some(ScalarArrayInfo {
                 count,
@@ -1648,7 +1640,7 @@ fn scalar_array_info(
             })
         }
         TypeKind::Reference { pointee, .. }
-            if table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+            if table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some(ScalarArrayInfo {
                 count,
@@ -1688,12 +1680,12 @@ fn int64_pair_tuple(
 }
 
 /// Shared `__rt` scratch TypedArray view for ES2018-safe 32/64-bit float/int bit-casts.
-fn scratch_bit_cast_view(ctor: &str) -> Option<&'static str> {
+fn scratch_bit_cast_view(ctor: &str) -> Option<ShimHelper> {
     match ctor {
-        "Float32Array" => Some("_bc_f32"),
-        "Uint32Array" => Some("_bc_u32"),
-        "Int32Array" => Some("_bc_i32"),
-        "Float64Array" => Some("_bc_f64"),
+        "Float32Array" => Some(ShimHelper::BcF32),
+        "Uint32Array" => Some(ShimHelper::BcU32),
+        "Int32Array" => Some(ShimHelper::BcI32),
+        "Float64Array" => Some(ShimHelper::BcF64),
         _ => None,
     }
 }
@@ -1714,10 +1706,10 @@ fn bit_cast(from: &str, to: &str, value: Expr, optimized: bool) -> Expr {
         {
             return jsast::seq(vec![
                 jsast::assign(
-                    jsast::index(jsast::member(jsast::id("__rt"), from_view), jsast::num(0)),
+                    jsast::AssignTarget::index(rt_member_expr(from_view), jsast::num(0)),
                     value,
                 ),
-                jsast::index(jsast::member(jsast::id("__rt"), to_view), jsast::num(0)),
+                jsast::index(rt_member_expr(to_view), jsast::num(0)),
             ]);
         }
     }
@@ -1767,7 +1759,7 @@ impl JsCx<'_> {
                 };
                 self.ptr_addr(pointee, raw)
             }
-            None => jsast::rt_call("addr", vec![read, jsast::num(1.0)]),
+            None => call_rt(ShimHelper::Addr, vec![read, jsast::num(1.0)]),
         };
         jsast::u32_wrap(address)
     }
@@ -1994,6 +1986,13 @@ struct Repr {
     bits: u32,
 }
 
+/// Whether a pointer carries metadata (wide/fat) or is a single word (thin).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PtrWidth {
+    Thin,
+    Wide,
+}
+
 /// How a value is represented, at the granularity a transmute cares about.
 #[derive(Clone, Copy)]
 enum ReprClass {
@@ -2001,8 +2000,7 @@ enum ReprClass {
     Float(u32),
     Bool,
     Char,
-    /// A pointer, with whether it is thin.
-    Pointer(bool),
+    Pointer(PtrWidth),
     Other,
 }
 
@@ -2019,14 +2017,19 @@ impl ReprClass {
         match value::kind(table, peeled) {
             Some(TypeKind::Bool) => ReprClass::Bool,
             Some(TypeKind::Char) => ReprClass::Char,
-            Some(TypeKind::Float { bits }) => ReprClass::Float(*bits),
-            Some(TypeKind::FnPtr { .. }) => ReprClass::Pointer(true),
+            Some(TypeKind::Float(width)) => ReprClass::Float(width.bits()),
+            Some(TypeKind::FnPtr { .. }) => ReprClass::Pointer(PtrWidth::Thin),
             Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
                 let peeled_pointee = table.peeled(*pointee);
-                let thin = table
+                let width = if table
                     .get(peeled_pointee)
-                    .is_some_and(|d| d.layout.sized || matches!(d.kind, TypeKind::Foreign(_)));
-                ReprClass::Pointer(thin)
+                    .is_some_and(|d| d.layout.is_sized() || matches!(d.kind, TypeKind::Foreign(_)))
+                {
+                    PtrWidth::Thin
+                } else {
+                    PtrWidth::Wide
+                };
+                ReprClass::Pointer(width)
             }
             _ => ReprClass::Other,
         }
@@ -2040,15 +2043,14 @@ mod type_id_tests {
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, BodyKind, BodySemantic, CastKind, ConstTree, DefinitionId,
+        AbiSignature, Body, BodySemantic, CastKind, ConstTree, DefinitionId, FnBody,
         GlobalReference, ItemId, Signature,
     };
-    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        TypeId, TypeKind, VariantDescriptor,
     };
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
     use rcgjs_object::opts::{EcmaTarget, Opts};
     use structurizer::Region;
 
@@ -2082,17 +2084,7 @@ mod type_id_tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.clamp(1, 4)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: size == 0,
@@ -2102,7 +2094,6 @@ mod type_id_tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2111,16 +2102,13 @@ mod type_id_tests {
     }
 
     fn int_desc(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-        let mut d = base_desc(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-        d.js.int = Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        });
+        let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let mut d = base_desc(
+            id,
+            TypeKind::Integer { signed, width },
+            u64::from(width.bytes()),
+        );
+        d.js.int = Some(IntFacts { signed, width });
         d
     }
 
@@ -2174,20 +2162,15 @@ mod type_id_tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: type_id_name,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(data_key),
                         ty: PTR_ARRAY,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
         );
@@ -2219,9 +2202,7 @@ mod type_id_tests {
 
         interns.intern_type(raw_ptr_desc(RAW_PTR_UNIT, RAW_UNIT, PointerForm::Thin));
         let mut slice_ptr = base_desc(SLICE_PTR_UNIT, TypeKind::Slice(RAW_UNIT), 0);
-        slice_ptr.layout.sized = false;
-        slice_ptr.layout.size = None;
-        slice_ptr.layout.zst = false;
+        slice_ptr.layout = LayoutFacts::unknown(false);
         slice_ptr.js.is_indirect = true;
         interns.intern_type(slice_ptr);
         interns.intern_type(raw_ptr_desc(
@@ -2265,9 +2246,7 @@ mod type_id_tests {
             },
             0,
         );
-        dyn_err.layout.sized = false;
-        dyn_err.layout.size = None;
-        dyn_err.layout.zst = false;
+        dyn_err.layout = LayoutFacts::unknown(false);
         dyn_err.js.is_indirect = true;
         interns.intern_type(dyn_err);
 
@@ -2279,9 +2258,7 @@ mod type_id_tests {
             },
             0,
         );
-        dyn_err_ss.layout.sized = false;
-        dyn_err_ss.layout.size = None;
-        dyn_err_ss.layout.zst = false;
+        dyn_err_ss.layout = LayoutFacts::unknown(false);
         dyn_err_ss.js.is_indirect = true;
         interns.intern_type(dyn_err_ss);
 
@@ -2313,40 +2290,14 @@ mod type_id_tests {
                 plan.inline.insert(v);
             }
         }
-        let body = Body {
+        let body = Body::Function(FnBody {
             item: func.item,
-            kind: BodyKind::Function {
-                locals: rcgjs_object::index_vec::IndexVec::new(),
-                blocks: rcgjs_object::index_vec::IndexVec::new(),
-            },
+            locals: rcgjs_object::index_vec::IndexVec::new(),
+            blocks: rcgjs_object::index_vec::IndexVec::new(),
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-        };
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: name.to_owned(),
-                item: Some(func.item),
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), Some(func.item));
         let opts = Opts::default();
         let js_name = JsName::new(name.to_owned());
         let region = Region::Seq(vec![
@@ -2368,15 +2319,12 @@ mod type_id_tests {
             items: host::EMPTY_ITEMS,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &super::EMPTY_VTABLES,
-            spills: &[],
-            abi: None,
-            final_lowering: false,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            bigints: None,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
             track_panic_unwind: false,
         };
         let lowered = function::lower(&input, func, &plan, region).expect("lowering failed");
@@ -2785,43 +2733,48 @@ mod type_id_tests {
                     local_hash: 1,
                 },
                 args: vec![char_ty],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_none,
-                        fields: vec![],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    },
-                    VariantDescriptor {
-                        name: s_some,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(k_0),
-                            ty: char_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    },
-                ],
-                niche: Some(rcgjs_object::jir::types::Niche {
-                    untagged_variant: 1,
-                    niche_field: vec![0],
-                    niche_start: 0,
-                    valid_range: (1, 0x10_ffff),
-                }),
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: vec![],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(k_0),
+                                ty: char_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::Niche(
+                        rcgjs_object::jir::types::Niche {
+                            untagged_variant: 1,
+                            niche_field: vec![0],
+                            niche_start: 0,
+                            valid_range: (1, 0x10_ffff),
+                        },
+                    ),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
-        d_opt.js.enum_repr = Some(rcgjs_object::jir::types::EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        });
+        d_opt.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        let opt_id = d_opt.id;
         interns.intern_type(d_opt);
+        interns.types.set_specialized_enum_repr(
+            opt_id,
+            rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
 
         // Box<MaybeUninit<Node>, &Global> -> Box<Node, &Global>
         interns.intern_type(int_desc(node_ty, false, 32));
@@ -2829,7 +2782,7 @@ mod type_id_tests {
             mu_node_ty,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         );
@@ -2888,16 +2841,11 @@ mod type_id_tests {
                         local_hash: 2,
                     },
                     args: vec![],
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: s_box,
                         fields: fields.clone(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 8,
             );
@@ -3018,16 +2966,11 @@ mod type_id_tests {
                     local_hash: 3,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_ident,
                     fields: ident_fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
         );
@@ -3072,16 +3015,11 @@ mod type_id_tests {
                     local_hash: 4,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_inner,
                     fields: inner_fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
         );
@@ -3108,16 +3046,11 @@ mod type_id_tests {
                     local_hash: 5,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_outer,
                     fields: outer_fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
         );
@@ -3377,7 +3310,7 @@ mod type_id_tests {
             },
             0,
         );
-        d_dyn.layout.sized = false;
+        d_dyn.layout = LayoutFacts::unknown(false);
         interns.intern_type(d_dyn);
 
         let mut d_pdyn = base_desc(
@@ -3414,16 +3347,11 @@ mod type_id_tests {
                     local_hash: 704,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_repr,
                     fields: fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
         );
@@ -3507,7 +3435,7 @@ mod type_id_tests {
             u32_ty,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
         ));
@@ -3527,16 +3455,11 @@ mod type_id_tests {
                     local_hash: 711,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_expr,
                     fields: expr_fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -3554,20 +3477,15 @@ mod type_id_tests {
                     local_hash: 712,
                 },
                 args: vec![expr_ty],
-                form: NominalForm::Union,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Union {
                     name: s_mu,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(k_mu),
                         ty: expr_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -3690,20 +3608,15 @@ mod type_id_tests {
                     local_hash: 722,
                 },
                 args: vec![arr4_ty],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_unalign,
                     fields: vec![FieldDescriptor {
                         key: k_zero,
                         ty: arr4_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -3728,8 +3641,7 @@ mod type_id_tests {
                     local_hash: 724,
                 },
                 args: vec![unalign_arr4_ty, arr4_ty],
-                form: NominalForm::Union,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Union {
                     name: s_trans,
                     fields: vec![
                         FieldDescriptor {
@@ -3743,12 +3655,8 @@ mod type_id_tests {
                             offset: 0,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
@@ -3763,8 +3671,7 @@ mod type_id_tests {
                     local_hash: 725,
                 },
                 args: vec![arr4_ty, u32_ty],
-                form: NominalForm::Union,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Union {
                     name: s_trans,
                     fields: vec![
                         FieldDescriptor {
@@ -3778,12 +3685,8 @@ mod type_id_tests {
                             offset: 0,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );

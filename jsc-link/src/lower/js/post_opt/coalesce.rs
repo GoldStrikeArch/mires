@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit};
+use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit};
 
 use super::super::ast_util::{
     math_member, rename_idents_local_stmts, visit_local_writes_stmts_with, FunctionSafetyScan,
@@ -380,7 +380,7 @@ impl<'a> LivenessScan<'a> {
         cases: &[jsast::SwitchCase],
         live: LocalBitSet,
     ) -> LocalBitSet {
-        let has_default = cases.iter().any(|c| c.tests.is_empty());
+        let has_default = cases.iter().any(jsast::SwitchCase::is_default);
         self.unlabeled_break.push(live.clone());
         let mut fallthrough = live.clone();
         let mut dispatch = if has_default {
@@ -389,11 +389,14 @@ impl<'a> LivenessScan<'a> {
             live
         };
         for c in cases.iter().rev() {
-            let case_in = self.walk_stmts(&c.body, fallthrough);
+            let case_in = self.walk_stmts(c.body(), fallthrough);
             fallthrough = case_in.clone();
             dispatch.union_with(&case_in);
-            for t in c.tests.iter().rev() {
-                self.walk_expr(t, &mut dispatch);
+            if let jsast::SwitchCase::Cases { first, rest, .. } = c {
+                for t in rest.iter().rev() {
+                    self.walk_expr(t, &mut dispatch);
+                }
+                self.walk_expr(first, &mut dispatch);
             }
         }
         self.unlabeled_break.pop();
@@ -450,10 +453,7 @@ impl<'a> LivenessScan<'a> {
                 merged
             }
             Stmt::Labeled(lbl, inner) => {
-                if matches!(
-                    inner.as_ref(),
-                    Stmt::While(..) | Stmt::LoopForever(None, ..)
-                ) {
+                if matches!(inner.as_ref(), Stmt::While(..) | Stmt::LoopForever(..)) {
                     return self.walk_stmt(inner, live, Some(lbl.as_str()));
                 }
                 let prev = self.labeled_break.insert(lbl.clone(), live.clone());
@@ -461,10 +461,7 @@ impl<'a> LivenessScan<'a> {
                 restore_label(&mut self.labeled_break, lbl, prev);
                 out
             }
-            Stmt::LoopForever(own_lbl, stmts) => {
-                let lbl = own_lbl.as_deref().or(outer_label);
-                self.walk_loop_forever(lbl, stmts, live)
-            }
+            Stmt::LoopForever(stmts) => self.walk_loop_forever(outer_label, stmts, live),
             Stmt::While(cond, stmts) => self.walk_while(outer_label, cond, stmts, live),
             Stmt::Switch(disc, cases) => self.walk_switch(disc, cases, live),
             Stmt::TryCatch {
@@ -498,6 +495,17 @@ impl<'a> LivenessScan<'a> {
         }
     }
 
+    fn walk_assign_target_subexprs(&mut self, target: &AssignTarget, live: &mut LocalBitSet) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member(o, _) => self.walk_expr(o, live),
+            AssignTarget::Index(o, i) => {
+                self.walk_expr(i, live);
+                self.walk_expr(o, live);
+            }
+        }
+    }
+
     fn walk_expr(&mut self, expr: &Expr, live: &mut LocalBitSet) {
         match expr {
             Expr::Ident(n) => {
@@ -506,7 +514,7 @@ impl<'a> LivenessScan<'a> {
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if let Some(&idx) = self.cand_idx.get(n) {
                         self.graph.add_def(idx, live, &self.handler_live);
                         live.clear(idx);
@@ -515,11 +523,11 @@ impl<'a> LivenessScan<'a> {
                 } else {
                     // Non-ident LHS (`arr[i] = rhs`, `obj.p = rhs`): JS evaluates LHS before RHS.
                     self.walk_expr(rhs, live);
-                    self.walk_expr(lhs, live);
+                    self.walk_assign_target_subexprs(lhs, live);
                 }
             }
             Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
+                if let AssignTarget::Ident(n) = lhs {
                     if let Some(&idx) = self.cand_idx.get(n) {
                         self.graph.add_def(idx, live, &self.handler_live);
                         self.walk_expr(rhs, live);
@@ -529,7 +537,7 @@ impl<'a> LivenessScan<'a> {
                     }
                 } else {
                     self.walk_expr(rhs, live);
-                    self.walk_expr(lhs, live);
+                    self.walk_assign_target_subexprs(lhs, live);
                 }
             }
             Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
@@ -555,10 +563,10 @@ impl<'a> LivenessScan<'a> {
                 self.walk_expr(i, live);
                 self.walk_expr(o, live);
             }
-            Expr::Member(o, _) | Expr::Unary(_, o) | Expr::Spread(o) => self.walk_expr(o, live),
+            Expr::Member(o, _) | Expr::Unary(_, o) => self.walk_expr(o, live),
             Expr::Call(c, args) | Expr::New(c, args) => {
                 for a in args.iter().rev() {
-                    self.walk_expr(a, live);
+                    self.walk_expr(a.expr(), live);
                 }
                 self.walk_expr(c, live);
             }
@@ -567,7 +575,12 @@ impl<'a> LivenessScan<'a> {
                     self.walk_expr(v, live);
                 }
             }
-            Expr::Array(items) | Expr::Seq(items) => {
+            Expr::Array(items) => {
+                for x in items.iter().rev() {
+                    self.walk_expr(x.expr(), live);
+                }
+            }
+            Expr::Seq(items) => {
                 for x in items.iter().rev() {
                     self.walk_expr(x, live);
                 }

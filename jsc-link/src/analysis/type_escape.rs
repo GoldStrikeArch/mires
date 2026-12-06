@@ -20,8 +20,8 @@ use std::ops::{BitOr, BitOrAssign};
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    Body, BodyKind, BodySemantic, Callee, Operand, OperandKind, Place, Projection, Rvalue,
-    StatementKind, Terminator, TypeId,
+    Body, BodySemantic, Callee, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
+    Terminator, TypeId,
 };
 use rcgjs_object::jir::types::{NominalAbi, PinnedBoundary, TypeDescriptor, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
@@ -31,6 +31,144 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{Func, OpKind};
 use crate::opts::Opts;
+
+/// Identity key for a borrowed [`TypeTable`] allocation during a single immutable pass.
+///
+/// Used solely to deduplicate per-table caches/indices across items sharing one `Arc<Interns>`
+/// without repeating raw pointer-to-`usize` casts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) struct TypeTableKey(usize);
+
+impl TypeTableKey {
+    /// Returns the identity key for `table`.
+    #[inline]
+    pub(crate) fn of(table: &TypeTable) -> Self {
+        Self(std::ptr::from_ref(table) as usize)
+    }
+}
+
+/// Identity key for a borrowed [`Interns`] allocation during a single immutable pass.
+///
+/// Used solely to deduplicate per-`Interns` traversals and caches across items sharing one
+/// `Arc<Interns>` without repeating raw pointer-to-`usize` casts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) struct InternsKey(usize);
+
+impl InternsKey {
+    /// Returns the identity key for `interns`.
+    #[inline]
+    pub(crate) fn of(interns: &Interns) -> Self {
+        Self(std::ptr::from_ref(interns) as usize)
+    }
+
+    /// Raw address value for bridging tables not yet migrated to [`InternsKey`].
+    #[inline]
+    pub(crate) const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Canonical finite-or-all set replacing correlated `(bool, BTreeSet<T>)` pairs where
+/// `All` absorbs every element and makes impossible states (saturated with stale items)
+/// unrepresentable.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TrackedSet<T> {
+    Specific(BTreeSet<T>),
+    All,
+}
+
+impl<T> Default for TrackedSet<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::Specific(BTreeSet::new())
+    }
+}
+
+impl<T: Ord> TrackedSet<T> {
+    /// Builds a [`TrackedSet`] from a legacy `(all, specific)` pair.
+    #[inline]
+    pub(crate) fn from_parts(all: bool, specific: BTreeSet<T>) -> Self {
+        if all {
+            Self::All
+        } else {
+            Self::Specific(specific)
+        }
+    }
+
+    /// Splits this set into `(all, specific)` for compatibility seams.
+    #[inline]
+    pub(crate) fn into_parts(self) -> (bool, BTreeSet<T>) {
+        match self {
+            Self::All => (true, BTreeSet::new()),
+            Self::Specific(set) => (false, set),
+        }
+    }
+
+    /// Returns `true` iff `self` is [`Self::All`] or contains `value`.
+    #[inline]
+    pub(crate) fn contains(&self, value: &T) -> bool {
+        match self {
+            Self::All => true,
+            Self::Specific(set) => set.contains(value),
+        }
+    }
+
+    /// Returns `true` iff `self` is [`Self::Specific`] with zero elements.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Specific(set) if set.is_empty())
+    }
+
+    /// Returns `true` iff `self` is saturated to [`Self::All`].
+    #[inline]
+    pub(crate) fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
+
+    /// Inserts `value` when still finite; no-op once saturated to [`Self::All`].
+    #[inline]
+    pub(crate) fn insert(&mut self, value: T) -> bool {
+        match self {
+            Self::All => false,
+            Self::Specific(set) => set.insert(value),
+        }
+    }
+
+    /// Saturates this set to [`Self::All`], releasing any finite backing storage.
+    #[inline]
+    pub(crate) fn saturate(&mut self) {
+        *self = Self::All;
+    }
+
+    /// Extends this set with an iterator of elements when still finite.
+    #[inline]
+    pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        if let Self::Specific(set) = self {
+            set.extend(iter);
+        }
+    }
+
+    /// Unions `other` into `self`, saturating to [`Self::All`] if either side is `All`.
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::All, _) => {}
+            (_, Self::All) => *self = Self::All,
+            (Self::Specific(dst), Self::Specific(src)) => dst.extend(src),
+        }
+    }
+
+    /// Returns the finite element slice iterator when [`Self::Specific`], or `None` when [`Self::All`].
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn as_specific(&self) -> Option<&BTreeSet<T>> {
+        match self {
+            Self::Specific(set) => Some(set),
+            Self::All => None,
+        }
+    }
+}
 
 /// Compact `Copy` bitmask of whole-program escape, boundary, and pinning facts for a [`TypeId`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -45,7 +183,7 @@ impl TypeEscapeFlags {
     pub(crate) const HOST_BOUNDARY: Self = Self(1 << 1);
     /// Descriptor carries `NominalAbi::C` (`#[repr(C)]`).
     pub(crate) const REPR_C: Self = Self(1 << 2);
-    /// Concrete type erased behind a `dyn Trait` vtable (`BodyKind::Vtable` or `ConstTree::Dyn`).
+    /// Concrete type erased behind a `dyn Trait` vtable (`Body::Vtable` or `ConstTree::Dyn`).
     pub(crate) const VTABLE_CONCRETE: Self = Self(1 << 3);
     /// Address taken via raw pointer, reference, or reborrow.
     pub(crate) const RAW_PTR_TAKEN: Self = Self(1 << 4);
@@ -246,12 +384,15 @@ impl TypeEscapeAudit {
         interns: &Interns,
         global: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
-        let roots = body
-            .signature
-            .arguments
-            .iter()
-            .copied()
-            .chain(std::iter::once(body.signature.result));
+        let mut roots = Vec::new();
+        match body {
+            Body::Function(fn_body) => {
+                roots.extend(fn_body.signature.arguments.iter().copied());
+                roots.push(fn_body.signature.result);
+            }
+            Body::Static(static_body) => roots.push(static_body.ty),
+            Body::Vtable(vtable) => roots.push(vtable.concrete),
+        }
         self.mark_closure_with(
             roots,
             flags,
@@ -329,7 +470,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
         };
 
         if repr_bodies.contains_key(name) {
-            if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+            if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                 audit.mark_closure_local(
                     body_mentioned_types(body),
                     TypeEscapeFlags::UNLOWERED_REF,
@@ -354,7 +495,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
 
         match item.kind {
             ItemKind::Alloc | ItemKind::Import | ItemKind::Const => {
-                if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+                if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                     let flags = if item.kind == ItemKind::Import {
                         TypeEscapeFlags::EXPORTED | TypeEscapeFlags::HOST_BOUNDARY
                     } else {
@@ -370,7 +511,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
                 continue;
             }
             ItemKind::Vtable => {
-                if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+                if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                     audit.mark_closure_local(
                         body_mentioned_types(body),
                         TypeEscapeFlags::VTABLE_CONCRETE,
@@ -386,7 +527,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
                 continue;
             }
             ItemKind::Static => {
-                if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+                if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                     if is_root_or_js_boundary_item(item, opts) {
                         audit.mark_closure_local(
                             body_mentioned_types(body),
@@ -394,7 +535,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
                             &interns.types,
                             Some(interns),
                         );
-                    } else if !matches!(body.kind, BodyKind::Static { .. }) {
+                    } else if !body.is_static() {
                         audit.mark_closure_local(
                             body_mentioned_types(body),
                             TypeEscapeFlags::STATIC_INIT,
@@ -414,7 +555,7 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
         }
 
         let Some(Ok(func)) = funcs.get(name) else {
-            if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
+            if let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) {
                 audit.mark_closure_local(
                     body_mentioned_types(body),
                     TypeEscapeFlags::UNLOWERED_REF,
@@ -460,10 +601,10 @@ pub(crate) fn audit_post_ssa_boundaries<F: std::borrow::Borrow<Func>, V>(
 /// Intrinsic descriptor-level escape flags (`REPR_C`, `HOST_BOUNDARY`, `UNSAFE_CELL`).
 pub(crate) fn descriptor_escape_flags(desc: &TypeDescriptor, interns: &Interns) -> TypeEscapeFlags {
     let mut flags = TypeEscapeFlags::NONE;
-    if desc.meta.abi == NominalAbi::C {
+    if desc.abi() == NominalAbi::C {
         flags.insert(TypeEscapeFlags::REPR_C);
     }
-    if desc.meta.boundary == PinnedBoundary::Host {
+    if desc.boundary() == PinnedBoundary::Host {
         flags.insert(TypeEscapeFlags::HOST_BOUNDARY);
     }
     if is_unsafe_cell_descriptor(desc, interns) {
@@ -488,34 +629,31 @@ pub(crate) const fn is_js_boundary_semantic(semantic: BodySemantic) -> bool {
 /// Whether `item` crosses the JS export/import/`.d.ts`/marshaling boundary.
 #[inline]
 pub(crate) fn is_js_boundary_item(item: &LinkItem) -> bool {
-    item.linkage.exported
+    item.linkage.is_exported()
         || item.kind == ItemKind::Import
         || item.dts.is_some()
         || item
             .jir
-            .body
-            .as_ref()
-            .is_some_and(|b| is_js_boundary_semantic(b.semantic))
+            .body()
+            .and_then(Body::semantic)
+            .is_some_and(is_js_boundary_semantic)
 }
 
-/// Whether `item` is either a JS boundary item or an explicit linker root in `opts.roots`.
+/// Whether `item` is either a JS boundary item or an explicit linker root in `opts.link.roots`.
 #[inline]
 pub(crate) fn is_root_or_js_boundary_item(item: &LinkItem, opts: &Opts) -> bool {
-    is_js_boundary_item(item) || opts.roots.iter().any(|r| r == item.name.as_str())
+    is_js_boundary_item(item) || opts.link.roots.iter().any(|r| r == item.name.as_str())
 }
 
-/// Merges every unique [`Interns::types`] descriptor table across `table` into one global map.
-pub(crate) fn build_global_type_map(
-    table: &BTreeMap<JsName, LinkItem>,
+/// Merges every unique [`Interns::types`] descriptor table across the given `interns` universes
+/// into one global map.
+pub(crate) fn build_global_type_map_from_interns<'a>(
+    interns: impl IntoIterator<Item = &'a Interns>,
 ) -> BTreeMap<TypeId, TypeDescriptor> {
     let mut out = BTreeMap::new();
-    let mut seen_interns: BTreeSet<usize> = BTreeSet::new();
-    for item in table.values() {
-        let Some(interns) = item.jir.interns() else {
-            continue;
-        };
-        let key = std::ptr::from_ref(interns) as usize;
-        if !seen_interns.insert(key) {
+    let mut seen_interns: BTreeSet<InternsKey> = BTreeSet::new();
+    for interns in interns {
+        if !seen_interns.insert(InternsKey::of(interns)) {
             continue;
         }
         for desc in interns.types.descriptors() {
@@ -523,6 +661,13 @@ pub(crate) fn build_global_type_map(
         }
     }
     out
+}
+
+/// Merges every unique [`Interns::types`] descriptor table across `table` into one global map.
+pub(crate) fn build_global_type_map(
+    table: &BTreeMap<JsName, LinkItem>,
+) -> BTreeMap<TypeId, TypeDescriptor> {
+    build_global_type_map_from_interns(table.values().filter_map(|item| item.jir.interns()))
 }
 
 /// Looks up `ty` in `local`, falling back to the merged `global` map.
@@ -537,19 +682,17 @@ pub(crate) fn lookup_desc<'a>(
 
 /// Exact cycle guard for short linear type-wrapper chains (`0..=8` inline without heap
 /// allocation, spilling to a [`BTreeSet`] only for unusually deep chains).
-pub(crate) struct TypeCycleGuard {
-    inline: [TypeId; 8],
-    inline_len: usize,
-    overflow: Option<BTreeSet<TypeId>>,
+pub(crate) enum TypeCycleGuard {
+    Inline { buf: [TypeId; 8], len: u8 },
+    Spill(BTreeSet<TypeId>),
 }
 
 impl Default for TypeCycleGuard {
     #[inline]
     fn default() -> Self {
-        Self {
-            inline: [TypeId(0); 8],
-            inline_len: 0,
-            overflow: None,
+        Self::Inline {
+            buf: [TypeId(0); 8],
+            len: 0,
         }
     }
 }
@@ -558,21 +701,24 @@ impl TypeCycleGuard {
     /// Records `ty` and returns `true` if it has not been seen yet.
     #[inline]
     pub(crate) fn insert(&mut self, ty: TypeId) -> bool {
-        if let Some(set) = &mut self.overflow {
-            return set.insert(ty);
+        match self {
+            Self::Spill(set) => set.insert(ty),
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if buf[..n].contains(&ty) {
+                    return false;
+                }
+                if n < buf.len() {
+                    buf[n] = ty;
+                    *len += 1;
+                    return true;
+                }
+                let mut set: BTreeSet<TypeId> = buf.iter().copied().collect();
+                set.insert(ty);
+                *self = Self::Spill(set);
+                true
+            }
         }
-        if self.inline[..self.inline_len].contains(&ty) {
-            return false;
-        }
-        if self.inline_len < self.inline.len() {
-            self.inline[self.inline_len] = ty;
-            self.inline_len += 1;
-            return true;
-        }
-        let mut set: BTreeSet<TypeId> = self.inline.into_iter().collect();
-        set.insert(ty);
-        self.overflow = Some(set);
-        true
     }
 }
 
@@ -669,16 +815,27 @@ pub(crate) fn for_each_child_type(
                 f(e);
             }
         }
-        TypeKind::Adt { args, variants, .. } => {
+        TypeKind::Adt { args, kind, .. } => {
             if full {
                 for &a in args {
                     f(a);
                 }
             }
-            for v in variants {
-                for field in &v.fields {
-                    f(field.ty);
+            match kind {
+                rcgjs_object::jir::types::AdtKind::Struct { fields, .. }
+                | rcgjs_object::jir::types::AdtKind::Union { fields, .. } => {
+                    for field in fields {
+                        f(field.ty);
+                    }
                 }
+                rcgjs_object::jir::types::AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for field in &v.fields {
+                            f(field.ty);
+                        }
+                    }
+                }
+                rcgjs_object::jir::types::AdtKind::Opaque => {}
             }
         }
         TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
@@ -686,24 +843,12 @@ pub(crate) fn for_each_child_type(
                 f(u);
             }
         }
-        TypeKind::Coroutine {
-            upvars,
-            saved_locals,
-            variants,
-            ..
-        } => {
-            for &u in upvars {
+        TypeKind::Coroutine(coro) => {
+            for &u in &coro.upvars {
                 f(u);
             }
-            for &(_, t) in saved_locals {
-                f(t);
-            }
-            if full {
-                for v in variants {
-                    for field in &v.fields {
-                        f(field.ty);
-                    }
-                }
+            for saved in coro.saved_locals.iter() {
+                f(saved.ty);
             }
         }
         TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
@@ -807,89 +952,100 @@ fn collect_place_types(place: &Place, out: &mut BTreeSet<TypeId>) {
 /// Collects every [`TypeId`] referenced directly by a single JIR-S [`Body`].
 pub(crate) fn body_mentioned_types(body: &Body) -> BTreeSet<TypeId> {
     let mut out = BTreeSet::new();
-    for &arg in &body.signature.arguments {
-        out.insert(arg);
-    }
-    out.insert(body.signature.result);
-    if let BodyKind::Vtable { concrete, .. } = &body.kind {
-        out.insert(*concrete);
-    }
-    if let Some((locals, blocks)) = body.as_function() {
-        for local in locals {
-            out.insert(local.ty);
+    match body {
+        Body::Static(static_body) => {
+            out.insert(static_body.ty);
         }
-        for block in blocks {
-            for stmt in &block.statements {
-                match &stmt.kind {
-                    StatementKind::Assign { destination, value } => {
-                        collect_place_types(destination, &mut out);
-                        match value {
-                            Rvalue::Use(op)
-                            | Rvalue::Unary { value: op, .. }
-                            | Rvalue::WrapUnsafeBinder(op) => {
-                                collect_operand_types(op, &mut out);
-                            }
-                            Rvalue::Repeat { value, .. } => collect_operand_types(value, &mut out),
-                            Rvalue::Reference { place, .. }
-                            | Rvalue::RawPointer { place, .. }
-                            | Rvalue::Discriminant(place)
-                            | Rvalue::CopyForDeref(place)
-                            | Rvalue::Reborrow { place, .. } => {
-                                collect_place_types(place, &mut out);
-                            }
-                            Rvalue::Cast { value, result, .. } => {
-                                collect_operand_types(value, &mut out);
-                                out.insert(*result);
-                            }
-                            Rvalue::Binary { left, right, .. } => {
-                                collect_operand_types(left, &mut out);
-                                collect_operand_types(right, &mut out);
-                            }
-                            Rvalue::Aggregate {
-                                result, operands, ..
-                            } => {
-                                out.insert(*result);
-                                for op in operands {
+        Body::Vtable(vtable) => {
+            out.insert(vtable.concrete);
+        }
+        Body::Function(fn_body) => {
+            for &arg in &fn_body.signature.arguments {
+                out.insert(arg);
+            }
+            out.insert(fn_body.signature.result);
+            for local in &fn_body.locals {
+                out.insert(local.ty);
+            }
+            for block in &fn_body.blocks {
+                for stmt in &block.statements {
+                    match &stmt.kind {
+                        StatementKind::Assign { destination, value } => {
+                            collect_place_types(destination, &mut out);
+                            match value {
+                                Rvalue::Use(op)
+                                | Rvalue::Unary { value: op, .. }
+                                | Rvalue::WrapUnsafeBinder(op) => {
                                     collect_operand_types(op, &mut out);
+                                }
+                                Rvalue::Repeat { value, .. } => {
+                                    collect_operand_types(value, &mut out);
+                                }
+                                Rvalue::Reference { place, .. }
+                                | Rvalue::RawPointer { place, .. }
+                                | Rvalue::Discriminant(place)
+                                | Rvalue::CopyForDeref(place)
+                                | Rvalue::Reborrow { place, .. } => {
+                                    collect_place_types(place, &mut out);
+                                }
+                                Rvalue::Cast { value, result, .. } => {
+                                    collect_operand_types(value, &mut out);
+                                    out.insert(*result);
+                                }
+                                Rvalue::Binary { left, right, .. } => {
+                                    collect_operand_types(left, &mut out);
+                                    collect_operand_types(right, &mut out);
+                                }
+                                Rvalue::Aggregate {
+                                    result, operands, ..
+                                } => {
+                                    out.insert(*result);
+                                    for op in operands {
+                                        collect_operand_types(op, &mut out);
+                                    }
                                 }
                             }
                         }
-                    }
-                    StatementKind::SetDiscriminant { place, .. } => {
-                        collect_place_types(place, &mut out);
-                    }
-                    StatementKind::Assume(op) => collect_operand_types(op, &mut out),
-                    StatementKind::CopyNonOverlapping {
-                        source,
-                        destination,
-                        count,
-                    } => {
-                        collect_operand_types(source, &mut out);
-                        collect_operand_types(destination, &mut out);
-                        collect_operand_types(count, &mut out);
-                    }
-                    StatementKind::StorageLive(_)
-                    | StatementKind::StorageDead(_)
-                    | StatementKind::Nop => {}
-                }
-            }
-            match &block.terminator {
-                Terminator::Call(call) => {
-                    collect_operand_types(&call.function, &mut out);
-                    for arg in &call.arguments {
-                        collect_operand_types(arg, &mut out);
-                    }
-                    collect_place_types(&call.destination, &mut out);
-                    if let Callee::Intrinsic { types, .. } = &call.callee {
-                        out.extend(types.iter().copied());
+                        StatementKind::SetDiscriminant { place, .. } => {
+                            collect_place_types(place, &mut out);
+                        }
+                        StatementKind::Assume(op) => collect_operand_types(op, &mut out),
+                        StatementKind::CopyNonOverlapping {
+                            source,
+                            destination,
+                            count,
+                        } => {
+                            collect_operand_types(source, &mut out);
+                            collect_operand_types(destination, &mut out);
+                            collect_operand_types(count, &mut out);
+                        }
+                        StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                        | StatementKind::Nop => {}
                     }
                 }
-                Terminator::Drop { place, .. } => collect_place_types(place, &mut out),
-                Terminator::Switch { discriminant, .. } => {
-                    collect_operand_types(discriminant, &mut out);
+                match &block.terminator {
+                    Terminator::Call(call) => {
+                        if let Some(function) = call.callee.indirect_function() {
+                            collect_operand_types(function, &mut out);
+                        }
+                        for arg in &call.arguments {
+                            collect_operand_types(arg, &mut out);
+                        }
+                        collect_place_types(&call.destination, &mut out);
+                        if let Callee::Intrinsic { types, .. } = &call.callee {
+                            out.extend(types.iter().copied());
+                        }
+                    }
+                    Terminator::Drop { place, .. } => collect_place_types(place, &mut out),
+                    Terminator::Switch { discriminant, .. } => {
+                        collect_operand_types(discriminant, &mut out);
+                    }
+                    Terminator::Assert { condition, .. } => {
+                        collect_operand_types(condition, &mut out);
+                    }
+                    _ => {}
                 }
-                Terminator::Assert { condition, .. } => collect_operand_types(condition, &mut out),
-                _ => {}
             }
         }
     }
@@ -935,8 +1091,7 @@ mod tests {
     use rcgjs_object::jir::interns::StrId;
     use rcgjs_object::jir::semantic::DefinitionId;
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, SigAbi, SigDescriptor,
-        TransparentField, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TransparentField,
     };
 
     fn base_facts(id: TypeId) -> JsFacts {
@@ -949,7 +1104,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -962,15 +1116,9 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..Default::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: base_facts(id),
         }
     }
@@ -999,24 +1147,10 @@ mod tests {
                     local_hash: id.0 as u64,
                 },
                 args,
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
-                    name,
-                    fields: fds,
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct { name, fields: fds },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..Default::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: base_facts(id),
         }
     }
@@ -1057,7 +1191,6 @@ mod tests {
             inputs: vec![t_fn_arg],
             output: t_fn_ret,
             abi: SigAbi::Rust,
-            spread_arity: None,
             track_caller: false,
             unwind: false,
         });
@@ -1066,7 +1199,6 @@ mod tests {
             name: None,
             kind: TypeKind::FnPtr { sig: sig_id },
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: base_facts(t_fn_ptr),
         };
         let wrap_desc = struct_desc(t_wrap, s_wrap, vec![t_phantom], vec![t_u32, t_fn_ptr]);
@@ -1180,11 +1312,50 @@ mod tests {
         let mut interns = Interns::new();
         let s_uc = interns.intern_str("UnsafeCell");
         let mut desc = struct_desc(TypeId(1), s_uc, Vec::new(), Vec::new());
-        desc.meta.abi = NominalAbi::C;
-        desc.meta.boundary = PinnedBoundary::Host;
+        desc.adt_meta_mut().unwrap().abi = NominalAbi::C;
+        desc.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
         let flags = descriptor_escape_flags(&desc, &interns);
         assert!(flags.contains(TypeEscapeFlags::REPR_C));
         assert!(flags.contains(TypeEscapeFlags::HOST_BOUNDARY));
         assert!(flags.contains(TypeEscapeFlags::UNSAFE_CELL));
+    }
+
+    #[test]
+    fn tracked_set_and_type_cycle_guard_invariants() {
+        let mut set: TrackedSet<u32> = TrackedSet::default();
+        assert!(set.is_empty());
+        assert!(!set.is_all());
+        assert!(!set.contains(&7));
+
+        assert!(set.insert(7));
+        assert!(!set.insert(7));
+        assert!(!set.is_empty());
+        assert!(set.contains(&7));
+        set.extend([8, 9]);
+        assert!(set.contains(&9));
+
+        set.saturate();
+        assert!(set.is_all());
+        assert!(!set.is_empty());
+        assert!(set.contains(&42));
+        assert!(!set.insert(42));
+        assert_eq!(set.as_specific(), None);
+
+        let mut other = TrackedSet::default();
+        other.insert(1);
+        other.merge(TrackedSet::All);
+        assert!(other.is_all());
+
+        let mut guard = TypeCycleGuard::default();
+        for i in 1u128..=8 {
+            assert!(guard.insert(TypeId(i)));
+            assert!(!guard.insert(TypeId(i)));
+        }
+        assert!(matches!(guard, TypeCycleGuard::Inline { len: 8, .. }));
+        assert!(guard.insert(TypeId(9)));
+        assert!(matches!(guard, TypeCycleGuard::Spill(_)));
+        assert!(!guard.insert(TypeId(1)));
+        assert!(!guard.insert(TypeId(9)));
+        assert!(guard.insert(TypeId(10)));
     }
 }

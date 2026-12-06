@@ -78,7 +78,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     });
 
     // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
-    if speed_first && !super::pass_disabled("loop_opt") {
+    if speed_first && !super::PassGroup::LoopOpt.is_disabled() {
         crate::profile::time("post_opt.hoist_props", || {
             loop_opt::hoist_loop_invariant_props(
                 body,

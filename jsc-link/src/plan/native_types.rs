@@ -25,20 +25,23 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use mires_jsast::jsast;
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BodyKind, BodySemantic, CallSemantic, Callee, ConstTree, DefinitionId, DropGlue,
-    GlobalReference, HostPayload, StandardOperation, VtableEntry,
+    Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DropGlue, GlobalReference,
+    HostPayload, StandardOperation, VtableMethod,
 };
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, FieldKey, NominalAbi, NominalForm, PinnedBoundary, RepresentationCandidate,
+    AdtKind, AllocatorIdentity, FieldKey, NominalAbi, PinnedBoundary, RepresentationCandidate,
     TypeId, TypeKind, TypeTable, TypeWalk,
 };
 
+use crate::analysis::type_escape::TypeTableKey;
 use crate::item::{JsName, LinkItem};
 use crate::link::lane::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
@@ -66,10 +69,9 @@ pub(crate) struct ReprOutcome {
     pub touched: BTreeSet<JsName>,
     /// The standard-operation / drop-glue items phase C prints instead of their `Func`.
     pub bodies: BTreeMap<JsName, NativeBody>,
-    /// True when at least one `BTreeMap`, `StdHashMap`, or `StdHashSet` type committed to native
-    /// JS lowering, so nested struct copies in `value::clone_expr_with` and
-    /// `ptr::try_inline_overwrite` guard against native map carriers.
-    pub has_native_map: bool,
+    /// Committed collection `TypeId`s paired with their [`NativeCollectionKind`] (single source
+    /// of truth for [`Self::has_native_map`]).
+    committed_collections: BTreeMap<TypeId, NativeCollectionKind>,
     /// Every collection and iterator `TypeId` whose runtime representation was committed to a
     /// native JS carrier (e.g. `Map`, `Set`, `{ a, i, e }`), so Phase B2 `abi_flat` never expands
     /// their baseline Rust struct fields.
@@ -77,6 +79,20 @@ pub(crate) struct ReprOutcome {
 }
 
 impl ReprOutcome {
+    /// True when at least one `BTreeMap`, `StdHashMap`, or `StdHashSet` type committed to native
+    /// JS lowering, so nested struct copies in `value::clone_expr_with` and
+    /// `ptr::try_inline_overwrite` guard against native map carriers.
+    pub(crate) fn has_native_map(&self) -> bool {
+        self.committed_collections.values().any(|kind| {
+            matches!(
+                kind,
+                NativeCollectionKind::BTreeMap
+                    | NativeCollectionKind::StdHashMap
+                    | NativeCollectionKind::StdHashSet
+            )
+        })
+    }
+
     /// What a lane retry falls back to: accounting kept, commit disowned.
     pub fn emptied(&self) -> ReprOutcome {
         let mut block = self.block.clone();
@@ -89,23 +105,88 @@ impl ReprOutcome {
         block.bytes_after = block.bytes_before;
         block.score_after = block.score_before;
         for decision in &mut block.decisions {
-            if decision.decline.is_none() && decision.chosen != "baseline" {
-                decision.chosen = "baseline".to_owned();
-                decision.decline = Some(
-                    "version.carrier-commit-rollback a phase-C decline emptied the plan".to_owned(),
-                );
-            }
+            decision.rollback_to_baseline(
+                "version.carrier-commit-rollback a phase-C decline emptied the plan",
+            );
         }
         for export in &mut block.exports {
-            export.chosen = "baseline".to_owned();
+            export.chosen = ReprChoice::BASELINE_LABEL.to_owned();
         }
         ReprOutcome {
             block,
             touched: BTreeSet::new(),
             bodies: BTreeMap::new(),
-            has_native_map: false,
+            committed_collections: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
         }
+    }
+}
+
+/// Canonical algebraic representation decision choice in `native_types`, replacing `"baseline"`
+/// string sentinels.
+enum ReprChoice {
+    Baseline(String),
+    Native(&'static str),
+}
+
+impl ReprChoice {
+    const BASELINE_LABEL: &'static str = "baseline";
+
+    fn alternatives(native_label: &'static str) -> Vec<String> {
+        vec![Self::BASELINE_LABEL.to_owned(), native_label.to_owned()]
+    }
+
+    fn into_decision(
+        self,
+        subject: String,
+        family: &'static str,
+        alternatives: Vec<String>,
+        items: BTreeSet<JsName>,
+    ) -> ReprDecision {
+        match self {
+            Self::Baseline(reason) => {
+                ReprDecision::declined(subject, family, reason, alternatives, items)
+            }
+            Self::Native(carrier) => {
+                ReprDecision::committed(subject, family, carrier, alternatives, items)
+            }
+        }
+    }
+}
+
+/// Lifecycle state of one candidate collection `TypeId` across discovery, legality screening, and
+/// the fixpoint — replacing parallel `all_seen_maps` / `conflicting_maps` / `active_maps` /
+/// `decline_reasons` / `collection_drop_glues` maps.
+enum MapPlanState {
+    /// Discovered in `live`, pending allocator/drop-glue legality screening.
+    Candidate,
+    /// Eligible and active in the fixpoint, carrying any resolved custom element `DropGlue`.
+    Active { drop_glue: Option<JsName> },
+    /// Disqualified up front or demoted during the fixpoint with its terminal decline reason.
+    Declined(String),
+}
+
+struct MapPlanEntry {
+    kind: NativeCollectionKind,
+    state: MapPlanState,
+}
+
+impl MapPlanEntry {
+    #[inline]
+    const fn is_active(&self) -> bool {
+        matches!(self.state, MapPlanState::Active { .. })
+    }
+
+    #[inline]
+    fn active_drop_glue(&self) -> Option<&JsName> {
+        match &self.state {
+            MapPlanState::Active { drop_glue } => drop_glue.as_ref(),
+            MapPlanState::Candidate | MapPlanState::Declined(_) => None,
+        }
+    }
+
+    fn decline(&mut self, reason: String) {
+        self.state = MapPlanState::Declined(reason);
     }
 }
 
@@ -140,15 +221,13 @@ struct CollectionIndex {
     /// Every supported collection method, `DropGlue(collection)`, iterator method, and
     /// `DropGlue(IntoIter)` item mapped to its owning collection `TypeId` and op kind.
     supported_map_items: BTreeMap<JsName, SupportedMapItem>,
-    /// Every candidate collection `TypeId` observed across `live`.
-    all_seen_maps: BTreeMap<TypeId, NativeCollectionKind>,
+    /// Single unified state table for every candidate collection `TypeId` observed across `live`.
+    maps: BTreeMap<TypeId, MapPlanEntry>,
     /// Iterator `TypeId` (`Iter`, `Keys`, `Values`, `IntoIter`) mapped to its unique owning
     /// collection `TypeId`.
     iter_to_map: BTreeMap<TypeId, TypeId>,
     /// `DropGlue(IntoIter)` items for `BTreeMap` whose body lowers as `BTreeMapIntoIterDrop`.
     into_iter_drop_glues: BTreeSet<JsName>,
-    /// Collection `TypeId`s disqualified up-front due to ambiguous iterator type ownership.
-    conflicting_maps: BTreeSet<TypeId>,
 }
 
 fn index_collection_items(
@@ -156,10 +235,9 @@ fn index_collection_items(
     live: &BTreeSet<JsName>,
 ) -> CollectionIndex {
     let mut supported_map_items: BTreeMap<JsName, SupportedMapItem> = BTreeMap::new();
-    let mut all_seen_maps: BTreeMap<TypeId, NativeCollectionKind> = BTreeMap::new();
+    let mut maps: BTreeMap<TypeId, MapPlanEntry> = BTreeMap::new();
     let mut iter_owners: BTreeMap<TypeId, BTreeSet<TypeId>> = BTreeMap::new();
     let mut btree_into_iter_tys: BTreeSet<TypeId> = BTreeSet::new();
-    let mut conflicting_maps: BTreeSet<TypeId> = BTreeSet::new();
 
     // Pass 1: index direct collection methods and `DropGlue(collection)` items, and record
     // iterator types produced by `BTreeMap` on `Global` maps.
@@ -167,24 +245,29 @@ fn index_collection_items(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
         if let Some(info) = classify_collection_item(item, interns, body) {
-            all_seen_maps.entry(info.map_ty).or_insert(info.kind);
+            maps.entry(info.map_ty).or_insert(MapPlanEntry {
+                kind: info.kind,
+                state: MapPlanState::Candidate,
+            });
             supported_map_items.insert(name.clone(), info);
             if info.kind == NativeCollectionKind::BTreeMap {
-                if let BodySemantic::Standard(op) = body.semantic {
-                    if op.is_btree_map_iter_producer()
-                        && interns
-                            .types
-                            .get(info.map_ty)
-                            .is_some_and(|d| d.meta.allocator == AllocatorIdentity::Global)
-                    {
-                        let iter_ty = interns.types.peeled(body.signature.result);
-                        iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
-                        if op == StandardOperation::BTreeMapIntoIter {
-                            btree_into_iter_tys.insert(iter_ty);
+                if let Some(fn_body) = body.as_fn() {
+                    if let BodySemantic::Standard(op) = fn_body.semantic {
+                        if op.is_btree_map_iter_producer()
+                            && interns
+                                .types
+                                .get(info.map_ty)
+                                .is_some_and(|d| d.allocator() == AllocatorIdentity::Global)
+                        {
+                            let iter_ty = interns.types.peeled(fn_body.signature.result);
+                            iter_owners.entry(iter_ty).or_default().insert(info.map_ty);
+                            if op == StandardOperation::BTreeMapIntoIter {
+                                btree_into_iter_tys.insert(iter_ty);
+                            }
                         }
                     }
                 }
@@ -197,7 +280,14 @@ fn index_collection_items(
         if owners.len() == 1 {
             iter_to_map.insert(iter_ty, *owners.iter().next().expect("non-empty"));
         } else {
-            conflicting_maps.extend(owners);
+            for owner in owners {
+                if let Some(entry) = maps.get_mut(&owner) {
+                    entry.decline(
+                        "legality.order-or-escape collection iterator shared by multiple map types"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
 
@@ -211,13 +301,15 @@ fn index_collection_items(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+        let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
             continue;
         };
-        match body.semantic {
+        match fn_body.semantic {
             BodySemantic::Standard(op) if op.is_btree_map_iter_method() => {
                 if let Some(iter_ty) =
-                    btree_map_iter_ty_of_semantic(&interns.types, op, &body.signature)
+                    btree_map_iter_ty_of_semantic(&interns.types, op, &fn_body.signature)
                 {
                     if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
                         supported_map_items.insert(
@@ -231,7 +323,7 @@ fn index_collection_items(
                     }
                 }
             }
-            BodySemantic::DropGlue(dropped) => {
+            BodySemantic::DropGlue { ty: dropped, .. } => {
                 let iter_ty = interns.types.peeled(dropped);
                 if btree_into_iter_tys.contains(&iter_ty) {
                     if let Some(&map_ty) = iter_to_map.get(&iter_ty) {
@@ -255,10 +347,9 @@ fn index_collection_items(
 
     CollectionIndex {
         supported_map_items,
-        all_seen_maps,
+        maps,
         iter_to_map,
         into_iter_drop_glues,
-        conflicting_maps,
     }
 }
 
@@ -310,28 +401,16 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     outcome.block.families = 2;
 
     // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
-    let index = index_collection_items(table, live);
+    let mut index = index_collection_items(table, live);
 
     // 1b. Resolve required element drop glues (for `StdHashMap` and `HostHashMap`) and
     //     default-allocator / iterator-conflict constraints before the fixpoint.
-    let mut active_maps: BTreeSet<TypeId> = BTreeSet::new();
-    let mut decline_reasons: BTreeMap<TypeId, String> = BTreeMap::new();
-    let mut collection_drop_glues: BTreeMap<TypeId, JsName> = BTreeMap::new();
-
-    for (&map_ty, &kind) in &index.all_seen_maps {
-        if !default_allocator && kind != NativeCollectionKind::HostHashMap {
-            decline_reasons.insert(
-                map_ty,
-                "legality.custom-allocator non-default global allocator".to_owned(),
-            );
+    for (&map_ty, entry) in &mut index.maps {
+        if !default_allocator && entry.kind != NativeCollectionKind::HostHashMap {
+            entry.decline("legality.custom-allocator non-default global allocator".to_owned());
             continue;
         }
-        if index.conflicting_maps.contains(&map_ty) {
-            decline_reasons.insert(
-                map_ty,
-                "legality.order-or-escape collection iterator shared by multiple map types"
-                    .to_owned(),
-            );
+        if matches!(entry.state, MapPlanState::Declined(_)) {
             continue;
         }
         let sample_interns = index
@@ -341,16 +420,13 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
             .filter_map(|(name, _)| table.get(name)?.jir.interns())
             .find(|interns| interns.types.get(map_ty).is_some());
         let Some(interns) = sample_interns else {
-            decline_reasons.insert(
-                map_ty,
-                "legality.missing-jir missing JIR interns".to_owned(),
-            );
+            entry.decline("legality.missing-jir missing JIR interns".to_owned());
             continue;
         };
 
-        match map::required_value_drop_ty(&interns.types, interns, kind, map_ty) {
+        match map::required_value_drop_ty(&interns.types, interns, entry.kind, map_ty) {
             Ok(None) => {
-                active_maps.insert(map_ty);
+                entry.state = MapPlanState::Active { drop_glue: None };
             }
             Ok(Some(raw_v_ty)) => {
                 let peeled_v_ty = interns.types.peeled(raw_v_ty);
@@ -360,15 +436,15 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
                     .or_else(|| cx.drop_glue.get(&peeled_v_ty))
                     .and_then(|g| live.get(g.as_str()).cloned());
                 if let Some(glue_name) = glue {
-                    collection_drop_glues.insert(map_ty, glue_name);
-                    active_maps.insert(map_ty);
+                    entry.state = MapPlanState::Active {
+                        drop_glue: Some(glue_name),
+                    };
                 } else {
-                    decline_reasons
-                        .insert(map_ty, decline_label(SemanticDecline::ElementDropRequired));
+                    entry.decline(decline_label(SemanticDecline::ElementDropRequired));
                 }
             }
             Err(decline) => {
-                decline_reasons.insert(map_ty, decline_label(decline));
+                entry.decline(decline_label(decline));
             }
         }
     }
@@ -381,6 +457,11 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     //    disqualified by user code or fails legality, demote it and re-run so its unreplaced
     //    bodies' callees are also audited.
     let (final_audit, final_map_items, validated_rewrites) = loop {
+        let active_maps: BTreeSet<TypeId> = index
+            .maps
+            .iter()
+            .filter_map(|(&ty, entry)| entry.is_active().then_some(ty))
+            .collect();
         let active_iter_types: BTreeMap<TypeId, TypeId> = index
             .iter_to_map
             .iter()
@@ -393,8 +474,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
             live,
             cx,
             &index.supported_map_items,
-            &active_maps,
-            &collection_drop_glues,
+            &index.maps,
         );
         let audit = audit_reachable_items(
             table,
@@ -415,13 +495,10 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
 
         let mut demoted = false;
         let mut next_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>> = BTreeMap::new();
-        let candidates: Vec<TypeId> = active_maps.iter().copied().collect();
-        for map_ty in candidates {
-            let kind = index.all_seen_maps[&map_ty];
+        for map_ty in active_maps {
+            let entry = index.maps.get_mut(&map_ty).expect("active map exists");
             if audit.disqualified_maps.contains(&map_ty) {
-                active_maps.remove(&map_ty);
-                decline_reasons.insert(
-                    map_ty,
+                entry.decline(
                     "legality.order-or-escape collection observed by unsupported operation or escape"
                         .to_owned(),
                 );
@@ -429,27 +506,26 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
                 continue;
             }
             let Some(items_for_map) = map_items.get(&map_ty) else {
-                active_maps.remove(&map_ty);
+                entry.decline("legality.unreachable-map no reachable collection ops".to_owned());
                 demoted = true;
                 continue;
             };
             match validate_collection_items(
                 table,
-                kind,
+                entry.kind,
                 map_ty,
                 items_for_map,
                 &index.supported_map_items,
                 &index.into_iter_drop_glues,
                 &audit,
-                collection_drop_glues.get(&map_ty),
+                entry.active_drop_glue(),
                 cx,
             ) {
                 Ok(rewrites) => {
                     next_rewrites.insert(map_ty, rewrites);
                 }
                 Err(reason) => {
-                    active_maps.remove(&map_ty);
-                    decline_reasons.insert(map_ty, reason);
+                    entry.decline(reason);
                     demoted = true;
                 }
             }
@@ -472,12 +548,10 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
 
     // 4. Commit surviving collection -> JS `Map` / `Set` plans and record decisions.
     commit_collections(
-        &index.all_seen_maps,
+        &index.maps,
         &index.iter_to_map,
         &final_map_items,
         &index.supported_map_items,
-        &active_maps,
-        &decline_reasons,
         validated_rewrites,
         &mut outcome,
     );
@@ -520,8 +594,8 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
 fn candidate_of(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandidate, TypeId)> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if desc.meta.candidate != RepresentationCandidate::None {
-        Some((desc.meta.candidate, peeled))
+    if desc.candidate() != RepresentationCandidate::None {
+        Some((desc.candidate(), peeled))
     } else {
         None
     }
@@ -545,8 +619,8 @@ fn deref_candidate(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandi
 /// disqualification predicate in a given `TypeTable`, re-visiting it cannot discover any new type.
 #[derive(Default)]
 struct AuditTypeMemo {
-    all_maps: HashMap<usize, HashSet<TypeId>>,
-    all_boxes: HashMap<usize, HashSet<TypeId>>,
+    all_maps: HashMap<TypeTableKey, HashSet<TypeId>>,
+    all_boxes: HashMap<TypeTableKey, HashSet<TypeId>>,
 }
 
 /// Visits `ty` and every non-ZST type transitively reachable via `TypeWalk::WithAdtArgs`, skipping
@@ -570,7 +644,7 @@ fn visit_types_with_memo(
         };
         // Zero-sized marker types (`PhantomData<BTreeMap<K, V>>`, `serde`'s `MapVisitor`, etc.)
         // carry no runtime value of their type arguments and must not disqualify `BTreeMap`/`Box`.
-        if descriptor.layout.zst {
+        if descriptor.layout.is_zst() {
             continue;
         }
         let mut push = |child: TypeId| {
@@ -590,11 +664,21 @@ fn visit_types_with_memo(
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 push(*pointee);
             }
-            TypeKind::Adt { args, variants, .. } => {
-                for variant in variants.iter().rev() {
-                    for field in variant.fields.iter().rev() {
-                        push(field.ty);
+            TypeKind::Adt { args, kind, .. } => {
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for field in fields.iter().rev() {
+                            push(field.ty);
+                        }
                     }
+                    AdtKind::Enum { variants, .. } => {
+                        for variant in variants.iter().rev() {
+                            for field in variant.fields.iter().rev() {
+                                push(field.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
                 }
                 for &arg in args.iter().rev() {
                     push(arg);
@@ -605,21 +689,11 @@ fn visit_types_with_memo(
                     push(upvar);
                 }
             }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                variants,
-                ..
-            } => {
-                for variant in variants.iter().rev() {
-                    for field in variant.fields.iter().rev() {
-                        push(field.ty);
-                    }
+            TypeKind::Coroutine(coro) => {
+                for saved in coro.saved_locals.iter().rev() {
+                    push(saved.ty);
                 }
-                for &(_, saved) in saved_locals.iter().rev() {
-                    push(saved);
-                }
-                for &upvar in upvars.iter().rev() {
+                for &upvar in coro.upvars.iter().rev() {
                     push(upvar);
                 }
             }
@@ -640,15 +714,12 @@ fn visit_types_with_memo(
 
 impl AuditTypeMemo {
     fn collect_boxes(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
-        let visited = self
-            .all_boxes
-            .entry(std::ptr::from_ref(table) as usize)
-            .or_default();
+        let visited = self.all_boxes.entry(TypeTableKey::of(table)).or_default();
         visit_types_with_memo(table, ty, visited, &mut |current| {
             let peeled = table.peeled(current);
             if table
                 .get(peeled)
-                .is_some_and(|desc| desc.meta.candidate == RepresentationCandidate::Box)
+                .is_some_and(|desc| desc.candidate() == RepresentationCandidate::Box)
             {
                 out.insert(peeled);
             }
@@ -656,10 +727,7 @@ impl AuditTypeMemo {
     }
 
     fn collect_collections(&mut self, table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
-        let visited = self
-            .all_maps
-            .entry(std::ptr::from_ref(table) as usize)
-            .or_default();
+        let visited = self.all_maps.entry(TypeTableKey::of(table)).or_default();
         visit_types_with_memo(table, ty, visited, &mut |current| {
             if let Some((_, id)) = map::collection_kind_of(table, current) {
                 out.insert(id);
@@ -683,8 +751,8 @@ fn is_box_raw_provenance_item(item: &LinkItem, interns: &Interns) -> bool {
 
 fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
     if matches!(
-        item.jir.body.as_ref().map(|b| b.semantic),
-        Some(BodySemantic::DropGlue(_))
+        item.jir.body().and_then(Body::semantic),
+        Some(BodySemantic::DropGlue { .. })
     ) {
         return true;
     }
@@ -705,9 +773,10 @@ fn classify_collection_item(
     body: &rcgjs_object::jir::semantic::Body,
 ) -> Option<SupportedMapItem> {
     let table = &interns.types;
-    let sig = &body.signature;
-    match body.semantic {
-        BodySemantic::DropGlue(dropped) => {
+    let fn_body = body.as_fn()?;
+    let sig = &fn_body.signature;
+    match fn_body.semantic {
+        BodySemantic::DropGlue { ty: dropped, .. } => {
             let (kind, map_ty) = map::collection_kind_of(table, dropped)?;
             return Some(SupportedMapItem {
                 kind,
@@ -777,7 +846,7 @@ fn classify_collection_item(
     let TypeKind::Adt { def, .. } = &table.get(map_ty)?.kind else {
         return None;
     };
-    if def.crate_id != body.item.definition.crate_id {
+    if def.crate_id != fn_body.item.definition.crate_id {
         return None;
     }
 
@@ -900,8 +969,7 @@ fn const_tree_is_map_free(
                 return true;
             }
             let Some(TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants,
+                kind: AdtKind::Enum { variants, .. },
                 ..
             }) = types.get(peeled).map(|d| &d.kind)
             else {
@@ -955,17 +1023,16 @@ fn const_tree_is_map_free(
                     )
                 }),
                 Some(TypeKind::Adt {
-                    form: NominalForm::Struct,
-                    variants,
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
                     ..
                 }) => {
-                    let Some(vdesc) = variants.first() else {
-                        return false;
-                    };
-                    if vdesc.fields.len() != fields.len() {
+                    if sfields.len() != fields.len() {
                         return false;
                     }
-                    fields.iter().zip(&vdesc.fields).all(|(f_tree, f_desc)| {
+                    fields.iter().zip(sfields).all(|(f_tree, f_desc)| {
                         const_tree_is_map_free(
                             f_tree,
                             types,
@@ -1026,36 +1093,33 @@ fn const_tree_is_map_free(
             )
         }
         ConstTree::Global {
-            target: GlobalReference::Function { .. },
+            target: GlobalReference::Function(_),
             offset: 0,
         } => true,
         ConstTree::Global {
-            target: GlobalReference::Static { link_name, .. },
+            target: GlobalReference::Static(stat),
             offset: 0,
         } => {
-            let Some(static_str) = interns.str(*link_name) else {
+            let Some(static_str) = interns.str(stat.link_name) else {
                 return false;
             };
             let Some(static_item) = table.get(static_str) else {
                 return false;
             };
-            let (Some(static_body), Some(static_interns)) =
-                (&static_item.jir.body, static_item.jir.interns())
-            else {
+            let (Some(static_body), Some(static_interns)) = (
+                static_item.jir.body().and_then(Body::as_static),
+                static_item.jir.interns(),
+            ) else {
                 return false;
             };
-            let BodyKind::Static {
-                init,
-                mutable: false,
-            } = &static_body.kind
-            else {
+            if static_body.mutable {
                 return false;
-            };
+            }
             const_tree_is_map_free(
-                init,
+                &static_body.init,
                 &static_interns.types,
                 static_interns,
-                static_body.signature.result,
+                static_body.ty,
                 table,
                 active_iter_types,
                 depth + 1,
@@ -1071,17 +1135,13 @@ fn collect_const_tree_links<'a>(
     out: &mut BTreeSet<&'a str>,
 ) {
     match tree {
-        ConstTree::Global {
-            target:
-                GlobalReference::Function { link_name, .. } | GlobalReference::Static { link_name, .. },
-            ..
+        ConstTree::Global { target, .. } => {
+            if let Some(s) = target.link_name().and_then(|id| interns.str(id)) {
+                out.insert(s);
+            }
         }
-        | ConstTree::StaticField {
-            target:
-                GlobalReference::Function { link_name, .. } | GlobalReference::Static { link_name, .. },
-            ..
-        } => {
-            if let Some(s) = interns.str(*link_name) {
+        ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+            if let Some(s) = interns.str(target.link_name) {
                 out.insert(s);
             }
         }
@@ -1094,7 +1154,10 @@ fn collect_const_tree_links<'a>(
         ConstTree::Reference(inner) => collect_const_tree_links(inner, interns, out),
         ConstTree::Aggregate(fields)
         | ConstTree::Variant { fields, .. }
-        | ConstTree::Slice(fields) => {
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => {
             for f in fields {
                 collect_const_tree_links(f, interns, out);
             }
@@ -1150,17 +1213,16 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
-    active_maps: &BTreeSet<TypeId>,
-    collection_drop_glues: &BTreeMap<TypeId, JsName>,
+    maps: &BTreeMap<TypeId, MapPlanEntry>,
 ) -> BTreeSet<JsName> {
-    let extra_roots = &cx.opts.roots;
+    let extra_roots = &cx.opts.link.roots;
     let heap = cx.heap;
     let drop_glue = cx.drop_glue;
     let mut queue: VecDeque<JsName> = live
         .iter()
         .filter(|name| {
             table.get(*name).is_some_and(|item| {
-                item.linkage.root || extra_roots.iter().any(|root| root == name.as_str())
+                item.linkage.is_root() || extra_roots.iter().any(|root| root == name.as_str())
             })
         })
         .cloned()
@@ -1172,7 +1234,8 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                 .filter(|name| {
                     !supported_map_items
                         .get(*name)
-                        .is_some_and(|info| active_maps.contains(&info.map_ty))
+                        .and_then(|info| maps.get(&info.map_ty))
+                        .is_some_and(MapPlanEntry::is_active)
                 })
                 .cloned(),
         );
@@ -1186,8 +1249,8 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
         // Replaced collection bodies do not execute their Rust internals, but still invoke any
         // resolved custom element `DropGlue`.
         if let Some(info) = supported_map_items.get(&name) {
-            if active_maps.contains(&info.map_ty) {
-                if let Some(glue) = collection_drop_glues.get(&info.map_ty) {
+            if let Some(entry) = maps.get(&info.map_ty).filter(|e| e.is_active()) {
+                if let Some(glue) = entry.active_drop_glue() {
                     if live.contains(glue) && seen.insert(glue.clone()) {
                         queue.push_back(glue.clone());
                     }
@@ -1221,27 +1284,29 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
             }
             continue;
         }
-        if let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) {
-            if let BodyKind::Vtable { entries, .. } = &body.kind {
-                for entry in entries {
-                    let link = match entry {
-                        VtableEntry::Drop(Some(r)) | VtableEntry::Method(r) => {
-                            interns.str(r.link_name)
-                        }
-                        VtableEntry::TraitVPtr(s) => interns.str(*s),
-                        VtableEntry::Drop(None)
-                        | VtableEntry::Size(_)
-                        | VtableEntry::Align(_)
-                        | VtableEntry::Vacant => None,
-                    };
-                    if let Some(target_str) = link {
-                        if let Some(target) = live.get(target_str) {
-                            if seen.insert(target.clone()) {
-                                queue.push_back(target.clone());
-                            }
+        if let (Some(vtable), Some(interns)) = (
+            item.jir.body().and_then(Body::as_vtable),
+            item.jir.interns(),
+        ) {
+            let mut enqueue_link = |link: Option<&str>| {
+                if let Some(target_str) = link {
+                    if let Some(target) = live.get(target_str) {
+                        if seen.insert(target.clone()) {
+                            queue.push_back(target.clone());
                         }
                     }
                 }
+            };
+            if let Some(drop_glue) = &vtable.drop_in_place {
+                enqueue_link(interns.str(drop_glue.link_name));
+            }
+            for method in &vtable.methods {
+                let link = match method {
+                    VtableMethod::Method(r) => interns.str(r.link_name),
+                    VtableMethod::TraitVPtr(s) => interns.str(*s),
+                    VtableMethod::Vacant => None,
+                };
+                enqueue_link(link);
             }
         }
         // Collect dead `typed_swap_nonoverlapping` intrinsic fallbacks (`core::ptr::swap_nonoverlapping`)
@@ -1271,14 +1336,18 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                             }
                         }
                         OpKind::Call {
-                            callee: Callee::Direct { link_name, .. },
-                            ..
-                        }
-                        | OpKind::Drop {
-                            glue: DropGlue::Direct { link_name, .. },
+                            callee: RCallee::Direct { link_name, .. },
                             ..
                         } => {
                             if let Some(s) = interns.str(*link_name) {
+                                live_in_func.insert(s);
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } => {
+                            if let Some(s) = interns.str(target.link_name) {
                                 live_in_func.insert(s);
                             }
                         }
@@ -1325,13 +1394,13 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
                 for op in block.all_ops() {
                     let direct_name = match &op.kind {
                         OpKind::Call {
-                            callee: Callee::Direct { link_name, .. },
-                            ..
-                        }
-                        | OpKind::Drop {
-                            glue: DropGlue::Direct { link_name, .. },
+                            callee: RCallee::Direct { link_name, .. },
                             ..
                         } => interns.str(*link_name),
+                        OpKind::Drop {
+                            glue: DropGlue::Direct(target),
+                            ..
+                        } => interns.str(target.link_name),
                         _ => None,
                     };
                     if let Some(target_str) = direct_name {
@@ -1402,27 +1471,37 @@ fn vtable_is_audited<F>(
     let Some(item) = table.get(vtable_name) else {
         return false;
     };
-    let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
-        return false;
-    };
-    let BodyKind::Vtable {
-        concrete, entries, ..
-    } = &body.kind
-    else {
+    let (Some(vtable), Some(interns)) = (
+        item.jir.body().and_then(Body::as_vtable),
+        item.jir.interns(),
+    ) else {
         return false;
     };
     let types = &interns.types;
-    let peeled = types.peeled(*concrete);
+    let peeled = types.peeled(vtable.concrete);
     if active_iter_types.contains_key(&peeled) {
         return false;
     }
-    for entry in entries {
-        match entry {
-            VtableEntry::Size(_)
-            | VtableEntry::Align(_)
-            | VtableEntry::Vacant
-            | VtableEntry::Drop(None) => {}
-            VtableEntry::Drop(Some(r)) | VtableEntry::Method(r) => {
+    if let Some(drop_glue) = &vtable.drop_in_place {
+        let Some(target_str) = interns.str(drop_glue.link_name) else {
+            return false;
+        };
+        if !item_is_audited_callable(
+            target_str,
+            table,
+            funcs,
+            reachable,
+            heap,
+            supported_map_items,
+            active_maps,
+        ) {
+            return false;
+        }
+    }
+    for method in &vtable.methods {
+        match method {
+            VtableMethod::Vacant => {}
+            VtableMethod::Method(r) => {
                 let Some(target_str) = interns.str(r.link_name) else {
                     return false;
                 };
@@ -1438,7 +1517,7 @@ fn vtable_is_audited<F>(
                     return false;
                 }
             }
-            VtableEntry::TraitVPtr(super_s) => {
+            VtableMethod::TraitVPtr(super_s) => {
                 let Some(super_str) = interns.str(*super_s) else {
                     return false;
                 };
@@ -1487,15 +1566,10 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
-        if let BodyKind::Vtable {
-            concrete,
-            trait_ref,
-            ..
-        } = body.kind
-        {
+        if let Some(vtable) = body.as_vtable() {
             let mut visited = BTreeSet::from([name.clone()]);
             if vtable_is_audited(
                 name,
@@ -1509,17 +1583,17 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                 &mut visited,
             ) {
                 audited_vtable_names.insert(name.clone());
-                audited_vtables.insert((concrete, trait_ref));
-                audited_vtables.insert((interns.types.peeled(concrete), trait_ref));
+                audited_vtables.insert((vtable.concrete, vtable.trait_ref));
+                audited_vtables.insert((interns.types.peeled(vtable.concrete), vtable.trait_ref));
             }
         }
     }
 
     let core_crate_id = table.values().find_map(|item| {
-        let body = item.jir.body.as_ref()?;
+        let body = item.jir.body()?;
         let interns = item.jir.interns()?;
         let (crate_name, _) = semantic_ops::item_origin_info(item, interns);
-        (crate_name == "core").then_some(body.item.definition.crate_id)
+        (crate_name == "core").then_some(body.item().definition.crate_id)
     });
 
     for name in reachable {
@@ -1533,14 +1607,9 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
 
         // Exported / root functions cannot change their ABI for native collections / iterators or
         // escape `Box` to host.
-        if item.linkage.exported || item.linkage.root {
-            if let Some(body) = &item.jir.body {
-                for &ty in body
-                    .signature
-                    .arguments
-                    .iter()
-                    .chain(std::iter::once(&body.signature.result))
-                {
+        if item.linkage.is_exported() || item.linkage.is_root() {
+            if let Some(body) = item.jir.body() {
+                let mut record_ty = |ty: TypeId| {
                     memo.collect_collections(types, ty, &mut audit.disqualified_maps);
                     collect_contained_iter_maps(
                         types,
@@ -1549,18 +1618,32 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                         active_iter_types,
                         &mut audit.disqualified_maps,
                     );
+                };
+                match body {
+                    Body::Function(fn_body) => {
+                        for &ty in fn_body
+                            .signature
+                            .arguments
+                            .iter()
+                            .chain(std::iter::once(&fn_body.signature.result))
+                        {
+                            record_ty(ty);
+                        }
+                    }
+                    Body::Static(static_body) => record_ty(static_body.ty),
+                    Body::Vtable(vtable) => record_ty(vtable.concrete),
                 }
             }
         }
 
         // `Box::into_raw` / `Box::from_raw` / `Box::leak` disqualifies that `Box<T>`.
         if is_box_raw_provenance_item(item, interns) {
-            if let Some(body) = &item.jir.body {
-                for &ty in body
+            if let Some(fn_body) = item.jir.body().and_then(Body::as_fn) {
+                for &ty in fn_body
                     .signature
                     .arguments
                     .iter()
-                    .chain(std::iter::once(&body.signature.result))
+                    .chain(std::iter::once(&fn_body.signature.result))
                 {
                     memo.collect_boxes(types, ty, &mut audit.disqualified_boxes);
                 }
@@ -1592,21 +1675,19 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
         let func: &Func = match funcs.get(name) {
             Some(Ok(func)) => func.borrow(),
             _ => {
-                if let Some(body) = &item.jir.body {
-                    if let BodyKind::Static {
-                        init,
-                        mutable: false,
-                    } = &body.kind
-                    {
-                        if const_tree_is_map_free(
-                            init,
-                            types,
-                            interns,
-                            body.signature.result,
-                            table,
-                            active_iter_types,
-                            0,
-                        ) {
+                if let Some(body) = item.jir.body() {
+                    if let Body::Static(static_body) = body {
+                        if !static_body.mutable
+                            && const_tree_is_map_free(
+                                &static_body.init,
+                                types,
+                                interns,
+                                static_body.ty,
+                                table,
+                                active_iter_types,
+                                0,
+                            )
+                        {
                             continue;
                         }
                     }
@@ -1615,13 +1696,7 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                     } else {
                         BTreeSet::new()
                     };
-                    for &ty in body
-                        .signature
-                        .arguments
-                        .iter()
-                        .chain(std::iter::once(&body.signature.result))
-                        .chain(body.function_locals().iter().map(|l| &l.ty))
-                    {
+                    let mut disqualify_ty = |ty: TypeId| {
                         memo.collect_collections(types, ty, &mut audit.disqualified_maps);
                         collect_contained_iter_maps(
                             types,
@@ -1630,16 +1705,21 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
                             active_iter_types,
                             &mut audit.disqualified_maps,
                         );
-                    }
-                    if let BodyKind::Vtable { concrete, .. } = body.kind {
-                        memo.collect_collections(types, concrete, &mut audit.disqualified_maps);
-                        collect_contained_iter_maps(
-                            types,
-                            concrete,
-                            TypeWalk::WithAdtArgs,
-                            active_iter_types,
-                            &mut audit.disqualified_maps,
-                        );
+                    };
+                    match body {
+                        Body::Function(fn_body) => {
+                            for &ty in fn_body
+                                .signature
+                                .arguments
+                                .iter()
+                                .chain(std::iter::once(&fn_body.signature.result))
+                                .chain(fn_body.locals.iter().map(|l| &l.ty))
+                            {
+                                disqualify_ty(ty);
+                            }
+                        }
+                        Body::Static(static_body) => disqualify_ty(static_body.ty),
+                        Body::Vtable(vtable) => disqualify_ty(vtable.concrete),
                     }
                     log_disqualify(
                         "non-func-or-vtable",
@@ -1687,13 +1767,18 @@ fn audit_reachable_items<F: std::borrow::Borrow<Func>>(
 }
 
 fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
-    let OpKind::Call { callee, host, .. } = &op.kind else {
+    let OpKind::Call {
+        callee, semantic, ..
+    } = &op.kind
+    else {
         return None;
     };
-    match host {
+    match semantic.host_payload() {
         Some(HostPayload::Map { marker }) => interns.str(*marker),
         None => match callee {
-            Callee::Direct { link_name, .. } => interns.str(*link_name)?.strip_prefix("rcgjs.map."),
+            RCallee::Direct { link_name, .. } => {
+                interns.str(*link_name)?.strip_prefix("rcgjs.map.")
+            }
             _ => None,
         },
         _ => None,
@@ -1762,7 +1847,7 @@ impl<'a> FuncUses<'a> {
             for &b_id in self.term_uses.get(v.0 as usize).into_iter().flatten() {
                 let term = &func.blocks[b_id].term;
                 match term {
-                    RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
                         if let RTerm::Switch { scrut, .. } = *term {
                             if scrut == v {
                                 return false;
@@ -1855,7 +1940,7 @@ fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueI
         for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
             let term = &func.blocks[b_id].term;
             match term {
-                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                RTerm::Goto(_) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
                     if let RTerm::Switch { scrut, .. } = *term {
                         if scrut == v {
                             return false;
@@ -2029,8 +2114,7 @@ fn is_fmt_argument_type(
     };
     let TypeKind::Adt {
         def,
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &desc.kind
     else {
@@ -2105,9 +2189,10 @@ fn formatter_is_audited_fn(
                 let Some(fmt_item) = table.get(link_name) else {
                     return false;
                 };
-                let (Some(fmt_body), Some(fmt_interns)) =
-                    (&fmt_item.jir.body, fmt_item.jir.interns())
-                else {
+                let (Some(fmt_body), Some(fmt_interns)) = (
+                    fmt_item.jir.body().and_then(Body::as_fn),
+                    fmt_item.jir.interns(),
+                ) else {
                     return false;
                 };
                 let sig = &fmt_body.signature;
@@ -2437,18 +2522,19 @@ fn audit_func(
                                     if f_ty.is_some_and(|t| types.is_zst(t)) {
                                         return true;
                                     }
-                                    let Some(OpKind::Call { callee, host, .. }) =
-                                        def_map.get(f.0 as usize).copied().flatten()
+                                    let Some(OpKind::Call {
+                                        callee, semantic, ..
+                                    }) = def_map.get(f.0 as usize).copied().flatten()
                                     else {
                                         return false;
                                     };
-                                    match host {
+                                    match semantic.host_payload() {
                                         Some(HostPayload::Map { marker }) => {
                                             interns.str(*marker) == Some("new")
                                         }
                                         None => matches!(
                                             callee,
-                                            Callee::Direct { link_name, .. }
+                                            RCallee::Direct { link_name, .. }
                                                 if interns.str(*link_name) == Some("rcgjs.map.new")
                                         ),
                                         _ => false,
@@ -2739,10 +2825,9 @@ fn audit_func(
                     callee,
                     args,
                     semantic,
-                    host,
                     ..
                 } => {
-                    if host.is_some() {
+                    if semantic.is_host() {
                         for &arg in args {
                             if let Some(ty) = val_ty(arg) {
                                 disqualify_all_maps(ty, memo, audit);
@@ -2756,7 +2841,7 @@ fn audit_func(
                         continue;
                     }
                     match callee {
-                        Callee::Direct { link_name, .. } => {
+                        RCallee::Direct { link_name, .. } => {
                             let target_info = interns
                                 .str(*link_name)
                                 .and_then(|s| supported_map_items.get(s))
@@ -2820,12 +2905,11 @@ fn audit_func(
                                 }
                             }
                         }
-                        Callee::Nop => {}
-                        Callee::Indirect { .. }
-                        | Callee::Virtual { .. }
-                        | Callee::Intrinsic { .. }
-                        | Callee::Runtime { .. }
-                        | Callee::Foreign { .. } => {
+                        RCallee::Nop => {}
+                        RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Foreign { .. } => {
                             for &arg in args {
                                 if let Some(ty) = val_ty(arg) {
                                     disqualify_all_maps(ty, memo, audit);
@@ -3008,7 +3092,7 @@ fn is_inlined_non_transparent_member_store(
                         cur_ty = *pointee;
                     }
                     TypeKind::Adt { args, .. }
-                        if desc.meta.candidate == RepresentationCandidate::Box =>
+                        if desc.candidate() == RepresentationCandidate::Box =>
                     {
                         let Some(&pointee) = args.first() else {
                             return false;
@@ -3043,14 +3127,14 @@ fn is_inlined_non_transparent_member_store(
             match &desc.kind {
                 TypeKind::Tuple(_) | TypeKind::Closure { .. } => true,
                 TypeKind::Adt {
-                    form: NominalForm::Struct,
+                    kind: AdtKind::Struct { .. },
                     ..
                 } => true,
                 TypeKind::Adt {
-                    form: NominalForm::Enum,
+                    kind: AdtKind::Enum { .. },
                     ..
                 } => !matches!(
-                    desc.js.enum_repr,
+                    types.enum_repr(cur_ty),
                     Some(
                         rcgjs_object::jir::types::EnumRepr::NullNiche { .. }
                             | rcgjs_object::jir::types::EnumRepr::SentinelNiche { .. }
@@ -3121,7 +3205,7 @@ fn check_path_field_into_map(
                     ty = pointee;
                 }
                 TypeKind::Adt { ref args, .. }
-                    if desc.meta.candidate == RepresentationCandidate::Box =>
+                    if desc.candidate() == RepresentationCandidate::Box =>
                 {
                     let Some(&pointee) = args.first() else {
                         return;
@@ -3167,55 +3251,51 @@ fn plan_box_drops(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+        let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
             continue;
         };
-        let BodySemantic::DropGlue(dropped) = body.semantic else {
+        let BodySemantic::DropGlue { ty: dropped, .. } = fn_body.semantic else {
             continue;
         };
         let Some(desc) = interns.types.get(dropped) else {
             continue;
         };
-        if desc.meta.candidate != RepresentationCandidate::Box {
+        if desc.candidate() != RepresentationCandidate::Box {
             continue;
         }
         outcome.block.candidates += 1;
         let subject = format!("{}/box-drop", name.as_str());
-        let alternatives = vec!["baseline".to_owned(), "native-box".to_owned()];
+        let alternatives = ReprChoice::alternatives("native-box");
         let items = BTreeSet::from([name.clone()]);
 
         if !default_allocator {
-            outcome.block.decisions.push(ReprDecision {
-                subject,
-                family: "box".to_owned(),
-                chosen: "baseline".to_owned(),
-                alternatives,
-                decline: Some("legality.custom-allocator non-default global allocator".to_owned()),
-                items,
-            });
+            outcome.block.decisions.push(
+                ReprChoice::Baseline(
+                    "legality.custom-allocator non-default global allocator".to_owned(),
+                )
+                .into_decision(subject, "box", alternatives, items),
+            );
             continue;
         }
         if audit
             .disqualified_boxes
             .contains(&interns.types.peeled(dropped))
         {
-            outcome.block.decisions.push(ReprDecision {
-                subject,
-                family: "box".to_owned(),
-                chosen: "baseline".to_owned(),
-                alternatives,
-                decline: Some(
+            outcome.block.decisions.push(
+                ReprChoice::Baseline(
                     "legality.raw-provenance Box observed via raw pointer or host boundary"
                         .to_owned(),
-                ),
-                items,
-            });
+                )
+                .into_decision(subject, "box", alternatives, items),
+            );
             continue;
         }
 
         let probe_cx = LowerCx {
-            semantic: body.semantic,
-            sig: &body.signature,
+            semantic: fn_body.semantic,
+            sig: &fn_body.signature,
             table: &interns.types,
             interns,
             element_glue: None,
@@ -3226,14 +3306,14 @@ fn plan_box_drops(
         let pointee_drop = match semantic_ops::drop::required_box_pointee_drop(&probe_cx) {
             Ok(drop_ty) => drop_ty,
             Err(decline) => {
-                outcome.block.decisions.push(ReprDecision {
-                    subject,
-                    family: "box".to_owned(),
-                    chosen: "baseline".to_owned(),
-                    alternatives,
-                    decline: Some(decline_label(decline)),
-                    items,
-                });
+                outcome.block.decisions.push(
+                    ReprChoice::Baseline(decline_label(decline)).into_decision(
+                        subject,
+                        "box",
+                        alternatives,
+                        items,
+                    ),
+                );
                 continue;
             }
         };
@@ -3241,14 +3321,10 @@ fn plan_box_drops(
             Some(ty) => match cx.drop_glue.get(&ty) {
                 Some(glue) => Some(JsName::new(glue.clone())),
                 None => {
-                    outcome.block.decisions.push(ReprDecision {
-                        subject,
-                        family: "box".to_owned(),
-                        chosen: "baseline".to_owned(),
-                        alternatives,
-                        decline: Some(decline_label(SemanticDecline::ElementDropRequired)),
-                        items,
-                    });
+                    outcome.block.decisions.push(
+                        ReprChoice::Baseline(decline_label(SemanticDecline::ElementDropRequired))
+                            .into_decision(subject, "box", alternatives, items),
+                    );
                     continue;
                 }
             },
@@ -3256,8 +3332,8 @@ fn plan_box_drops(
         };
 
         let lcx = LowerCx {
-            semantic: body.semantic,
-            sig: &body.signature,
+            semantic: fn_body.semantic,
+            sig: &fn_body.signature,
             table: &interns.types,
             interns,
             element_glue: element_glue.as_ref(),
@@ -3268,14 +3344,14 @@ fn plan_box_drops(
         let rewrite = match semantic_ops::rewrite(&lcx, &[Carrier::NativeBox]) {
             Ok(rewrite) => rewrite,
             Err(decline) => {
-                outcome.block.decisions.push(ReprDecision {
-                    subject,
-                    family: "box".to_owned(),
-                    chosen: "baseline".to_owned(),
-                    alternatives,
-                    decline: Some(decline_label(decline)),
-                    items,
-                });
+                outcome.block.decisions.push(
+                    ReprChoice::Baseline(decline_label(decline)).into_decision(
+                        subject,
+                        "box",
+                        alternatives,
+                        items,
+                    ),
+                );
                 continue;
             }
         };
@@ -3284,14 +3360,15 @@ fn plan_box_drops(
         outcome.block.planned += 1;
         outcome.block.cost_positive += 1;
         outcome.block.committed += 1;
-        outcome.block.decisions.push(ReprDecision {
-            subject,
-            family: "box".to_owned(),
-            chosen: "native-box".to_owned(),
-            alternatives,
-            decline: None,
-            items,
-        });
+        outcome
+            .block
+            .decisions
+            .push(ReprChoice::Native("native-box").into_decision(
+                subject,
+                "box",
+                alternatives,
+                items,
+            ));
         outcome.touched.insert(name.clone());
         outcome.bodies.insert(
             name.clone(),
@@ -3349,9 +3426,9 @@ fn map_has_owned_string_key(
                         .types
                         .get(interns.types.peeled(k_ty))
                         .is_some_and(|k| {
-                            k.meta.candidate == RepresentationCandidate::String
-                                && k.meta.allocator == AllocatorIdentity::Global
-                                && !k.layout.has_own_drop
+                            k.candidate() == RepresentationCandidate::String
+                                && k.allocator() == AllocatorIdentity::Global
+                                && !k.layout.has_own_drop()
                         });
                 }
             }
@@ -3425,19 +3502,21 @@ fn validate_collection_items(
         let Some(item) = table.get(name) else {
             return Err("legality.missing-item missing collection item".to_owned());
         };
-        let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
+        let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
             return Err("legality.missing-jir missing JIR body".to_owned());
         };
         let Some(info) = supported_map_items.get(name) else {
             return Err("legality.missing-item unclassified collection item".to_owned());
         };
         if let Some(desc) = interns.types.get(map_ty) {
-            if desc.meta.abi != NominalAbi::Rust
+            if desc.abi() != NominalAbi::Rust
                 || (kind == NativeCollectionKind::BTreeMap
-                    && desc.meta.allocator != AllocatorIdentity::Global)
-                || desc.meta.boundary != PinnedBoundary::None
-                || !desc.layout.sized
-                || desc.layout.zst
+                    && desc.allocator() != AllocatorIdentity::Global)
+                || desc.boundary() != PinnedBoundary::None
+                || !desc.layout.is_sized()
+                || desc.layout.is_zst()
             {
                 return Err(decline_label(SemanticDecline::WrongNativeType(
                     semantic_ops::SignatureSlot::Argument(0),
@@ -3447,11 +3526,11 @@ fn validate_collection_items(
         let semantic = if into_iter_drop_glues.contains(name) {
             BodySemantic::Standard(StandardOperation::BTreeMapIntoIterDrop)
         } else {
-            body.semantic
+            fn_body.semantic
         };
         let lcx = LowerCx {
             semantic,
-            sig: &body.signature,
+            sig: &fn_body.signature,
             table: &interns.types,
             interns,
             element_glue,
@@ -3491,21 +3570,16 @@ fn validate_collection_items(
     Ok(rewrites)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "commits validated native bodies and decision accounting"
-)]
 fn commit_collections(
-    all_seen_maps: &BTreeMap<TypeId, NativeCollectionKind>,
+    maps: &BTreeMap<TypeId, MapPlanEntry>,
     iter_to_map: &BTreeMap<TypeId, TypeId>,
     final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
     supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
-    active_maps: &BTreeSet<TypeId>,
-    decline_reasons: &BTreeMap<TypeId, String>,
     mut validated_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>>,
     outcome: &mut ReprOutcome,
 ) {
-    for (&map_ty, &kind) in all_seen_maps {
+    for (&map_ty, entry) in maps {
+        let kind = entry.kind;
         outcome.block.candidates += 1;
         let (prefix, native_label) = match kind {
             NativeCollectionKind::BTreeMap => ("btreemap", "native-map"),
@@ -3514,7 +3588,7 @@ fn commit_collections(
             NativeCollectionKind::HostHashMap => ("hostmap", "native-map"),
         };
         let subject = format!("{prefix}:{:032x}", map_ty.0);
-        let alternatives = vec!["baseline".to_owned(), native_label.to_owned()];
+        let alternatives = ReprChoice::alternatives(native_label);
         let item_set: BTreeSet<JsName> = final_map_items
             .get(&map_ty)
             .map(|items| items.iter().cloned().collect())
@@ -3526,34 +3600,28 @@ fn commit_collections(
                     .collect()
             });
 
-        if active_maps.contains(&map_ty) {
+        if entry.is_active() {
             if let Some(rewrites) = validated_rewrites.remove(&map_ty) {
                 outcome.block.legal += 1;
                 outcome.block.planned += 1;
                 outcome.block.cost_positive += 1;
                 outcome.block.committed += 1;
-                if matches!(
-                    kind,
-                    NativeCollectionKind::BTreeMap
-                        | NativeCollectionKind::StdHashMap
-                        | NativeCollectionKind::StdHashSet
-                ) {
-                    outcome.has_native_map = true;
-                }
+                outcome.committed_collections.insert(map_ty, kind);
                 outcome.committed_native_types.insert(map_ty);
                 for (&iter_ty, &owner) in iter_to_map {
                     if owner == map_ty {
                         outcome.committed_native_types.insert(iter_ty);
                     }
                 }
-                outcome.block.decisions.push(ReprDecision {
-                    subject,
-                    family: "map".to_owned(),
-                    chosen: native_label.to_owned(),
-                    alternatives,
-                    decline: None,
-                    items: item_set,
-                });
+                outcome
+                    .block
+                    .decisions
+                    .push(ReprChoice::Native(native_label).into_decision(
+                        subject,
+                        "map",
+                        alternatives,
+                        item_set,
+                    ));
                 for (name, body) in rewrites {
                     outcome.touched.insert(name.clone());
                     outcome.bodies.insert(name, body);
@@ -3562,18 +3630,21 @@ fn commit_collections(
             }
         }
 
-        let reason = decline_reasons
-            .get(&map_ty)
-            .cloned()
-            .unwrap_or_else(|| "legality.unreachable-map no reachable collection ops".to_owned());
-        outcome.block.decisions.push(ReprDecision {
-            subject,
-            family: "map".to_owned(),
-            chosen: "baseline".to_owned(),
-            alternatives,
-            decline: Some(reason),
-            items: item_set,
-        });
+        let reason = match &entry.state {
+            MapPlanState::Declined(reason) => reason.clone(),
+            MapPlanState::Candidate | MapPlanState::Active { .. } => {
+                "legality.unreachable-map no reachable collection ops".to_owned()
+            }
+        };
+        outcome
+            .block
+            .decisions
+            .push(ReprChoice::Baseline(reason).into_decision(
+                subject,
+                "map",
+                alternatives,
+                item_set,
+            ));
     }
 }
 
@@ -3582,6 +3653,7 @@ mod tests {
     use super::*;
     use crate::analysis::heap::HeapPlan;
     use crate::item::Linkage as ItemLinkage;
+    use crate::jir::semantic::{DropGlueLoop, FnBody};
     use crate::lower::js::host::DropGlueIndex;
     use crate::opts::{Opts, StrRepr};
     use mires_jir_ssa::repr::{FuncBuilder, RTerm, Root};
@@ -3591,8 +3663,8 @@ mod tests {
         AbiSignature, Body, DefinitionId, InlineHint, ItemId, Signature,
     };
     use rcgjs_object::jir::types::{
-        EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        VariantDescriptor,
     };
     use rcgjs_object::object::ItemKind;
 
@@ -3601,28 +3673,14 @@ mod tests {
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect,
@@ -3631,13 +3689,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: false,
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -3652,40 +3708,42 @@ mod tests {
                     crate_id: 1,
                     local_hash: id as u64,
                 },
-                form: NominalForm::Enum,
                 args: vec![payload],
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_name,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0),
-                            ty: payload,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0),
+                                ty: payload,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
         );
-        opt.js.enum_repr = Some(EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        });
+        opt.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(opt);
+        interns.types.set_specialized_enum_repr(
+            TypeId(id),
+            rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
         TypeId(id)
     }
 
@@ -3718,7 +3776,7 @@ mod tests {
         refs: Vec<&str>,
         root: bool,
     ) -> LinkItem {
-        let mut item = LinkItem {
+        LinkItem {
             name: JsName::new(name.to_owned()),
             kind: ItemKind::Fn,
             js: String::new(),
@@ -3728,9 +3786,7 @@ mod tests {
                 .collect(),
             zombies: Vec::new(),
             linkage: if root {
-                let mut l = ItemLinkage::internal();
-                l.root = true;
-                l
+                ItemLinkage::rooted(name.into())
             } else {
                 ItemLinkage::internal()
             },
@@ -3741,25 +3797,35 @@ mod tests {
             dts: None,
             optimization: Default::default(),
             allocator_provider: AllocatorProvider::Default,
-            jir: Default::default(),
-        };
-        item.jir.use_interns(interns.clone());
-        item.jir.body = Some(Body {
-            item: ItemId {
-                definition: DefinitionId {
-                    crate_id: 1,
-                    local_hash: id_hash,
-                },
-                instantiation: u128::from(id_hash),
-            },
-            kind: BodyKind::Function {
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-            },
-            semantic,
-            signature: sig,
-        });
-        item
+            jir: crate::item::LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: id_hash,
+                        },
+                        instantiation: u128::from(id_hash),
+                    }),
+                ),
+                Body::Function(FnBody {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: id_hash,
+                        },
+                        instantiation: u128::from(id_hash),
+                    },
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic,
+                    signature: sig,
+                }),
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+                StrRepr::Bytes,
+            ),
+        }
     }
 
     struct MapPlanFixture {
@@ -3792,7 +3858,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -3804,23 +3870,25 @@ mod tests {
                     crate_id: 1,
                     local_hash: 100,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        s_desc.meta.candidate = RepresentationCandidate::String;
-        s_desc.meta.allocator = AllocatorIdentity::Global;
-        s_desc.layout.needs_drop = true;
+        s_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        s_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        s_desc.layout.drop = rcgjs_object::jir::types::DropKind::Structural;
         interns.types.insert(s_desc);
         interns.types.insert(mk_desc(
             11,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             false,
@@ -3836,16 +3904,18 @@ mod tests {
                     crate_id: 1,
                     local_hash: 150,
                 },
-                form: NominalForm::Struct,
                 args: vec![str_ty, u64_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             24,
             true,
         );
-        map_desc.meta.candidate = RepresentationCandidate::BTreeMap;
-        map_desc.meta.allocator = AllocatorIdentity::Global;
+        map_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::BTreeMap;
+        map_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.types.insert(map_desc);
         let map_ref = mk_ref(&mut interns, 16, map_ty, false);
         let map_mut_ref = mk_ref(&mut interns, 17, map_ty, true);
@@ -3858,10 +3928,12 @@ mod tests {
                     crate_id: 1,
                     local_hash: 200,
                 },
-                form: NominalForm::Struct,
                 args: vec![str_ty, u64_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
             true,
@@ -4015,7 +4087,10 @@ mod tests {
                 "m_drop",
                 9,
                 &f.interns,
-                BodySemantic::DropGlue(f.map_ty),
+                BodySemantic::DropGlue {
+                    ty: f.map_ty,
+                    loop_bound: DropGlueLoop::General,
+                },
                 mk_sig(vec![f.map_mut_ref], f.unit),
                 vec![],
                 false,
@@ -4045,10 +4120,10 @@ mod tests {
             fat_str: false,
             ..HeapPlan::default()
         };
-        let opts_bstr = Opts {
+        let opts_bstr = Opts::from_link(crate::opts::LinkOpts {
             str_repr: StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let cx_ok = ReprCx {
             opts: &opts_bstr,
             drop_glue: &drop_glue,
@@ -4056,7 +4131,7 @@ mod tests {
         };
         let out_ok = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_ok);
         assert!(
-            out_ok.has_native_map,
+            out_ok.has_native_map(),
             "ordered BTreeMap<String, u64> must commit under bstr"
         );
         for name in [
@@ -4086,17 +4161,17 @@ mod tests {
         );
 
         // 2. Under UTF-16 mode: declines cleanly (0 rewritten bodies)!
-        let opts_utf16 = Opts {
+        let opts_utf16 = Opts::from_link(crate::opts::LinkOpts {
             str_repr: StrRepr::Utf16,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let cx_utf16 = ReprCx {
             opts: &opts_utf16,
             drop_glue: &drop_glue,
             heap: &heap,
         };
         let out_utf16 = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_utf16);
-        assert!(!out_utf16.has_native_map);
+        assert!(!out_utf16.has_native_map());
         assert!(out_utf16.bodies.is_empty());
 
         // 3. Under fat_str = true: declines cleanly!
@@ -4111,7 +4186,7 @@ mod tests {
             heap: &heap_fat,
         };
         let out_fat = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx_fat);
-        assert!(!out_fat.has_native_map);
+        assert!(!out_fat.has_native_map());
         assert!(out_fat.bodies.is_empty());
     }
 
@@ -4123,10 +4198,10 @@ mod tests {
             native_string_enabled: true,
             ..HeapPlan::default()
         };
-        let opts = Opts {
+        let opts = Opts::from_link(crate::opts::LinkOpts {
             str_repr: StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let cx = ReprCx {
             opts: &opts,
             drop_glue: &drop_glue,
@@ -4144,7 +4219,7 @@ mod tests {
                 vec![],
                 false,
             );
-            let mut b = FuncBuilder::new(bad_item.jir.body.as_ref().unwrap().item, bad_sig);
+            let mut b = FuncBuilder::new(bad_item.jir.body().unwrap().item(), bad_sig);
             build_bad(&mut b);
             prog.live.insert(bad_item.name.clone());
             prog.table.insert(bad_item.name.clone(), bad_item);
@@ -4153,7 +4228,7 @@ mod tests {
 
             let out = plan_and_commit(&prog.table, &prog.funcs, &prog.live, &cx);
             assert!(
-                !out.has_native_map && out.bodies.is_empty(),
+                !out.has_native_map() && out.bodies.is_empty(),
                 "case `{label}` must disqualify owning BTreeMap and rewrite 0 items"
             );
         };
@@ -4230,17 +4305,22 @@ mod tests {
         f_sig.abi.parameters = 1;
         run_case("indirect_call_iter", f_sig, &|b| {
             let p = b.param(f.iter_ref, O);
+            let fn_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Unit),
+                f.unit,
+                O,
+            );
             b.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Indirect {
+                    callee: RCallee::Indirect {
+                        function: fn_val,
                         signature: f.iter_ref,
                     },
-                    function: None,
                     args: vec![p],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 O,
             );

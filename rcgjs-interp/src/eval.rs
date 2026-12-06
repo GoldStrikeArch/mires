@@ -4,19 +4,19 @@ use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
     AssertMessage, BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
 };
-use rcgjs_object::jir::types::{EnumRepr, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, EnumRepr, FloatWidth, TypeKind, TypeTable};
 
-use super::heap::{field_count, pointee_type, Heap};
-use super::value::{int_range, normalize_int, truncate_bits, IntRange, Value};
-use super::Trap;
+use super::heap::{field_count, pointee_type, Heap, HeapSlot};
+use super::value::{FloatVal, IntRange, IntWidth, OpaqueKind, Value};
+use super::{AssertKind, Trap};
 
-/// The `(signed, bits)` of an integer type, or of the discriminant type of a `Number` enum.
-fn int_kind(ty: TypeId, table: &TypeTable) -> Option<(bool, u32)> {
-    if let Some(info) = table.int_info(ty) {
-        return Some(info);
+/// The `(signed, width)` of an integer type, or of the discriminant type of a `Number` enum.
+fn int_kind(ty: TypeId, table: &TypeTable) -> Option<(bool, IntWidth)> {
+    if let Some(int) = table.int_facts(ty) {
+        return Some((int.signed, int.width));
     }
     match table.enum_repr(ty) {
-        Some(EnumRepr::Number { bits, signed }) => Some((signed, bits)),
+        Some(EnumRepr::Number { width, signed }) => Some((signed, width)),
         _ => None,
     }
 }
@@ -31,20 +31,27 @@ pub fn scalar(bits: u128, ty: TypeId, table: &TypeTable) -> Result<Value, Trap> 
         TypeKind::Char => char::from_u32(bits as u32)
             .map(Value::Char)
             .ok_or(Trap::Ub("invalid char constant")),
-        TypeKind::Integer {
-            signed,
-            bits: width,
-        } => Ok(Value::int(bits, *width, *signed)),
-        TypeKind::Float { bits: 32 } => {
-            Ok(Value::float(f64::from(f32::from_bits(bits as u32)), 32))
+        TypeKind::Integer { signed, width } => Ok(Value::from_int(bits, *width, *signed)),
+        TypeKind::Float(FloatWidth::F32) => Ok(Value::from_float(FloatVal::F32(f32::from_bits(
+            bits as u32,
+        )))),
+        TypeKind::Float(FloatWidth::F64) => Ok(Value::from_float(FloatVal::F64(f64::from_bits(
+            bits as u64,
+        )))),
+        TypeKind::Float(FloatWidth::F16 | FloatWidth::F128) => {
+            Err(Trap::Unsupported("f16/f128 constant"))
         }
-        TypeKind::Float { bits: 64 } => Ok(Value::float(f64::from_bits(bits as u64), 64)),
-        TypeKind::Float { .. } => Err(Trap::Unsupported("f16/f128 constant")),
         TypeKind::Pattern(base) => scalar(bits, *base, table),
-        TypeKind::Adt { variants, .. } => {
+        TypeKind::Adt { kind, .. } => {
             if let Some(inner) = descriptor.js.transparent {
                 let field = scalar(bits, inner.ty, table)?;
-                let count = variants.first().map_or(1, |variant| variant.fields.len());
+                let count = match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => fields.len(),
+                    AdtKind::Enum { variants, .. } => {
+                        variants.first().map_or(1, |variant| variant.fields.len())
+                    }
+                    AdtKind::Opaque => 1,
+                };
                 let mut fields = vec![Value::Unit; count.max(1)];
                 fields[inner.field as usize] = field;
                 return Ok(Value::Aggregate {
@@ -77,20 +84,20 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
         .ok_or(Trap::Malformed("zero-sized constant at an unknown type"))?;
     match &descriptor.kind {
         TypeKind::Tuple(elements) if elements.is_empty() => Ok(Value::Unit),
-        TypeKind::FnDef { .. } => Ok(Value::Opaque("function item value")),
+        TypeKind::FnDef { .. } => Ok(Value::opaque(OpaqueKind::FnItem)),
         TypeKind::Never => Err(Trap::Ub("value of the never type")),
-        TypeKind::Adt { variants, .. } => {
+        TypeKind::Adt { kind, .. } => {
             let variant = 0;
-            let fields = variants
-                .first()
-                .map(|variant| {
-                    variant
-                        .fields
-                        .iter()
-                        .map(|field| field.ty)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let fields: Vec<TypeId> = match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    fields.iter().map(|field| field.ty).collect()
+                }
+                AdtKind::Enum { variants, .. } => variants
+                    .first()
+                    .map(|variant| variant.fields.iter().map(|field| field.ty).collect())
+                    .unwrap_or_default(),
+                AdtKind::Opaque => Vec::new(),
+            };
             let fields = fields
                 .into_iter()
                 .map(|field| zero_sized(field, table))
@@ -122,7 +129,7 @@ pub fn zero_sized(ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
                 .map(|upvar| zero_sized(*upvar, table))
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        _ if descriptor.layout.zst => Ok(Value::Unit),
+        _ if descriptor.layout.is_zst() => Ok(Value::Unit),
         _ => Err(Trap::Unsupported("zero-sized constant at a sized type")),
     }
 }
@@ -155,7 +162,7 @@ pub fn const_tree(
             } else {
                 let field_ty = super::heap::field_type(ty, Some(0), index as u32, table)
                     .ok_or(Trap::Malformed("transparent constant field type missing"))?;
-                if table.get(field_ty).is_some_and(|field| field.layout.zst) {
+                if table.is_zst(field_ty) {
                     zero_sized(field_ty, table)?
                 } else {
                     Value::Undef
@@ -183,17 +190,23 @@ pub fn const_tree(
                 .get(ty)
                 .ok_or(Trap::Malformed("aggregate constant at an unknown type"))?;
             let field_types: Vec<TypeId> = match &descriptor.kind {
-                TypeKind::Adt { variants, .. } => variants
-                    .first()
-                    .map(|variant| variant.fields.iter().map(|field| field.ty).collect())
-                    .unwrap_or_default(),
+                TypeKind::Adt { kind, .. } => match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        fields.iter().map(|field| field.ty).collect()
+                    }
+                    AdtKind::Enum { variants, .. } => variants
+                        .first()
+                        .map(|variant| variant.fields.iter().map(|field| field.ty).collect())
+                        .unwrap_or_default(),
+                    AdtKind::Opaque => Vec::new(),
+                },
                 TypeKind::Tuple(elements) => elements.clone(),
                 TypeKind::Array { element, .. } => vec![*element; fields.len()],
                 TypeKind::Closure { upvars, .. } => upvars.clone(),
                 _ => {
                     return Err(Trap::Unsupported(
                         "aggregate constant at a non-aggregate type",
-                    ))
+                    ));
                 }
             };
             if field_types.len() != fields.len() {
@@ -212,12 +225,6 @@ pub fn const_tree(
             })
         }
         ConstTree::Variant { variant, fields } => {
-            if matches!(
-                table.get(table.peeled(ty)).map(|d| &d.kind),
-                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
-            ) {
-                return Err(Trap::Unsupported("constant memory reference"));
-            }
             let variants = table.variants(ty);
             let field_types: Vec<TypeId> = variants
                 .get(*variant as usize)
@@ -242,12 +249,13 @@ pub fn const_tree(
             })
         }
         ConstTree::Global {
-            target: GlobalReference::Function { link_name, .. },
+            target: GlobalReference::Function(item),
             ..
-        } => Ok(Value::Fn(*link_name)),
+        } => Ok(Value::Fn(item.link_name)),
         ConstTree::Reference(_)
         | ConstTree::Dyn { .. }
         | ConstTree::Slice(_)
+        | ConstTree::ConstSlot { .. }
         | ConstTree::Global { .. }
         | ConstTree::StaticField { .. }
         | ConstTree::StaticSlice { .. }
@@ -266,11 +274,11 @@ pub fn binary(
     table: &TypeTable,
 ) -> Result<Value, Trap> {
     if let (Some(l), Some(r)) = (int_of(left), int_of(right)) {
-        let (signed, bits) = int_kind(ty, table)
+        let (signed, width) = int_kind(ty, table)
             .or(match left {
-                Value::Int { bits, signed, .. } => Some((*signed, *bits)),
-                Value::Bool(_) => Some((false, 8)),
-                Value::Char(_) => Some((false, 32)),
+                Value::Int { width, signed, .. } => Some((*signed, *width)),
+                Value::Bool(_) => Some((false, IntWidth::W8)),
+                Value::Char(_) => Some((false, IntWidth::W32)),
                 _ => None,
             })
             .ok_or(Trap::Unsupported("integer operator at a non-integer type"))?;
@@ -280,31 +288,16 @@ pub fn binary(
                 l,
                 r,
                 signed,
-                bits,
+                width,
                 result_ty,
             },
             table,
         );
     }
+    if let (Some(lf), Some(rf)) = (left.as_float(), right.as_float()) {
+        return binary_float(op, lf, rf);
+    }
     match (op, left, right) {
-        (_, Value::Float { value: l, bits }, Value::Float { value: r, .. }) => {
-            let (l, r) = (*l, *r);
-            let bits = *bits;
-            Ok(match op {
-                BinaryOp::Add => Value::float(l + r, bits),
-                BinaryOp::Sub => Value::float(l - r, bits),
-                BinaryOp::Mul => Value::float(l * r, bits),
-                BinaryOp::Div => Value::float(l / r, bits),
-                BinaryOp::Rem => Value::float(l % r, bits),
-                BinaryOp::Eq => Value::Bool(l == r),
-                BinaryOp::Ne => Value::Bool(l != r),
-                BinaryOp::Lt => Value::Bool(l < r),
-                BinaryOp::Le => Value::Bool(l <= r),
-                BinaryOp::Gt => Value::Bool(l > r),
-                BinaryOp::Ge => Value::Bool(l >= r),
-                _ => return Err(Trap::Unsupported("float operator")),
-            })
-        }
         (BinaryOp::Eq, Value::Ptr(l), Value::Ptr(r)) => Ok(Value::Bool(l == r)),
         (BinaryOp::Ne, Value::Ptr(l), Value::Ptr(r)) => Ok(Value::Bool(l != r)),
         (BinaryOp::Eq, Value::Str(l), Value::Str(r)) => Ok(Value::Bool(l == r)),
@@ -328,6 +321,40 @@ pub fn binary(
     }
 }
 
+fn binary_float(op: BinaryOp, left: FloatVal, right: FloatVal) -> Result<Value, Trap> {
+    match (left, right) {
+        (FloatVal::F32(l), FloatVal::F32(r)) => Ok(match op {
+            BinaryOp::Add => Value::from_float(FloatVal::F32(l + r)),
+            BinaryOp::Sub => Value::from_float(FloatVal::F32(l - r)),
+            BinaryOp::Mul => Value::from_float(FloatVal::F32(l * r)),
+            BinaryOp::Div => Value::from_float(FloatVal::F32(l / r)),
+            BinaryOp::Rem => Value::from_float(FloatVal::F32(l % r)),
+            BinaryOp::Eq => Value::Bool(l == r),
+            BinaryOp::Ne => Value::Bool(l != r),
+            BinaryOp::Lt => Value::Bool(l < r),
+            BinaryOp::Le => Value::Bool(l <= r),
+            BinaryOp::Gt => Value::Bool(l > r),
+            BinaryOp::Ge => Value::Bool(l >= r),
+            _ => return Err(Trap::Unsupported("float operator")),
+        }),
+        (FloatVal::F64(l), FloatVal::F64(r)) => Ok(match op {
+            BinaryOp::Add => Value::from_float(FloatVal::F64(l + r)),
+            BinaryOp::Sub => Value::from_float(FloatVal::F64(l - r)),
+            BinaryOp::Mul => Value::from_float(FloatVal::F64(l * r)),
+            BinaryOp::Div => Value::from_float(FloatVal::F64(l / r)),
+            BinaryOp::Rem => Value::from_float(FloatVal::F64(l % r)),
+            BinaryOp::Eq => Value::Bool(l == r),
+            BinaryOp::Ne => Value::Bool(l != r),
+            BinaryOp::Lt => Value::Bool(l < r),
+            BinaryOp::Le => Value::Bool(l <= r),
+            BinaryOp::Gt => Value::Bool(l > r),
+            BinaryOp::Ge => Value::Bool(l >= r),
+            _ => return Err(Trap::Unsupported("float operator")),
+        }),
+        _ => Err(Trap::Unsupported("mismatched float operand widths")),
+    }
+}
+
 fn int_of(value: &Value) -> Option<i128> {
     match value {
         Value::Int { value, .. } => Some(*value),
@@ -342,7 +369,7 @@ struct IntBinaryInput {
     l: i128,
     r: i128,
     signed: bool,
-    bits: u32,
+    width: IntWidth,
     result_ty: TypeId,
 }
 
@@ -352,15 +379,11 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         l,
         r,
         signed,
-        bits,
+        width,
         result_ty,
     } = input;
-    let wrap = |v: i128| Value::Int {
-        value: normalize_int(v, bits, signed),
-        bits,
-        signed,
-    };
-    let range = int_range(bits, signed);
+    let wrap = |v: i128| Value::from_int(v as u128, width, signed);
+    let range = width.range(signed);
     let overflowing_signed = |v: i128, wide_overflow: bool| -> Value {
         let overflow = match range {
             IntRange::Signed(min, max) => wide_overflow || v < min || v > max,
@@ -384,13 +407,13 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         }
     };
     let shift_amount = || {
-        // MIR `Shl`/`Shr` mask the amount to the width; the unchecked forms are UB past it.
-        ((r as u128) % u128::from(bits)) as u32
+        // MIR `Shl`/`Shr` mask the amount to the width; `width.bits()` is statically `8..=128`.
+        ((r as u128) % u128::from(width.bits())) as u32
     };
     let bool_result = |b: bool| Ok(Value::Bool(b));
     let cmp_ord = || {
         if !signed {
-            truncate_bits(l as u128, bits).cmp(&truncate_bits(r as u128, bits))
+            width.truncate(l as u128).cmp(&width.truncate(r as u128))
         } else {
             l.cmp(&r)
         }
@@ -399,15 +422,16 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         BinaryOp::Add | BinaryOp::AddUnchecked => Ok(wrap(l.wrapping_add(r))),
         BinaryOp::Sub | BinaryOp::SubUnchecked => Ok(wrap(l.wrapping_sub(r))),
         BinaryOp::Mul | BinaryOp::MulUnchecked => {
-            if !signed && bits == 128 {
+            if !signed && width == IntWidth::W128 {
                 return Ok(wrap((l as u128).wrapping_mul(r as u128) as i128));
             }
             Ok(wrap(l.wrapping_mul(r)))
         }
         BinaryOp::AddWithOverflow => {
             if !signed {
-                let (v, wide) =
-                    truncate_bits(l as u128, bits).overflowing_add(truncate_bits(r as u128, bits));
+                let (v, wide) = width
+                    .truncate(l as u128)
+                    .overflowing_add(width.truncate(r as u128));
                 Ok(overflowing_unsigned(v, wide))
             } else {
                 let (v, wide) = l.overflowing_add(r);
@@ -416,8 +440,9 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         }
         BinaryOp::SubWithOverflow => {
             if !signed {
-                let (v, wide) =
-                    truncate_bits(l as u128, bits).overflowing_sub(truncate_bits(r as u128, bits));
+                let (v, wide) = width
+                    .truncate(l as u128)
+                    .overflowing_sub(width.truncate(r as u128));
                 Ok(overflowing_unsigned(v, wide))
             } else {
                 let (v, wide) = l.overflowing_sub(r);
@@ -426,8 +451,9 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         }
         BinaryOp::MulWithOverflow => {
             if !signed {
-                let (v, wide) =
-                    truncate_bits(l as u128, bits).overflowing_mul(truncate_bits(r as u128, bits));
+                let (v, wide) = width
+                    .truncate(l as u128)
+                    .overflowing_mul(width.truncate(r as u128));
                 Ok(overflowing_unsigned(v, wide))
             } else {
                 let (v, wide) = l.overflowing_mul(r);
@@ -438,7 +464,7 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
             if r == 0 {
                 return Err(Trap::Ub("division by zero"));
             }
-            if bits == 128 && !signed {
+            if width == IntWidth::W128 && !signed {
                 return Ok(wrap(((l as u128) / (r as u128)) as i128));
             }
             Ok(wrap(l.wrapping_div(r)))
@@ -447,7 +473,7 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
             if r == 0 {
                 return Err(Trap::Ub("remainder by zero"));
             }
-            if bits == 128 && !signed {
+            if width == IntWidth::W128 && !signed {
                 return Ok(wrap(((l as u128) % (r as u128)) as i128));
             }
             Ok(wrap(l.wrapping_rem(r)))
@@ -468,7 +494,7 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
             if signed {
                 Ok(wrap(l.wrapping_shr(amount)))
             } else {
-                Ok(wrap(((truncate_bits(l as u128, bits)) >> amount) as i128))
+                Ok(wrap((width.truncate(l as u128) >> amount) as i128))
             }
         }
         BinaryOp::Eq => bool_result(cmp_ord().is_eq()),
@@ -506,27 +532,23 @@ pub fn unary(op: UnaryOp, v: &Value) -> Result<Value, Trap> {
             UnaryOp::Not,
             Value::Int {
                 value,
-                bits,
+                width,
                 signed,
             },
-        ) => Ok(Value::Int {
-            value: normalize_int(!value, *bits, *signed),
-            bits: *bits,
-            signed: *signed,
-        }),
+        ) => Ok(Value::from_int((!value) as u128, *width, *signed)),
         (
             UnaryOp::Neg,
             Value::Int {
                 value,
-                bits,
+                width,
                 signed,
             },
-        ) => Ok(Value::Int {
-            value: normalize_int(value.wrapping_neg(), *bits, *signed),
-            bits: *bits,
-            signed: *signed,
-        }),
-        (UnaryOp::Neg, Value::Float { value, bits }) => Ok(Value::float(-value, *bits)),
+        ) => Ok(Value::from_int(
+            value.wrapping_neg() as u128,
+            *width,
+            *signed,
+        )),
+        (UnaryOp::Neg, Value::Float(float)) => Ok(Value::Float(-*float)),
         (UnaryOp::PtrMetadata, Value::Slice { len, .. }) => Ok(Value::usize(*len)),
         (UnaryOp::PtrMetadata, Value::Str(s)) => Ok(Value::usize(s.len() as u64)),
         (UnaryOp::PtrMetadata, Value::Ptr(_)) => Ok(Value::Unit),
@@ -551,12 +573,12 @@ pub fn cast(
     match kind {
         CastKind::IntToInt => {
             let bits_value: u128 = match v {
-                Value::Int { value, bits, .. } => truncate_bits(*value as u128, *bits),
+                Value::Int { value, width, .. } => width.truncate(*value as u128),
                 Value::Bool(b) => u128::from(*b),
                 Value::Char(c) => u128::from(u32::from(*c)),
                 Value::Aggregate { ty, variant, .. } => {
-                    match table.variants(*ty).get(*variant as usize) {
-                        Some(descriptor) => descriptor.logical_discr as u128,
+                    match table.logical_discriminant(*ty, *variant) {
+                        Some(discr) => discr as u128,
                         None => return Err(Trap::Ub("cast of an enum with a missing variant")),
                     }
                 }
@@ -568,9 +590,11 @@ pub fn cast(
                 _ => bits_value as i128,
             };
             match &target.kind {
-                TypeKind::Integer { signed, bits } => {
-                    Ok(Value::int(source_signed_value as u128, *bits, *signed))
-                }
+                TypeKind::Integer { signed, width } => Ok(Value::from_int(
+                    source_signed_value as u128,
+                    *width,
+                    *signed,
+                )),
                 TypeKind::Char => char::from_u32(bits_value as u32)
                     .map(Value::Char)
                     .ok_or(Trap::Ub("cast to an invalid char")),
@@ -579,17 +603,17 @@ pub fn cast(
             }
         }
         CastKind::FloatToInt => {
-            let Value::Float { value, .. } = v else {
+            let Some(float) = v.as_float() else {
                 return Err(Trap::Unsupported("FloatToInt from a non-float"));
             };
-            let TypeKind::Integer { signed, bits } = target.kind else {
+            let TypeKind::Integer { signed, width } = target.kind else {
                 return Err(Trap::Unsupported("FloatToInt to a non-integer"));
             };
-            let truncated = value.trunc();
+            let truncated = float.as_f64().trunc();
             let clamped: i128 = if truncated.is_nan() {
                 0
             } else {
-                match int_range(bits, signed) {
+                match width.range(signed) {
                     IntRange::Signed(min, max) => {
                         if truncated >= max as f64 {
                             max
@@ -610,24 +634,19 @@ pub fn cast(
                     }
                 }
             };
-            Ok(Value::Int {
-                value: clamped,
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(clamped as u128, width, signed))
         }
         CastKind::IntToFloat => {
-            let TypeKind::Float { bits } = target.kind else {
+            let TypeKind::Float(width) = target.kind else {
                 return Err(Trap::Unsupported("IntToFloat to a non-float"));
             };
             let value = match v {
                 Value::Int {
                     value,
                     signed,
-                    bits: from_bits,
-                    ..
+                    width: from_width,
                 } => {
-                    if *signed || *from_bits < 128 {
+                    if *signed || *from_width != IntWidth::W128 {
                         *value as f64
                     } else {
                         (*value as u128) as f64
@@ -635,13 +654,17 @@ pub fn cast(
                 }
                 _ => return Err(Trap::Unsupported("IntToFloat from a non-integer")),
             };
-            Ok(Value::float(value, bits))
+            FloatVal::from_bits(value, width.bits())
+                .map(Value::from_float)
+                .ok_or(Trap::Unsupported("f16/f128 cast"))
         }
         CastKind::FloatToFloat => {
-            let (Value::Float { value, .. }, TypeKind::Float { bits }) = (v, &target.kind) else {
+            let (Some(float), TypeKind::Float(width)) = (v.as_float(), &target.kind) else {
                 return Err(Trap::Unsupported("FloatToFloat on non-floats"));
             };
-            Ok(Value::float(*value, *bits))
+            FloatVal::from_bits(float.as_f64(), width.bits())
+                .map(Value::from_float)
+                .ok_or(Trap::Unsupported("f16/f128 cast"))
         }
         CastKind::PointerCoercion
         | CastKind::DynUpcast { .. }
@@ -650,30 +673,50 @@ pub fn cast(
         | CastKind::FnPtrToPtr => unsize_or_identity(v, to, table, heap),
         CastKind::Transmute => match (v, &target.kind) {
             (
-                Value::Int { value, bits, .. },
+                Value::Int { value, width, .. },
                 TypeKind::Integer {
                     signed,
-                    bits: to_bits,
+                    width: to_width,
                 },
-            ) if bits == to_bits => Ok(Value::int(*value as u128, *to_bits, *signed)),
+            ) if width == to_width => Ok(Value::from_int(*value as u128, *width, *signed)),
             (
                 Value::Int {
-                    value, bits: 32, ..
+                    value,
+                    width: IntWidth::W32,
+                    ..
                 },
-                TypeKind::Float { bits: 32 },
-            ) => Ok(Value::float(f64::from(f32::from_bits(*value as u32)), 32)),
+                TypeKind::Float(FloatWidth::F32),
+            ) => Ok(Value::Float(FloatVal::F32(f32::from_bits(*value as u32)))),
             (
                 Value::Int {
-                    value, bits: 64, ..
+                    value,
+                    width: IntWidth::W64,
+                    ..
                 },
-                TypeKind::Float { bits: 64 },
-            ) => Ok(Value::float(f64::from_bits(*value as u64), 64)),
-            (Value::Float { value, bits: 32 }, TypeKind::Integer { signed, bits: 32 }) => Ok(
-                Value::int(u128::from((*value as f32).to_bits()), 32, *signed),
-            ),
-            (Value::Float { value, bits: 64 }, TypeKind::Integer { signed, bits: 64 }) => {
-                Ok(Value::int(u128::from(value.to_bits()), 64, *signed))
-            }
+                TypeKind::Float(FloatWidth::F64),
+            ) => Ok(Value::Float(FloatVal::F64(f64::from_bits(*value as u64)))),
+            (
+                Value::Float(FloatVal::F32(f)),
+                TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W32,
+                },
+            ) => Ok(Value::from_int(
+                u128::from(f.to_bits()),
+                IntWidth::W32,
+                *signed,
+            )),
+            (
+                Value::Float(FloatVal::F64(f)),
+                TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W64,
+                },
+            ) => Ok(Value::from_int(
+                u128::from(f.to_bits()),
+                IntWidth::W64,
+                *signed,
+            )),
             _ => Err(Trap::Unsupported("transmute between these types")),
         },
         CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance => {
@@ -722,45 +765,25 @@ fn unsize_or_identity(
 /// The logical discriminant of an aggregate, as an integer of `result_ty`.
 pub fn discriminant(v: &Value, result_ty: TypeId, table: &TypeTable) -> Result<Value, Trap> {
     let discr = match v {
-        Value::Aggregate { ty, variant, .. } => table
-            .variants(*ty)
-            .get(*variant as usize)
-            .map_or(0, |descriptor| descriptor.logical_discr),
+        Value::Aggregate { ty, variant, .. } => {
+            table.logical_discriminant(*ty, *variant).unwrap_or(0)
+        }
         _ => 0,
     };
-    let (signed, bits) = table
-        .int_info(result_ty)
+    let (signed, width) = int_kind(result_ty, table)
         .ok_or(Trap::Unsupported("discriminant at a non-integer type"))?;
-    Ok(Value::int(discr as u128, bits, signed))
+    Ok(Value::from_int(discr as u128, width, signed))
 }
 
 /// Sets the active variant of an aggregate in place, keeping the fields already written and
 /// resizing to the variant's field count.
 pub fn set_discriminant(
-    slot: &mut Value,
+    slot: &mut HeapSlot<'_>,
     variant: u32,
     ty: TypeId,
     table: &TypeTable,
 ) -> Result<(), Trap> {
-    let count = field_count(ty, variant, table).unwrap_or(0);
-    match slot {
-        Value::Aggregate {
-            variant: active,
-            fields,
-            ..
-        } => {
-            *active = variant;
-            fields.resize(count, Value::Undef);
-        }
-        _ => {
-            *slot = Value::Aggregate {
-                ty,
-                variant,
-                fields: vec![Value::Undef; count],
-            };
-        }
-    }
-    Ok(())
+    slot.set_discriminant(variant, ty, table)
 }
 
 /// Evaluates a pure or memory `OpKind::Intrinsic` over `args` and `heap`.
@@ -772,97 +795,78 @@ pub fn intrinsic(
     table: &TypeTable,
     heap: &mut Heap,
 ) -> Result<Value, Trap> {
-    let require_int = |v: &Value| -> Result<(i128, u32, bool), Trap> {
+    let require_int = |v: &Value| -> Result<(i128, IntWidth, bool), Trap> {
         match *v {
             Value::Int {
                 value,
-                bits,
+                width,
                 signed,
-            } => Ok((value, bits, signed)),
+            } => Ok((value, width, signed)),
             _ => Err(Trap::Unsupported("intrinsic expects integer operand")),
         }
     };
     let count_result = |count: u32| -> Value {
-        if let Some((signed, bits)) = result_ty.and_then(|ty| int_kind(ty, table)) {
-            Value::int(u128::from(count), bits, signed)
+        if let Some((signed, width)) = result_ty.and_then(|ty| int_kind(ty, table)) {
+            Value::from_int(u128::from(count), width, signed)
         } else {
-            Value::int(u128::from(count), 32, false)
+            Value::from_int(u128::from(count), IntWidth::W32, false)
         }
     };
 
     match name {
         "wrapping_add" | "unchecked_add" if args.len() == 2 => {
-            let (l, bits, signed) = require_int(&args[0])?;
+            let (l, width, signed) = require_int(&args[0])?;
             let (r, _, _) = require_int(&args[1])?;
-            Ok(Value::Int {
-                value: normalize_int(l.wrapping_add(r), bits, signed),
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(l.wrapping_add(r) as u128, width, signed))
         }
         "wrapping_sub" | "unchecked_sub" if args.len() == 2 => {
-            let (l, bits, signed) = require_int(&args[0])?;
+            let (l, width, signed) = require_int(&args[0])?;
             let (r, _, _) = require_int(&args[1])?;
-            Ok(Value::Int {
-                value: normalize_int(l.wrapping_sub(r), bits, signed),
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(l.wrapping_sub(r) as u128, width, signed))
         }
         "wrapping_mul" | "unchecked_mul" if args.len() == 2 => {
-            let (l, bits, signed) = require_int(&args[0])?;
+            let (l, width, signed) = require_int(&args[0])?;
             let (r, _, _) = require_int(&args[1])?;
-            let prod = if !signed && bits == 128 {
+            let prod = if !signed && width == IntWidth::W128 {
                 (l as u128).wrapping_mul(r as u128) as i128
             } else {
                 l.wrapping_mul(r)
             };
-            Ok(Value::Int {
-                value: normalize_int(prod, bits, signed),
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(prod as u128, width, signed))
         }
         "saturating_add" if args.len() == 2 => {
-            let (l, bits, signed) = require_int(&args[0])?;
+            let (l, width, signed) = require_int(&args[0])?;
             let (r, _, _) = require_int(&args[1])?;
-            let value = match int_range(bits, signed) {
+            let value = match width.range(signed) {
                 IntRange::Signed(min, max) => l.saturating_add(r).clamp(min, max),
                 IntRange::Unsigned(_, max) => {
-                    let lu = truncate_bits(l as u128, bits);
-                    let ru = truncate_bits(r as u128, bits);
+                    let lu = width.truncate(l as u128);
+                    let ru = width.truncate(r as u128);
                     lu.saturating_add(ru).min(max) as i128
                 }
             };
-            Ok(Value::Int {
-                value: normalize_int(value, bits, signed),
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(value as u128, width, signed))
         }
         "saturating_sub" if args.len() == 2 => {
-            let (l, bits, signed) = require_int(&args[0])?;
+            let (l, width, signed) = require_int(&args[0])?;
             let (r, _, _) = require_int(&args[1])?;
-            let value = match int_range(bits, signed) {
+            let value = match width.range(signed) {
                 IntRange::Signed(min, max) => l.saturating_sub(r).clamp(min, max),
                 IntRange::Unsigned(_, max) => {
-                    let lu = truncate_bits(l as u128, bits);
-                    let ru = truncate_bits(r as u128, bits);
+                    let lu = width.truncate(l as u128);
+                    let ru = width.truncate(r as u128);
                     lu.saturating_sub(ru).min(max) as i128
                 }
             };
-            Ok(Value::Int {
-                value: normalize_int(value, bits, signed),
-                bits,
-                signed,
-            })
+            Ok(Value::from_int(value as u128, width, signed))
         }
         "ctlz" | "ctlz_nonzero" if args.len() == 1 => {
-            let (v, bits, _) = require_int(&args[0])?;
-            let u = truncate_bits(v as u128, bits);
+            let (v, width, _) = require_int(&args[0])?;
+            let u = width.truncate(v as u128);
             if name == "ctlz_nonzero" && u == 0 {
                 return Err(Trap::Ub("ctlz_nonzero(0)"));
             }
+            let bits = width.bits();
             let lz = if u == 0 {
                 bits
             } else {
@@ -871,55 +875,58 @@ pub fn intrinsic(
             Ok(count_result(lz))
         }
         "cttz" | "cttz_nonzero" if args.len() == 1 => {
-            let (v, bits, _) = require_int(&args[0])?;
-            let u = truncate_bits(v as u128, bits);
+            let (v, width, _) = require_int(&args[0])?;
+            let u = width.truncate(v as u128);
             if name == "cttz_nonzero" && u == 0 {
                 return Err(Trap::Ub("cttz_nonzero(0)"));
             }
-            let tz = if u == 0 { bits } else { u.trailing_zeros() };
+            let tz = if u == 0 {
+                width.bits()
+            } else {
+                u.trailing_zeros()
+            };
             Ok(count_result(tz))
         }
         "ctpop" if args.len() == 1 => {
-            let (v, bits, _) = require_int(&args[0])?;
-            let u = truncate_bits(v as u128, bits);
+            let (v, width, _) = require_int(&args[0])?;
+            let u = width.truncate(v as u128);
             Ok(count_result(u.count_ones()))
         }
         "bswap" if args.len() == 1 => {
-            let (v, bits, signed) = require_int(&args[0])?;
-            let u = truncate_bits(v as u128, bits);
-            let swapped = match bits {
-                8 => u,
-                16 => u128::from((u as u16).swap_bytes()),
-                32 => u128::from((u as u32).swap_bytes()),
-                64 => u128::from((u as u64).swap_bytes()),
-                128 => u.swap_bytes(),
-                _ => return Err(Trap::Unsupported("bswap on non-standard width")),
+            let (v, width, signed) = require_int(&args[0])?;
+            let u = width.truncate(v as u128);
+            let swapped = match width {
+                IntWidth::W8 => u,
+                IntWidth::W16 => u128::from((u as u16).swap_bytes()),
+                IntWidth::W32 => u128::from((u as u32).swap_bytes()),
+                IntWidth::W64 => u128::from((u as u64).swap_bytes()),
+                IntWidth::W128 => u.swap_bytes(),
             };
-            Ok(Value::int(swapped, bits, signed))
+            Ok(Value::from_int(swapped, width, signed))
         }
         "bitreverse" if args.len() == 1 => {
-            let (v, bits, signed) = require_int(&args[0])?;
-            let u = truncate_bits(v as u128, bits);
-            let rev = if bits >= 128 {
-                u.reverse_bits()
-            } else {
-                u.reverse_bits() >> (128 - bits)
+            let (v, width, signed) = require_int(&args[0])?;
+            let u = width.truncate(v as u128);
+            let rev = match width {
+                IntWidth::W128 => u.reverse_bits(),
+                other => u.reverse_bits() >> (128 - other.bits()),
             };
-            Ok(Value::int(rev, bits, signed))
+            Ok(Value::from_int(rev, width, signed))
         }
         "rotate_left" | "rotate_right" if args.len() == 2 => {
-            let (v, bits, signed) = require_int(&args[0])?;
+            let (v, width, signed) = require_int(&args[0])?;
             let (n, _, _) = require_int(&args[1])?;
+            let bits = width.bits();
             let shift = ((n as u128) % u128::from(bits)) as u32;
-            let u = truncate_bits(v as u128, bits);
+            let u = width.truncate(v as u128);
             let rot = if shift == 0 {
                 u
             } else if name == "rotate_left" {
-                truncate_bits((u << shift) | (u >> (bits - shift)), bits)
+                width.truncate((u << shift) | (u >> (bits - shift)))
             } else {
-                truncate_bits((u >> shift) | (u << (bits - shift)), bits)
+                width.truncate((u >> shift) | (u << (bits - shift)))
             };
-            Ok(Value::int(rot, bits, signed))
+            Ok(Value::from_int(rot, width, signed))
         }
         "black_box" | "likely" | "unlikely" if args.len() == 1 => Ok(args[0].clone()),
         "assume" if args.len() == 1 => {
@@ -932,14 +939,14 @@ pub fn intrinsic(
         "size_of" if !types.is_empty() => {
             let size = table
                 .get(types[0])
-                .and_then(|d| d.layout.size)
+                .and_then(|d| d.layout.size())
                 .ok_or(Trap::Unsupported("size_of unsized/unknown type"))?;
             Ok(Value::usize(size))
         }
         "min_align_of" | "align_of" if !types.is_empty() => {
             let align = table
                 .get(types[0])
-                .and_then(|d| d.layout.align)
+                .and_then(|d| d.layout.align())
                 .ok_or(Trap::Unsupported("align_of unsized/unknown type"))?;
             Ok(Value::usize(align))
         }
@@ -999,20 +1006,20 @@ pub fn intrinsic(
     }
 }
 
-/// Short human-readable label for a failed `Assert` terminator or op.
-pub(crate) fn assert_kind<V>(message: &AssertMessage<V>) -> &'static str {
+/// Typed assertion failure kind for a failed `Assert` terminator or op.
+pub(crate) fn assert_kind<V>(message: &AssertMessage<V>) -> AssertKind {
     match message {
-        AssertMessage::BoundsCheck { .. } => "bounds check",
-        AssertMessage::Overflow { .. } => "arithmetic overflow",
-        AssertMessage::OverflowNeg(_) => "negation overflow",
-        AssertMessage::DivisionByZero(_) => "division by zero",
-        AssertMessage::RemainderByZero(_) => "remainder by zero",
-        AssertMessage::ResumedAfterReturn(_) => "resumed after return",
-        AssertMessage::ResumedAfterPanic(_) => "resumed after panic",
-        AssertMessage::ResumedAfterDrop(_) => "resumed after drop",
-        AssertMessage::MisalignedPointer { .. } => "misaligned pointer",
-        AssertMessage::NullPointer => "null pointer",
-        AssertMessage::NullReference => "null reference",
-        AssertMessage::InvalidEnum(_) => "invalid enum",
+        AssertMessage::BoundsCheck { .. } => AssertKind::BoundsCheck,
+        AssertMessage::Overflow { .. } => AssertKind::Overflow,
+        AssertMessage::OverflowNeg(_) => AssertKind::OverflowNeg,
+        AssertMessage::DivisionByZero(_) => AssertKind::DivisionByZero,
+        AssertMessage::RemainderByZero(_) => AssertKind::RemainderByZero,
+        AssertMessage::ResumedAfterReturn(_) => AssertKind::ResumedAfterReturn,
+        AssertMessage::ResumedAfterPanic(_) => AssertKind::ResumedAfterPanic,
+        AssertMessage::ResumedAfterDrop(_) => AssertKind::ResumedAfterDrop,
+        AssertMessage::MisalignedPointer { .. } => AssertKind::MisalignedPointer,
+        AssertMessage::NullPointer => AssertKind::NullPointer,
+        AssertMessage::NullReference => AssertKind::NullReference,
+        AssertMessage::InvalidEnum(_) => AssertKind::InvalidEnum,
     }
 }

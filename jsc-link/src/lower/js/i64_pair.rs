@@ -13,12 +13,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires_jir_ssa::repr::{
-    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{ItemMap, JsName, LinkItem, Linkage};
-use rcgjs_object::jir::semantic::{BinaryOp, Callee, CastKind, ConstTree, DropGlue};
+use rcgjs_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue};
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
 use rcgjs_object::opts::Profile;
@@ -80,7 +80,10 @@ pub fn i64_signedness(table: &TypeTable, ty: TypeId) -> Option<bool> {
         return Some(signed);
     }
     match table.get(table.peeled(ty)).map(|d| &d.kind) {
-        Some(TypeKind::Integer { signed, bits: 64 }) => Some(*signed),
+        Some(TypeKind::Integer {
+            signed,
+            width: rcgjs_object::jir::types::IntWidth::W64,
+        }) => Some(*signed),
         _ => None,
     }
 }
@@ -95,11 +98,284 @@ pub fn pair_names(base: &str) -> (String, String) {
     (format!("{base}$lo"), format!("{base}$hi"))
 }
 
+/// Zero-cost carrier for a JavaScript expression normalized to a signed 32-bit `Int32`
+/// (`-2^31..=2^31 - 1`, equivalent to `expr | 0`).
+///
+/// Distinct from [`BigIntExpr`] and raw [`Expr`] so 32-bit `i64_pair` lanes cannot be silently
+/// mixed with `BigInt` expressions or unnormalized doubles.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Int32Expr(Expr);
+
+impl Int32Expr {
+    /// Wraps an expression already known to evaluate to a normalized signed 32-bit `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn from_i32(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Normalizes an arbitrary numeric JS expression to signed `Int32` via `expr | 0`.
+    #[inline]
+    #[must_use]
+    pub fn wrap(expr: Expr) -> Self {
+        Self(jsast::i32_wrap(expr))
+    }
+
+    /// Builds a signed 32-bit integer numeric literal.
+    #[inline]
+    #[must_use]
+    pub fn lit(val: i32) -> Self {
+        Self(jsast::num(f64::from(val)))
+    }
+
+    /// Builds the constant `0` signed 32-bit lane.
+    #[inline]
+    #[must_use]
+    pub fn zero() -> Self {
+        Self::lit(0)
+    }
+
+    /// References a local/global variable known to hold a signed 32-bit `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn ident(name: impl Into<String>) -> Self {
+        Self(jsast::id(name))
+    }
+
+    /// Coerces a boolean JS condition to `0 | 1` (`cond ? 1 : 0`) without recording
+    /// `NumberOrOddball` feedback in V8.
+    #[inline]
+    #[must_use]
+    pub fn from_bool(cond: Expr) -> Self {
+        Self(jsast::cond(cond, jsast::num(1.0), jsast::num(0.0)))
+    }
+
+    /// If this lane is a compile-time constant 32-bit integer, returns its signed `i32` bits.
+    #[inline]
+    #[must_use]
+    pub fn const_val(&self) -> Option<i32> {
+        const_i32(&self.0)
+    }
+
+    /// Whether this lane is the compile-time constant `0`.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.const_val() == Some(0)
+    }
+
+    /// Whether this lane is safe to re-read multiple times without side effects or cost.
+    #[inline]
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
+        is_trivial(&self.0)
+    }
+
+    /// Reinterprets this signed 32-bit lane as an unsigned `u32` JS number (`expr >>> 0`).
+    #[inline]
+    #[must_use]
+    pub fn into_u32_expr(self) -> Expr {
+        jsast::u32_wrap(self.0)
+    }
+
+    /// Captures this lane into a `$tN` temporary in `stmts` unless already trivial.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        if self.is_trivial() {
+            self
+        } else {
+            Self(materialize(cx, stmts, self.0))
+        }
+    }
+
+    /// Borrows the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a JavaScript expression holding a canonical `BigInt` value.
+///
+/// Distinct from [`Int32Expr`] and [`I64PairExpr`] so 64-bit `(lo, hi)` pairs and JS `BigInt`
+/// expressions cannot be silently mixed across arithmetic, cast, and array-unpacking boundaries.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct BigIntExpr(Expr);
+
+impl BigIntExpr {
+    /// Wraps an expression known to evaluate to a JavaScript `BigInt`.
+    #[inline]
+    #[must_use]
+    pub fn from_bigint(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Whether this expression is safe to evaluate multiple times without side effects or cost.
+    #[inline]
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
+        is_trivial(&self.0)
+    }
+
+    /// Captures this `BigInt` expression into a `$tN` temporary unless already trivial.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        Self(materialize(cx, stmts, self.0))
+    }
+
+    /// Unpacks a trivial canonical `BigInt` expression into a signed-`Int32` [`I64PairExpr`].
+    #[must_use]
+    pub fn unpack_to_pair(self) -> I64PairExpr {
+        let as_int_n = |arg: Expr| {
+            jsast::call(
+                jsast::member(jsast::id("BigInt"), "asIntN"),
+                vec![jsast::num(32.0), arg],
+            )
+        };
+        let lo = Int32Expr::wrap(jsast::to_number(as_int_n(self.0.clone())));
+        let hi_shifted = jsast::binary(JsBinOp::Shr, self.0, jsast::bigint(32u32));
+        let hi = Int32Expr::wrap(jsast::to_number(as_int_n(hi_shifted)));
+        I64PairExpr::new(lo, hi)
+    }
+
+    /// Materializes `self` if non-trivial and unpacks it into a signed-`Int32` [`I64PairExpr`].
+    #[must_use]
+    pub fn materialize_and_unpack(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> I64PairExpr {
+        self.materialize(cx, stmts).unpack_to_pair()
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a 64-bit integer lowered as two normalized signed-`Int32` lanes `(lo, hi)`.
+///
+/// Distinct from [`BigIntExpr`] so `(lo, hi)` arithmetic, bitwise, shift, comparison, div/rem,
+/// array-element, and coercion helpers never confuse a 32-bit lane with a `BigInt` expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct I64PairExpr {
+    pub lo: Int32Expr,
+    pub hi: Int32Expr,
+}
+
+impl I64PairExpr {
+    /// Constructs a 64-bit pair from its normalized low and high [`Int32Expr`] lanes.
+    #[inline]
+    #[must_use]
+    pub fn new(lo: Int32Expr, hi: Int32Expr) -> Self {
+        Self { lo, hi }
+    }
+
+    /// Wraps a raw `(lo, hi)` expression tuple known to hold normalized signed-`Int32` lanes.
+    #[inline]
+    #[must_use]
+    pub fn from_pair((lo, hi): (Expr, Expr)) -> Self {
+        Self {
+            lo: Int32Expr::from_i32(lo),
+            hi: Int32Expr::from_i32(hi),
+        }
+    }
+
+    /// Splits a raw 64-bit bit pattern into normalized signed-`Int32` literal lanes.
+    #[inline]
+    #[must_use]
+    pub fn literal(raw: u128) -> Self {
+        let lo = (raw as u32) as i32;
+        let hi = ((raw as u64) >> 32) as i32;
+        Self::new(Int32Expr::lit(lo), Int32Expr::lit(hi))
+    }
+
+    /// Builds the constant `0` 64-bit pair `(0, 0)`.
+    #[inline]
+    #[must_use]
+    pub fn zero() -> Self {
+        Self::new(Int32Expr::zero(), Int32Expr::zero())
+    }
+
+    /// If both lanes are compile-time constants, returns the combined 64-bit bit pattern.
+    #[inline]
+    #[must_use]
+    pub fn const_u64(&self) -> Option<u64> {
+        let lo = self.lo.const_val()?;
+        let hi = self.hi.const_val()?;
+        Some(u64::from(lo as u32) | (u64::from(hi as u32) << 32))
+    }
+
+    /// Whether both lanes are the compile-time constant `0`.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.lo.is_zero() && self.hi.is_zero()
+    }
+
+    /// Whether this pair is the compile-time constant `1` (`(1, 0)`).
+    #[inline]
+    #[must_use]
+    pub fn is_one(&self) -> bool {
+        self.lo.const_val() == Some(1) && self.hi.is_zero()
+    }
+
+    /// Materializes either lane that is non-trivial into a `$tN` temporary.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        Self::new(
+            self.lo.materialize(cx, stmts),
+            self.hi.materialize(cx, stmts),
+        )
+    }
+
+    /// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit [`BigIntExpr`].
+    ///
+    /// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018
+    /// and latest JS syntax targets validate cleanly.
+    #[must_use]
+    pub fn into_bigint(self, signed: bool) -> BigIntExpr {
+        let lo_u32 = jsast::call(jsast::id("BigInt"), vec![self.lo.into_u32_expr()]);
+        let hi_word = if signed {
+            self.hi.into_expr()
+        } else {
+            self.hi.into_u32_expr()
+        };
+        let hi_big = jsast::call(jsast::id("BigInt"), vec![hi_word]);
+        let shifted_hi = jsast::binary(JsBinOp::Shl, hi_big, jsast::bigint(32u32));
+        BigIntExpr::from_bigint(jsast::binary(JsBinOp::BitOr, shifted_hi, lo_u32))
+    }
+
+    /// Unpacks a trivial canonical [`BigIntExpr`] into a signed-`Int32` [`I64PairExpr`].
+    #[inline]
+    #[must_use]
+    pub fn from_bigint_to_pair(src: BigIntExpr) -> Self {
+        src.unpack_to_pair()
+    }
+
+    /// Unwraps into the raw `(lo, hi)` JS AST expression tuple.
+    #[inline]
+    #[must_use]
+    pub fn into_pair(self) -> (Expr, Expr) {
+        (self.lo.into_expr(), self.hi.into_expr())
+    }
+}
+
 /// Splits a raw 64-bit bit pattern into normalized signed `Int32` literals `(lo, hi)`.
 pub fn literal_pair(raw: u128) -> (Expr, Expr) {
-    let lo = (raw as u32) as i32;
-    let hi = ((raw as u64) >> 32) as i32;
-    (jsast::num(f64::from(lo)), jsast::num(f64::from(hi)))
+    I64PairExpr::literal(raw).into_pair()
 }
 
 /// If `expr` is an integer numeric literal in signed/unsigned 32-bit range, returns its `i32` bits.
@@ -134,9 +410,11 @@ pub fn materialize(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr
 pub fn materialize_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (lo, hi): (Expr, Expr),
+    pair: (Expr, Expr),
 ) -> (Expr, Expr) {
-    (materialize(cx, stmts, lo), materialize(cx, stmts, hi))
+    I64PairExpr::from_pair(pair)
+        .materialize(cx, stmts)
+        .into_pair()
 }
 
 /// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit JS `BigInt`.
@@ -144,25 +422,14 @@ pub fn materialize_pair(
 /// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018 and
 /// latest JS syntax targets validate cleanly.
 pub fn pack_bigint(signed: bool, lo: Expr, hi: Expr) -> Expr {
-    let lo_u32 = jsast::call(jsast::id("BigInt"), vec![jsast::u32_wrap(lo)]);
-    let hi_word = if signed { hi } else { jsast::u32_wrap(hi) };
-    let hi_big = jsast::call(jsast::id("BigInt"), vec![hi_word]);
-    let shifted_hi = jsast::binary(JsBinOp::Shl, hi_big, jsast::bigint(32u32));
-    jsast::binary(JsBinOp::BitOr, shifted_hi, lo_u32)
+    I64PairExpr::from_pair((lo, hi))
+        .into_bigint(signed)
+        .into_expr()
 }
 
 /// Extracts `(lo_expr, hi_expr)` from a canonical `BigInt` expression `src` (already trivial).
 pub fn unpack_bigint_exprs(src: Expr) -> (Expr, Expr) {
-    let as_int_n = |arg: Expr| {
-        jsast::call(
-            jsast::member(jsast::id("BigInt"), "asIntN"),
-            vec![jsast::num(32.0), arg],
-        )
-    };
-    let lo = jsast::i32_wrap(jsast::to_number(as_int_n(src.clone())));
-    let hi_shifted = jsast::binary(JsBinOp::Shr, src, jsast::bigint(32u32));
-    let hi = jsast::i32_wrap(jsast::to_number(as_int_n(hi_shifted)));
-    (lo, hi)
+    I64PairExpr::from_bigint_to_pair(BigIntExpr::from_bigint(src)).into_pair()
 }
 
 /// Emits statements unpacking a canonical `BigInt` expression `src` into `(dst_lo, dst_hi)`.
@@ -177,10 +444,56 @@ pub fn emit_unpack_bigint(
     dst_lo: &str,
     dst_hi: &str,
 ) {
-    let src = materialize(cx, stmts, src);
-    let (lo, hi) = unpack_bigint_exprs(src);
-    stmts.push(jsast::assign_stmt(jsast::id(dst_lo), lo));
-    stmts.push(jsast::assign_stmt(jsast::id(dst_hi), hi));
+    let pair = BigIntExpr::from_bigint(src).materialize_and_unpack(cx, stmts);
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_lo),
+        pair.lo.into_expr(),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_hi),
+        pair.hi.into_expr(),
+    ));
+}
+
+/// Assigns `pair` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
+/// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
+pub fn emit_assign_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    dst_lo: &str,
+    dst_hi: &str,
+    pair: I64PairExpr,
+) {
+    let lo = pair.lo.into_expr();
+    let hi = pair.hi.into_expr();
+    let hi_reads_dst_lo = super::ast_util::expr_mentions_ident(&hi, dst_lo);
+    if !hi_reads_dst_lo {
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        return;
+    }
+    if super::ast_util::expr_has_call(&lo) {
+        let (bind_lo, tmp_lo) = cx.temp(lo);
+        stmts.push(bind_lo);
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(dst_lo),
+            tmp_lo,
+        ));
+        return;
+    }
+    if !super::ast_util::expr_mentions_ident(&lo, dst_hi) {
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+        return;
+    }
+    let (bind_hi, tmp_hi) = cx.temp(hi);
+    stmts.push(bind_hi);
+    stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_hi),
+        tmp_hi,
+    ));
 }
 
 /// Assigns `(lo, hi)` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
@@ -190,132 +503,219 @@ pub fn emit_assign_pair(
     stmts: &mut Vec<Stmt>,
     dst_lo: &str,
     dst_hi: &str,
-    (lo, hi): (Expr, Expr),
+    pair: (Expr, Expr),
 ) {
-    let hi_reads_dst_lo = super::ast_util::expr_mentions_ident(&hi, dst_lo);
-    if !hi_reads_dst_lo {
-        stmts.push(jsast::assign_stmt(jsast::id(dst_lo), lo));
-        stmts.push(jsast::assign_stmt(jsast::id(dst_hi), hi));
-        return;
-    }
-    if super::ast_util::expr_has_call(&lo) {
-        let (bind_lo, tmp_lo) = cx.temp(lo);
-        stmts.push(bind_lo);
-        stmts.push(jsast::assign_stmt(jsast::id(dst_hi), hi));
-        stmts.push(jsast::assign_stmt(jsast::id(dst_lo), tmp_lo));
-        return;
-    }
-    if !super::ast_util::expr_mentions_ident(&lo, dst_hi) {
-        stmts.push(jsast::assign_stmt(jsast::id(dst_hi), hi));
-        stmts.push(jsast::assign_stmt(jsast::id(dst_lo), lo));
-        return;
-    }
-    let (bind_hi, tmp_hi) = cx.temp(hi);
-    stmts.push(bind_hi);
-    stmts.push(jsast::assign_stmt(jsast::id(dst_lo), lo));
-    stmts.push(jsast::assign_stmt(jsast::id(dst_hi), tmp_hi));
+    emit_assign_pair_typed(cx, stmts, dst_lo, dst_hi, I64PairExpr::from_pair(pair));
 }
 
-fn bool_to_i32(cond: Expr) -> Expr {
-    // Always emit `cond ? 1 : 0` rather than `cond | 0`: bitwise-OR on a boolean records
-    // `NumberOrOddball` feedback in V8 instead of pure `SignedSmall` Smi feedback.
-    jsast::cond(cond, jsast::num(1.0), jsast::num(0.0))
+fn add_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        return I64PairExpr::literal(u128::from(av.wrapping_add(bv)));
+    }
+    if b.is_zero() {
+        return a;
+    }
+    if a.is_zero() {
+        return b;
+    }
+    let al = a.lo.materialize(cx, stmts);
+    let sum_lo = Int32Expr::wrap(jsast::binary(
+        JsBinOp::Add,
+        al.as_expr().clone(),
+        b.lo.into_expr(),
+    ));
+    let (bind_lo, lo_raw) = cx.temp(sum_lo.into_expr());
+    stmts.push(bind_lo);
+    let lo_var = Int32Expr::from_i32(lo_raw);
+    let carry = Int32Expr::from_bool(jsast::binary(
+        JsBinOp::Lt,
+        lo_var.clone().into_u32_expr(),
+        al.into_u32_expr(),
+    ));
+    let hi_sum = if b.hi.is_zero() {
+        jsast::binary(JsBinOp::Add, a.hi.into_expr(), carry.into_expr())
+    } else if a.hi.is_zero() {
+        jsast::binary(JsBinOp::Add, b.hi.into_expr(), carry.into_expr())
+    } else {
+        jsast::binary(
+            JsBinOp::Add,
+            jsast::binary(JsBinOp::Add, a.hi.into_expr(), b.hi.into_expr()),
+            carry.into_expr(),
+        )
+    };
+    I64PairExpr::new(lo_var, Int32Expr::wrap(hi_sum))
 }
 
 /// Computes `(lo, hi)` for `Add`, emitting statements into `stmts` and returning the two `Expr`s.
 pub fn add_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> (Expr, Expr) {
-    if let (Some(alo), Some(ahi), Some(blo), Some(bhi)) = (
-        const_i32(&al),
-        const_i32(&ah),
-        const_i32(&bl),
-        const_i32(&bh),
-    ) {
-        let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
-        return literal_pair(u128::from(av.wrapping_add(bv)));
+    add_pair_typed(
+        cx,
+        stmts,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    )
+    .into_pair()
+}
+
+fn sub_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        return I64PairExpr::literal(u128::from(av.wrapping_sub(bv)));
     }
-    if const_i32(&bl) == Some(0) && const_i32(&bh) == Some(0) {
-        return (al, ah);
+    if b.is_zero() {
+        return a;
     }
-    if const_i32(&al) == Some(0) && const_i32(&ah) == Some(0) {
-        return (bl, bh);
-    }
-    let al = materialize(cx, stmts, al);
-    let sum_lo = jsast::i32_wrap(jsast::binary(JsBinOp::Add, al.clone(), bl));
-    let (bind_lo, lo_var) = cx.temp(sum_lo);
-    stmts.push(bind_lo);
-    let carry = bool_to_i32(jsast::binary(
-        JsBinOp::Lt,
-        jsast::u32_wrap(lo_var.clone()),
-        jsast::u32_wrap(al),
+    let al = a.lo.materialize(cx, stmts);
+    let bl = b.lo.materialize(cx, stmts);
+    let lo = Int32Expr::wrap(jsast::binary(
+        JsBinOp::Sub,
+        al.as_expr().clone(),
+        bl.as_expr().clone(),
     ));
-    let hi_sum = if const_i32(&bh) == Some(0) {
-        jsast::binary(JsBinOp::Add, ah, carry)
-    } else if const_i32(&ah) == Some(0) {
-        jsast::binary(JsBinOp::Add, bh, carry)
+    let borrow = Int32Expr::from_bool(jsast::binary(
+        JsBinOp::Lt,
+        al.into_u32_expr(),
+        bl.into_u32_expr(),
+    ));
+    let hi_base = if b.hi.is_zero() {
+        a.hi.into_expr()
     } else {
-        jsast::binary(JsBinOp::Add, jsast::binary(JsBinOp::Add, ah, bh), carry)
+        jsast::binary(JsBinOp::Sub, a.hi.into_expr(), b.hi.into_expr())
     };
-    (lo_var, jsast::i32_wrap(hi_sum))
+    let hi = Int32Expr::wrap(jsast::binary(JsBinOp::Sub, hi_base, borrow.into_expr()));
+    I64PairExpr::new(lo, hi)
 }
 
 /// Computes `(lo, hi)` for `Sub`.
 pub fn sub_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> (Expr, Expr) {
-    if let (Some(alo), Some(ahi), Some(blo), Some(bhi)) = (
-        const_i32(&al),
-        const_i32(&ah),
-        const_i32(&bl),
-        const_i32(&bh),
-    ) {
-        let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
-        return literal_pair(u128::from(av.wrapping_sub(bv)));
+    sub_pair_typed(
+        cx,
+        stmts,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    )
+    .into_pair()
+}
+
+fn neg_pair_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: I64PairExpr) -> I64PairExpr {
+    if let Some(av) = a.const_u64() {
+        return I64PairExpr::literal(u128::from(av.wrapping_neg()));
     }
-    if const_i32(&bl) == Some(0) && const_i32(&bh) == Some(0) {
-        return (al, ah);
-    }
-    let al = materialize(cx, stmts, al);
-    let bl = materialize(cx, stmts, bl);
-    let lo = jsast::i32_wrap(jsast::binary(JsBinOp::Sub, al.clone(), bl.clone()));
-    let borrow = bool_to_i32(jsast::binary(
-        JsBinOp::Lt,
-        jsast::u32_wrap(al),
-        jsast::u32_wrap(bl),
+    let lo = Int32Expr::wrap(jsast::neg(a.lo.into_expr()));
+    let lo_var = lo.materialize(cx, stmts);
+    let carry = Int32Expr::from_bool(jsast::binary(
+        JsBinOp::StrictEq,
+        lo_var.as_expr().clone(),
+        jsast::num(0.0),
     ));
-    let hi_base = if const_i32(&bh) == Some(0) {
-        ah
-    } else {
-        jsast::binary(JsBinOp::Sub, ah, bh)
-    };
-    let hi = jsast::i32_wrap(jsast::binary(JsBinOp::Sub, hi_base, borrow));
-    (lo, hi)
+    let hi = Int32Expr::wrap(jsast::binary(
+        JsBinOp::Add,
+        jsast::bit_not(a.hi.into_expr()),
+        carry.into_expr(),
+    ));
+    I64PairExpr::new(lo_var, hi)
 }
 
 /// Computes `(lo, hi)` for two's complement `Neg` (`-x`).
-pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)) -> (Expr, Expr) {
-    if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-        let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-        return literal_pair(u128::from(av.wrapping_neg()));
+pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, a: (Expr, Expr)) -> (Expr, Expr) {
+    neg_pair_typed(cx, stmts, I64PairExpr::from_pair(a)).into_pair()
+}
+
+fn mul_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    if let (Some(av), Some(bv)) = (a.const_u64(), b.const_u64()) {
+        return I64PairExpr::literal(u128::from(av.wrapping_mul(bv)));
     }
-    let lo = jsast::i32_wrap(jsast::neg(al));
-    let lo_var = materialize(cx, stmts, lo);
-    let carry = bool_to_i32(jsast::binary(
-        JsBinOp::StrictEq,
-        lo_var.clone(),
-        jsast::num(0.0),
-    ));
-    let hi = jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::bit_not(ah), carry));
-    (lo_var, hi)
+    if a.is_zero() || b.is_zero() {
+        discard_pair_effects(stmts, a);
+        discard_pair_effects(stmts, b);
+        return I64PairExpr::zero();
+    }
+    if b.is_one() {
+        return a;
+    }
+    if a.is_one() {
+        return b;
+    }
+    if let Some((var, c)) = small_mul_const(&b)
+        .map(|c| (a.clone(), c))
+        .or_else(|| small_mul_const(&a).map(|c| (b.clone(), c)))
+    {
+        if c.is_power_of_two() {
+            return shl_pair_typed(cx, stmts, var, Int32Expr::lit(c.trailing_zeros() as i32));
+        }
+        let vl = var.lo.materialize(cx, stmts);
+        let vh = var.hi;
+        let c_expr = Int32Expr::lit(c as i32);
+        let a0 = jsast::binary(JsBinOp::BitAnd, vl.as_expr().clone(), jsast::num(65535.0));
+        let a1 = jsast::binary(JsBinOp::UShr, vl.into_expr(), jsast::num(16.0));
+        let p0 = Int32Expr::from_i32(jsast::call(
+            jsast::member(jsast::id("Math"), "imul"),
+            vec![a0, c_expr.as_expr().clone()],
+        ))
+        .materialize(cx, stmts);
+        let p1_sum = jsast::binary(
+            JsBinOp::Add,
+            jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![a1, c_expr.as_expr().clone()],
+            ),
+            jsast::binary(JsBinOp::UShr, p0.as_expr().clone(), jsast::num(16.0)),
+        );
+        let p1 = Int32Expr::wrap(p1_sum).materialize(cx, stmts);
+        let lo = Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitOr,
+            jsast::binary(JsBinOp::BitAnd, p0.into_expr(), jsast::num(65535.0)),
+            jsast::binary(JsBinOp::Shl, p1.as_expr().clone(), jsast::num(16.0)),
+        ));
+        let hi = Int32Expr::wrap(jsast::binary(
+            JsBinOp::Add,
+            jsast::call(
+                jsast::member(jsast::id("Math"), "imul"),
+                vec![vh.into_expr(), c_expr.into_expr()],
+            ),
+            jsast::binary(JsBinOp::UShr, p1.into_expr(), jsast::num(16.0)),
+        ));
+        return I64PairExpr::new(lo, hi);
+    }
+    if cx.opts.is_optimized() && cx.opts.link.profile != Some(Profile::ReleaseSize) {
+        return inline_mul_pair(cx, stmts, a, b);
+    }
+    let call = jsast::call(
+        jsast::id(HELPER_MUL),
+        vec![
+            a.lo.into_expr(),
+            a.hi.into_expr(),
+            b.lo.into_expr(),
+            b.hi.into_expr(),
+        ],
+    );
+    let (bind, lo_var) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo_var), Int32Expr::ident(HELPER_HI))
 }
 
 /// Computes `(lo, hi)` for 64-bit `Mul`. Under optimized non-`ReleaseSize` profiles, inlines
@@ -325,82 +725,16 @@ pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)
 pub fn mul_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> (Expr, Expr) {
-    if let (Some(alo), Some(ahi), Some(blo), Some(bhi)) = (
-        const_i32(&al),
-        const_i32(&ah),
-        const_i32(&bl),
-        const_i32(&bh),
-    ) {
-        let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
-        return literal_pair(u128::from(av.wrapping_mul(bv)));
-    }
-    if (const_i32(&al) == Some(0) && const_i32(&ah) == Some(0))
-        || (const_i32(&bl) == Some(0) && const_i32(&bh) == Some(0))
-    {
-        discard_effect(stmts, al);
-        discard_effect(stmts, ah);
-        discard_effect(stmts, bl);
-        discard_effect(stmts, bh);
-        return (jsast::num(0.0), jsast::num(0.0));
-    }
-    if const_i32(&bl) == Some(1) && const_i32(&bh) == Some(0) {
-        return (al, ah);
-    }
-    if const_i32(&al) == Some(1) && const_i32(&ah) == Some(0) {
-        return (bl, bh);
-    }
-    if let Some((var, c)) = small_mul_const(&bl, &bh)
-        .map(|c| ((al.clone(), ah.clone()), c))
-        .or_else(|| small_mul_const(&al, &ah).map(|c| ((bl.clone(), bh.clone()), c)))
-    {
-        if c.is_power_of_two() {
-            return shl_pair(cx, stmts, var, jsast::num(f64::from(c.trailing_zeros())));
-        }
-        let (vl, vh) = var;
-        let vl = materialize(cx, stmts, vl);
-        let c_expr = jsast::num(f64::from(c));
-        let a0 = jsast::binary(JsBinOp::BitAnd, vl.clone(), jsast::num(65535.0));
-        let a1 = jsast::binary(JsBinOp::UShr, vl, jsast::num(16.0));
-        let p0 = materialize(
-            cx,
-            stmts,
-            jsast::call(
-                jsast::member(jsast::id("Math"), "imul"),
-                vec![a0, c_expr.clone()],
-            ),
-        );
-        let p1_sum = jsast::binary(
-            JsBinOp::Add,
-            jsast::call(
-                jsast::member(jsast::id("Math"), "imul"),
-                vec![a1, c_expr.clone()],
-            ),
-            jsast::binary(JsBinOp::UShr, p0.clone(), jsast::num(16.0)),
-        );
-        let p1 = materialize(cx, stmts, jsast::i32_wrap(p1_sum));
-        let lo = jsast::binary(
-            JsBinOp::BitOr,
-            jsast::binary(JsBinOp::BitAnd, p0, jsast::num(65535.0)),
-            jsast::binary(JsBinOp::Shl, p1.clone(), jsast::num(16.0)),
-        );
-        let hi = jsast::i32_wrap(jsast::binary(
-            JsBinOp::Add,
-            jsast::call(jsast::member(jsast::id("Math"), "imul"), vec![vh, c_expr]),
-            jsast::binary(JsBinOp::UShr, p1, jsast::num(16.0)),
-        ));
-        return (lo, hi);
-    }
-    if cx.opts.is_optimized() && cx.opts.profile != Some(Profile::ReleaseSize) {
-        return inline_mul_pair(cx, stmts, (al, ah), (bl, bh));
-    }
-    let call = jsast::call(jsast::id(HELPER_MUL), vec![al, ah, bl, bh]);
-    let (bind, lo_var) = cx.temp(call);
-    stmts.push(bind);
-    (lo_var, jsast::id(HELPER_HI))
+    mul_pair_typed(
+        cx,
+        stmts,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    )
+    .into_pair()
 }
 
 /// Inline bit-exact 64-bit wrapping multiplication via 16-bit `Math.imul` partial products with
@@ -408,113 +742,131 @@ pub fn mul_pair(
 fn inline_mul_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
-) -> (Expr, Expr) {
-    let imul_opt = |x: Expr, y: Expr| -> Expr {
-        match (const_i32(&x), const_i32(&y)) {
-            (Some(0), _) | (_, Some(0)) => jsast::num(0.0),
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    let imul_opt = |x: Int32Expr, y: Int32Expr| -> Int32Expr {
+        match (x.const_val(), y.const_val()) {
+            (Some(0), _) | (_, Some(0)) => Int32Expr::zero(),
             (Some(1), _) => y,
             (_, Some(1)) => x,
-            (Some(xv), Some(yv)) => jsast::num(f64::from(xv.wrapping_mul(yv))),
-            _ => jsast::imul(x, y),
+            (Some(xv), Some(yv)) => Int32Expr::lit(xv.wrapping_mul(yv)),
+            _ => Int32Expr::from_i32(jsast::imul(x.into_expr(), y.into_expr())),
         }
     };
-    let ushr16_opt = |x: Expr| -> Expr {
-        match const_i32(&x) {
-            Some(v) => jsast::num(f64::from(((v as u32) >> 16) as i32)),
-            None => jsast::binary(JsBinOp::UShr, x, jsast::num(16.0)),
+    let ushr16_opt = |x: Int32Expr| -> Int32Expr {
+        match x.const_val() {
+            Some(v) => Int32Expr::lit(((v as u32) >> 16) as i32),
+            None => Int32Expr::from_i32(jsast::binary(
+                JsBinOp::UShr,
+                x.into_expr(),
+                jsast::num(16.0),
+            )),
         }
     };
-    let mask16_opt = |x: Expr| -> Expr {
-        match const_i32(&x) {
-            Some(v) => jsast::num(f64::from(v & 0xffff)),
-            None => jsast::binary(JsBinOp::BitAnd, x, jsast::num(65535.0)),
+    let mask16_opt = |x: Int32Expr| -> Int32Expr {
+        match x.const_val() {
+            Some(v) => Int32Expr::lit(v & 0xffff),
+            None => Int32Expr::from_i32(jsast::binary(
+                JsBinOp::BitAnd,
+                x.into_expr(),
+                jsast::num(65535.0),
+            )),
         }
     };
 
-    let al = materialize(cx, stmts, al);
-    let bl = materialize(cx, stmts, bl);
-    let ah_zero = const_i32(&ah) == Some(0);
-    let bh_zero = const_i32(&bh) == Some(0);
-    let ah = if ah_zero {
-        discard_effect(stmts, ah);
-        jsast::num(0.0)
+    let al = a.lo.materialize(cx, stmts);
+    let bl = b.lo.materialize(cx, stmts);
+    let ah = if a.hi.is_zero() {
+        discard_i32_effect(stmts, a.hi);
+        Int32Expr::zero()
     } else {
-        materialize(cx, stmts, ah)
+        a.hi.materialize(cx, stmts)
     };
-    let bh = if bh_zero {
-        discard_effect(stmts, bh);
-        jsast::num(0.0)
+    let bh = if b.hi.is_zero() {
+        discard_i32_effect(stmts, b.hi);
+        Int32Expr::zero()
     } else {
-        materialize(cx, stmts, bh)
+        b.hi.materialize(cx, stmts)
     };
 
-    let (a0, a1) = if let Some(av) = const_i32(&al) {
+    let (a0, a1) = if let Some(av) = al.const_val() {
         (
-            jsast::num(f64::from(av & 0xffff)),
-            jsast::num(f64::from(((av as u32) >> 16) as i32)),
+            Int32Expr::lit(av & 0xffff),
+            Int32Expr::lit(((av as u32) >> 16) as i32),
         )
     } else {
-        let a0 = materialize(
-            cx,
-            stmts,
-            jsast::binary(JsBinOp::BitAnd, al.clone(), jsast::num(65535.0)),
-        );
-        let a1 = materialize(
-            cx,
-            stmts,
-            jsast::binary(JsBinOp::UShr, al.clone(), jsast::num(16.0)),
-        );
+        let a0 = Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitAnd,
+            al.as_expr().clone(),
+            jsast::num(65535.0),
+        ))
+        .materialize(cx, stmts);
+        let a1 = Int32Expr::from_i32(jsast::binary(
+            JsBinOp::UShr,
+            al.as_expr().clone(),
+            jsast::num(16.0),
+        ))
+        .materialize(cx, stmts);
         (a0, a1)
     };
-    let (b0, b1) = if let Some(bv) = const_i32(&bl) {
+    let (b0, b1) = if let Some(bv) = bl.const_val() {
         (
-            jsast::num(f64::from(bv & 0xffff)),
-            jsast::num(f64::from(((bv as u32) >> 16) as i32)),
+            Int32Expr::lit(bv & 0xffff),
+            Int32Expr::lit(((bv as u32) >> 16) as i32),
         )
     } else {
-        let b0 = materialize(
-            cx,
-            stmts,
-            jsast::binary(JsBinOp::BitAnd, bl.clone(), jsast::num(65535.0)),
-        );
-        let b1 = materialize(
-            cx,
-            stmts,
-            jsast::binary(JsBinOp::UShr, bl.clone(), jsast::num(16.0)),
-        );
+        let b0 = Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitAnd,
+            bl.as_expr().clone(),
+            jsast::num(65535.0),
+        ))
+        .materialize(cx, stmts);
+        let b1 = Int32Expr::from_i32(jsast::binary(
+            JsBinOp::UShr,
+            bl.as_expr().clone(),
+            jsast::num(16.0),
+        ))
+        .materialize(cx, stmts);
         (b0, b1)
     };
 
     // `p00 = a0 * b0` (unsigned 0..=0xfffe_0001).
-    let p00 = materialize(cx, stmts, imul_opt(a0.clone(), b0.clone()));
+    let p00 = imul_opt(a0.clone(), b0.clone()).materialize(cx, stmts);
     // `v = (p00 >>> 16) + a1 * b0 | 0` (exact unsigned 32-bit, <= 0xfffe_ffff).
     let p00_hi = ushr16_opt(p00.clone());
     let p10 = imul_opt(a1.clone(), b0);
-    let v_expr = if const_i32(&p10) == Some(0) {
+    let v_expr = if p10.is_zero() {
         p00_hi
-    } else if const_i32(&p00_hi) == Some(0) {
+    } else if p00_hi.is_zero() {
         p10
     } else {
-        jsast::i32_wrap(jsast::binary(JsBinOp::Add, p00_hi, p10))
+        Int32Expr::wrap(jsast::binary(
+            JsBinOp::Add,
+            p00_hi.into_expr(),
+            p10.into_expr(),
+        ))
     };
-    let v = materialize(cx, stmts, v_expr);
+    let v = v_expr.materialize(cx, stmts);
     // `f = (v & 65535) + a0 * b1 | 0` (exact unsigned 32-bit, <= 0xffff_0000).
     let v_lo = mask16_opt(v.clone());
     let p01 = imul_opt(a0, b1.clone());
-    let f_expr = if const_i32(&p01) == Some(0) {
+    let f_expr = if p01.is_zero() {
         v_lo
-    } else if const_i32(&v_lo) == Some(0) {
+    } else if v_lo.is_zero() {
         p01
     } else {
-        jsast::i32_wrap(jsast::binary(JsBinOp::Add, v_lo, p01))
+        Int32Expr::wrap(jsast::binary(
+            JsBinOp::Add,
+            v_lo.into_expr(),
+            p01.into_expr(),
+        ))
     };
-    let f = materialize(cx, stmts, f_expr);
+    let f = f_expr.materialize(cx, stmts);
 
-    let lo = fold_bit_or_i32(mask16_opt(p00), fold_shl(f.clone(), jsast::num(16.0)));
+    let lo = fold_bit_or_i32(mask16_opt(p00), fold_shl(f.clone(), Int32Expr::lit(16)));
 
-    let mut hi_terms: Vec<Expr> = Vec::with_capacity(5);
+    let mut hi_terms: Vec<Int32Expr> = Vec::with_capacity(5);
     for term in [
         imul_opt(ah, bl),
         imul_opt(a1, b1),
@@ -522,29 +874,184 @@ fn inline_mul_pair(
         ushr16_opt(v),
         ushr16_opt(f),
     ] {
-        if const_i32(&term) != Some(0) {
+        if !term.is_zero() {
             hi_terms.push(term);
         }
     }
     let hi = match hi_terms.len() {
-        0 => jsast::num(0.0),
-        1 => jsast::i32_wrap(hi_terms.pop().expect("len 1")),
+        0 => Int32Expr::zero(),
+        1 => Int32Expr::wrap(hi_terms.pop().expect("len 1").into_expr()),
         _ => {
-            let mut iter = hi_terms.into_iter();
+            let mut iter = hi_terms.into_iter().map(Int32Expr::into_expr);
             let first = iter.next().expect("non-empty");
             let sum = iter.fold(first, |acc, t| jsast::binary(JsBinOp::Add, acc, t));
-            jsast::i32_wrap(sum)
+            Int32Expr::wrap(sum)
         }
     };
-    (lo, hi)
+    I64PairExpr::new(lo, hi)
 }
 
-fn small_mul_const(lo: &Expr, hi: &Expr) -> Option<u32> {
-    if const_i32(hi) != Some(0) {
+fn small_mul_const(pair: &I64PairExpr) -> Option<u32> {
+    if !pair.hi.is_zero() {
         return None;
     }
-    let c = const_i32(lo)? as u32;
+    let c = pair.lo.const_val()? as u32;
     (c <= 0xffff).then_some(c)
+}
+
+fn div_rem_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    is_rem: bool,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    if let (Some(blo), Some(bhi)) = (b.lo.const_val(), b.hi.const_val()) {
+        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
+        if bv != 0 {
+            if let Some(av) = a.const_u64() {
+                if !(signed && av == (i64::MIN as u64) && bv == u64::MAX) {
+                    let out = match (signed, is_rem) {
+                        (true, false) => ((av as i64) / (bv as i64)) as u64,
+                        (true, true) => ((av as i64) % (bv as i64)) as u64,
+                        (false, false) => av / bv,
+                        (false, true) => av % bv,
+                    };
+                    return I64PairExpr::literal(u128::from(out));
+                }
+            }
+            if bv == 1 {
+                if is_rem {
+                    discard_pair_effects(stmts, a);
+                    return I64PairExpr::zero();
+                }
+                return a;
+            }
+            if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
+                let b_u32 = blo as u32;
+                if is_rem {
+                    discard_i32_effect(stmts, a.hi);
+                    let mask = Int32Expr::lit((b_u32 - 1) as i32);
+                    let res = bitwise_pair_typed(
+                        JsBinOp::BitAnd,
+                        I64PairExpr::new(a.lo, Int32Expr::zero()),
+                        I64PairExpr::new(mask, Int32Expr::zero()),
+                    );
+                    return I64PairExpr::new(res.lo, Int32Expr::zero());
+                }
+                return shr_pair_typed(
+                    cx,
+                    stmts,
+                    false,
+                    a,
+                    Int32Expr::lit(b_u32.trailing_zeros() as i32),
+                );
+            }
+            if !signed && blo == 0 && (bhi as u32).is_power_of_two() {
+                let bhi_u32 = bhi as u32;
+                if is_rem {
+                    let mask = Int32Expr::lit((bhi_u32 - 1) as i32);
+                    let res = bitwise_pair_typed(
+                        JsBinOp::BitAnd,
+                        I64PairExpr::new(a.hi, Int32Expr::zero()),
+                        I64PairExpr::new(mask, Int32Expr::zero()),
+                    );
+                    return I64PairExpr::new(a.lo, res.lo);
+                }
+                return shr_pair_typed(
+                    cx,
+                    stmts,
+                    false,
+                    a,
+                    Int32Expr::lit((32 + bhi_u32.trailing_zeros()) as i32),
+                );
+            }
+            // Compile-time small positive unsigned constant divisor `2 <= v <= 2^21`:
+            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53`, which is 100% exact in IEEE-754 f64.
+            if !signed
+                && bhi == 0
+                && cx.opts.is_optimized()
+                && cx.opts.link.profile != Some(Profile::ReleaseSize)
+            {
+                let v = blo as u32;
+                if (2..=2_097_152).contains(&v) {
+                    if a.hi.is_zero() {
+                        discard_i32_effect(stmts, a.hi);
+                        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
+                        let lo = Int32Expr::wrap(jsast::binary(
+                            op,
+                            a.lo.into_u32_expr(),
+                            jsast::num(f64::from(v)),
+                        ));
+                        return I64PairExpr::new(lo, Int32Expr::zero());
+                    }
+                    let uah = a.hi.into_u32_expr();
+                    let ual = a.lo.into_u32_expr();
+                    let v_expr = jsast::num(f64::from(v));
+                    if is_rem {
+                        let r0 = jsast::binary(JsBinOp::Rem, uah, v_expr.clone());
+                        let mid = jsast::binary(
+                            JsBinOp::Add,
+                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                            ual,
+                        );
+                        let rl = Int32Expr::wrap(jsast::binary(JsBinOp::Rem, mid, v_expr));
+                        return I64PairExpr::new(rl, Int32Expr::zero());
+                    }
+                    // `v >= 2`, so `qh = (uah / v) | 0` fits in `[0, 2^31 - 1]` and
+                    // `qh * v <= uah < 2^32` is exact in IEEE-754 `f64` (unlike `Math.imul`,
+                    // which wraps `>= 2^31` negative!).
+                    let uah = materialize(cx, stmts, uah);
+                    let qh =
+                        Int32Expr::wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone()))
+                            .materialize(cx, stmts);
+                    let r0 = jsast::binary(
+                        JsBinOp::Sub,
+                        uah,
+                        jsast::binary(JsBinOp::Mul, qh.as_expr().clone(), v_expr.clone()),
+                    );
+                    let mid = jsast::binary(
+                        JsBinOp::Add,
+                        jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                        ual,
+                    );
+                    let ql = Int32Expr::wrap(jsast::binary(JsBinOp::Div, mid, v_expr));
+                    return I64PairExpr::new(ql, qh);
+                }
+            }
+        }
+    }
+    // Compile-time zero high halves for unsigned division/remainder: single JS 32-bit `/` or `%`.
+    if !signed && a.hi.is_zero() && b.hi.is_zero() {
+        discard_i32_effect(stmts, a.hi);
+        discard_i32_effect(stmts, b.hi);
+        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
+        let lo = Int32Expr::wrap(jsast::binary(
+            op,
+            a.lo.into_u32_expr(),
+            b.lo.into_u32_expr(),
+        ));
+        return I64PairExpr::new(lo, Int32Expr::zero());
+    }
+    let helper = match (signed, is_rem) {
+        (true, false) => HELPER_SDIV,
+        (false, false) => HELPER_UDIV,
+        (true, true) => HELPER_SREM,
+        (false, true) => HELPER_UREM,
+    };
+    let call = jsast::call(
+        jsast::id(helper),
+        vec![
+            a.lo.into_expr(),
+            a.hi.into_expr(),
+            b.lo.into_expr(),
+            b.hi.into_expr(),
+        ],
+    );
+    let (bind, lo_var) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo_var), Int32Expr::ident(HELPER_HI))
 }
 
 /// Computes `(lo, hi)` for `Div` or `Rem`, folding constants and unsigned power-of-two divisors
@@ -555,146 +1062,193 @@ pub fn div_rem_pair(
     stmts: &mut Vec<Stmt>,
     signed: bool,
     is_rem: bool,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> (Expr, Expr) {
-    if let (Some(blo), Some(bhi)) = (const_i32(&bl), const_i32(&bh)) {
+    div_rem_pair_typed(
+        cx,
+        stmts,
+        signed,
+        is_rem,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    )
+    .into_pair()
+}
+
+fn div_rem_both_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> (I64PairExpr, I64PairExpr) {
+    if let (Some(blo), Some(bhi)) = (b.lo.const_val(), b.hi.const_val()) {
         let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
         if bv != 0 {
-            if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-                let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
+            if let Some(av) = a.const_u64() {
                 if !(signed && av == (i64::MIN as u64) && bv == u64::MAX) {
-                    let out = match (signed, is_rem) {
-                        (true, false) => ((av as i64) / (bv as i64)) as u64,
-                        (true, true) => ((av as i64) % (bv as i64)) as u64,
-                        (false, false) => av / bv,
-                        (false, true) => av % bv,
+                    let (q, r) = if signed {
+                        (
+                            ((av as i64) / (bv as i64)) as u64,
+                            ((av as i64) % (bv as i64)) as u64,
+                        )
+                    } else {
+                        (av / bv, av % bv)
                     };
-                    return literal_pair(u128::from(out));
+                    return (
+                        I64PairExpr::literal(u128::from(q)),
+                        I64PairExpr::literal(u128::from(r)),
+                    );
                 }
             }
             if bv == 1 {
-                if is_rem {
-                    discard_effect(stmts, al);
-                    discard_effect(stmts, ah);
-                    return (jsast::num(0.0), jsast::num(0.0));
-                }
-                return (al, ah);
+                return (a, I64PairExpr::zero());
             }
             if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
                 let b_u32 = blo as u32;
-                if is_rem {
-                    discard_effect(stmts, ah);
-                    let mask = jsast::num(f64::from((b_u32 - 1) as i32));
-                    let (lo, _) = bitwise_pair(
-                        JsBinOp::BitAnd,
-                        (al, jsast::num(0.0)),
-                        (mask, jsast::num(0.0)),
-                    );
-                    return (lo, jsast::num(0.0));
-                }
-                return shr_pair(
+                let a = a.materialize(cx, stmts);
+                let q = shr_pair_typed(
                     cx,
                     stmts,
                     false,
-                    (al, ah),
-                    jsast::num(f64::from(b_u32.trailing_zeros())),
+                    a.clone(),
+                    Int32Expr::lit(b_u32.trailing_zeros() as i32),
                 );
+                let mask = Int32Expr::lit((b_u32 - 1) as i32);
+                let r = bitwise_pair_typed(
+                    JsBinOp::BitAnd,
+                    I64PairExpr::new(a.lo, Int32Expr::zero()),
+                    I64PairExpr::new(mask, Int32Expr::zero()),
+                );
+                return (q, I64PairExpr::new(r.lo, Int32Expr::zero()));
             }
             if !signed && blo == 0 && (bhi as u32).is_power_of_two() {
                 let bhi_u32 = bhi as u32;
-                if is_rem {
-                    let mask = jsast::num(f64::from((bhi_u32 - 1) as i32));
-                    let (hi, _) = bitwise_pair(
-                        JsBinOp::BitAnd,
-                        (ah, jsast::num(0.0)),
-                        (mask, jsast::num(0.0)),
-                    );
-                    return (al, hi);
-                }
-                return shr_pair(
+                let a = a.materialize(cx, stmts);
+                let q = shr_pair_typed(
                     cx,
                     stmts,
                     false,
-                    (al, ah),
-                    jsast::num(f64::from(32 + bhi_u32.trailing_zeros())),
+                    a.clone(),
+                    Int32Expr::lit((32 + bhi_u32.trailing_zeros()) as i32),
                 );
+                let mask = Int32Expr::lit((bhi_u32 - 1) as i32);
+                let r = bitwise_pair_typed(
+                    JsBinOp::BitAnd,
+                    I64PairExpr::new(a.hi, Int32Expr::zero()),
+                    I64PairExpr::new(mask, Int32Expr::zero()),
+                );
+                return (q, I64PairExpr::new(a.lo, r.lo));
             }
             // Compile-time small positive unsigned constant divisor `2 <= v <= 2^21`:
-            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53`, which is 100% exact in IEEE-754 f64.
+            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53` and `qlu * v < 2^53`, so both
+            // quotient and remainder are 100% exact in IEEE-754 f64 with one division per limb.
             if !signed
                 && bhi == 0
                 && cx.opts.is_optimized()
-                && cx.opts.profile != Some(Profile::ReleaseSize)
+                && cx.opts.link.profile != Some(Profile::ReleaseSize)
             {
                 let v = blo as u32;
                 if (2..=2_097_152).contains(&v) {
-                    if const_i32(&ah) == Some(0) {
-                        discard_effect(stmts, ah);
-                        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
-                        let lo = jsast::i32_wrap(jsast::binary(
-                            op,
-                            jsast::u32_wrap(al),
-                            jsast::num(f64::from(v)),
-                        ));
-                        return (lo, jsast::num(0.0));
-                    }
-                    let uah = jsast::u32_wrap(ah);
-                    let ual = jsast::u32_wrap(al);
                     let v_expr = jsast::num(f64::from(v));
-                    if is_rem {
-                        let r0 = jsast::binary(JsBinOp::Rem, uah, v_expr.clone());
-                        let mid = jsast::binary(
-                            JsBinOp::Add,
-                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                    if a.hi.is_zero() {
+                        discard_i32_effect(stmts, a.hi);
+                        let ual = materialize(cx, stmts, a.lo.into_u32_expr());
+                        let ql = Int32Expr::wrap(jsast::binary(
+                            JsBinOp::Div,
+                            ual.clone(),
+                            v_expr.clone(),
+                        ))
+                        .materialize(cx, stmts);
+                        let rl = Int32Expr::wrap(jsast::binary(
+                            JsBinOp::Sub,
                             ual,
+                            jsast::binary(JsBinOp::Mul, ql.as_expr().clone(), v_expr),
+                        ));
+                        return (
+                            I64PairExpr::new(ql, Int32Expr::zero()),
+                            I64PairExpr::new(rl, Int32Expr::zero()),
                         );
-                        let rl = jsast::i32_wrap(jsast::binary(JsBinOp::Rem, mid, v_expr));
-                        return (rl, jsast::num(0.0));
                     }
-                    // `v >= 2`, so `qh = (uah / v) | 0` fits in `[0, 2^31 - 1]` and
-                    // `qh * v <= uah < 2^32` is exact in IEEE-754 `f64` (unlike `Math.imul`,
-                    // which wraps `>= 2^31` negative!).
-                    let uah = materialize(cx, stmts, uah);
-                    let qh = materialize(
-                        cx,
-                        stmts,
-                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone())),
-                    );
+                    let uah = materialize(cx, stmts, a.hi.into_u32_expr());
+                    let qh =
+                        Int32Expr::wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone()))
+                            .materialize(cx, stmts);
                     let r0 = jsast::binary(
                         JsBinOp::Sub,
                         uah,
-                        jsast::binary(JsBinOp::Mul, qh.clone(), v_expr.clone()),
+                        jsast::binary(JsBinOp::Mul, qh.as_expr().clone(), v_expr.clone()),
                     );
-                    let mid = jsast::binary(
-                        JsBinOp::Add,
-                        jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
-                        ual,
+                    let mid = materialize(
+                        cx,
+                        stmts,
+                        jsast::binary(
+                            JsBinOp::Add,
+                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                            a.lo.into_u32_expr(),
+                        ),
                     );
-                    let ql = jsast::i32_wrap(jsast::binary(JsBinOp::Div, mid, v_expr));
-                    return (ql, qh);
+                    let qlu = materialize(
+                        cx,
+                        stmts,
+                        jsast::u32_wrap(jsast::binary(JsBinOp::Div, mid.clone(), v_expr.clone())),
+                    );
+                    let ql = Int32Expr::wrap(qlu.clone());
+                    let rl = Int32Expr::wrap(jsast::binary(
+                        JsBinOp::Sub,
+                        mid,
+                        jsast::binary(JsBinOp::Mul, qlu, v_expr),
+                    ));
+                    return (
+                        I64PairExpr::new(ql, qh),
+                        I64PairExpr::new(rl, Int32Expr::zero()),
+                    );
                 }
             }
         }
     }
-    // Compile-time zero high halves for unsigned division/remainder: single JS 32-bit `/` or `%`.
-    if !signed && const_i32(&ah) == Some(0) && const_i32(&bh) == Some(0) {
-        discard_effect(stmts, ah);
-        discard_effect(stmts, bh);
-        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
-        let lo = jsast::i32_wrap(jsast::binary(op, jsast::u32_wrap(al), jsast::u32_wrap(bl)));
-        return (lo, jsast::num(0.0));
+    if !signed && a.hi.is_zero() && b.hi.is_zero() {
+        discard_i32_effect(stmts, a.hi);
+        discard_i32_effect(stmts, b.hi);
+        let u = materialize(cx, stmts, a.lo.into_u32_expr());
+        let v = materialize(cx, stmts, b.lo.into_u32_expr());
+        let qu = materialize(
+            cx,
+            stmts,
+            jsast::u32_wrap(jsast::binary(JsBinOp::Div, u.clone(), v.clone())),
+        );
+        let ql = Int32Expr::wrap(qu.clone());
+        let rl = Int32Expr::wrap(jsast::binary(
+            JsBinOp::Sub,
+            u,
+            jsast::binary(JsBinOp::Mul, qu, v),
+        ));
+        return (
+            I64PairExpr::new(ql, Int32Expr::zero()),
+            I64PairExpr::new(rl, Int32Expr::zero()),
+        );
     }
-    let helper = match (signed, is_rem) {
-        (true, false) => HELPER_SDIV,
-        (false, false) => HELPER_UDIV,
-        (true, true) => HELPER_SREM,
-        (false, true) => HELPER_UREM,
+    let helper = if signed {
+        HELPER_SDIVREM
+    } else {
+        HELPER_UDIVREM
     };
-    let call = jsast::call(jsast::id(helper), vec![al, ah, bl, bh]);
-    let (bind, lo_var) = cx.temp(call);
+    let call = jsast::call(
+        jsast::id(helper),
+        vec![
+            a.lo.into_expr(),
+            a.hi.into_expr(),
+            b.lo.into_expr(),
+            b.hi.into_expr(),
+        ],
+    );
+    let (bind, qlo) = cx.temp(call);
     stmts.push(bind);
-    (lo_var, jsast::id(HELPER_HI))
+    (
+        I64PairExpr::new(Int32Expr::from_i32(qlo), Int32Expr::ident(HELPER_HI)),
+        I64PairExpr::new(Int32Expr::ident(HELPER_RL), Int32Expr::ident(HELPER_RH)),
+    )
 }
 
 /// Computes BOTH quotient `(q_lo, q_hi)` and remainder `(r_lo, r_hi)` for a fused same-block
@@ -705,161 +1259,17 @@ pub fn div_rem_both_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> ((Expr, Expr), (Expr, Expr)) {
-    if let (Some(blo), Some(bhi)) = (const_i32(&bl), const_i32(&bh)) {
-        let bv = u64::from(blo as u32) | (u64::from(bhi as u32) << 32);
-        if bv != 0 {
-            if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-                let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-                if !(signed && av == (i64::MIN as u64) && bv == u64::MAX) {
-                    let (q, r) = if signed {
-                        (
-                            ((av as i64) / (bv as i64)) as u64,
-                            ((av as i64) % (bv as i64)) as u64,
-                        )
-                    } else {
-                        (av / bv, av % bv)
-                    };
-                    return (literal_pair(u128::from(q)), literal_pair(u128::from(r)));
-                }
-            }
-            if bv == 1 {
-                return ((al, ah), (jsast::num(0.0), jsast::num(0.0)));
-            }
-            if !signed && bhi == 0 && (blo as u32).is_power_of_two() {
-                let b_u32 = blo as u32;
-                let (al, ah) = materialize_pair(cx, stmts, (al, ah));
-                let q = shr_pair(
-                    cx,
-                    stmts,
-                    false,
-                    (al.clone(), ah),
-                    jsast::num(f64::from(b_u32.trailing_zeros())),
-                );
-                let mask = jsast::num(f64::from((b_u32 - 1) as i32));
-                let (rlo, _) = bitwise_pair(
-                    JsBinOp::BitAnd,
-                    (al, jsast::num(0.0)),
-                    (mask, jsast::num(0.0)),
-                );
-                return (q, (rlo, jsast::num(0.0)));
-            }
-            if !signed && blo == 0 && (bhi as u32).is_power_of_two() {
-                let bhi_u32 = bhi as u32;
-                let (al, ah) = materialize_pair(cx, stmts, (al, ah));
-                let q = shr_pair(
-                    cx,
-                    stmts,
-                    false,
-                    (al.clone(), ah.clone()),
-                    jsast::num(f64::from(32 + bhi_u32.trailing_zeros())),
-                );
-                let mask = jsast::num(f64::from((bhi_u32 - 1) as i32));
-                let (rhi, _) = bitwise_pair(
-                    JsBinOp::BitAnd,
-                    (ah, jsast::num(0.0)),
-                    (mask, jsast::num(0.0)),
-                );
-                return (q, (al, rhi));
-            }
-            // Compile-time small positive unsigned constant divisor `2 <= v <= 2^21`:
-            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53` and `qlu * v < 2^53`, so both
-            // quotient and remainder are 100% exact in IEEE-754 f64 with one division per limb.
-            if !signed
-                && bhi == 0
-                && cx.opts.is_optimized()
-                && cx.opts.profile != Some(Profile::ReleaseSize)
-            {
-                let v = blo as u32;
-                if (2..=2_097_152).contains(&v) {
-                    let v_expr = jsast::num(f64::from(v));
-                    if const_i32(&ah) == Some(0) {
-                        discard_effect(stmts, ah);
-                        let ual = materialize(cx, stmts, jsast::u32_wrap(al));
-                        let ql = materialize(
-                            cx,
-                            stmts,
-                            jsast::i32_wrap(jsast::binary(
-                                JsBinOp::Div,
-                                ual.clone(),
-                                v_expr.clone(),
-                            )),
-                        );
-                        let rl = jsast::i32_wrap(jsast::binary(
-                            JsBinOp::Sub,
-                            ual,
-                            jsast::binary(JsBinOp::Mul, ql.clone(), v_expr),
-                        ));
-                        return ((ql, jsast::num(0.0)), (rl, jsast::num(0.0)));
-                    }
-                    let uah = materialize(cx, stmts, jsast::u32_wrap(ah));
-                    let qh = materialize(
-                        cx,
-                        stmts,
-                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone())),
-                    );
-                    let r0 = jsast::binary(
-                        JsBinOp::Sub,
-                        uah,
-                        jsast::binary(JsBinOp::Mul, qh.clone(), v_expr.clone()),
-                    );
-                    let mid = materialize(
-                        cx,
-                        stmts,
-                        jsast::binary(
-                            JsBinOp::Add,
-                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
-                            jsast::u32_wrap(al),
-                        ),
-                    );
-                    let qlu = materialize(
-                        cx,
-                        stmts,
-                        jsast::u32_wrap(jsast::binary(JsBinOp::Div, mid.clone(), v_expr.clone())),
-                    );
-                    let ql = jsast::i32_wrap(qlu.clone());
-                    let rl = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Sub,
-                        mid,
-                        jsast::binary(JsBinOp::Mul, qlu, v_expr),
-                    ));
-                    return ((ql, qh), (rl, jsast::num(0.0)));
-                }
-            }
-        }
-    }
-    if !signed && const_i32(&ah) == Some(0) && const_i32(&bh) == Some(0) {
-        discard_effect(stmts, ah);
-        discard_effect(stmts, bh);
-        let u = materialize(cx, stmts, jsast::u32_wrap(al));
-        let v = materialize(cx, stmts, jsast::u32_wrap(bl));
-        let qu = materialize(
-            cx,
-            stmts,
-            jsast::u32_wrap(jsast::binary(JsBinOp::Div, u.clone(), v.clone())),
-        );
-        let ql = jsast::i32_wrap(qu.clone());
-        let rl = jsast::i32_wrap(jsast::binary(
-            JsBinOp::Sub,
-            u,
-            jsast::binary(JsBinOp::Mul, qu, v),
-        ));
-        return ((ql, jsast::num(0.0)), (rl, jsast::num(0.0)));
-    }
-    let helper = if signed {
-        HELPER_SDIVREM
-    } else {
-        HELPER_UDIVREM
-    };
-    let call = jsast::call(jsast::id(helper), vec![al, ah, bl, bh]);
-    let (bind, qlo) = cx.temp(call);
-    stmts.push(bind);
-    (
-        (qlo, jsast::id(HELPER_HI)),
-        (jsast::id(HELPER_RL), jsast::id(HELPER_RH)),
-    )
+    let (q, r) = div_rem_both_pair_typed(
+        cx,
+        stmts,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    );
+    (q.into_pair(), r.into_pair())
 }
 
 /// Emits `expr` as a statement when it may have side effects (calls, assignments, raw JS).
@@ -869,30 +1279,38 @@ fn discard_effect(stmts: &mut Vec<Stmt>, expr: Expr) {
     }
 }
 
+fn discard_i32_effect(stmts: &mut Vec<Stmt>, expr: Int32Expr) {
+    discard_effect(stmts, expr.into_expr());
+}
+
+fn discard_pair_effects(stmts: &mut Vec<Stmt>, pair: I64PairExpr) {
+    discard_i32_effect(stmts, pair.lo);
+    discard_i32_effect(stmts, pair.hi);
+}
+
 /// Returns `val` directly if `dropped` is droppable, otherwise `(dropped, val)`.
-fn keep_effect(dropped: Expr, val: Expr) -> Expr {
+fn keep_effect_i32(dropped: Expr, val: Int32Expr) -> Int32Expr {
     if jsast::is_droppable(&dropped) {
         val
     } else {
-        jsast::seq(vec![dropped, val])
+        Int32Expr::from_i32(jsast::seq(vec![dropped, val.into_expr()]))
     }
 }
 
-/// Computes `(lo, hi)` for bitwise `&`, `|`, `^`.
-pub fn bitwise_pair(op: JsBinOp, (al, ah): (Expr, Expr), (bl, bh): (Expr, Expr)) -> (Expr, Expr) {
-    let half = |l: Expr, r: Expr| match (op, const_i32(&l), const_i32(&r)) {
-        (JsBinOp::BitAnd, Some(0), _) => keep_effect(r, jsast::num(0.0)),
-        (JsBinOp::BitAnd, _, Some(0)) => keep_effect(l, jsast::num(0.0)),
+fn bitwise_pair_typed(op: JsBinOp, a: I64PairExpr, b: I64PairExpr) -> I64PairExpr {
+    let half = |l: Int32Expr, r: Int32Expr| match (op, l.const_val(), r.const_val()) {
+        (JsBinOp::BitAnd, Some(0), _) => keep_effect_i32(r.into_expr(), Int32Expr::zero()),
+        (JsBinOp::BitAnd, _, Some(0)) => keep_effect_i32(l.into_expr(), Int32Expr::zero()),
         (JsBinOp::BitAnd, Some(-1), _) => r,
         (JsBinOp::BitAnd, _, Some(-1)) => l,
         (JsBinOp::BitOr, Some(0), _) => r,
         (JsBinOp::BitOr, _, Some(0)) => l,
-        (JsBinOp::BitOr, Some(-1), _) => keep_effect(r, jsast::num(-1.0)),
-        (JsBinOp::BitOr, _, Some(-1)) => keep_effect(l, jsast::num(-1.0)),
+        (JsBinOp::BitOr, Some(-1), _) => keep_effect_i32(r.into_expr(), Int32Expr::lit(-1)),
+        (JsBinOp::BitOr, _, Some(-1)) => keep_effect_i32(l.into_expr(), Int32Expr::lit(-1)),
         (JsBinOp::BitXor, Some(0), _) => r,
         (JsBinOp::BitXor, _, Some(0)) => l,
-        (JsBinOp::BitXor, Some(-1), _) => jsast::bit_not(r),
-        (JsBinOp::BitXor, _, Some(-1)) => jsast::bit_not(l),
+        (JsBinOp::BitXor, Some(-1), _) => Int32Expr::from_i32(jsast::bit_not(r.into_expr())),
+        (JsBinOp::BitXor, _, Some(-1)) => Int32Expr::from_i32(jsast::bit_not(l.into_expr())),
         (_, Some(lv), Some(rv)) => {
             let v = match op {
                 JsBinOp::BitAnd => lv & rv,
@@ -900,195 +1318,353 @@ pub fn bitwise_pair(op: JsBinOp, (al, ah): (Expr, Expr), (bl, bh): (Expr, Expr))
                 JsBinOp::BitXor => lv ^ rv,
                 _ => unreachable!(),
             };
-            jsast::num(f64::from(v))
+            Int32Expr::lit(v)
         }
-        _ => jsast::binary(op, l, r),
+        _ => Int32Expr::from_i32(jsast::binary(op, l.into_expr(), r.into_expr())),
     };
-    (half(al, bl), half(ah, bh))
+    I64PairExpr::new(half(a.lo, b.lo), half(a.hi, b.hi))
+}
+
+/// Computes `(lo, hi)` for bitwise `&`, `|`, `^`.
+pub fn bitwise_pair(op: JsBinOp, a: (Expr, Expr), b: (Expr, Expr)) -> (Expr, Expr) {
+    bitwise_pair_typed(op, I64PairExpr::from_pair(a), I64PairExpr::from_pair(b)).into_pair()
+}
+
+fn bit_not_pair_typed(a: I64PairExpr) -> I64PairExpr {
+    let half = |x: Int32Expr| match x.const_val() {
+        Some(v) => Int32Expr::lit(!v),
+        None => Int32Expr::from_i32(jsast::bit_not(x.into_expr())),
+    };
+    I64PairExpr::new(half(a.lo), half(a.hi))
 }
 
 /// Computes `(lo, hi)` for bitwise `Not` (`~x`).
-pub fn bit_not_pair((al, ah): (Expr, Expr)) -> (Expr, Expr) {
-    let half = |x: Expr| match const_i32(&x) {
-        Some(v) => jsast::num(f64::from(!v)),
-        None => jsast::bit_not(x),
-    };
-    (half(al), half(ah))
+pub fn bit_not_pair(a: (Expr, Expr)) -> (Expr, Expr) {
+    bit_not_pair_typed(I64PairExpr::from_pair(a)).into_pair()
 }
 
-/// Extracts shift amount masked `& 63` as a scalar Int32 expression.
-fn mask_shift_63(amount: Expr, amount_is_i64: bool, amount_is_bigint: bool) -> Expr {
-    if amount_is_i64 {
-        jsast::binary(JsBinOp::BitAnd, amount, jsast::num(63.0))
-    } else if amount_is_bigint {
-        jsast::binary(
-            JsBinOp::BitAnd,
-            jsast::i32_wrap(jsast::to_number(jsast::bigint_mask(false, 6, amount))),
-            jsast::num(63.0),
-        )
-    } else {
-        jsast::binary(JsBinOp::BitAnd, amount, jsast::num(63.0))
-    }
+/// Masks a shift amount `& 63` as a normalized signed `Int32Expr`.
+fn mask_shift_63(amount: Int32Expr) -> Int32Expr {
+    Int32Expr::from_i32(jsast::binary(
+        JsBinOp::BitAnd,
+        amount.into_expr(),
+        jsast::num(63.0),
+    ))
 }
 
-fn fold_shl(lhs: Expr, rhs: Expr) -> Expr {
-    if const_i32(&lhs) == Some(0) {
-        return keep_effect(rhs, jsast::num(0.0));
+fn fold_shl(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
+    if lhs.is_zero() {
+        return keep_effect_i32(rhs.into_expr(), Int32Expr::zero());
     }
-    if let Some(k) = const_i32(&rhs) {
+    if let Some(k) = rhs.const_val() {
         let s = (k as u32) & 31;
-        if let Some(v) = const_i32(&lhs) {
-            return jsast::num(f64::from(v.wrapping_shl(s)));
+        if let Some(v) = lhs.const_val() {
+            return Int32Expr::lit(v.wrapping_shl(s));
         }
         if s == 0 {
             return lhs;
         }
-        return jsast::binary(JsBinOp::Shl, lhs, jsast::num(f64::from(s)));
+        return Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Shl,
+            lhs.into_expr(),
+            jsast::num(f64::from(s)),
+        ));
     }
-    jsast::binary(JsBinOp::Shl, lhs, rhs)
+    Int32Expr::from_i32(jsast::binary(
+        JsBinOp::Shl,
+        lhs.into_expr(),
+        rhs.into_expr(),
+    ))
 }
 
-fn fold_ushr_pos_shift(lhs: Expr, rhs: Expr) -> Expr {
-    if const_i32(&lhs) == Some(0) {
-        return keep_effect(rhs, jsast::num(0.0));
+fn fold_ushr_pos_shift(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
+    if lhs.is_zero() {
+        return keep_effect_i32(rhs.into_expr(), Int32Expr::zero());
     }
-    if let Some(k) = const_i32(&rhs) {
+    if let Some(k) = rhs.const_val() {
         let s = (k as u32) & 31;
-        if let Some(v) = const_i32(&lhs) {
-            return jsast::num(f64::from(((v as u32) >> s) as i32));
+        if let Some(v) = lhs.const_val() {
+            return Int32Expr::lit(((v as u32) >> s) as i32);
         }
-        return jsast::binary(JsBinOp::UShr, lhs, jsast::num(f64::from(s)));
+        return Int32Expr::from_i32(jsast::binary(
+            JsBinOp::UShr,
+            lhs.into_expr(),
+            jsast::num(f64::from(s)),
+        ));
     }
-    jsast::binary(JsBinOp::UShr, lhs, rhs)
+    Int32Expr::from_i32(jsast::binary(
+        JsBinOp::UShr,
+        lhs.into_expr(),
+        rhs.into_expr(),
+    ))
 }
 
-fn fold_ushr_i32(lhs: Expr, rhs: Expr) -> Expr {
-    if const_i32(&lhs) == Some(0) {
-        return keep_effect(rhs, jsast::num(0.0));
+fn fold_ushr_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
+    if lhs.is_zero() {
+        return keep_effect_i32(rhs.into_expr(), Int32Expr::zero());
     }
-    if let Some(k) = const_i32(&rhs) {
+    if let Some(k) = rhs.const_val() {
         let s = (k as u32) & 31;
-        if let Some(v) = const_i32(&lhs) {
-            return jsast::num(f64::from(((v as u32) >> s) as i32));
+        if let Some(v) = lhs.const_val() {
+            return Int32Expr::lit(((v as u32) >> s) as i32);
         }
         if s == 0 {
             return lhs;
         }
-        return jsast::binary(JsBinOp::UShr, lhs, jsast::num(f64::from(s)));
+        return Int32Expr::from_i32(jsast::binary(
+            JsBinOp::UShr,
+            lhs.into_expr(),
+            jsast::num(f64::from(s)),
+        ));
     }
-    jsast::i32_wrap(jsast::binary(JsBinOp::UShr, lhs, rhs))
+    Int32Expr::wrap(jsast::binary(
+        JsBinOp::UShr,
+        lhs.into_expr(),
+        rhs.into_expr(),
+    ))
 }
 
-fn fold_shr_signed(lhs: Expr, rhs: Expr) -> Expr {
-    match const_i32(&lhs) {
-        Some(0) => return keep_effect(rhs, jsast::num(0.0)),
-        Some(-1) => return keep_effect(rhs, jsast::num(-1.0)),
+fn fold_shr_signed(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
+    match lhs.const_val() {
+        Some(0) => return keep_effect_i32(rhs.into_expr(), Int32Expr::zero()),
+        Some(-1) => return keep_effect_i32(rhs.into_expr(), Int32Expr::lit(-1)),
         _ => {}
     }
-    if let Some(k) = const_i32(&rhs) {
+    if let Some(k) = rhs.const_val() {
         let s = (k as u32) & 31;
-        if let Some(v) = const_i32(&lhs) {
-            return jsast::num(f64::from(v >> s));
+        if let Some(v) = lhs.const_val() {
+            return Int32Expr::lit(v >> s);
         }
         if s == 0 {
             return lhs;
         }
-        return jsast::binary(JsBinOp::Shr, lhs, jsast::num(f64::from(s)));
+        return Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Shr,
+            lhs.into_expr(),
+            jsast::num(f64::from(s)),
+        ));
     }
-    jsast::binary(JsBinOp::Shr, lhs, rhs)
+    Int32Expr::from_i32(jsast::binary(
+        JsBinOp::Shr,
+        lhs.into_expr(),
+        rhs.into_expr(),
+    ))
 }
 
-fn fold_bit_or_i32(lhs: Expr, rhs: Expr) -> Expr {
-    match (const_i32(&lhs), const_i32(&rhs)) {
+fn fold_bit_or_i32(lhs: Int32Expr, rhs: Int32Expr) -> Int32Expr {
+    match (lhs.const_val(), rhs.const_val()) {
         (Some(0), _) => rhs,
         (_, Some(0)) => lhs,
-        (Some(-1), _) => keep_effect(rhs, jsast::num(-1.0)),
-        (_, Some(-1)) => keep_effect(lhs, jsast::num(-1.0)),
-        (Some(a), Some(b)) => jsast::num(f64::from(a | b)),
-        _ => jsast::binary(JsBinOp::BitOr, lhs, rhs),
+        (Some(-1), _) => keep_effect_i32(rhs.into_expr(), Int32Expr::lit(-1)),
+        (_, Some(-1)) => keep_effect_i32(lhs.into_expr(), Int32Expr::lit(-1)),
+        (Some(a), Some(b)) => Int32Expr::lit(a | b),
+        _ => Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitOr,
+            lhs.into_expr(),
+            rhs.into_expr(),
+        )),
     }
 }
 
-fn fold_cond_i32(cond: Expr, then_expr: Expr, else_expr: Expr) -> Expr {
-    if let (Some(a), Some(b)) = (const_i32(&then_expr), const_i32(&else_expr)) {
+fn fold_cond_i32(cond: Expr, then_expr: Int32Expr, else_expr: Int32Expr) -> Int32Expr {
+    if let (Some(a), Some(b)) = (then_expr.const_val(), else_expr.const_val()) {
         if a == b {
-            return keep_effect(cond, then_expr);
+            return keep_effect_i32(cond, then_expr);
         }
     }
-    jsast::cond(cond, then_expr, else_expr)
+    Int32Expr::from_i32(jsast::cond(
+        cond,
+        then_expr.into_expr(),
+        else_expr.into_expr(),
+    ))
+}
+
+fn shl_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    a: I64PairExpr,
+    shift_amount: Int32Expr,
+) -> I64PairExpr {
+    if let Some(k) = shift_amount.const_val().map(|s| (s & 63) as u32) {
+        if k == 0 {
+            return a;
+        }
+        if let Some(av) = a.const_u64() {
+            return I64PairExpr::literal(u128::from(av.wrapping_shl(k)));
+        }
+        if k < 32 {
+            if a.lo.is_zero() {
+                return I64PairExpr::new(
+                    Int32Expr::zero(),
+                    fold_shl(a.hi, Int32Expr::lit(k as i32)),
+                );
+            }
+            let al = a.lo.materialize(cx, stmts);
+            let lo = fold_shl(al.clone(), Int32Expr::lit(k as i32));
+            let hi = fold_bit_or_i32(
+                fold_shl(a.hi, Int32Expr::lit(k as i32)),
+                fold_ushr_pos_shift(al, Int32Expr::lit((32 - k) as i32)),
+            );
+            return I64PairExpr::new(lo, hi);
+        }
+        if k == 32 {
+            if !jsast::is_droppable(a.hi.as_expr()) {
+                let al = a.lo.materialize(cx, stmts);
+                stmts.push(Stmt::ExprStmt(a.hi.into_expr()));
+                return I64PairExpr::new(Int32Expr::zero(), al);
+            }
+            return I64PairExpr::new(Int32Expr::zero(), a.lo);
+        }
+        if !jsast::is_droppable(a.hi.as_expr()) {
+            let al = a.lo.materialize(cx, stmts);
+            stmts.push(Stmt::ExprStmt(a.hi.into_expr()));
+            let hi = fold_shl(al, Int32Expr::lit((k - 32) as i32));
+            return I64PairExpr::new(Int32Expr::zero(), hi);
+        }
+        let hi = fold_shl(a.lo, Int32Expr::lit((k - 32) as i32));
+        return I64PairExpr::new(Int32Expr::zero(), hi);
+    }
+    if a.is_zero() {
+        discard_i32_effect(stmts, shift_amount);
+        return I64PairExpr::zero();
+    }
+    let a = a.materialize(cx, stmts);
+    let k = mask_shift_63(shift_amount).materialize(cx, stmts);
+    let high_flag = jsast::binary(
+        JsBinOp::StrictNe,
+        jsast::binary(JsBinOp::BitAnd, k.as_expr().clone(), jsast::num(32.0)),
+        jsast::num(0.0),
+    );
+    let lo = fold_cond_i32(
+        high_flag.clone(),
+        Int32Expr::zero(),
+        fold_shl(a.lo.clone(), k.clone()),
+    );
+    // `(al >>> 1) >>> (31 - k)` equals `al >>> (32 - k)` for `1..=31` and `0` when `k == 0`
+    // because `(al >>> 1)` has only 31 significant bits, avoiding JS `x >>> 32 == x`.
+    let al_shr1 = fold_ushr_pos_shift(a.lo.clone(), Int32Expr::lit(1));
+    let cross = fold_ushr_pos_shift(
+        al_shr1,
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Sub,
+            jsast::num(31.0),
+            k.as_expr().clone(),
+        )),
+    );
+    let hi_lt32 = fold_bit_or_i32(fold_shl(a.hi, k.clone()), cross);
+    let hi = fold_cond_i32(high_flag, fold_shl(a.lo, k), hi_lt32);
+    I64PairExpr::new(lo, hi)
 }
 
 /// Computes `(lo, hi)` for 64-bit left shift `(a << (amount & 63))`.
 pub fn shl_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (al, ah): (Expr, Expr),
+    a: (Expr, Expr),
     shift_amount: Expr,
 ) -> (Expr, Expr) {
-    if let Some(k) = const_i32(&shift_amount).map(|s| (s & 63) as u32) {
-        if k == 0 {
-            return (al, ah);
+    shl_pair_typed(
+        cx,
+        stmts,
+        I64PairExpr::from_pair(a),
+        Int32Expr::from_i32(shift_amount),
+    )
+    .into_pair()
+}
+
+fn shr_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    a: I64PairExpr,
+    shift_amount: Int32Expr,
+) -> I64PairExpr {
+    let shift_hi = |expr: Int32Expr, amt: Int32Expr| {
+        if signed {
+            fold_shr_signed(expr, amt)
+        } else {
+            fold_ushr_i32(expr, amt)
         }
-        if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-            let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-            return literal_pair(u128::from(av.wrapping_shl(k)));
+    };
+    let fill_hi = |ah_expr: Int32Expr| {
+        if signed {
+            fold_shr_signed(ah_expr, Int32Expr::lit(31))
+        } else {
+            Int32Expr::zero()
+        }
+    };
+
+    if let Some(k) = shift_amount.const_val().map(|s| (s & 63) as u32) {
+        if k == 0 {
+            return a;
+        }
+        if let Some(av) = a.const_u64() {
+            let shifted = if signed {
+                (av as i64).wrapping_shr(k) as u64
+            } else {
+                av.wrapping_shr(k)
+            };
+            return I64PairExpr::literal(u128::from(shifted));
         }
         if k < 32 {
-            if const_i32(&al) == Some(0) {
-                return (jsast::num(0.0), fold_shl(ah, jsast::num(f64::from(k))));
-            }
-            let al = materialize(cx, stmts, al);
-            let lo = fold_shl(al.clone(), jsast::num(f64::from(k)));
-            let hi = fold_bit_or_i32(
-                fold_shl(ah, jsast::num(f64::from(k))),
-                fold_ushr_pos_shift(al, jsast::num(f64::from(32 - k))),
+            let ah = a.hi.materialize(cx, stmts);
+            let lo = fold_bit_or_i32(
+                fold_ushr_pos_shift(a.lo, Int32Expr::lit(k as i32)),
+                fold_shl(ah.clone(), Int32Expr::lit((32 - k) as i32)),
             );
-            return (lo, hi);
+            let hi = shift_hi(ah, Int32Expr::lit(k as i32));
+            return I64PairExpr::new(lo, hi);
         }
+        discard_i32_effect(stmts, a.lo);
         if k == 32 {
-            if !jsast::is_droppable(&ah) {
-                let al = materialize(cx, stmts, al);
-                stmts.push(Stmt::ExprStmt(ah));
-                return (jsast::num(0.0), al);
-            }
-            return (jsast::num(0.0), al);
+            let ah = a.hi.materialize(cx, stmts);
+            return I64PairExpr::new(ah.clone(), fill_hi(ah));
         }
-        if !jsast::is_droppable(&ah) {
-            let al = materialize(cx, stmts, al);
-            stmts.push(Stmt::ExprStmt(ah));
-            let hi = fold_shl(al, jsast::num(f64::from(k - 32)));
-            return (jsast::num(0.0), hi);
-        }
-        let hi = fold_shl(al, jsast::num(f64::from(k - 32)));
-        return (jsast::num(0.0), hi);
+        let ah = a.hi.materialize(cx, stmts);
+        let lo = shift_hi(ah.clone(), Int32Expr::lit((k - 32) as i32));
+        let hi = fill_hi(ah);
+        return I64PairExpr::new(lo, hi);
     }
-    if const_i32(&al) == Some(0) && const_i32(&ah) == Some(0) {
-        discard_effect(stmts, shift_amount);
-        return (jsast::num(0.0), jsast::num(0.0));
+
+    if a.is_zero() {
+        discard_i32_effect(stmts, shift_amount);
+        return I64PairExpr::zero();
     }
-    let al = materialize(cx, stmts, al);
-    let ah = materialize(cx, stmts, ah);
-    let k = materialize(cx, stmts, mask_shift_63(shift_amount, true, false));
+    let a = a.materialize(cx, stmts);
+    let k = mask_shift_63(shift_amount).materialize(cx, stmts);
     let high_flag = jsast::binary(
         JsBinOp::StrictNe,
-        jsast::binary(JsBinOp::BitAnd, k.clone(), jsast::num(32.0)),
+        jsast::binary(JsBinOp::BitAnd, k.as_expr().clone(), jsast::num(32.0)),
         jsast::num(0.0),
     );
+    // `(ah << 1) << (31 - k)` equals `ah << (32 - k)` for `1..=31` and `0` when `k == 0`.
+    let ah_shl1 = fold_shl(a.hi.clone(), Int32Expr::lit(1));
+    let cross = fold_shl(
+        ah_shl1,
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Sub,
+            jsast::num(31.0),
+            k.as_expr().clone(),
+        )),
+    );
+    let lo_lt32 = if cross.is_zero() {
+        fold_ushr_i32(a.lo, k.clone())
+    } else if a.lo.is_zero() {
+        cross
+    } else {
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitOr,
+            jsast::binary(JsBinOp::UShr, a.lo.into_expr(), k.as_expr().clone()),
+            cross.into_expr(),
+        ))
+    };
     let lo = fold_cond_i32(
         high_flag.clone(),
-        jsast::num(0.0),
-        fold_shl(al.clone(), k.clone()),
+        shift_hi(a.hi.clone(), k.clone()),
+        lo_lt32,
     );
-    // `(al >>> 1) >>> (31 - k)` equals `al >>> (32 - k)` for `1..=31` and `0` when `k == 0`
-    // because `(al >>> 1)` has only 31 significant bits, avoiding JS `x >>> 32 == x`.
-    let al_shr1 = fold_ushr_pos_shift(al.clone(), jsast::num(1.0));
-    let cross = fold_ushr_pos_shift(
-        al_shr1,
-        jsast::binary(JsBinOp::Sub, jsast::num(31.0), k.clone()),
-    );
-    let hi_lt32 = fold_bit_or_i32(fold_shl(ah, k.clone()), cross);
-    let hi = fold_cond_i32(high_flag, fold_shl(al, k), hi_lt32);
-    (lo, hi)
+    let hi = fold_cond_i32(high_flag, fill_hi(a.hi.clone()), shift_hi(a.hi, k));
+    I64PairExpr::new(lo, hi)
 }
 
 /// Computes `(lo, hi)` for 64-bit right shift (`>>` arithmetic if `signed`, `>>>` logical else).
@@ -1096,89 +1672,107 @@ pub fn shr_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
-    (al, ah): (Expr, Expr),
+    a: (Expr, Expr),
     shift_amount: Expr,
 ) -> (Expr, Expr) {
-    let shift_hi = |expr: Expr, amt: Expr| {
-        if signed {
-            fold_shr_signed(expr, amt)
-        } else {
-            fold_ushr_i32(expr, amt)
-        }
-    };
-    let fill_hi = |ah_expr: Expr| {
-        if signed {
-            fold_shr_signed(ah_expr, jsast::num(31.0))
-        } else {
-            jsast::num(0.0)
-        }
-    };
+    shr_pair_typed(
+        cx,
+        stmts,
+        signed,
+        I64PairExpr::from_pair(a),
+        Int32Expr::from_i32(shift_amount),
+    )
+    .into_pair()
+}
 
-    if let Some(k) = const_i32(&shift_amount).map(|s| (s & 63) as u32) {
+fn rotate_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    left: bool,
+    a: I64PairExpr,
+    shift_amount: Int32Expr,
+) -> I64PairExpr {
+    if let Some(raw) = shift_amount.const_val() {
+        let k = if left {
+            (raw & 63) as u32
+        } else {
+            ((64 - (raw & 63)) & 63) as u32
+        };
         if k == 0 {
-            return (al, ah);
+            return a;
         }
-        if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-            let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-            let shifted = if signed {
-                (av as i64).wrapping_shr(k) as u64
-            } else {
-                av.wrapping_shr(k)
-            };
-            return literal_pair(u128::from(shifted));
+        if let Some(av) = a.const_u64() {
+            return I64PairExpr::literal(u128::from(av.rotate_left(k)));
         }
-        if k < 32 {
-            let ah = materialize(cx, stmts, ah);
-            let lo = fold_bit_or_i32(
-                fold_ushr_pos_shift(al, jsast::num(f64::from(k))),
-                fold_shl(ah.clone(), jsast::num(f64::from(32 - k))),
-            );
-            let hi = shift_hi(ah, jsast::num(f64::from(k)));
-            return (lo, hi);
-        }
-        discard_effect(stmts, al);
         if k == 32 {
-            let ah = materialize(cx, stmts, ah);
-            return (ah.clone(), fill_hi(ah));
+            return I64PairExpr::new(a.hi, a.lo);
         }
-        let ah = materialize(cx, stmts, ah);
-        let lo = shift_hi(ah.clone(), jsast::num(f64::from(k - 32)));
-        let hi = fill_hi(ah);
-        return (lo, hi);
+        let a = a.materialize(cx, stmts);
+        let (x, y, r) = if k < 32 {
+            (a.lo, a.hi, k)
+        } else {
+            (a.hi, a.lo, k - 32)
+        };
+        let lo = fold_bit_or_i32(
+            fold_shl(x.clone(), Int32Expr::lit(r as i32)),
+            fold_ushr_pos_shift(y.clone(), Int32Expr::lit((32 - r) as i32)),
+        );
+        let hi = fold_bit_or_i32(
+            fold_shl(y, Int32Expr::lit(r as i32)),
+            fold_ushr_pos_shift(x, Int32Expr::lit((32 - r) as i32)),
+        );
+        return I64PairExpr::new(lo, hi);
     }
 
-    if const_i32(&al) == Some(0) && const_i32(&ah) == Some(0) {
-        discard_effect(stmts, shift_amount);
-        return (jsast::num(0.0), jsast::num(0.0));
+    if a.is_zero() {
+        discard_i32_effect(stmts, shift_amount);
+        return I64PairExpr::zero();
     }
-    let al = materialize(cx, stmts, al);
-    let ah = materialize(cx, stmts, ah);
-    let k = materialize(cx, stmts, mask_shift_63(shift_amount, true, false));
-    let high_flag = jsast::binary(
-        JsBinOp::StrictNe,
-        jsast::binary(JsBinOp::BitAnd, k.clone(), jsast::num(32.0)),
-        jsast::num(0.0),
-    );
-    // `(ah << 1) << (31 - k)` equals `ah << (32 - k)` for `1..=31` and `0` when `k == 0`.
-    let ah_shl1 = fold_shl(ah.clone(), jsast::num(1.0));
-    let cross = fold_shl(
-        ah_shl1,
-        jsast::binary(JsBinOp::Sub, jsast::num(31.0), k.clone()),
-    );
-    let lo_lt32 = if const_i32(&cross) == Some(0) {
-        fold_ushr_i32(al, k.clone())
-    } else if const_i32(&al) == Some(0) {
-        cross
+    let a = a.materialize(cx, stmts);
+    let raw_masked = mask_shift_63(shift_amount);
+    let k = if left {
+        raw_masked
     } else {
-        jsast::binary(
-            JsBinOp::BitOr,
-            jsast::binary(JsBinOp::UShr, al, k.clone()),
-            cross,
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::BitAnd,
+            jsast::neg(raw_masked.into_expr()),
+            jsast::num(63.0),
+        ))
+    }
+    .materialize(cx, stmts);
+    let m = Int32Expr::from_i32(jsast::binary(
+        JsBinOp::BitAnd,
+        k.as_expr().clone(),
+        jsast::num(31.0),
+    ))
+    .materialize(cx, stmts);
+    let inv_m = Int32Expr::from_i32(jsast::binary(
+        JsBinOp::Sub,
+        jsast::num(31.0),
+        m.as_expr().clone(),
+    ))
+    .materialize(cx, stmts);
+    let rot = |x: Int32Expr, y: Int32Expr| {
+        let y_shr1 = fold_ushr_pos_shift(y, Int32Expr::lit(1));
+        fold_bit_or_i32(
+            fold_shl(x, m.clone()),
+            fold_ushr_pos_shift(y_shr1, inv_m.clone()),
         )
     };
-    let lo = fold_cond_i32(high_flag.clone(), shift_hi(ah.clone(), k.clone()), lo_lt32);
-    let hi = fold_cond_i32(high_flag, fill_hi(ah.clone()), shift_hi(ah, k));
-    (lo, hi)
+    let r_lo = rot(a.lo.clone(), a.hi.clone()).materialize(cx, stmts);
+    let r_hi = rot(a.hi, a.lo).materialize(cx, stmts);
+    let swap = materialize(
+        cx,
+        stmts,
+        jsast::binary(
+            JsBinOp::StrictNe,
+            jsast::binary(JsBinOp::BitAnd, k.into_expr(), jsast::num(32.0)),
+            jsast::num(0.0),
+        ),
+    );
+    let lo = fold_cond_i32(swap.clone(), r_hi.clone(), r_lo.clone());
+    let hi = fold_cond_i32(swap, r_lo, r_hi);
+    I64PairExpr::new(lo, hi)
 }
 
 /// Computes `(lo, hi)` for `rotate_left` or `rotate_right`.
@@ -1186,115 +1780,40 @@ pub fn rotate_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     left: bool,
-    (al, ah): (Expr, Expr),
+    a: (Expr, Expr),
     shift_amount: Expr,
 ) -> (Expr, Expr) {
-    if let Some(raw) = const_i32(&shift_amount) {
-        let k = if left {
-            (raw & 63) as u32
-        } else {
-            ((64 - (raw & 63)) & 63) as u32
-        };
-        if k == 0 {
-            return (al, ah);
-        }
-        if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
-            let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
-            return literal_pair(u128::from(av.rotate_left(k)));
-        }
-        if k == 32 {
-            return (ah, al);
-        }
-        let al = materialize(cx, stmts, al);
-        let ah = materialize(cx, stmts, ah);
-        let (a, b, r) = if k < 32 {
-            (al, ah, k)
-        } else {
-            (ah, al, k - 32)
-        };
-        let lo = fold_bit_or_i32(
-            fold_shl(a.clone(), jsast::num(f64::from(r))),
-            fold_ushr_pos_shift(b.clone(), jsast::num(f64::from(32 - r))),
-        );
-        let hi = fold_bit_or_i32(
-            fold_shl(b, jsast::num(f64::from(r))),
-            fold_ushr_pos_shift(a, jsast::num(f64::from(32 - r))),
-        );
-        return (lo, hi);
-    }
-
-    if const_i32(&al) == Some(0) && const_i32(&ah) == Some(0) {
-        discard_effect(stmts, shift_amount);
-        return (jsast::num(0.0), jsast::num(0.0));
-    }
-    let al = materialize(cx, stmts, al);
-    let ah = materialize(cx, stmts, ah);
-    let raw_masked = mask_shift_63(shift_amount, true, false);
-    let k = materialize(
+    rotate_pair_typed(
         cx,
         stmts,
-        if left {
-            raw_masked
-        } else {
-            jsast::binary(JsBinOp::BitAnd, jsast::neg(raw_masked), jsast::num(63.0))
-        },
-    );
-    let m = materialize(
-        cx,
-        stmts,
-        jsast::binary(JsBinOp::BitAnd, k.clone(), jsast::num(31.0)),
-    );
-    let inv_m = materialize(
-        cx,
-        stmts,
-        jsast::binary(JsBinOp::Sub, jsast::num(31.0), m.clone()),
-    );
-    let rot = |x: Expr, y: Expr| {
-        let y_shr1 = fold_ushr_pos_shift(y, jsast::num(1.0));
-        fold_bit_or_i32(
-            fold_shl(x, m.clone()),
-            fold_ushr_pos_shift(y_shr1, inv_m.clone()),
-        )
-    };
-    let r_lo = materialize(cx, stmts, rot(al.clone(), ah.clone()));
-    let r_hi = materialize(cx, stmts, rot(ah, al));
-    let swap = jsast::binary(
-        JsBinOp::StrictNe,
-        jsast::binary(JsBinOp::BitAnd, k, jsast::num(32.0)),
-        jsast::num(0.0),
-    );
-    let swap = materialize(cx, stmts, swap);
-    let lo = fold_cond_i32(swap.clone(), r_hi.clone(), r_lo.clone());
-    let hi = fold_cond_i32(swap, r_lo, r_hi);
-    (lo, hi)
+        left,
+        I64PairExpr::from_pair(a),
+        Int32Expr::from_i32(shift_amount),
+    )
+    .into_pair()
 }
 
-/// Computes a boolean comparison between two 64-bit `(lo, hi)` pairs.
-pub fn cmp_pair(
+fn cmp_pair_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
     signed: bool,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: I64PairExpr,
+    b: I64PairExpr,
 ) -> Expr {
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
-        let al_zero = const_i32(&al) == Some(0);
-        let ah_zero = const_i32(&ah) == Some(0);
-        let bl_zero = const_i32(&bl) == Some(0);
-        let bh_zero = const_i32(&bh) == Some(0);
-        if (bl_zero && bh_zero) || (al_zero && ah_zero) {
-            let (xl, xh) = if bl_zero && bh_zero {
-                (al, ah)
-            } else {
-                (bl, bh)
-            };
+        if b.is_zero() || a.is_zero() {
+            let x = if b.is_zero() { a } else { b };
             let cmp = if op == BinaryOp::Eq {
                 JsBinOp::StrictEq
             } else {
                 JsBinOp::StrictNe
             };
-            return jsast::binary(cmp, jsast::binary(JsBinOp::BitOr, xl, xh), jsast::num(0.0));
+            return jsast::binary(
+                cmp,
+                jsast::binary(JsBinOp::BitOr, x.lo.into_expr(), x.hi.into_expr()),
+                jsast::num(0.0),
+            );
         }
         let (cmp_op, join_op) = if op == BinaryOp::Eq {
             (JsBinOp::StrictEq, JsBinOp::And)
@@ -1303,13 +1822,13 @@ pub fn cmp_pair(
         };
         return jsast::binary(
             join_op,
-            jsast::binary(cmp_op, al, bl),
-            jsast::binary(cmp_op, ah, bh),
+            jsast::binary(cmp_op, a.lo.into_expr(), b.lo.into_expr()),
+            jsast::binary(cmp_op, a.hi.into_expr(), b.hi.into_expr()),
         );
     }
 
-    let ah = materialize(cx, stmts, ah);
-    let bh = materialize(cx, stmts, bh);
+    let ah = a.hi.materialize(cx, stmts);
+    let bh = b.hi.materialize(cx, stmts);
     let js_ord = match op {
         BinaryOp::Lt => JsBinOp::Lt,
         BinaryOp::Le => JsBinOp::Le,
@@ -1322,14 +1841,72 @@ pub fn cmp_pair(
         BinaryOp::Gt | BinaryOp::Ge => JsBinOp::Gt,
         _ => unreachable!(),
     };
-    let hi_eq = jsast::binary(JsBinOp::StrictNe, ah.clone(), bh.clone());
+    let hi_eq = jsast::binary(
+        JsBinOp::StrictNe,
+        ah.as_expr().clone(),
+        bh.as_expr().clone(),
+    );
     let hi_cmp = if signed {
-        jsast::binary(hi_strict, ah, bh)
+        jsast::binary(hi_strict, ah.into_expr(), bh.into_expr())
     } else {
-        jsast::binary(hi_strict, jsast::u32_wrap(ah), jsast::u32_wrap(bh))
+        jsast::binary(hi_strict, ah.into_u32_expr(), bh.into_u32_expr())
     };
-    let lo_cmp = jsast::binary(js_ord, jsast::u32_wrap(al), jsast::u32_wrap(bl));
+    let lo_cmp = jsast::binary(js_ord, a.lo.into_u32_expr(), b.lo.into_u32_expr());
     jsast::cond(hi_eq, hi_cmp, lo_cmp)
+}
+
+/// Computes a boolean comparison between two 64-bit `(lo, hi)` pairs.
+pub fn cmp_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    op: BinaryOp,
+    signed: bool,
+    a: (Expr, Expr),
+    b: (Expr, Expr),
+) -> Expr {
+    cmp_pair_typed(
+        cx,
+        stmts,
+        op,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    )
+}
+
+fn three_way_ordering_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    a: I64PairExpr,
+    b: I64PairExpr,
+    [less, equal, greater]: [Expr; 3],
+) -> Expr {
+    let a = a.materialize(cx, stmts);
+    let b = b.materialize(cx, stmts);
+    let hi_lt = if signed {
+        jsast::binary(JsBinOp::Lt, a.hi.as_expr().clone(), b.hi.as_expr().clone())
+    } else {
+        jsast::binary(
+            JsBinOp::Lt,
+            a.hi.clone().into_u32_expr(),
+            b.hi.clone().into_u32_expr(),
+        )
+    };
+    let lo_lt = jsast::binary(
+        JsBinOp::Lt,
+        a.lo.clone().into_u32_expr(),
+        b.lo.clone().into_u32_expr(),
+    );
+    jsast::cond(
+        jsast::binary(JsBinOp::StrictNe, a.hi.into_expr(), b.hi.into_expr()),
+        jsast::cond(hi_lt, less.clone(), greater.clone()),
+        jsast::cond(
+            jsast::binary(JsBinOp::StrictNe, a.lo.into_expr(), b.lo.into_expr()),
+            jsast::cond(lo_lt, less, greater),
+            equal,
+        ),
+    )
 }
 
 /// Converts two 64-bit `(lo, hi)` pairs into `Ordering` variants (`[less, equal, greater]`).
@@ -1339,34 +1916,15 @@ pub fn three_way_ordering(
     signed: bool,
     a: (Expr, Expr),
     b: (Expr, Expr),
-    [less, equal, greater]: [Expr; 3],
+    outcomes: [Expr; 3],
 ) -> Expr {
-    let al = materialize(cx, stmts, a.0);
-    let ah = materialize(cx, stmts, a.1);
-    let bl = materialize(cx, stmts, b.0);
-    let bh = materialize(cx, stmts, b.1);
-    let hi_lt = if signed {
-        jsast::binary(JsBinOp::Lt, ah.clone(), bh.clone())
-    } else {
-        jsast::binary(
-            JsBinOp::Lt,
-            jsast::u32_wrap(ah.clone()),
-            jsast::u32_wrap(bh.clone()),
-        )
-    };
-    let lo_lt = jsast::binary(
-        JsBinOp::Lt,
-        jsast::u32_wrap(al.clone()),
-        jsast::u32_wrap(bl.clone()),
-    );
-    jsast::cond(
-        jsast::binary(JsBinOp::StrictNe, ah, bh),
-        jsast::cond(hi_lt, less.clone(), greater.clone()),
-        jsast::cond(
-            jsast::binary(JsBinOp::StrictNe, al, bl),
-            jsast::cond(lo_lt, less, greater),
-            equal,
-        ),
+    three_way_ordering_typed(
+        cx,
+        stmts,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+        outcomes,
     )
 }
 
@@ -1379,76 +1937,65 @@ pub fn three_way_sign_expr(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
+    a: (Expr, Expr),
+    b: (Expr, Expr),
 ) -> Expr {
-    let al = materialize(cx, stmts, al);
-    let ah = materialize(cx, stmts, ah);
-    let bl = materialize(cx, stmts, bl);
-    let bh = materialize(cx, stmts, bh);
-    let hi_lt = if signed {
-        jsast::binary(JsBinOp::Lt, ah.clone(), bh.clone())
-    } else {
-        jsast::binary(
-            JsBinOp::Lt,
-            jsast::u32_wrap(ah.clone()),
-            jsast::u32_wrap(bh.clone()),
-        )
-    };
-    let lo_lt = jsast::binary(
-        JsBinOp::Lt,
-        jsast::u32_wrap(al.clone()),
-        jsast::u32_wrap(bl.clone()),
-    );
-    jsast::cond(
-        jsast::binary(JsBinOp::StrictNe, ah, bh),
-        jsast::cond(hi_lt, jsast::num(-1.0), jsast::num(1.0)),
-        jsast::cond(
-            jsast::binary(JsBinOp::StrictNe, al, bl),
-            jsast::cond(lo_lt, jsast::num(-1.0), jsast::num(1.0)),
-            jsast::num(0.0),
-        ),
+    three_way_ordering_typed(
+        cx,
+        stmts,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+        [jsast::num(-1.0), jsast::num(0.0), jsast::num(1.0)],
     )
 }
 
-/// Computes `(lo, hi, ovf)` for `AddWithOverflow`, `SubWithOverflow`, or `MulWithOverflow`.
-pub fn with_overflow_pair(
+fn with_overflow_pair_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
     signed: bool,
-    (al, ah): (Expr, Expr),
-    (bl, bh): (Expr, Expr),
-) -> (Expr, Expr, Expr) {
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> (I64PairExpr, Expr) {
     match op {
         BinaryOp::AddWithOverflow => {
-            let al = materialize(cx, stmts, al);
-            let ah = materialize(cx, stmts, ah);
-            let bl = materialize(cx, stmts, bl);
-            let bh = materialize(cx, stmts, bh);
-            let (bind_lo, lo) =
-                cx.temp(jsast::i32_wrap(jsast::binary(JsBinOp::Add, al.clone(), bl)));
+            let a = a.materialize(cx, stmts);
+            let b = b.materialize(cx, stmts);
+            let (bind_lo, lo_raw) = cx.temp(
+                Int32Expr::wrap(jsast::binary(
+                    JsBinOp::Add,
+                    a.lo.as_expr().clone(),
+                    b.lo.into_expr(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_lo);
-            let (bind_c, c0) = cx.temp(jsast::cond(
-                jsast::binary(
+            let lo = Int32Expr::from_i32(lo_raw);
+            let (bind_c, c0_raw) = cx.temp(
+                Int32Expr::from_bool(jsast::binary(
                     JsBinOp::Lt,
-                    jsast::u32_wrap(lo.clone()),
-                    jsast::u32_wrap(al),
-                ),
-                jsast::num(1.0),
-                jsast::num(0.0),
-            ));
+                    lo.clone().into_u32_expr(),
+                    a.lo.into_u32_expr(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_c);
-            let (bind_hi, hi) = cx.temp(jsast::i32_wrap(jsast::binary(
-                JsBinOp::Add,
-                jsast::binary(JsBinOp::Add, ah.clone(), bh.clone()),
-                c0.clone(),
-            )));
+            let c0 = Int32Expr::from_i32(c0_raw);
+            let (bind_hi, hi_raw) = cx.temp(
+                Int32Expr::wrap(jsast::binary(
+                    JsBinOp::Add,
+                    jsast::binary(JsBinOp::Add, a.hi.as_expr().clone(), b.hi.as_expr().clone()),
+                    c0.as_expr().clone(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_hi);
+            let hi = Int32Expr::from_i32(hi_raw);
             let ovf = if signed {
                 // `((ah ^ hi) & (bh ^ hi)) < 0`
-                let ax = jsast::binary(JsBinOp::BitXor, ah, hi.clone());
-                let bx = jsast::binary(JsBinOp::BitXor, bh, hi.clone());
+                let ax = jsast::binary(JsBinOp::BitXor, a.hi.into_expr(), hi.as_expr().clone());
+                let bx = jsast::binary(JsBinOp::BitXor, b.hi.into_expr(), hi.as_expr().clone());
                 jsast::binary(
                     JsBinOp::Lt,
                     jsast::binary(JsBinOp::BitAnd, ax, bx),
@@ -1458,45 +2005,55 @@ pub fn with_overflow_pair(
                 // `(hi >>> 0) < (ah >>> 0) || (c0 !== 0 && bh === -1)`
                 let hi_lt = jsast::binary(
                     JsBinOp::Lt,
-                    jsast::u32_wrap(hi.clone()),
-                    jsast::u32_wrap(ah),
+                    hi.clone().into_u32_expr(),
+                    a.hi.into_u32_expr(),
                 );
                 let edge = jsast::binary(
                     JsBinOp::And,
-                    jsast::binary(JsBinOp::StrictNe, c0, jsast::num(0.0)),
-                    jsast::binary(JsBinOp::StrictEq, bh, jsast::num(-1.0)),
+                    jsast::binary(JsBinOp::StrictNe, c0.into_expr(), jsast::num(0.0)),
+                    jsast::binary(JsBinOp::StrictEq, b.hi.into_expr(), jsast::num(-1.0)),
                 );
                 jsast::binary(JsBinOp::Or, hi_lt, edge)
             };
-            (lo, hi, ovf)
+            (I64PairExpr::new(lo, hi), ovf)
         }
         BinaryOp::SubWithOverflow => {
-            let al = materialize(cx, stmts, al);
-            let ah = materialize(cx, stmts, ah);
-            let bl = materialize(cx, stmts, bl);
-            let bh = materialize(cx, stmts, bh);
-            let (bind_lo, lo) = cx.temp(jsast::i32_wrap(jsast::binary(
-                JsBinOp::Sub,
-                al.clone(),
-                bl.clone(),
-            )));
+            let a = a.materialize(cx, stmts);
+            let b = b.materialize(cx, stmts);
+            let (bind_lo, lo_raw) = cx.temp(
+                Int32Expr::wrap(jsast::binary(
+                    JsBinOp::Sub,
+                    a.lo.as_expr().clone(),
+                    b.lo.as_expr().clone(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_lo);
-            let (bind_b, b0) = cx.temp(jsast::cond(
-                jsast::binary(JsBinOp::Lt, jsast::u32_wrap(al), jsast::u32_wrap(bl)),
-                jsast::num(1.0),
-                jsast::num(0.0),
-            ));
+            let lo = Int32Expr::from_i32(lo_raw);
+            let (bind_b, b0_raw) = cx.temp(
+                Int32Expr::from_bool(jsast::binary(
+                    JsBinOp::Lt,
+                    a.lo.into_u32_expr(),
+                    b.lo.into_u32_expr(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_b);
-            let (bind_hi, hi) = cx.temp(jsast::i32_wrap(jsast::binary(
-                JsBinOp::Sub,
-                jsast::binary(JsBinOp::Sub, ah.clone(), bh.clone()),
-                b0.clone(),
-            )));
+            let b0 = Int32Expr::from_i32(b0_raw);
+            let (bind_hi, hi_raw) = cx.temp(
+                Int32Expr::wrap(jsast::binary(
+                    JsBinOp::Sub,
+                    jsast::binary(JsBinOp::Sub, a.hi.as_expr().clone(), b.hi.as_expr().clone()),
+                    b0.as_expr().clone(),
+                ))
+                .into_expr(),
+            );
             stmts.push(bind_hi);
+            let hi = Int32Expr::from_i32(hi_raw);
             let ovf = if signed {
                 // `((ah ^ bh) & (ah ^ hi)) < 0`
-                let ab = jsast::binary(JsBinOp::BitXor, ah.clone(), bh);
-                let ah_hi = jsast::binary(JsBinOp::BitXor, ah, hi.clone());
+                let ab = jsast::binary(JsBinOp::BitXor, a.hi.as_expr().clone(), b.hi.into_expr());
+                let ah_hi = jsast::binary(JsBinOp::BitXor, a.hi.into_expr(), hi.as_expr().clone());
                 jsast::binary(
                     JsBinOp::Lt,
                     jsast::binary(JsBinOp::BitAnd, ab, ah_hi),
@@ -1506,22 +2063,28 @@ pub fn with_overflow_pair(
                 // `(ah >>> 0) < (bh >>> 0) || (b0 !== 0 && ah === bh)`
                 let ah_lt = jsast::binary(
                     JsBinOp::Lt,
-                    jsast::u32_wrap(ah.clone()),
-                    jsast::u32_wrap(bh.clone()),
+                    a.hi.clone().into_u32_expr(),
+                    b.hi.clone().into_u32_expr(),
                 );
                 let edge = jsast::binary(
                     JsBinOp::And,
-                    jsast::binary(JsBinOp::StrictNe, b0, jsast::num(0.0)),
-                    jsast::binary(JsBinOp::StrictEq, ah, bh),
+                    jsast::binary(JsBinOp::StrictNe, b0.into_expr(), jsast::num(0.0)),
+                    jsast::binary(JsBinOp::StrictEq, a.hi.into_expr(), b.hi.into_expr()),
                 );
                 jsast::binary(JsBinOp::Or, ah_lt, edge)
             };
-            (lo, hi, ovf)
+            (I64PairExpr::new(lo, hi), ovf)
         }
         BinaryOp::MulWithOverflow => {
             let call = jsast::call(
                 jsast::id(HELPER_MUL_OVF),
-                vec![al, ah, bl, bh, jsast::boolean(signed)],
+                vec![
+                    a.lo.into_expr(),
+                    a.hi.into_expr(),
+                    b.lo.into_expr(),
+                    b.hi.into_expr(),
+                    jsast::boolean(signed),
+                ],
             );
             let (bind_lo, lo) = cx.temp(call);
             stmts.push(bind_lo);
@@ -1529,10 +2092,85 @@ pub fn with_overflow_pair(
             stmts.push(bind_hi);
             let (bind_ovf, ovf) = cx.temp(jsast::id(HELPER_OVF));
             stmts.push(bind_ovf);
-            (lo, hi, ovf)
+            (
+                I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::from_i32(hi)),
+                ovf,
+            )
         }
         _ => unreachable!(),
     }
+}
+
+/// Computes `(lo, hi, ovf)` for `AddWithOverflow`, `SubWithOverflow`, or `MulWithOverflow`.
+pub fn with_overflow_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    op: BinaryOp,
+    signed: bool,
+    a: (Expr, Expr),
+    b: (Expr, Expr),
+) -> (Expr, Expr, Expr) {
+    let (pair, ovf) = with_overflow_pair_typed(
+        cx,
+        stmts,
+        op,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
+    );
+    let (lo, hi) = pair.into_pair();
+    (lo, hi, ovf)
+}
+
+fn saturating_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    add: bool,
+    signed: bool,
+    a: I64PairExpr,
+    b: I64PairExpr,
+) -> I64PairExpr {
+    let op = if add {
+        BinaryOp::AddWithOverflow
+    } else {
+        BinaryOp::SubWithOverflow
+    };
+    let (res, ovf) = with_overflow_pair_typed(cx, stmts, op, signed, a, b);
+    let ovf = materialize(cx, stmts, ovf);
+    let hi = res.hi.materialize(cx, stmts);
+    if !signed {
+        let sat = Int32Expr::lit(if add { -1 } else { 0 });
+        return I64PairExpr::new(
+            Int32Expr::from_i32(jsast::cond(
+                ovf.clone(),
+                sat.as_expr().clone(),
+                res.lo.into_expr(),
+            )),
+            Int32Expr::from_i32(jsast::cond(ovf, sat.into_expr(), hi.into_expr())),
+        );
+    }
+    // Signed overflow wrapped sign: `r_hi < 0` => positive overflow => `i64::MAX` `(-1, 2147483647)`.
+    // `r_hi >= 0` => negative overflow => `i64::MIN` `(0, -2147483648)`.
+    let sign_mask = Int32Expr::from_i32(jsast::binary(
+        JsBinOp::Shr,
+        hi.as_expr().clone(),
+        jsast::num(31.0),
+    ))
+    .materialize(cx, stmts);
+    let sat_lo = sign_mask.clone();
+    let sat_hi = Int32Expr::from_i32(jsast::binary(
+        JsBinOp::BitXor,
+        sign_mask.into_expr(),
+        jsast::num(f64::from(i32::MIN)),
+    ));
+    I64PairExpr::new(
+        Int32Expr::from_i32(jsast::cond(
+            ovf.clone(),
+            sat_lo.into_expr(),
+            res.lo.into_expr(),
+        )),
+        Int32Expr::from_i32(jsast::cond(ovf, sat_hi.into_expr(), hi.into_expr())),
+    )
 }
 
 /// Computes `(lo, hi)` for `saturating_add` / `saturating_sub`.
@@ -1544,44 +2182,26 @@ pub fn saturating_pair(
     a: (Expr, Expr),
     b: (Expr, Expr),
 ) -> (Expr, Expr) {
-    let op = if add {
-        BinaryOp::AddWithOverflow
-    } else {
-        BinaryOp::SubWithOverflow
-    };
-    let (lo, hi, ovf) = with_overflow_pair(cx, stmts, op, signed, a, b);
-    let ovf = materialize(cx, stmts, ovf);
-    let hi = materialize(cx, stmts, hi);
-    if !signed {
-        let sat = if add { -1.0 } else { 0.0 };
-        return (
-            jsast::cond(ovf.clone(), jsast::num(sat), lo),
-            jsast::cond(ovf, jsast::num(sat), hi),
-        );
-    }
-    // Signed overflow wrapped sign: `r_hi < 0` => positive overflow => `i64::MAX` `(-1, 2147483647)`.
-    // `r_hi >= 0` => negative overflow => `i64::MIN` `(0, -2147483648)`.
-    let sign_mask = materialize(
+    saturating_pair_typed(
         cx,
         stmts,
-        jsast::binary(JsBinOp::Shr, hi.clone(), jsast::num(31.0)),
-    );
-    let sat_lo = sign_mask.clone();
-    let sat_hi = jsast::binary(JsBinOp::BitXor, sign_mask, jsast::num(f64::from(i32::MIN)));
-    (
-        jsast::cond(ovf.clone(), sat_lo, lo),
-        jsast::cond(ovf, sat_hi, hi),
+        add,
+        signed,
+        I64PairExpr::from_pair(a),
+        I64PairExpr::from_pair(b),
     )
+    .into_pair()
 }
 
-/// 32-bit SWAR popcount of an arbitrary JS expression (consumed once into a temp).
-fn ctpop32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
+/// 32-bit SWAR popcount of a signed `Int32Expr` lane (consumed once into a temp).
+fn ctpop32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Int32Expr) -> Int32Expr {
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
-    let (bind, slot) = cx.temp(val);
+    let (bind, slot_name) = cx.temp_var(val.into_expr());
+    let slot = jsast::id(slot_name.clone());
     stmts.push(bind);
     stmts.push(jsast::assign_stmt(
-        slot.clone(),
+        jsast::AssignTarget::ident(slot_name.clone()),
         jsast::binary(
             JsBinOp::Sub,
             slot.clone(),
@@ -1589,7 +2209,7 @@ fn ctpop32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
         ),
     ));
     stmts.push(jsast::assign_stmt(
-        slot.clone(),
+        jsast::AssignTarget::ident(slot_name.clone()),
         jsast::binary(
             JsBinOp::Add,
             and(slot.clone(), 0x3333_3333),
@@ -1597,35 +2217,39 @@ fn ctpop32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
         ),
     ));
     stmts.push(jsast::assign_stmt(
-        slot.clone(),
+        jsast::AssignTarget::ident(slot_name),
         and(
             jsast::binary(JsBinOp::Add, slot.clone(), ushr(slot.clone(), 4)),
             0x0f0f_0f0f,
         ),
     ));
-    ushr(jsast::imul(slot, jsast::num(f64::from(0x0101_0101u32))), 24)
+    Int32Expr::from_i32(ushr(
+        jsast::imul(slot, jsast::num(f64::from(0x0101_0101u32))),
+        24,
+    ))
 }
 
-/// 32-bit byte swap returning signed `Int32`.
-fn bswap32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
-    let v = materialize(cx, stmts, val);
+/// 32-bit byte swap returning signed [`Int32Expr`].
+fn bswap32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Int32Expr) -> Int32Expr {
+    let v = val.materialize(cx, stmts).into_expr();
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
     let shl = |l: Expr, s: u32| jsast::binary(JsBinOp::Shl, l, jsast::num(f64::from(s)));
     let or = |l: Expr, r: Expr| jsast::binary(JsBinOp::BitOr, l, r);
-    or(
+    Int32Expr::from_i32(or(
         or(ushr(v.clone(), 24), and(ushr(v.clone(), 8), 0x0000_ff00)),
         or(and(shl(v.clone(), 8), 0x00ff_0000), shl(v, 24)),
-    )
+    ))
 }
 
-/// 32-bit bit reversal returning signed `Int32`.
-fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
+/// 32-bit bit reversal returning signed [`Int32Expr`].
+fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Int32Expr) -> Int32Expr {
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
     let shl = |l: Expr, s: u32| jsast::binary(JsBinOp::Shl, l, jsast::num(f64::from(s)));
     let or = |l: Expr, r: Expr| jsast::binary(JsBinOp::BitOr, l, r);
-    let (bind, slot) = cx.temp(val);
+    let (bind, slot_name) = cx.temp_var(val.into_expr());
+    let slot = jsast::id(slot_name.clone());
     stmts.push(bind);
     let swap = |width: u32, pattern: u32| {
         or(
@@ -1633,33 +2257,45 @@ fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
             shl(and(slot.clone(), pattern), width),
         )
     };
-    stmts.push(jsast::assign_stmt(slot.clone(), swap(1, 0x5555_5555)));
-    stmts.push(jsast::assign_stmt(slot.clone(), swap(2, 0x3333_3333)));
-    stmts.push(jsast::assign_stmt(slot.clone(), swap(4, 0x0f0f_0f0f)));
-    stmts.push(jsast::assign_stmt(slot.clone(), swap(8, 0x00ff_00ff)));
-    or(ushr(slot.clone(), 16), shl(slot, 16))
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(slot_name.clone()),
+        swap(1, 0x5555_5555),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(slot_name.clone()),
+        swap(2, 0x3333_3333),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(slot_name.clone()),
+        swap(4, 0x0f0f_0f0f),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(slot_name),
+        swap(8, 0x00ff_00ff),
+    ));
+    Int32Expr::from_i32(or(ushr(slot.clone(), 16), shl(slot, 16)))
 }
 
-/// Scalar `u32` result of `ctlz` / `ctlz_nonzero` / `cttz` / `cttz_nonzero` / `ctpop`.
-pub fn bit_count_intrinsic(
+fn bit_count_intrinsic_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
-    (al, ah): (Expr, Expr),
+    a: I64PairExpr,
 ) -> Expr {
     let clz = |x: Expr| jsast::call(jsast::member(jsast::id("Math"), "clz32"), vec![x]);
     match name {
         "ctlz" | "ctlz_nonzero" => {
-            let ah = materialize(cx, stmts, ah);
+            let ah = a.hi.materialize(cx, stmts).into_expr();
             jsast::cond(
                 jsast::binary(JsBinOp::StrictNe, ah.clone(), jsast::num(0.0)),
                 clz(ah),
-                jsast::binary(JsBinOp::Add, jsast::num(32.0), clz(al)),
+                jsast::binary(JsBinOp::Add, jsast::num(32.0), clz(a.lo.into_expr())),
             )
         }
         "cttz" | "cttz_nonzero" => {
-            let al = materialize(cx, stmts, al);
-            let ah = materialize(cx, stmts, ah);
+            let a = a.materialize(cx, stmts);
+            let al = a.lo.into_expr();
+            let ah = a.hi.into_expr();
             let low_lo = jsast::binary(JsBinOp::BitAnd, al.clone(), jsast::neg(al.clone()));
             let low_hi = jsast::binary(JsBinOp::BitAnd, ah.clone(), jsast::neg(ah.clone()));
             jsast::cond(
@@ -1672,7 +2308,36 @@ pub fn bit_count_intrinsic(
                 ),
             )
         }
-        "ctpop" => jsast::binary(JsBinOp::Add, ctpop32(cx, stmts, al), ctpop32(cx, stmts, ah)),
+        "ctpop" => jsast::binary(
+            JsBinOp::Add,
+            ctpop32(cx, stmts, a.lo).into_expr(),
+            ctpop32(cx, stmts, a.hi).into_expr(),
+        ),
+        _ => unreachable!(),
+    }
+}
+
+/// Scalar `u32` result of `ctlz` / `ctlz_nonzero` / `cttz` / `cttz_nonzero` / `ctpop`.
+pub fn bit_count_intrinsic(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    name: &str,
+    a: (Expr, Expr),
+) -> Expr {
+    bit_count_intrinsic_typed(cx, stmts, name, I64PairExpr::from_pair(a))
+}
+
+fn bit_permute_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    name: &str,
+    a: I64PairExpr,
+) -> I64PairExpr {
+    match name {
+        "bswap" => I64PairExpr::new(bswap32(cx, stmts, a.hi), bswap32(cx, stmts, a.lo)),
+        "bitreverse" => {
+            I64PairExpr::new(bitreverse32(cx, stmts, a.hi), bitreverse32(cx, stmts, a.lo))
+        }
         _ => unreachable!(),
     }
 }
@@ -1682,13 +2347,36 @@ pub fn bit_permute_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
-    (al, ah): (Expr, Expr),
+    a: (Expr, Expr),
 ) -> (Expr, Expr) {
-    match name {
-        "bswap" => (bswap32(cx, stmts, ah), bswap32(cx, stmts, al)),
-        "bitreverse" => (bitreverse32(cx, stmts, ah), bitreverse32(cx, stmts, al)),
-        _ => unreachable!(),
+    bit_permute_pair_typed(cx, stmts, name, I64PairExpr::from_pair(a)).into_pair()
+}
+
+fn cast_to_i64_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    from_signed: bool,
+    from_is_bool: bool,
+    from_is_128: bool,
+    val: Expr,
+) -> I64PairExpr {
+    if from_is_bool {
+        return I64PairExpr::new(Int32Expr::from_bool(val), Int32Expr::zero());
     }
+    if from_is_128 {
+        return BigIntExpr::from_bigint(val).materialize_and_unpack(cx, stmts);
+    }
+    let lo = Int32Expr::wrap(val).materialize(cx, stmts);
+    let hi = if from_signed {
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Shr,
+            lo.as_expr().clone(),
+            jsast::num(31.0),
+        ))
+    } else {
+        Int32Expr::zero()
+    };
+    I64PairExpr::new(lo, hi)
 }
 
 /// Widens a small integer / `bool` / `char` / `BigInt` (`i128`/`u128`) into `(lo, hi)`.
@@ -1701,38 +2389,47 @@ pub fn cast_to_i64_pair(
     from_is_128: bool,
     val: Expr,
 ) -> (Expr, Expr) {
-    if from_is_bool {
-        let lo = bool_to_i32(val);
-        return (lo, jsast::num(0.0));
-    }
-    if from_is_128 {
-        let val = materialize(cx, stmts, val);
-        return unpack_bigint_exprs(val);
-    }
     let _ = from_bits;
-    let lo = materialize(cx, stmts, jsast::i32_wrap(val));
-    let hi = if from_signed {
-        jsast::binary(JsBinOp::Shr, lo.clone(), jsast::num(31.0))
-    } else {
-        jsast::num(0.0)
-    };
-    (lo, hi)
+    cast_to_i64_pair_typed(cx, stmts, from_signed, from_is_bool, from_is_128, val).into_pair()
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into `f32` or `f64` with ZERO `BigInt` and without
-/// `f64` intermediate double-rounding on `f32`.
-pub fn i64_pair_to_float(signed: bool, float_bits: u32, (lo, hi): (Expr, Expr)) -> Expr {
+fn i64_pair_to_float_typed(signed: bool, float_bits: u32, pair: I64PairExpr) -> Expr {
     if float_bits == 32 {
         let helper = if signed {
             HELPER_I64_F32
         } else {
             HELPER_U64_F32
         };
-        return jsast::call(jsast::id(helper), vec![lo, hi]);
+        return jsast::call(
+            jsast::id(helper),
+            vec![pair.lo.into_expr(), pair.hi.into_expr()],
+        );
     }
-    let hi_num = if signed { hi } else { jsast::u32_wrap(hi) };
+    let hi_num = if signed {
+        pair.hi.into_expr()
+    } else {
+        pair.hi.into_u32_expr()
+    };
     let hi_scaled = jsast::binary(JsBinOp::Mul, hi_num, jsast::num(4294967296.0));
-    jsast::binary(JsBinOp::Add, hi_scaled, jsast::u32_wrap(lo))
+    jsast::binary(JsBinOp::Add, hi_scaled, pair.lo.into_u32_expr())
+}
+
+/// Converts a 64-bit `(lo, hi)` pair into `f32` or `f64` with ZERO `BigInt` and without
+/// `f64` intermediate double-rounding on `f32`.
+pub fn i64_pair_to_float(signed: bool, float_bits: u32, pair: (Expr, Expr)) -> Expr {
+    i64_pair_to_float_typed(signed, float_bits, I64PairExpr::from_pair(pair))
+}
+
+fn float_to_i64_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    val: Expr,
+) -> I64PairExpr {
+    let call = jsast::call(jsast::id(HELPER_F2I), vec![val, jsast::boolean(signed)]);
+    let (bind, lo) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
 }
 
 /// Converts an `f32`/`f64` expression into `(lo, hi)` using Rust saturating float-to-int rules.
@@ -1742,14 +2439,10 @@ pub fn float_to_i64_pair(
     signed: bool,
     val: Expr,
 ) -> (Expr, Expr) {
-    let call = jsast::call(jsast::id(HELPER_F2I), vec![val, jsast::boolean(signed)]);
-    let (bind, lo) = cx.temp(call);
-    stmts.push(bind);
-    (lo, jsast::id(HELPER_HI))
+    float_to_i64_pair_typed(cx, stmts, signed, val).into_pair()
 }
 
-/// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
-pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
+fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
     let mask_u8 = |e: Expr| -> Expr {
         if let Some(c) = const_i32(&e) {
@@ -1758,7 +2451,7 @@ pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
             jsast::binary(JsBinOp::BitAnd, e, jsast::num(255.0))
         }
     };
-    let combine4 = |x0: Expr, x1: Expr, x2: Expr, x3: Expr| {
+    let combine4 = |x0: Expr, x1: Expr, x2: Expr, x3: Expr| -> Int32Expr {
         let x0 = mask_u8(x0);
         let x1 = mask_u8(x1);
         let x2 = mask_u8(x2);
@@ -1767,16 +2460,21 @@ pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
         let s3 = jsast::binary(JsBinOp::Shl, x3, jsast::num(24.0));
         let lo2 = jsast::binary(JsBinOp::BitOr, x0, s1);
         let hi2 = jsast::binary(JsBinOp::BitOr, s2, s3);
-        jsast::binary(JsBinOp::BitOr, lo2, hi2)
+        Int32Expr::from_i32(jsast::binary(JsBinOp::BitOr, lo2, hi2))
     };
-    (combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
+    I64PairExpr::new(combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
+}
+
+/// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
+pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
+    pack_8_bytes_typed(bytes).into_pair()
 }
 
 /// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
 pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
     let arr = materialize(cx, stmts, arr);
     let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
-    pack_8_bytes([
+    pack_8_bytes_typed([
         idx(0),
         idx(1),
         idx(2),
@@ -1786,23 +2484,22 @@ pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Exp
         idx(6),
         idx(7),
     ])
+    .into_pair()
 }
 
-/// Converts a 64-bit `(lo, hi)` pair into a `[u8; 8]` array literal with ZERO `BigInt`.
-pub fn i64_pair_to_bytes_expr(
+fn i64_pair_to_bytes_expr_typed(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
-    (lo, hi): (Expr, Expr),
+    pair: I64PairExpr,
 ) -> Expr {
-    let lo = materialize(cx, stmts, lo);
-    let hi = materialize(cx, stmts, hi);
-    let extract = |word: &Expr, byte_idx: u32| {
+    let pair = pair.materialize(cx, stmts);
+    let extract = |word: &Int32Expr, byte_idx: u32| {
         let shifted = if byte_idx == 0 {
-            word.clone()
+            word.as_expr().clone()
         } else {
             jsast::binary(
                 JsBinOp::UShr,
-                word.clone(),
+                word.as_expr().clone(),
                 jsast::num(f64::from(byte_idx * 8)),
             )
         };
@@ -1813,28 +2510,48 @@ pub fn i64_pair_to_bytes_expr(
         }
     };
     jsast::array(vec![
-        extract(&lo, 0),
-        extract(&lo, 1),
-        extract(&lo, 2),
-        extract(&lo, 3),
-        extract(&hi, 0),
-        extract(&hi, 1),
-        extract(&hi, 2),
-        extract(&hi, 3),
+        extract(&pair.lo, 0),
+        extract(&pair.lo, 1),
+        extract(&pair.lo, 2),
+        extract(&pair.lo, 3),
+        extract(&pair.hi, 0),
+        extract(&pair.hi, 1),
+        extract(&pair.hi, 2),
+        extract(&pair.hi, 3),
     ])
+}
+
+/// Converts a 64-bit `(lo, hi)` pair into a `[u8; 8]` array literal with ZERO `BigInt`.
+pub fn i64_pair_to_bytes_expr(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pair: (Expr, Expr),
+) -> Expr {
+    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair))
+}
+
+fn f64_to_bits_pair_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> I64PairExpr {
+    let call = jsast::call(jsast::id(HELPER_F64_TO_BITS), vec![val]);
+    let (bind, lo) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
 }
 
 /// Bit-casts an `f64` expression to `(lo, hi)` via reusable 8-byte buffer views.
 pub fn f64_to_bits_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> (Expr, Expr) {
-    let call = jsast::call(jsast::id(HELPER_F64_TO_BITS), vec![val]);
-    let (bind, lo) = cx.temp(call);
-    stmts.push(bind);
-    (lo, jsast::id(HELPER_HI))
+    f64_to_bits_pair_typed(cx, stmts, val).into_pair()
+}
+
+fn bits_pair_to_f64_typed(pair: I64PairExpr) -> Expr {
+    jsast::call(
+        jsast::id(HELPER_BITS_TO_F64),
+        vec![pair.lo.into_expr(), pair.hi.into_expr()],
+    )
 }
 
 /// Bit-casts a 64-bit `(lo, hi)` pair back to `f64`.
-pub fn bits_pair_to_f64((lo, hi): (Expr, Expr)) -> Expr {
-    jsast::call(jsast::id(HELPER_BITS_TO_F64), vec![lo, hi])
+pub fn bits_pair_to_f64(pair: (Expr, Expr)) -> Expr {
+    bits_pair_to_f64_typed(I64PairExpr::from_pair(pair))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2556,12 +3273,8 @@ fn analyze_pair_arrays(
     reserved.extend(plan.names.values().cloned());
     reserved.extend(plan.cell_names.values().cloned());
     reserved.extend(plan.copy_temps.iter().cloned());
-    reserved.extend(plan.invoke_names.values().cloned());
-    if let Some(exc) = &plan.exception_name {
-        reserved.insert(exc.clone());
-    }
-    if let Some(catch) = &plan.catch_name {
-        reserved.insert(catch.clone());
+    if let Some(invoke) = &plan.invoke {
+        reserved.extend(invoke.all_names().map(str::to_owned));
     }
 
     let mut candidate_roots: Vec<(PairArrayRoot, usize, TypeId)> = Vec::new();
@@ -2574,7 +3287,7 @@ fn analyze_pair_arrays(
             candidate_roots.push((PairArrayRoot::Cell(cell), len, elem_ty));
         }
     }
-    let param_set: BTreeSet<ValueId> = func.params.iter().copied().collect();
+    let param_set: BTreeSet<ValueId> = func.params().iter().copied().collect();
     for (vi, vdef) in func.values.iter().enumerate() {
         let v = ValueId(vi as u32);
         if param_set.contains(&v)
@@ -2836,13 +3549,16 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
 
     let call_returns_i64_pair = |op: &Op| -> bool {
         let OpKind::Call {
-            callee: Callee::Direct { item, .. },
-            host: None,
+            callee: RCallee::Direct { item, .. },
+            semantic,
             ..
         } = &op.kind
         else {
             return false;
         };
+        if semantic.is_host() {
+            return false;
+        }
         abi.and_then(|a| a.call_signature(*item))
             .and_then(|sig| sig.result.as_ref())
             .is_some_and(|r| r.is_i64_pair())
@@ -2851,7 +3567,7 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
     let mut set: BTreeSet<ValueId> = BTreeSet::new();
 
     // 1. Seed candidate BigInt-native producers (direct and propagated).
-    for (pos, &param) in func.params.iter().enumerate() {
+    for (pos, &param) in func.params().iter().enumerate() {
         if !entry_i64_pair_params.contains(&pos)
             && func.values[param].carrier == Carrier::Baseline
             && is_i64(table, func.values[param].ty)
@@ -2860,8 +3576,8 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
             set.insert(param);
         }
     }
-    for block in &func.blocks {
-        if block.id.0 > 0 {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id.0 > 0 {
             for &param in &block.params {
                 if func.values[param].carrier == Carrier::Baseline
                     && is_i64(table, func.values[param].ty)
@@ -2933,9 +3649,9 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
         let mut removed = false;
 
         // 2a. Prune propagated producers whose inputs dropped out of `set`.
-        for block in &func.blocks {
-            if block.id.0 > 0 {
-                let preds = &incoming[block.id.0 as usize];
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if block_id.0 > 0 {
+                let preds = &incoming[block_id.0 as usize];
                 for (pos, &param) in block.params.iter().enumerate() {
                     if !set.contains(&param) {
                         continue;
@@ -2971,7 +3687,7 @@ fn compute_bigint_native(cx: &BigIntNativeCx<'_>) -> BTreeSet<ValueId> {
                                 let is_union = matches!(
                                     desc.kind,
                                     TypeKind::Adt {
-                                        form: rcgjs_object::jir::types::NominalForm::Union,
+                                        kind: rcgjs_object::jir::types::AdtKind::Union { .. },
                                         ..
                                     }
                                 );
@@ -3098,16 +3814,15 @@ fn bigint_native_op_consumer_ok(
         } if *r == u && path.is_empty() => true,
         OpKind::Call {
             callee,
-            function,
             args,
-            host,
+            semantic,
             ..
         } => {
-            if *function == Some(u) {
+            if callee.indirect_function() == Some(u) {
                 return false;
             }
-            if host.is_none() {
-                if let Callee::Direct { item, .. } = callee {
+            if !semantic.is_host() {
+                if let RCallee::Direct { item, .. } = callee {
                     if let Some(sig) = abi.and_then(|a| a.call_signature(*item)) {
                         let i64_pos = sig.i64_pair_jir_positions();
                         for (pos, arg) in args.iter().enumerate() {
@@ -3221,7 +3936,7 @@ fn compute_fused_divrem(
         *name_counts.entry(name.as_str()).or_insert(0) += 1;
     }
     let param_names: HashSet<&str> = func
-        .params
+        .params()
         .iter()
         .filter_map(|p| plan.names.get(p).map(String::as_str))
         .collect();
@@ -3309,27 +4024,52 @@ fn compute_fused_divrem(
 
 /// Emits `(lo_arr[idx] = lo; hi_arr[idx] = hi;)` while snapshotting `hi` first if it reads
 /// `lo_arr` (avoiding clobbering `lo_arr` before reading it on self-updates like `w[i] = w[j]`).
+fn emit_assign_typed_array_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    lo_arr: &str,
+    hi_arr: &str,
+    idx: Expr,
+    pair: I64PairExpr,
+) {
+    let idx = materialize(cx, stmts, idx);
+    let lo = pair.lo.into_expr();
+    let hi_raw = pair.hi.into_expr();
+    let hi = if super::ast_util::expr_mentions_ident(&hi_raw, lo_arr) {
+        let (bind, tmp) = cx.temp(hi_raw);
+        stmts.push(bind);
+        tmp
+    } else {
+        hi_raw
+    };
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::index(jsast::id(lo_arr), idx.clone()),
+        lo,
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::index(jsast::id(hi_arr), idx),
+        hi,
+    ));
+}
+
+/// Emits `(lo_arr[idx] = lo; hi_arr[idx] = hi;)` while snapshotting `hi` first if it reads
+/// `lo_arr` (avoiding clobbering `lo_arr` before reading it on self-updates like `w[i] = w[j]`).
 pub(super) fn emit_assign_typed_array_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     lo_arr: &str,
     hi_arr: &str,
     idx: Expr,
-    (lo, hi): (Expr, Expr),
+    pair: (Expr, Expr),
 ) {
-    let idx = materialize(cx, stmts, idx);
-    let hi = if super::ast_util::expr_mentions_ident(&hi, lo_arr) {
-        let (bind, tmp) = cx.temp(hi);
-        stmts.push(bind);
-        tmp
-    } else {
-        hi
-    };
-    stmts.push(jsast::assign_stmt(
-        jsast::index(jsast::id(lo_arr), idx.clone()),
-        lo,
-    ));
-    stmts.push(jsast::assign_stmt(jsast::index(jsast::id(hi_arr), idx), hi));
+    emit_assign_typed_array_pair_typed(
+        cx,
+        stmts,
+        lo_arr,
+        hi_arr,
+        idx,
+        I64PairExpr::from_pair(pair),
+    );
 }
 
 /// Emits parallel scalar-slot assignments `[(dst_name, src_expr), ...]` safely without clobbering
@@ -3346,14 +4086,17 @@ pub(super) fn emit_parallel_scalar_assigns(
             .iter()
             .any(|(d, _)| super::ast_util::expr_mentions_ident(&assigns[j].1, d))
         {
-            let tmp = jsast::id(cx.alloc_temp());
-            let expr = std::mem::replace(&mut assigns[j].1, tmp.clone());
-            pre.push(jsast::assign_stmt(tmp, expr));
+            let tmp_name = cx.alloc_temp();
+            let expr = std::mem::replace(&mut assigns[j].1, jsast::id(tmp_name.clone()));
+            pre.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(tmp_name),
+                expr,
+            ));
         }
     }
     stmts.extend(pre);
     for (dst, src) in assigns {
-        stmts.push(jsast::assign_stmt(jsast::id(dst), src));
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst), src));
     }
 }
 
@@ -3370,24 +4113,33 @@ pub(super) fn emit_unpack_bigint_array_to_slots(
         return;
     }
     if let Expr::Array(mut elems) = src {
-        if elems.len() == len {
+        if elems.len() == len && !elems.iter().any(jsast::ArgOrElem::is_spread) {
             let elem_tmp = cx.alloc_temp();
-            let elem_id = jsast::id(elem_tmp);
+            let elem_id = BigIntExpr::from_bigint(jsast::id(elem_tmp.clone()));
             for (k, elem) in elems.drain(..).enumerate() {
+                let elem = elem.into_expr();
                 let Some((lo_name, hi_name)) = slots.get(&k) else {
                     discard_effect(stmts, elem);
                     continue;
                 };
-                if is_trivial(&elem) {
-                    let (lo, hi) = unpack_bigint_exprs(elem);
-                    stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
-                    stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
+                let elem = BigIntExpr::from_bigint(elem);
+                let pair = if elem.is_trivial() {
+                    elem.unpack_to_pair()
                 } else {
-                    stmts.push(jsast::assign_stmt(elem_id.clone(), elem));
-                    let (lo, hi) = unpack_bigint_exprs(elem_id.clone());
-                    stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
-                    stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
-                }
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(elem_tmp.clone()),
+                        elem.into_expr(),
+                    ));
+                    elem_id.clone().unpack_to_pair()
+                };
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lo_name),
+                    pair.lo.into_expr(),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(hi_name),
+                    pair.hi.into_expr(),
+                ));
             }
             return;
         }
@@ -3406,15 +4158,22 @@ fn emit_unpack_materialized_to_slots(
     src: Expr,
     slots: &BTreeMap<usize, (String, String)>,
 ) {
-    let elem_tmp = jsast::id(cx.alloc_temp());
+    let elem_name = cx.alloc_temp();
+    let elem_tmp = BigIntExpr::from_bigint(jsast::id(elem_name.clone()));
     for (&k, (lo_name, hi_name)) in slots {
         stmts.push(jsast::assign_stmt(
-            elem_tmp.clone(),
+            jsast::AssignTarget::ident(elem_name.clone()),
             jsast::index(src.clone(), jsast::num(k as f64)),
         ));
-        let (lo, hi) = unpack_bigint_exprs(elem_tmp.clone());
-        stmts.push(jsast::assign_stmt(jsast::id(lo_name), lo));
-        stmts.push(jsast::assign_stmt(jsast::id(hi_name), hi));
+        let pair = elem_tmp.clone().unpack_to_pair();
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(lo_name),
+            pair.lo.into_expr(),
+        ));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(hi_name),
+            pair.hi.into_expr(),
+        ));
     }
 }
 
@@ -3430,18 +4189,38 @@ pub(super) fn emit_unpack_bigint_array_to_typed_arrays(
 ) {
     let src = materialize(cx, stmts, src);
     let alloc = || jsast::new(jsast::id("Int32Array"), vec![jsast::num(len as f64)]);
-    stmts.push(jsast::assign_stmt(jsast::id(lo_arr), alloc()));
-    stmts.push(jsast::assign_stmt(jsast::id(hi_arr), alloc()));
-    let idx = jsast::id(cx.alloc_temp());
-    let elem = jsast::id(cx.alloc_temp());
-    stmts.push(jsast::assign_stmt(idx.clone(), jsast::num(0.0)));
-    let (lo, hi) = unpack_bigint_exprs(elem.clone());
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(lo_arr),
+        alloc(),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(hi_arr),
+        alloc(),
+    ));
+    let idx_name = cx.alloc_temp();
+    let idx = jsast::id(idx_name.clone());
+    let elem_name = cx.alloc_temp();
+    let elem = BigIntExpr::from_bigint(jsast::id(elem_name.clone()));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(idx_name.clone()),
+        jsast::num(0.0),
+    ));
+    let pair = elem.unpack_to_pair();
     let body = vec![
-        jsast::assign_stmt(elem, jsast::index(src, idx.clone())),
-        jsast::assign_stmt(jsast::index(jsast::id(lo_arr), idx.clone()), lo),
-        jsast::assign_stmt(jsast::index(jsast::id(hi_arr), idx.clone()), hi),
         jsast::assign_stmt(
-            idx.clone(),
+            jsast::AssignTarget::ident(elem_name),
+            jsast::index(src, idx.clone()),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id(lo_arr), idx.clone()),
+            pair.lo.into_expr(),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id(hi_arr), idx.clone()),
+            pair.hi.into_expr(),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident(idx_name),
             jsast::i32_wrap(jsast::binary(JsBinOp::Add, idx.clone(), jsast::num(1.0))),
         ),
     ];
@@ -4232,11 +5011,9 @@ pub fn helper_preamble_js() -> String {
 mod tests {
     use super::*;
     use mires_jir_ssa::repr::{FuncBuilder, RTerm};
-    use rcgjs_object::item::Availability;
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
-    use rcgjs_object::jir::summary::{ItemClass, ItemSummary, SemanticKey};
-    use rcgjs_object::object::BlobRef;
+    use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::opts::Opts;
 
     fn with_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
@@ -4264,31 +5041,8 @@ mod tests {
         let interns = Interns::new();
         let opts = Opts::default();
         let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "test".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        let summary =
+            ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("test"), None);
         let mut cx = JsCx::new(
             &func,
             &plan,
@@ -4300,6 +5054,62 @@ mod tests {
         );
         let mut stmts = Vec::new();
         f(&mut cx, &mut stmts);
+    }
+
+    #[test]
+    fn typed_carriers_are_zero_cost_and_preserve_pair_bigint_round_trips() {
+        assert_eq!(
+            std::mem::size_of::<Int32Expr>(),
+            std::mem::size_of::<Expr>()
+        );
+        assert_eq!(
+            std::mem::size_of::<BigIntExpr>(),
+            std::mem::size_of::<Expr>()
+        );
+
+        let lit = I64PairExpr::literal(0xDEAD_BEEF_CAFE_BABEu128);
+        assert_eq!(lit.const_u64(), Some(0xDEAD_BEEF_CAFE_BABEu64));
+        assert!(!lit.is_zero());
+        assert!(!lit.is_one());
+        assert!(I64PairExpr::zero().is_zero());
+        assert!(I64PairExpr::literal(1).is_one());
+        assert_eq!(lit.lo.const_val(), Some(0xCAFE_BABEu32 as i32));
+        assert_eq!(lit.hi.const_val(), Some(0xDEAD_BEEFu32 as i32));
+
+        let big_u =
+            I64PairExpr::new(Int32Expr::ident("lo"), Int32Expr::ident("hi")).into_bigint(false);
+        let big_s =
+            I64PairExpr::new(Int32Expr::ident("lo"), Int32Expr::ident("hi")).into_bigint(true);
+        assert_eq!(
+            big_u.into_expr(),
+            pack_bigint(false, jsast::id("lo"), jsast::id("hi"))
+        );
+        assert_eq!(
+            big_s.into_expr(),
+            pack_bigint(true, jsast::id("lo"), jsast::id("hi"))
+        );
+
+        let unpacked = I64PairExpr::from_bigint_to_pair(BigIntExpr::from_bigint(jsast::id("b")));
+        assert_eq!(unpacked.into_pair(), unpack_bigint_exprs(jsast::id("b")));
+
+        with_cx(|cx, stmts| {
+            let sum = add_pair_typed(
+                cx,
+                stmts,
+                I64PairExpr::literal(0x0000_0001_FFFF_FFFF),
+                I64PairExpr::literal(1),
+            );
+            assert_eq!(sum.const_u64(), Some(0x0000_0002_0000_0000));
+            assert!(stmts.is_empty());
+
+            let dynamic_big =
+                BigIntExpr::from_bigint(jsast::call(jsast::id("get_big"), Vec::new()));
+            assert!(!dynamic_big.is_trivial());
+            let pair = dynamic_big.materialize_and_unpack(cx, stmts);
+            assert_eq!(stmts.len(), 1);
+            assert!(jsast::expr_to_string(pair.lo.as_expr()).contains("BigInt.asIntN(32"));
+            assert!(jsast::expr_to_string(pair.hi.as_expr()).contains(">> 32n"));
+        });
     }
 
     #[test]
@@ -4444,21 +5254,24 @@ mod tests {
         });
 
         // Pure expression helpers: fold_bit_or_i32, fold_shl, fold_shr_signed, fold_cond_i32, bitwise_pair
-        let bor = fold_bit_or_i32(jsast::num(-1.0), bump(11.0));
-        assert!(jsast::expr_to_string(&bor).contains("bump(11)"), "{bor:?}");
-        let fshl = fold_shl(jsast::num(0.0), bump(12.0));
+        let bor = fold_bit_or_i32(Int32Expr::lit(-1), Int32Expr::from_i32(bump(11.0)));
         assert!(
-            jsast::expr_to_string(&fshl).contains("bump(12)"),
+            jsast::expr_to_string(bor.as_expr()).contains("bump(11)"),
+            "{bor:?}"
+        );
+        let fshl = fold_shl(Int32Expr::lit(0), Int32Expr::from_i32(bump(12.0)));
+        assert!(
+            jsast::expr_to_string(fshl.as_expr()).contains("bump(12)"),
             "{fshl:?}"
         );
-        let fshr = fold_shr_signed(jsast::num(-1.0), bump(13.0));
+        let fshr = fold_shr_signed(Int32Expr::lit(-1), Int32Expr::from_i32(bump(13.0)));
         assert!(
-            jsast::expr_to_string(&fshr).contains("bump(13)"),
+            jsast::expr_to_string(fshr.as_expr()).contains("bump(13)"),
             "{fshr:?}"
         );
-        let fcond = fold_cond_i32(bump(14.0), jsast::num(0.0), jsast::num(0.0));
+        let fcond = fold_cond_i32(bump(14.0), Int32Expr::lit(0), Int32Expr::lit(0));
         assert!(
-            jsast::expr_to_string(&fcond).contains("bump(14)"),
+            jsast::expr_to_string(fcond.as_expr()).contains("bump(14)"),
             "{fcond:?}"
         );
         let (and_lo, and_hi) = bitwise_pair(
@@ -4747,37 +5560,14 @@ for (let i = 0; i < 4000; i++) {{
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
         let func = b.finish();
         let interns = Interns::new();
-        let opts = Opts {
-            optimizer: rcgjs_object::opts::OptimizerMode::On,
+        let opts = Opts::from_link(rcgjs_object::opts::LinkOpts {
+            optimizer: rcgjs_object::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..rcgjs_object::opts::LinkOpts::default()
+        });
         let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "test".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        let summary =
+            ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("test"), None);
         let mut cx = JsCx::new(
             &func,
             &plan,
@@ -4966,7 +5756,7 @@ for (const a of uEdges) {{
             jsast::u32_wrap(jsast::id("b")),
         );
         assert_eq!(
-            jsast::expr_to_string(&bool_to_i32(cond)),
+            jsast::expr_to_string(Int32Expr::from_bool(cond).as_expr()),
             "a >>> 0 < b >>> 0 ? 1 : 0"
         );
     }
@@ -4976,6 +5766,7 @@ for (const a of uEdges) {{
 mod workstream_b_tests {
     use std::collections::BTreeSet;
 
+    use mires_jir_ssa::repr::{BlockTarget, SwitchCase};
     use mires_jir_ssa::repr::{
         Func, FuncBuilder, OpKind, Proj, RAssertMessage, RTerm, Root, ValueId,
     };
@@ -4985,16 +5776,15 @@ mod workstream_b_tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
-        AbiSignature, BinaryOp, Body, BodyKind, BodySemantic, CallSemantic, Callee, ConstTree,
-        DefinitionId, InlineHint, ItemId, Signature, TypeId,
+        AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+        InlineHint, ItemId, Signature, TypeId,
     };
-    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm,
+        TypeDescriptor, TypeKind,
     };
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
-    use rcgjs_object::opts::{OptimizerMode, Opts, Profile};
+    use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
 
     use super::*;
     use crate::lower::{fuse, js::function, structure, LowerInput};
@@ -5042,17 +5832,7 @@ mod workstream_b_tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.clamp(1, 8)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: size == 0,
@@ -5062,7 +5842,6 @@ mod workstream_b_tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -5070,9 +5849,14 @@ mod workstream_b_tests {
         }
     }
 
-    fn int_desc(id: TypeId, signed: bool, bits: u32, repr: IntRepr) -> TypeDescriptor {
-        let mut d = base_desc(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-        d.js.int = Some(IntFacts { signed, bits, repr });
+    fn int_desc(id: TypeId, signed: bool, bits: u32, _repr: IntRepr) -> TypeDescriptor {
+        let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let mut d = base_desc(
+            id,
+            TypeKind::Integer { signed, width },
+            u64::from(width.bytes()),
+        );
+        d.js.int = Some(IntFacts { signed, width });
         d
     }
 
@@ -5129,16 +5913,11 @@ mod workstream_b_tests {
                     local_hash: 999,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_name,
                     fields: fields.clone(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
         );
@@ -5152,48 +5931,22 @@ mod workstream_b_tests {
     }
 
     fn lower_fn(name: &str, func: &Func, interns: &Interns, profile: Profile) -> String {
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
             profile: Some(profile),
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let plan = fuse::plan(func, None, &interns.types, interns, &opts);
         let structured =
             structure::structure(func, &plan, &interns.types, false).expect("structure");
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: name.to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
-        let body = Body {
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let body = Body::Function(FnBody {
             item: func.item,
-            kind: BodyKind::Function {
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-        };
+        });
         let js_name = JsName::new(name.to_owned());
         let input = LowerInput {
             name: &js_name,
@@ -5206,15 +5959,12 @@ mod workstream_b_tests {
             items: super::super::host::EMPTY_ITEMS,
             drop_glue: super::super::host::EMPTY_DROP_GLUE,
             vtables: &super::super::unsize::EMPTY_VTABLES,
-            spills: &[],
-            abi: None,
-            final_lowering: false,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            bigints: None,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
             track_panic_unwind: false,
         };
         let item = function::lower(&input, func, &plan, structured.region)
@@ -5280,15 +6030,13 @@ mod workstream_b_tests {
         b.op(
             bb,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: callee_item,
                     link_name,
                 },
-                function: None,
                 args,
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             ret,
             NO_ORIGIN,
@@ -5315,8 +6063,8 @@ mod workstream_b_tests {
             RTerm::Switch {
                 scrut: flag,
                 scrut_ty: BOOL,
-                cases: vec![(1, bb_then, Vec::new())],
-                default: (bb_else, Vec::new()),
+                cases: vec![SwitchCase::bare(1, bb_then)],
+                default: BlockTarget::bare(bb_else),
             },
         );
         let loaded = b.op(
@@ -5329,9 +6077,15 @@ mod workstream_b_tests {
             U64,
             NO_ORIGIN,
         );
-        b.terminate(bb_then, RTerm::Goto(bb_join, vec![loaded]));
+        b.terminate(
+            bb_then,
+            RTerm::Goto(BlockTarget::new(bb_join, vec![loaded])),
+        );
         let from_call = direct_call(&mut b, bb_else, item(2), get_sym, vec![p], U64);
-        b.terminate(bb_else, RTerm::Goto(bb_join, vec![from_call]));
+        b.terminate(
+            bb_else,
+            RTerm::Goto(BlockTarget::new(bb_join, vec![from_call])),
+        );
         let _ = direct_call(&mut b, bb_join, item(3), sink_sym, vec![joined], UNIT);
         b.effect(
             bb_join,
@@ -5642,7 +6396,10 @@ for (const a of sVals) {{
         let iter = b.block_param(bb_loop, USIZE, NO_ORIGIN);
         let bb_body = b.block();
         let bb_exit = b.block();
-        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(bb_loop, vec![zero_u]));
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_loop, vec![zero_u])),
+        );
         let cond = b.op(
             bb_loop,
             OpKind::Binary {
@@ -5659,8 +6416,8 @@ for (const a of sVals) {{
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(1, bb_body, Vec::new())],
-                default: (bb_exit, Vec::new()),
+                cases: vec![SwitchCase::bare(1, bb_body)],
+                default: BlockTarget::bare(bb_exit),
             },
         );
         for k in 0..4u64 {
@@ -5723,7 +6480,7 @@ for (const a of sVals) {{
             USIZE,
             NO_ORIGIN,
         );
-        b.terminate(bb_body, RTerm::Goto(bb_loop, vec![next]));
+        b.terminate(bb_body, RTerm::Goto(BlockTarget::new(bb_loop, vec![next])));
         let p_out = b.op(
             bb_exit,
             OpKind::BorrowView {
@@ -5893,7 +6650,10 @@ if (const_rotate_agg() !== 0x1000000100000004n) throw new Error("const_rotate_ag
         let i = b.block_param(bb_loop, USIZE, NO_ORIGIN);
         let bb_body = b.block();
         let bb_exit = b.block();
-        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(bb_loop, vec![zero_u]));
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_loop, vec![zero_u])),
+        );
         let cond = b.op(
             bb_loop,
             OpKind::Binary {
@@ -5910,8 +6670,8 @@ if (const_rotate_agg() !== 0x1000000100000004n) throw new Error("const_rotate_ag
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(1, bb_body, Vec::new())],
-                default: (bb_exit, Vec::new()),
+                cases: vec![SwitchCase::bare(1, bb_body)],
+                default: BlockTarget::bare(bb_exit),
             },
         );
         let mask15 = usize_const(&mut b, bb_body, 15);
@@ -5988,7 +6748,10 @@ if (const_rotate_agg() !== 0x1000000100000004n) throw new Error("const_rotate_ag
             OpKind::StoreThrough { ptr: p_dst, v: sum },
             NO_ORIGIN,
         );
-        b.terminate(bb_body, RTerm::Goto(bb_loop, vec![i_plus_1]));
+        b.terminate(
+            bb_body,
+            RTerm::Goto(BlockTarget::new(bb_loop, vec![i_plus_1])),
+        );
         let p_last = b.op(
             bb_exit,
             OpKind::BorrowView {

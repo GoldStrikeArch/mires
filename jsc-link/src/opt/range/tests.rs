@@ -2,13 +2,11 @@ use super::super::witness::BoundsFact;
 use super::*;
 use crate::analysis::arena::ArenaFieldKind;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::FuncBuilder;
+use crate::jir::repr::{BlockTarget, FuncBuilder, RCallee, SwitchCase};
 use crate::jir::semantic::{
-    AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+    AbiSignature, CallSemantic, DefinitionId, InlineHint, ItemId, Signature,
 };
-use crate::jir::types::{
-    IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeMeta,
-};
+use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor};
 use crate::jir::{OriginId, StrId};
 
 const U32: TypeId = TypeId(1);
@@ -29,31 +27,25 @@ fn table() -> TypeTable {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: None,
         byte_element: false,
         fields: Vec::new(),
     };
-    let unsigned = |bits| {
+    let unsigned = |bits: u32| {
         Some(IntFacts {
             signed: false,
-            bits,
-            repr: IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
         })
     };
-    let sized = LayoutFacts {
-        sized: true,
-        ..LayoutFacts::default()
-    };
+    let sized = LayoutFacts::unknown(true);
     table.insert(TypeDescriptor {
         id: U32,
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         layout: sized,
-        meta: TypeMeta::default(),
         js: js(unsigned(32), U32),
     });
     table.insert(TypeDescriptor {
@@ -61,10 +53,9 @@ fn table() -> TypeTable {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         layout: sized,
-        meta: TypeMeta::default(),
         js: js(unsigned(8), U8),
     });
     table.insert(TypeDescriptor {
@@ -72,7 +63,6 @@ fn table() -> TypeTable {
         name: None,
         kind: TypeKind::Slice(U8),
         layout: LayoutFacts::default(),
-        meta: TypeMeta::default(),
         js: js(None, SLICE),
     });
     let mut slice_ref = js(None, REF_SLICE);
@@ -85,7 +75,6 @@ fn table() -> TypeTable {
             mutable: false,
         },
         layout: sized,
-        meta: TypeMeta::default(),
         js: slice_ref,
     });
     table
@@ -116,7 +105,7 @@ fn builder() -> FuncBuilder {
 /// `FuncBuilder::finish` with the JavaScript parameter count synced.
 fn finished(b: FuncBuilder) -> Func {
     let mut func = b.finish();
-    func.sig.abi.parameters = func.params.len() as u16;
+    func.sig.abi.parameters = func.params().len() as u16;
     func
 }
 
@@ -175,7 +164,7 @@ fn effect_call(b: &mut FuncBuilder, block: RBlockId) {
     b.effect(
         block,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 0,
@@ -185,11 +174,9 @@ fn effect_call(b: &mut FuncBuilder, block: RBlockId) {
                 },
                 link_name: StrId(0),
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         NO_ORIGIN,
     );
@@ -213,7 +200,7 @@ fn a_slice_view_length_flows_through_a_block_parameter() {
         REF_SLICE,
         NO_ORIGIN,
     );
-    b.terminate(entry, RTerm::Goto(body, vec![view]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(body, vec![view])));
     let length = metadata(&mut b, body, slice);
     let fifteen = constant(&mut b, body, 15);
     bounds_assert(&mut b, body, fifteen, length);
@@ -227,12 +214,9 @@ fn a_slice_view_length_flows_through_a_block_parameter() {
     assert!(matches!(
         witnesses.as_slice(),
         [Witness::BoundsRemoved {
-            fact: BoundsFact::Numeric {
-                index_hi: 15,
-                length_lo: 16
-            },
+            fact: BoundsFact::Numeric(bound),
             ..
-        }]
+        }] if bound.index_hi() == 15 && bound.length_lo() == 16
     ));
 }
 
@@ -334,12 +318,9 @@ fn a_masked_index_against_a_constant_length_is_numeric() {
     assert!(matches!(
         witnesses.as_slice(),
         [Witness::BoundsRemoved {
-            fact: BoundsFact::Numeric {
-                index_hi: 7,
-                length_lo: 8
-            },
+            fact: BoundsFact::Numeric(bound),
             ..
-        }]
+        }] if bound.index_hi() == 7 && bound.length_lo() == 8
     ));
     super::super::witness::check_all(&witnesses, &func, &table()).expect("witness checks");
 }
@@ -348,12 +329,13 @@ fn a_masked_index_against_a_constant_length_is_numeric() {
 fn a_constant_mask_bounds_an_unknown_operand() {
     assert_eq!(
         bitand_transfer(None, Some(Iv::point(15)), width_max(32)),
-        Iv { lo: 0, hi: 15 }
+        Iv::try_new(0, 15).expect("0 <= 15")
     );
     assert_eq!(
         bitand_transfer(Some(Iv::point(7)), None, width_max(32)),
-        Iv { lo: 0, hi: 7 }
+        Iv::try_new(0, 7).expect("0 <= 7")
     );
+    assert_eq!(Iv::try_new(5, 3), None);
 }
 
 /// The guarded-body shape: `if i < s.len() { s[i] }`, with the assert re-reading the
@@ -373,8 +355,8 @@ fn guarded(effectful: bool) -> (Func, Vec<Witness>, u32) {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     if effectful {
@@ -431,8 +413,10 @@ fn a_corrupted_bounds_witness_is_rejected() {
     for witness in &mut witnesses {
         if let Witness::BoundsRemoved { fact, .. } = witness {
             *fact = BoundsFact::Dominating {
-                block: RBlockId(0),
-                cond: ValueId(0),
+                guard: super::super::witness::GuardSite {
+                    block: RBlockId(0),
+                    cond: ValueId(0),
+                },
                 offset_index: 5,
                 offset_fact: 1,
                 strict: false,
@@ -474,8 +458,8 @@ fn a_le_guard_covers_smaller_offsets_only() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let one = constant(&mut b, body, 1);
@@ -535,8 +519,8 @@ fn a_different_slice_length_proves_nothing() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let other = metadata(&mut b, body, t);
@@ -565,7 +549,7 @@ fn a_counted_loop_guard_removes_the_body_assert() {
     let exit = b.block();
     let zero = constant(&mut b, entry, 0);
     let n = metadata(&mut b, entry, s);
-    b.terminate(entry, RTerm::Goto(header, vec![zero]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
     let four = constant(&mut b, header, 4);
     let stepped = b.op(
         header,
@@ -584,8 +568,8 @@ fn a_counted_loop_guard_removes_the_body_assert() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let len2 = metadata(&mut b, body, s);
@@ -604,7 +588,7 @@ fn a_counted_loop_guard_removes_the_body_assert() {
         U32,
         NO_ORIGIN,
     );
-    b.terminate(body, RTerm::Goto(header, vec![next]));
+    b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
     let ret = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
@@ -627,7 +611,10 @@ fn an_unchanged_loop_carried_length_keeps_its_exact_fact() {
     let exit = b.block();
     let zero = constant(&mut b, entry, 0);
     let sixteen = constant(&mut b, entry, 16);
-    b.terminate(entry, RTerm::Goto(header, vec![zero, sixteen]));
+    b.terminate(
+        entry,
+        RTerm::Goto(BlockTarget::new(header, vec![zero, sixteen])),
+    );
 
     let fifteen = constant(&mut b, header, 15);
     bounds_assert(&mut b, header, fifteen, length);
@@ -638,8 +625,8 @@ fn an_unchanged_loop_carried_length_keeps_its_exact_fact() {
         RTerm::Switch {
             scrut: keep_going,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let next = b.op(
@@ -653,7 +640,10 @@ fn an_unchanged_loop_carried_length_keeps_its_exact_fact() {
         U32,
         NO_ORIGIN,
     );
-    b.terminate(body, RTerm::Goto(header, vec![next, length]));
+    b.terminate(
+        body,
+        RTerm::Goto(BlockTarget::new(header, vec![next, length])),
+    );
     let ret = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
@@ -675,7 +665,7 @@ fn a_counted_loop_with_a_call_keeps_the_assert() {
     let exit = b.block();
     let zero = constant(&mut b, entry, 0);
     let n = metadata(&mut b, entry, s);
-    b.terminate(entry, RTerm::Goto(header, vec![zero]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
     let four = constant(&mut b, header, 4);
     let stepped = b.op(
         header,
@@ -694,8 +684,8 @@ fn a_counted_loop_with_a_call_keeps_the_assert() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     effect_call(&mut b, body);
@@ -713,7 +703,7 @@ fn a_counted_loop_with_a_call_keeps_the_assert() {
         U32,
         NO_ORIGIN,
     );
-    b.terminate(body, RTerm::Goto(header, vec![next]));
+    b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
     let ret = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(ret)));
     let mut func = finished(b);
@@ -810,8 +800,8 @@ fn a_dominating_constant_bound_removes_smaller_constant_asserts() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(0, exit, Vec::new())],
-            default: (body, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
         },
     );
     let len2 = metadata(&mut b, body, s);
@@ -847,9 +837,9 @@ fn a_dominating_ge_or_eq_constant_bound_removes_constant_asserts() {
         let bound = constant(&mut b, entry, len_bound);
         let guard = compare(&mut b, entry, op, len, bound);
         let (cases, default) = if expected_case == 1 {
-            (vec![(0, exit, Vec::new())], (body, Vec::new()))
+            (vec![SwitchCase::bare(0, exit)], BlockTarget::bare(body))
         } else {
-            (vec![(0, body, Vec::new())], (exit, Vec::new()))
+            (vec![SwitchCase::bare(0, body)], BlockTarget::bare(exit))
         };
         b.terminate(
             entry,
@@ -890,8 +880,8 @@ fn a_switch_matched_constant_length_removes_constant_asserts() {
         RTerm::Switch {
             scrut: len,
             scrut_ty: U32,
-            cases: vec![(16, body, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(16, body)],
+            default: BlockTarget::bare(exit),
         },
     );
     for k in [0u128, 15, 16] {
@@ -920,11 +910,7 @@ fn str_and_raw_table() -> (TypeTable, TypeId, TypeId, TypeId) {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            sized: id != STR,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(id != STR),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -934,7 +920,6 @@ fn str_and_raw_table() -> (TypeTable, TypeId, TypeId, TypeId) {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form,
             byte_element: false,
             fields: Vec::new(),
@@ -977,15 +962,13 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         let raw_slice = b.op(
             entry,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: StrId(0),
                     sysroot: true,
                 },
-                function: None,
                 args: vec![ptr, sixteen],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
-                host: None,
             },
             REF_SLICE,
             NO_ORIGIN,
@@ -993,15 +976,13 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         let byte_slice = b.op(
             entry,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: StrId(1),
                     sysroot: true,
                 },
-                function: None,
                 args: vec![raw_slice],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             REF_SLICE,
             NO_ORIGIN,
@@ -1041,18 +1022,18 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
     }
 
-    // Negative controls: `sysroot: false`, `Callee::Foreign`, and unknown sysroot fn must NOT peel.
+    // Negative controls: `sysroot: false`, `RCallee::Foreign`, and unknown sysroot fn must NOT peel.
     for (label, callee) in [
         (
             "sysroot_false",
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: StrId(0),
                 sysroot: false,
             },
         ),
         (
             "foreign",
-            Callee::Foreign {
+            RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 0,
@@ -1062,7 +1043,7 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
         ),
         (
             "unknown_sysroot",
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: StrId(2),
                 sysroot: true,
             },
@@ -1076,11 +1057,9 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
             entry,
             OpKind::Call {
                 callee,
-                function: None,
                 args: vec![ptr, sixteen],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
-                host: None,
             },
             REF_SLICE,
             NO_ORIGIN,
@@ -1118,7 +1097,7 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
         let ten = constant(&mut b, entry, 10);
         let forty = constant(&mut b, entry, 40);
         let fifty = constant(&mut b, entry, 50);
-        b.terminate(entry, RTerm::Goto(header, vec![zero]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![zero])));
         let i = b.block_param(header, U32, NO_ORIGIN);
         let cond = compare(&mut b, header, BinaryOp::Lt, i, ten);
         b.terminate(
@@ -1126,8 +1105,8 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
             },
         );
         let idx = b.op(
@@ -1154,7 +1133,7 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
             U32,
             NO_ORIGIN,
         );
-        b.terminate(body, RTerm::Goto(header, vec![next]));
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
         let ret = constant(&mut b, exit, 0);
         b.terminate(exit, RTerm::Return(Some(ret)));
 
@@ -1184,7 +1163,7 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
         let c7 = constant(&mut b, entry, 7);
         let c16 = constant(&mut b, entry, 16);
         let c64 = constant(&mut b, entry, 64);
-        b.terminate(entry, RTerm::Goto(header, vec![c16]));
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(header, vec![c16])));
         let p = b.block_param(header, U32, NO_ORIGIN);
         let cond = compare(&mut b, header, BinaryOp::Lt, p, c64);
         b.terminate(
@@ -1192,8 +1171,8 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (body, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
             },
         );
         let pm2 = b.op(
@@ -1243,7 +1222,7 @@ fn loop_induction_signed_peel_and_local_assert_eliminate_bounds_checks() {
             U32,
             NO_ORIGIN,
         );
-        b.terminate(body, RTerm::Goto(header, vec![next]));
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
         let ret = constant(&mut b, exit, 0);
         b.terminate(exit, RTerm::Return(Some(ret)));
 
@@ -1269,18 +1248,13 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -1289,7 +1263,6 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
             peeled: USIZE,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1302,11 +1275,7 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
             pointee: U32,
             mutable: true,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1316,7 +1285,6 @@ fn cast_wrapped_duplicate_bounds_check_eliminated_across_field_store() {
             peeled: REF_MUT_U32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: Some(PointerForm::Slot),
             byte_element: false,
             fields: Vec::new(),
@@ -1388,24 +1356,18 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                 crate_id: 2,
                 local_hash: 77,
             },
-            form: crate::jir::types::NominalForm::Struct,
             args: vec![U8],
-            variants: Vec::new(),
-            niche: None,
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..Default::default()
+            },
         },
-        layout: LayoutFacts {
-            size: Some(12),
-            align: Some(4),
-            sized: true,
-            zst: false,
-            needs_drop: false,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta {
-            candidate: RepresentationCandidate::Vec,
-            allocator: AllocatorIdentity::Global,
-            ..TypeMeta::default()
-        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             int: None,
             is_indirect: true,
@@ -1415,7 +1377,6 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
             peeled: VEC_U8,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1428,11 +1389,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
             pointee: VEC_U8,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -1442,7 +1399,6 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
             peeled: REF_VEC_U8,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: Some(PointerForm::Thin),
             byte_element: false,
             fields: Vec::new(),
@@ -1463,7 +1419,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         let vec_v = b.op(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 2,
@@ -1473,11 +1429,9 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                     },
                     link_name: StrId(0),
                 },
-                function: None,
                 args: vec![len],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
-                host: None,
             },
             VEC_U8,
             NO_ORIGIN,
@@ -1496,7 +1450,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
         let sl = b.op(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 2,
@@ -1506,11 +1460,9 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                     },
                     link_name: StrId(0),
                 },
-                function: None,
                 args: vec![vref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::VecAsSlice),
-                host: None,
             },
             REF_SLICE,
             NO_ORIGIN,
@@ -1573,7 +1525,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
 #[test]
 fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
     use crate::analysis::arena::ArenaInvariant;
-    use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey};
 
     let mut tbl = table();
     const NODE_TY: TypeId = TypeId(40);
@@ -1593,7 +1545,6 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: pf,
         byte_element: false,
         fields: Vec::new(),
@@ -1603,9 +1554,8 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         name: None,
         kind: TypeKind::Adt {
             def: NODE_DEF,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
                 fields: vec![
                     FieldDescriptor {
@@ -1619,22 +1569,10 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
                         offset: 4,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(8),
-            align: Some(4),
-            sized: true,
-            zst: false,
-            needs_drop: false,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: mk_js(NODE_TY, None),
     });
     tbl.insert(TypeDescriptor {
@@ -1642,7 +1580,6 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         name: None,
         kind: TypeKind::Slice(NODE_TY),
         layout: LayoutFacts::default(),
-        meta: TypeMeta::default(),
         js: mk_js(SLICE_NODE, None),
     });
     tbl.insert(TypeDescriptor {
@@ -1652,11 +1589,7 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
             pointee: SLICE_NODE,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: mk_js(REF_SLICE_NODE, Some(PointerForm::FatSlice)),
     });
     tbl.insert(TypeDescriptor {
@@ -1666,11 +1599,7 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
             pointee: U32,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: mk_js(REF_U32, Some(PointerForm::Slot)),
     });
 
@@ -1751,8 +1680,8 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         RTerm::Switch {
             scrut: ne,
             scrut_ty: U32,
-            cases: vec![(0, exit_blk, Vec::new())],
-            default: (guarded_blk, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit_blk)],
+            default: BlockTarget::bare(guarded_blk),
         },
     );
     // 3. ValidOrSentinel field `next_z` WITH dominating `!= u32::MAX` guard -> eliminated!
@@ -1795,8 +1724,8 @@ fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
         RTerm::Switch {
             scrut: guard,
             scrut_ty: U32,
-            cases: vec![(1, guarded, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(1, guarded)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1804,7 +1733,7 @@ fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
     // before entering `header`. `DownwardBound` must NOT cite that deleted `Site::Assert` as its
     // witness site; it must skip it and select the live `Site::Edge` instead.
     bounds_assert(&mut b, guarded, idx, len);
-    b.terminate(guarded, RTerm::Goto(header, vec![idx]));
+    b.terminate(guarded, RTerm::Goto(BlockTarget::new(header, vec![idx])));
 
     let j = b.block_param(header, U32, NO_ORIGIN);
     let zero = constant(&mut b, header, 0);
@@ -1814,8 +1743,8 @@ fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
         RTerm::Switch {
             scrut: j_pos,
             scrut_ty: U32,
-            cases: vec![(1, body, Vec::new())],
-            default: (exit, Vec::new()),
+            cases: vec![SwitchCase::bare(1, body)],
+            default: BlockTarget::bare(exit),
         },
     );
 
@@ -1832,7 +1761,7 @@ fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
         NO_ORIGIN,
     );
     bounds_assert(&mut b, body, j_prev, len);
-    b.terminate(body, RTerm::Goto(header, vec![j_prev]));
+    b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![j_prev])));
 
     let ret = constant(&mut b, exit, 0);
     b.terminate(exit, RTerm::Return(Some(ret)));
@@ -1862,7 +1791,7 @@ mod corpus {
 
     use crate::jir::interns::StrId;
     use crate::jir::repr::Func;
-    use crate::jir::semantic::{BodyKind, TypeId};
+    use crate::jir::semantic::TypeId;
     use crate::jir::types::TypeTable;
     use crate::lower::ssa;
 
@@ -1960,11 +1889,11 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function { .. }) {
+            let Some(fn_body) = body.as_fn() else {
                 continue;
-            }
-            if let Some(id) = interns.str_id(&item.key.link_name) {
-                results.insert(id, body.signature.result);
+            };
+            if let Some(id) = interns.str_id(item.key.link_name.as_str()) {
+                results.insert(id, fn_body.signature.result);
             }
             decoded.push((item.key.link_name.clone(), body, origins));
         }
@@ -1988,7 +1917,7 @@ mod corpus {
             }
             let Some(sets) = ssa::check::argument_sets(
                 &before
-                    .params
+                    .params()
                     .iter()
                     .map(|param| before.values[*param].ty)
                     .collect::<Vec<_>>(),
@@ -2035,7 +1964,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
     use crate::analysis::arena::{ArenaFieldKind, ArenaInvariant, ProgramBoundsFacts};
     use crate::jir::interns::{Interns, StrId};
     use crate::jir::repr::{Proj, Root};
-    use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+    use crate::jir::types::{FieldDescriptor, FieldKey};
 
     const BOOL_TY: TypeId = TypeId(44);
     const NODE_TY: TypeId = TypeId(40);
@@ -2061,7 +1990,6 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         peeled,
         unsized_tail: None,
         enum_repr: None,
-        is_primitive_enum: false,
         pointer_form: pf,
         byte_element: false,
         fields: Vec::new(),
@@ -2070,13 +1998,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         id: BOOL_TY,
         name: None,
         kind: TypeKind::Bool,
-        layout: LayoutFacts {
-            size: Some(1),
-            align: Some(1),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: mk_js(BOOL_TY, None),
     });
     let node_fields = vec![
@@ -2096,25 +2018,14 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         name: None,
         kind: TypeKind::Adt {
             def: NODE_DEF,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: StrId(0),
                 fields: node_fields.clone(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
-        layout: LayoutFacts {
-            size: Some(8),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: JsFacts {
             fields: node_fields,
             ..mk_js(NODE_TY, None)
@@ -2125,7 +2036,6 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         name: None,
         kind: TypeKind::Slice(NODE_TY),
         layout: LayoutFacts::default(),
-        meta: TypeMeta::default(),
         js: mk_js(SLICE_NODE, None),
     });
     interns.intern_type(TypeDescriptor {
@@ -2135,11 +2045,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
             pointee: SLICE_NODE,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: mk_js(REF_SLICE_NODE, Some(PointerForm::FatSlice)),
     });
     interns.intern_type(TypeDescriptor {
@@ -2149,11 +2055,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
             pointee: U32,
             mutable: false,
         },
-        layout: LayoutFacts {
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::unknown(true),
         js: mk_js(REF_U32, Some(PointerForm::Slot)),
     });
     interns.intern_type(TypeDescriptor {
@@ -2163,13 +2065,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
             element: NODE_TY,
             length: 2,
         },
-        layout: LayoutFacts {
-            size: Some(16),
-            align: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
         js: mk_js(ARR_NODE, None),
     });
 
@@ -2298,8 +2194,8 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         RTerm::Switch {
             scrut: ne,
             scrut_ty: BOOL_TY,
-            cases: vec![(0, exit, Vec::new())],
-            default: (guarded, Vec::new()),
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(guarded),
         },
     );
     let next_lt = b.op(
@@ -2363,8 +2259,8 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
         ty: NODE_TY,
         variant: 0,
         fields: vec![
-            rcgjs_interp::Value::int(u128::from(a), 32, false),
-            rcgjs_interp::Value::int(u128::from(b), 32, false),
+            rcgjs_interp::Value::from_int(u128::from(a), rcgjs_interp::IntWidth::W32, false),
+            rcgjs_interp::Value::from_int(u128::from(b), rcgjs_interp::IntWidth::W32, false),
         ],
     };
     let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
@@ -2386,7 +2282,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
                     off: 0,
                     len: 2,
                 },
-                rcgjs_interp::Value::int(0, 32, false),
+                rcgjs_interp::Value::from_int(0, rcgjs_interp::IntWidth::W32, false),
             ]
         }),
         // Node 1: prev=0 (valid), next=u32::MAX (sentinel) -> takes exit branch!
@@ -2403,7 +2299,7 @@ fn translation_validation_range_with_program_bounds_facts_preserves_semantics() 
                     off: 0,
                     len: 2,
                 },
-                rcgjs_interp::Value::int(1, 32, false),
+                rcgjs_interp::Value::from_int(1, rcgjs_interp::IntWidth::W32, false),
             ]
         }),
     ];
@@ -2448,7 +2344,7 @@ fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
     );
 
     let next = b.block();
-    b.terminate(entry, RTerm::Goto(next, vec![]));
+    b.terminate(entry, RTerm::Goto(BlockTarget::bare(next)));
 
     // Dominated block reuses `cond` (`zero1 < len1`), while `BoundsCheck` message carries fresh
     // `len2 = CellLoad(len_cell)` and `zero2 = 0`.
@@ -2481,11 +2377,12 @@ fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
             block,
             index,
             length,
-            fact: BoundsFact::Numeric {
-                index_hi: 0,
-                length_lo: 1,
-            },
-        }] if *block == next && *index == zero1 && *length == len1
+            fact: BoundsFact::Numeric(bound),
+        }] if *block == next
+            && *index == zero1
+            && *length == len1
+            && bound.index_hi() == 0
+            && bound.length_lo() == 1
     ));
     super::super::witness::check_all(&witnesses, &func, &tbl)
         .expect("witness must verify against cond's operands");

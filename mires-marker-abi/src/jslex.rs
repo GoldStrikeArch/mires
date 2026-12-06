@@ -234,6 +234,12 @@ enum BraceKind {
     TemplateExpr,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ParenKind {
+    Ordinary,
+    ControlHeader,
+}
+
 /// Streaming ES2018+ JavaScript lexical scanner over a UTF-8 source slice.
 pub struct Lexer<'a> {
     source: &'a str,
@@ -243,7 +249,7 @@ pub struct Lexer<'a> {
     prev_was_dot: bool,
     prev_was_control_kw: bool,
     last_terminated: bool,
-    paren_stack: Vec<bool>,
+    paren_stack: Vec<ParenKind>,
     brace_stack: Vec<BraceKind>,
 }
 
@@ -313,10 +319,15 @@ impl<'a> Lexer<'a> {
             return;
         }
         let closes_control_header = if kind == TokenKind::Punct && text == ")" {
-            self.paren_stack.pop().unwrap_or(false)
+            self.paren_stack.pop() == Some(ParenKind::ControlHeader)
         } else {
             if kind == TokenKind::Punct && text == "(" {
-                self.paren_stack.push(self.prev_was_control_kw);
+                let paren_kind = if self.prev_was_control_kw {
+                    ParenKind::ControlHeader
+                } else {
+                    ParenKind::Ordinary
+                };
+                self.paren_stack.push(paren_kind);
             }
             false
         };

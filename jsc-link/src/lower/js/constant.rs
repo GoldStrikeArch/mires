@@ -4,20 +4,21 @@
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, Expr};
-use mires_jsast::ptr;
+use mires_jsast::ptr::{self, PtrProp};
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::origin::SourceFact;
 use rcgjs_object::jir::semantic::{
-    CallSemantic, Callee, ConstTree, DefinitionId, GlobalReference, StaticStep,
+    CallSemantic, ConstTree, DefinitionId, GlobalReference, StaticPath, StaticRef, StaticStep,
 };
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, IntRepr, NominalForm, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, EnumTagLayout, FieldKey, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable,
 };
 use rcgjs_object::jir::Interns;
 
 use super::value::{self, TAG};
-use super::{decline, JsCx, Res};
+use super::{decline, shim_call, JsCx, Res};
 
 /// The byte length from which a `&str` constant is hoisted into a shared `const`
 /// (`constant.rs:44`).
@@ -55,7 +56,7 @@ impl<'a> JsCx<'a> {
     /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
     /// selective `&str` provenance analysis promotes `&str` to fat slices.
     pub fn fat_str_literal(&mut self, text: &str) -> Expr {
-        let init = jsast::rt_call("str_bytes", vec![jsast::string(text)]);
+        let init = shim_call(ShimHelper::StrBytes, vec![jsast::string(text)]);
         if self.items.is_empty() {
             return init;
         }
@@ -68,13 +69,13 @@ impl<'a> JsCx<'a> {
     }
 
     pub fn string_literal(&mut self, text: &str) -> Expr {
-        if self.fat_str {
+        if self.is_fat_str() {
             return self.fat_str_literal(text);
         }
         let bytes = self.bstr_enabled();
         if text.len() >= HOIST_STRING_BYTES {
             let name = hoisted_name("s", text);
-            if self.summary.deps.iter().any(|dep| dep == &name) {
+            if self.summary.deps.iter().any(|dep| dep.as_str() == name) {
                 if !bytes || text.is_ascii() {
                     return jsast::id(name);
                 }
@@ -101,16 +102,16 @@ impl<'a> JsCx<'a> {
             if let Some(inner) = descriptor.js.transparent {
                 if let ConstTree::Aggregate(fields) = cur_tree {
                     if let TypeKind::Adt {
-                        form: NominalForm::Struct,
-                        variants,
+                        kind:
+                            AdtKind::Struct {
+                                fields: sfields, ..
+                            },
                         ..
                     } = &descriptor.kind
                     {
-                        if let [variant] = variants.as_slice() {
-                            if fields.len() == variant.fields.len() {
-                                if let Some(sub) = fields.get(inner.field as usize) {
-                                    cur_tree = sub;
-                                }
+                        if fields.len() == sfields.len() {
+                            if let Some(sub) = fields.get(inner.field as usize) {
+                                cur_tree = sub;
                             }
                         }
                     }
@@ -158,7 +159,7 @@ impl<'a> JsCx<'a> {
                     matches!(
                         d.kind,
                         TypeKind::Adt {
-                            form: NominalForm::Struct | NominalForm::Union,
+                            kind: AdtKind::Struct { .. } | AdtKind::Union { .. },
                             ..
                         } | TypeKind::Tuple(_)
                             | TypeKind::Array { .. }
@@ -168,16 +169,16 @@ impl<'a> JsCx<'a> {
                 });
                 if !inner_is_aggregate {
                     if let TypeKind::Adt {
-                        form: NominalForm::Struct,
-                        variants,
+                        kind:
+                            AdtKind::Struct {
+                                fields: sfields, ..
+                            },
                         ..
                     } = &descriptor.kind
                     {
-                        if let [variant] = variants.as_slice() {
-                            if fields.len() == variant.fields.len() {
-                                if let Some(sub) = fields.get(inner.field as usize) {
-                                    return self.const_expr_at(sub, inner.ty, depth + 1);
-                                }
+                        if fields.len() == sfields.len() {
+                            if let Some(sub) = fields.get(inner.field as usize) {
+                                return self.const_expr_at(sub, inner.ty, depth + 1);
                             }
                         }
                     }
@@ -213,7 +214,7 @@ impl<'a> JsCx<'a> {
                         jsast::num(0),
                         jsast::num(text.len() as f64),
                     ))
-                } else if self.fat_str {
+                } else if self.is_fat_str() {
                     Ok(self.fat_str_literal(text))
                 } else if value::is_mut_str_ptr(table, ty) {
                     let bytes = text
@@ -241,9 +242,6 @@ impl<'a> JsCx<'a> {
             } => self.static_slice_expr(target, path, *start, *length),
             ConstTree::Aggregate(fields) => self.aggregate_expr(fields, ty, depth),
             ConstTree::Variant { variant, fields } => {
-                if let Some(pointee) = value::pointee_of(table, ty) {
-                    return self.memory_slot_expr(fields, *variant, ty, pointee, depth);
-                }
                 let variants = table.variants(ty);
                 let Some(descriptor) = variants.get(*variant as usize) else {
                     return Err(decline(
@@ -300,10 +298,16 @@ impl<'a> JsCx<'a> {
                         "a slice constant at a type that is not a pointer",
                     ));
                 };
-                if !matches!(value::kind(table, pointee), Some(TypeKind::Slice(_))) {
-                    return self.memory_slot_expr(elements, 0, ty, pointee, depth);
-                }
                 self.slice_expr(elements, ty, pointee, depth)
+            }
+            ConstTree::ConstSlot { index, elements } => {
+                let Some(pointee) = value::pointee_of(table, ty) else {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "a constant memory slot at a type that is not a pointer",
+                    ));
+                };
+                self.memory_slot_expr(elements, *index, ty, pointee, depth)
             }
             ConstTree::SliceAddress { address, length } => {
                 let Some(pointee) = value::pointee_of(table, ty) else {
@@ -375,11 +379,11 @@ impl<'a> JsCx<'a> {
             TypeKind::Char => Ok(jsast::num(bits as f64)),
             TypeKind::Integer { .. } => value::int_literal(table, ty, bits)
                 .ok_or_else(|| decline(OpClass::Constant, "integer literal at a non-integer type")),
-            TypeKind::Float { bits: 32 } => Ok(jsast::f32_from_bits(bits as u32)),
-            TypeKind::Float { bits: 64 } => Ok(jsast::f64_from_bits(bits as u64)),
-            TypeKind::Float { bits } => Err(decline(
+            TypeKind::Float(FloatWidth::F32) => Ok(jsast::f32_from_bits(bits as u32)),
+            TypeKind::Float(FloatWidth::F64) => Ok(jsast::f64_from_bits(bits as u64)),
+            TypeKind::Float(width) => Err(decline(
                 OpClass::Constant,
-                format!("f{bits} constants are not supported"),
+                format!("f{} constants are not supported", width.bits()),
             )),
             // A pointer in a register with no provenance is an address (`constant.rs:400`).
             TypeKind::RawPointer { .. } | TypeKind::Reference { .. } | TypeKind::FnPtr { .. } => {
@@ -387,32 +391,24 @@ impl<'a> JsCx<'a> {
             }
             // A `Number` enum is its discriminant, re-signed through its repr.
             TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants,
-                niche,
+                kind:
+                    AdtKind::Enum {
+                        variants,
+                        tag_layout,
+                        ..
+                    },
                 ..
             } => {
-                if let Some(EnumRepr::Number {
-                    bits: width,
-                    signed,
-                }) = descriptor.js.enum_repr
-                {
-                    let discr = value::resign(signed, width, bits);
-                    let repr = if width > 32 {
-                        IntRepr::BigInt
-                    } else {
-                        IntRepr::Number
-                    };
-                    return Ok(value::signed_literal(repr, discr));
+                if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(ty) {
+                    let discr = value::resign(signed, width.bits(), bits);
+                    return Ok(value::signed_literal(width.int_repr(), discr));
                 }
                 // A direct tag: the variant whose tag these bits are, fieldless.
-                if variants
-                    .iter()
-                    .all(|variant| variant.physical_tag.is_some())
-                {
-                    let Some(index) = variants.iter().position(|variant| {
-                        variant.physical_tag.is_some_and(|tag| tag.bits == bits)
-                    }) else {
+                if let EnumTagLayout::Direct(width) = tag_layout {
+                    let Some(index) = variants
+                        .iter()
+                        .position(|variant| width.truncate(variant.logical_discr as u128) == bits)
+                    else {
                         return Err(decline(
                             OpClass::Constant,
                             format!("scalar constant `{bits}` names no variant of the enum"),
@@ -435,7 +431,7 @@ impl<'a> JsCx<'a> {
                 // A niche or a single-inhabited-variant (`Variants::Single`) enum: the bit pattern
                 // names a niche variant, the untagged variant, or the sole inhabited variant,
                 // whose one non-zero-sized field holds the bits.
-                let (index, carries_payload) = if let Some(niche) = niche {
+                let (index, carries_payload) = if let EnumTagLayout::Niche(niche) = tag_layout {
                     let index = value::niche_variant(table, variants, niche, bits);
                     (index, index == niche.untagged_variant)
                 } else {
@@ -490,16 +486,14 @@ impl<'a> JsCx<'a> {
             // field is non-zero-sized and holds the bits; the rest are `undefined`
             // (`constant.rs::read_alloc` over a scratch allocation).
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct {
+                    fields: sfields, ..
+                },
                 ..
             } => {
-                let Some(variant) = variants.first() else {
-                    return Ok(jsast::object(Vec::new()));
-                };
-                let mut entries = Vec::with_capacity(variant.fields.len());
+                let mut entries = Vec::with_capacity(sfields.len());
                 let mut carried = false;
-                for (fi, field) in variant.fields.iter().enumerate() {
+                for (fi, field) in sfields.iter().enumerate() {
                     if matches!(field.key, FieldKey::Transparent) {
                         continue;
                     }
@@ -583,8 +577,7 @@ impl<'a> JsCx<'a> {
             ));
         };
         if self.heap().native_string_enabled
-            && descriptor.meta.candidate
-                == rcgjs_object::jir::types::RepresentationCandidate::String
+            && descriptor.candidate() == rcgjs_object::jir::types::RepresentationCandidate::String
         {
             return Ok(jsast::object_of(vec![
                 ("s", jsast::string("")),
@@ -600,15 +593,13 @@ impl<'a> JsCx<'a> {
         }
         match &descriptor.kind {
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct {
+                    fields: sfields, ..
+                },
                 ..
             } => {
-                let Some(variant) = variants.first() else {
-                    return Ok(jsast::object(Vec::new()));
-                };
                 let mut entries = Vec::with_capacity(fields.len());
-                for (fi, (field, tree)) in variant.fields.iter().zip(fields).enumerate() {
+                for (fi, (field, tree)) in sfields.iter().zip(fields).enumerate() {
                     // A zero-sized struct's fields have no keys in the table; the value is `{}`
                     // (spec: `constant.rs:255-269` prints the keys, with `undefined` values).
                     if matches!(field.key, FieldKey::Transparent) {
@@ -624,24 +615,22 @@ impl<'a> JsCx<'a> {
                 Ok(jsast::object(entries))
             }
             TypeKind::Adt {
-                form: NominalForm::Union,
-                variants,
+                kind: AdtKind::Union {
+                    fields: ufields, ..
+                },
                 ..
             } => {
                 if fields.is_empty() {
                     return Ok(jsast::object(Vec::new()));
                 }
-                let Some(variant) = variants.first() else {
-                    return Ok(jsast::object(Vec::new()));
-                };
-                if fields.len() != variant.fields.len() {
+                if fields.len() != ufields.len() {
                     return Err(decline(
                         OpClass::Constant,
                         "a union constant that is not transparent",
                     ));
                 }
                 let mut entries = Vec::new();
-                for (field, tree) in variant.fields.iter().zip(fields) {
+                for (field, tree) in ufields.iter().zip(fields) {
                     if matches!(field.key, FieldKey::Transparent) {
                         continue;
                     }
@@ -710,7 +699,7 @@ impl<'a> JsCx<'a> {
                         jsast::num(0),
                         jsast::num(text.len() as f64),
                     ))
-                } else if self.fat_str {
+                } else if self.is_fat_str() {
                     Ok(self.fat_str_literal(text))
                 } else if value::is_mut_str_ptr(table, ty) {
                     let bytes = text
@@ -868,7 +857,7 @@ impl<'a> JsCx<'a> {
     /// (`constant.rs::boxed_if_raw`).
     fn boxed_if_raw(&self, ty: TypeId, pointee: TypeId, value: Expr) -> Expr {
         if value::is_raw(self.table, ty) && value::is_slot_pointee(self.table, pointee) {
-            return jsast::rt_call("box", vec![value]);
+            return shim_call(ShimHelper::Box, vec![value]);
         }
         value
     }
@@ -909,7 +898,7 @@ impl<'a> JsCx<'a> {
                 }
             }
             ConstTree::Global {
-                target: GlobalReference::Static { link_name, .. },
+                target: GlobalReference::Static(stat),
                 offset,
             } => {
                 if *offset != 0 {
@@ -919,17 +908,16 @@ impl<'a> JsCx<'a> {
                          rustc_codegen_js",
                     ));
                 }
-                let binding = jsast::id(self.interns.str(*link_name).unwrap_or("").to_owned());
+                let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());
                 if self.table.is_indirect(concrete) {
                     binding
                 } else {
                     ptr::slot(binding, jsast::num(0))
                 }
             }
-            ConstTree::StaticField {
-                target: GlobalReference::Static { link_name, .. },
-                path,
-            } => self.static_field_ptr_expr(*link_name, path, concrete, false)?,
+            ConstTree::StaticField { target, path } => {
+                self.static_field_ptr_expr(target.link_name, path, concrete, false)?
+            }
             ConstTree::Address(address) => jsast::num(*address as f64),
             _ => {
                 return Err(decline(
@@ -991,13 +979,13 @@ impl<'a> JsCx<'a> {
         // Under `fat_str`, share the backing `$fs$h...$b` buffer between `&'static str` literals
         // and CTFE-folded `*const u8` / `&[u8]` / `&[u8; N]` byte constants with identical UTF-8
         // bytes (e.g. `const STR: &str = "hello"; STR as *const str as *const u8`).
-        if self.fat_str
+        if self.is_fat_str()
             && !elements.is_empty()
             && matches!(
                 value::kind(self.table, peeled_elem),
                 Some(TypeKind::Integer {
                     signed: false,
-                    bits: 8,
+                    width: IntWidth::W8,
                 })
             )
         {
@@ -1016,14 +1004,14 @@ impl<'a> JsCx<'a> {
             if all_bytes {
                 if let Ok(text) = std::str::from_utf8(&bytes) {
                     let fat = self.fat_str_literal(text);
-                    return jsast::member(fat, "$b");
+                    return ptr::prop(fat, PtrProp::Buf);
                 }
             }
         }
         let elem_size = self
             .table
             .get(peeled_elem)
-            .and_then(|d| d.layout.size)
+            .and_then(|d| d.layout.size())
             .unwrap_or(0);
         let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
         let name = hoisted_name("$ms", &key);
@@ -1090,8 +1078,8 @@ impl<'a> JsCx<'a> {
             ));
         };
         if !self.table.is_zst(*element) && address > 0 && address < 4096 {
-            return Ok(jsast::rt_call(
-                "slice_from_parts",
+            return Ok(shim_call(
+                ShimHelper::SliceFromParts,
                 vec![jsast::num(address as f64), jsast::num(length as f64)],
             ));
         }
@@ -1105,8 +1093,13 @@ impl<'a> JsCx<'a> {
     /// A pointer to a global (`constant.rs::pointer_expr`, `Function`/`Static`).
     fn global_expr(&self, target: &GlobalReference, offset: u64, ty: TypeId) -> Res<Expr> {
         match target {
-            GlobalReference::Function { item, link_name } => {
-                let fn_ident = jsast::id(self.interns.str(*link_name).unwrap_or("").to_owned());
+            GlobalReference::Function(func_ref) => {
+                let fn_ident = jsast::id(
+                    self.interns
+                        .str(func_ref.link_name)
+                        .unwrap_or("")
+                        .to_owned(),
+                );
                 // A non-capturing closure coerced to a `fn` pointer inside CTFE (`const`/`static`,
                 // e.g. `RawWakerVTable::new(|p| ..., ...)`) resolves to its `FnOnce::call_once`
                 // shim whose first MIR parameter is the zero-sized closure environment. Mirror
@@ -1115,14 +1108,11 @@ impl<'a> JsCx<'a> {
                     value::kind(self.table, self.table.peeled(ty))
                 {
                     if let (Some(sig_desc), Some(entry)) =
-                        (self.interns.sig(*sig), self.items.get(item))
+                        (self.interns.sig(*sig), self.items.get(&func_ref.item))
                     {
                         let arity = sig_desc.inputs.len();
                         let expected_params = arity + 1 + usize::from(entry.caller_location);
-                        if entry.is_zst_closure_receiver
-                            && entry.abi_known
-                            && entry.params == expected_params
-                        {
+                        if entry.is_zst_closure_receiver && entry.params == Some(expected_params) {
                             let params: Vec<String> =
                                 (0..arity).map(|index| format!("$a{index}")).collect();
                             let mut arguments = vec![jsast::undefined()];
@@ -1137,7 +1127,7 @@ impl<'a> JsCx<'a> {
             // indirect type the binding's own value *is* the reference; a primitive has no
             // identity to point at, so such a `static` is emitted **boxed** (`let S = [value]`,
             // `function.rs::lower_static`) and the reference is the slot naming its one element.
-            GlobalReference::Static { link_name, .. } => {
+            GlobalReference::Static(stat) => {
                 if offset != 0 {
                     return Err(decline(
                         OpClass::Constant,
@@ -1145,7 +1135,7 @@ impl<'a> JsCx<'a> {
                          rustc_codegen_js",
                     ));
                 }
-                let binding = jsast::id(self.interns.str(*link_name).unwrap_or("").to_owned());
+                let binding = jsast::id(self.interns.str(stat.link_name).unwrap_or("").to_owned());
                 let Some(pointee) = value::pointee_of(self.table, ty) else {
                     return Err(decline(
                         OpClass::Constant,
@@ -1157,7 +1147,7 @@ impl<'a> JsCx<'a> {
                 }
                 // `boxed_if_raw`: a raw pointer to a slot pointee is a heap block handle.
                 if value::is_raw(self.table, ty) && value::is_slot_pointee(self.table, pointee) {
-                    return Ok(jsast::rt_call("box", vec![binding]));
+                    return Ok(shim_call(ShimHelper::Box, vec![binding]));
                 }
                 Ok(binding)
             }
@@ -1169,18 +1159,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// A pointer into a sub-field or element of a `static` (`constant.rs::static_pointer_expr`).
-    fn static_field_expr(
-        &self,
-        target: &GlobalReference,
-        path: &[StaticStep],
-        ty: TypeId,
-    ) -> Res<Expr> {
-        let GlobalReference::Static { link_name, .. } = target else {
-            return Err(decline(
-                OpClass::Constant,
-                "a `static` field pointer constant does not name a `static`",
-            ));
-        };
+    fn static_field_expr(&self, target: &StaticRef, path: &StaticPath, ty: TypeId) -> Res<Expr> {
         let Some(pointee) = value::pointee_of(self.table, ty) else {
             return Err(decline(
                 OpClass::Constant,
@@ -1188,23 +1167,17 @@ impl<'a> JsCx<'a> {
             ));
         };
         let is_raw = value::is_raw(self.table, ty);
-        self.static_field_ptr_expr(*link_name, path, pointee, is_raw)
+        self.static_field_ptr_expr(target.link_name, path, pointee, is_raw)
     }
 
     fn static_slice_expr(
         &self,
-        target: &GlobalReference,
+        target: &StaticRef,
         path: &[StaticStep],
         start: u32,
         length: u64,
     ) -> Res<Expr> {
-        let GlobalReference::Static { link_name, .. } = target else {
-            return Err(decline(
-                OpClass::Constant,
-                "a `static` slice pointer constant does not name a `static`",
-            ));
-        };
-        let mut buf = jsast::id(self.interns.str(*link_name).unwrap_or("").to_owned());
+        let mut buf = jsast::id(self.interns.str(target.link_name).unwrap_or("").to_owned());
         for step in path {
             buf = self.apply_static_step(buf, *step)?;
         }
@@ -1218,16 +1191,11 @@ impl<'a> JsCx<'a> {
     fn static_field_ptr_expr(
         &self,
         link_name: rcgjs_object::jir::StrId,
-        path: &[StaticStep],
+        path: &StaticPath,
         pointee: TypeId,
         is_raw: bool,
     ) -> Res<Expr> {
-        let Some((last, prefix)) = path.split_last() else {
-            return Err(decline(
-                OpClass::Constant,
-                "a `static` field pointer constant has an empty projection path",
-            ));
-        };
+        let (last, prefix) = path.split_last();
         let mut parent = jsast::id(self.interns.str(link_name).unwrap_or("").to_owned());
         for step in prefix {
             parent = self.apply_static_step(parent, *step)?;
@@ -1287,9 +1255,9 @@ impl<'a> JsCx<'a> {
         // (`mini_core`) holds UTF-16 text and only matches when ASCII.
         let bytes = self.bstr_enabled();
         let (file_key, file_is_mut_str, line_key, col_key) = self.location_field_keys()?;
-        if (!self.fat_str || file_is_mut_str)
+        if (!self.is_fat_str() || file_is_mut_str)
             && (!bytes || file_is_mut_str || file.is_ascii())
-            && self.summary.deps.iter().any(|dep| dep == &hoisted)
+            && self.summary.deps.iter().any(|dep| dep.as_str() == hoisted)
         {
             return Ok(jsast::id(hoisted));
         }
@@ -1298,7 +1266,7 @@ impl<'a> JsCx<'a> {
         } else {
             file
         };
-        let file_expr = if self.fat_str {
+        let file_expr = if self.is_fat_str() {
             self.fat_str_literal(&file)
         } else if file_is_mut_str {
             self.str_to_bytes(jsast::string(file))
@@ -1337,7 +1305,7 @@ impl<'a> JsCx<'a> {
                         }
                     }
                     mires_jir_ssa::repr::OpKind::Call {
-                        callee: Callee::Direct { item, .. },
+                        callee: mires_jir_ssa::repr::RCallee::Direct { item, .. },
                         semantic: CallSemantic::Standard(std_op),
                         ..
                     } if std_op.is_str()
@@ -1447,36 +1415,32 @@ pub(crate) fn resolve_location_field_keys(
     for descriptor in types.descriptors() {
         let TypeKind::Adt {
             def,
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct { name, fields },
             ..
         } = &descriptor.kind
         else {
             continue;
         };
-        let Some(variant) = variants.first() else {
-            continue;
-        };
-        if variant.fields.len() < 3 {
+        if fields.len() < 3 {
             continue;
         }
-        let file_points_at_str = value::pointee_of(types, variant.fields[0].ty)
+        let file_points_at_str = value::pointee_of(types, fields[0].ty)
             .is_some_and(|pointee| value::is_str(types, pointee));
-        let ints = is_int(variant.fields[1].ty) && is_int(variant.fields[2].ty);
+        let ints = is_int(fields[1].ty) && is_int(fields[2].ty);
         if !file_points_at_str || !ints {
             continue;
         }
-        let file_is_mut_str = value::is_mut_str_ptr(types, variant.fields[0].ty);
+        let file_is_mut_str = value::is_mut_str_ptr(types, fields[0].ty);
         if let (Some(k0), Some(k1), Some(k2)) = (
-            key_name(variant.fields[0].key)?,
-            key_name(variant.fields[1].key)?,
-            key_name(variant.fields[2].key)?,
+            key_name(fields[0].key)?,
+            key_name(fields[1].key)?,
+            key_name(fields[2].key)?,
         ) {
             candidates.push(LocationCandidate {
                 ty_id: descriptor.id,
                 def: *def,
                 desc_name: descriptor.name.and_then(|id| interns.str(id)),
-                variant_name: interns.str(variant.name).unwrap_or(""),
+                variant_name: interns.str(*name).unwrap_or(""),
                 keys: (k0, file_is_mut_str, k1, k2),
             });
         }
@@ -1577,12 +1541,14 @@ fn const_tree_pure_for_hoist(tree: &ConstTree) -> bool {
         | ConstTree::SliceAddress { .. } => true,
         ConstTree::Global { target, .. } => matches!(
             target,
-            GlobalReference::Function { .. } | GlobalReference::Type(_)
+            GlobalReference::Function(_) | GlobalReference::Type(_)
         ),
         ConstTree::StaticField { .. } | ConstTree::StaticSlice { .. } => false,
-        ConstTree::Aggregate(fields) | ConstTree::Slice(fields) => {
-            fields.iter().all(const_tree_pure_for_hoist)
-        }
+        ConstTree::Aggregate(fields)
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => fields.iter().all(const_tree_pure_for_hoist),
         ConstTree::Variant { fields, .. } => fields.iter().all(const_tree_pure_for_hoist),
         ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
             const_tree_pure_for_hoist(inner)
@@ -1607,17 +1573,19 @@ fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
         Expr::Object(entries) => entries
             .iter()
             .all(|(_, v)| expr_hoistable_const_ref(v, allow_bigint)),
-        Expr::Array(elems) => elems
-            .iter()
-            .all(|e| expr_hoistable_const_ref(e, allow_bigint)),
+        Expr::Array(elems) => elems.iter().all(|e| {
+            e.as_value()
+                .is_some_and(|e| expr_hoistable_const_ref(e, allow_bigint))
+        }),
         Expr::Arrow(_, jsast::ArrowBody::Expr(body)) => {
             expr_hoistable_const_ref(body, allow_bigint)
         }
         Expr::Call(callee, args) => {
             matches!(callee.as_ref(), Expr::Ident(name) if name != "BigInt")
-                && args
-                    .iter()
-                    .all(|a| expr_hoistable_const_ref(a, allow_bigint))
+                && args.iter().all(|a| {
+                    a.as_value()
+                        .is_some_and(|a| expr_hoistable_const_ref(a, allow_bigint))
+                })
         }
         _ => false,
     }

@@ -1,6 +1,8 @@
 //! Shared `#[js_export]` and `#[js_opaque]` wire formats between proc macros, `rustc_codegen_mires`,
 //! and `jsc-link`.
 
+use std::fmt;
+
 /// Default `link_section` emitted by `#[js_export]` to request automatic JS↔Rust boundary marshaling.
 pub const EXPORT_MARSHAL_SECTION: &str = "rcgjs.export.v1";
 
@@ -47,9 +49,9 @@ pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
 /// Prefix on exported symbol names that should be emitted as the ES module `default` export.
 ///
 /// Free functions encode as `__mires_default$<local_name>`. Default-exported classes
-/// (`#[js_export(default)] impl ClassName`) pass `encode_default_export(class_name)` into
-/// [`encode_class_export`], producing `__mires_cls$<len>$__mires_default$<ClassName>$<op>`, which
-/// [`parse_class_export`] round-trips unchanged via its length-prefixed `$` encoding.
+/// (`#[js_export(default)] impl ClassName`) pass `try_encode_default_export(class_name)` into
+/// [`try_encode_class_export`], producing `__mires_cls$<len>$__mires_default$<ClassName>$<op>`,
+/// which [`parse_class_export`] round-trips unchanged via its length-prefixed `$` encoding.
 pub const DEFAULT_EXPORT_PREFIX: &str = "__mires_default$";
 
 /// ECMAScript strict-mode reserved words (sorted for binary search).
@@ -132,6 +134,34 @@ pub enum ClassExportOp<'a> {
     Setter(&'a str),
 }
 
+/// Error returned when encoding an invalid class or default export wire symbol.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExportSymbolError {
+    /// Class name was empty.
+    EmptyClassName,
+    /// Class name started with an ASCII digit (ambiguous with length-prefixed wire format).
+    LeadingDigitClassName(String),
+    /// Method, getter, or setter member name was empty.
+    EmptyMemberName,
+    /// Default-exported local identifier was empty.
+    EmptyDefaultName,
+}
+
+impl fmt::Display for ExportSymbolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyClassName => f.write_str("invalid empty JS class name"),
+            Self::LeadingDigitClassName(name) => {
+                write!(f, "invalid JS class name `{name}` starting with a digit")
+            }
+            Self::EmptyMemberName => f.write_str("invalid empty JS class member name"),
+            Self::EmptyDefaultName => f.write_str("invalid empty JS default export name"),
+        }
+    }
+}
+
+impl std::error::Error for ExportSymbolError {}
+
 fn needs_method_escape(method: &str) -> bool {
     method == "__drop"
         || method == "new"
@@ -143,23 +173,29 @@ fn needs_method_escape(method: &str) -> bool {
         || method.starts_with("__m$")
 }
 
-/// Encodes a `(class_name, op)` pair into a synthesized export symbol name.
+/// Encodes a `(class_name, op)` pair into a synthesized export symbol name without panicking.
 ///
 /// Class names without `$` use the compact form `__mires_cls$<ClassName>$<op>`. Class names
 /// containing `$` use a length prefix `__mires_cls$<len>$<ClassName>$<op>`: valid JavaScript
 /// identifiers never begin with an ASCII digit, so [`parse_class_export`] unambiguously
 /// distinguishes both forms while keeping all emitted characters valid JS identifier characters.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `class_name` is empty or starts with an ASCII digit, or if an operation carries an
-/// empty method name.
-#[must_use]
-pub fn encode_class_export(class_name: &str, op: ClassExportOp<'_>) -> String {
-    assert!(
-        !class_name.is_empty() && !class_name.as_bytes()[0].is_ascii_digit(),
-        "invalid JS class name `{class_name}`"
-    );
+/// Returns [`ExportSymbolError`] if `class_name` is empty or starts with an ASCII digit, or if an
+/// operation carries an empty member name.
+pub fn try_encode_class_export(
+    class_name: &str,
+    op: ClassExportOp<'_>,
+) -> Result<String, ExportSymbolError> {
+    let Some(&first) = class_name.as_bytes().first() else {
+        return Err(ExportSymbolError::EmptyClassName);
+    };
+    if first.is_ascii_digit() {
+        return Err(ExportSymbolError::LeadingDigitClassName(
+            class_name.to_owned(),
+        ));
+    }
     let mut out = String::from(CLASS_EXPORT_PREFIX);
     if class_name.contains('$') {
         use std::fmt::Write as _;
@@ -171,39 +207,51 @@ pub fn encode_class_export(class_name: &str, op: ClassExportOp<'_>) -> String {
         ClassExportOp::Drop => out.push_str("__drop"),
         ClassExportOp::Ctor => out.push_str("new"),
         ClassExportOp::Method(method) => {
-            assert!(!method.is_empty(), "invalid empty JS method name");
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             if needs_method_escape(method) {
                 out.push_str("__m$");
             }
             out.push_str(method);
         }
         ClassExportOp::ConsumingMethod(method) => {
-            assert!(!method.is_empty(), "invalid empty JS method name");
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             out.push_str("__take$");
             out.push_str(method);
         }
         ClassExportOp::StaticCtor(method) => {
-            assert!(!method.is_empty(), "invalid empty JS method name");
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             out.push_str("__static_ctor$");
             out.push_str(method);
         }
         ClassExportOp::StaticMethod(method) => {
-            assert!(!method.is_empty(), "invalid empty JS method name");
+            if method.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             out.push_str("__static$");
             out.push_str(method);
         }
         ClassExportOp::Getter(prop) => {
-            assert!(!prop.is_empty(), "invalid empty JS getter name");
+            if prop.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             out.push_str("__get$");
             out.push_str(prop);
         }
         ClassExportOp::Setter(prop) => {
-            assert!(!prop.is_empty(), "invalid empty JS setter name");
+            if prop.is_empty() {
+                return Err(ExportSymbolError::EmptyMemberName);
+            }
             out.push_str("__set$");
             out.push_str(prop);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Parses a synthesized class export symbol into `(class_name, op)`.
@@ -431,21 +479,19 @@ fn push_title_word(out: &mut String, word: &str) {
     }
 }
 
-/// Encodes a JavaScript local identifier as a default-export wire symbol.
+/// Encodes a JavaScript local identifier as a default-export wire symbol without panicking.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `local_name` is empty.
-#[must_use]
-pub fn encode_default_export(local_name: &str) -> String {
-    assert!(
-        !local_name.is_empty(),
-        "invalid empty JS default export name"
-    );
-    format!("{DEFAULT_EXPORT_PREFIX}{local_name}")
+/// Returns [`ExportSymbolError::EmptyDefaultName`] if `local_name` is empty.
+pub fn try_encode_default_export(local_name: &str) -> Result<String, ExportSymbolError> {
+    if local_name.is_empty() {
+        return Err(ExportSymbolError::EmptyDefaultName);
+    }
+    Ok(format!("{DEFAULT_EXPORT_PREFIX}{local_name}"))
 }
 
-/// Parses a default-export wire symbol produced by [`encode_default_export`], returning the
+/// Parses a default-export wire symbol produced by [`try_encode_default_export`], returning the
 /// underlying JavaScript local identifier.
 #[must_use]
 pub fn parse_default_export(name: &str) -> Option<&str> {
@@ -488,109 +534,278 @@ impl ChunkRole {
     }
 }
 
+/// Error returned when parsing an invalid [`ChunkName`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChunkNameError {
+    /// The chunk name was empty.
+    Empty,
+    /// The chunk name contained a character outside `[A-Za-z0-9_$-]`.
+    InvalidChar(char),
+}
+
+impl fmt::Display for ChunkNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("chunk name must not be empty"),
+            Self::InvalidChar(ch) => write!(
+                f,
+                "invalid character `{ch}` in chunk name: only ASCII alphanumerics, `_`, `-`, or \
+                 `$` are allowed"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChunkNameError {}
+
+/// Validated non-empty chunk identifier safe as both a wire token and emitted JS filename stem.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ChunkName(String);
+
+impl ChunkName {
+    /// Parses and validates `name`, rejecting empty strings and characters outside
+    /// `[A-Za-z0-9_$-]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChunkNameError`] if `name` is empty or contains a disallowed character.
+    pub fn parse(name: &str) -> Result<Self, ChunkNameError> {
+        if name.is_empty() {
+            return Err(ChunkNameError::Empty);
+        }
+        if let Some(bad) = name
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$')))
+        {
+            return Err(ChunkNameError::InvalidChar(bad));
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// Borrows the validated chunk name string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes this wrapper and returns the inner `String`.
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for ChunkName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ChunkName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Chunk metadata carried in a `#[js_export]` `link_section`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ChunkSpec {
-    pub name: String,
+    pub name: ChunkName,
     pub role: ChunkRole,
 }
 
 /// Decoded meaning of a `#[js_export]` `link_section`.
+///
+/// Every variant is encodable: a raw export with no chunk emits no `link_section`, so the
+/// unencodable `{ marshal: false, chunk: None }` state is unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExportSection {
+pub enum ExportSection {
+    /// Marshaled export with no code-split chunk (`rcgjs.export.v1`).
+    MarshalOnly,
+    /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
+    Chunk {
+        /// Validated chunk name and deployment role.
+        spec: ChunkSpec,
+        /// Whether JS↔Rust boundary marshaling wraps this export.
+        marshal: bool,
+    },
+}
+
+impl ExportSection {
+    /// Builds an [`ExportSection`] if a `link_section` is required (`None` for raw exports with
+    /// no chunk).
+    #[must_use]
+    pub fn from_parts(marshal: bool, chunk: Option<ChunkSpec>) -> Option<Self> {
+        match (marshal, chunk) {
+            (true, None) => Some(Self::MarshalOnly),
+            (marshal, Some(spec)) => Some(Self::Chunk { spec, marshal }),
+            (false, None) => None,
+        }
+    }
+
     /// Whether JS↔Rust boundary marshaling should wrap this export.
-    pub marshal: bool,
-    /// Optional attribute-declared code-split chunk entry.
-    pub chunk: Option<ChunkSpec>,
+    #[must_use]
+    pub const fn is_marshaled(&self) -> bool {
+        match self {
+            Self::MarshalOnly => true,
+            Self::Chunk { marshal, .. } => *marshal,
+        }
+    }
+
+    /// Borrows the declared chunk specification, if any.
+    #[must_use]
+    pub const fn chunk(&self) -> Option<&ChunkSpec> {
+        match self {
+            Self::MarshalOnly => None,
+            Self::Chunk { spec, .. } => Some(spec),
+        }
+    }
+
+    /// Consumes this section and returns its chunk specification, if any.
+    #[must_use]
+    pub fn into_chunk(self) -> Option<ChunkSpec> {
+        match self {
+            Self::MarshalOnly => None,
+            Self::Chunk { spec, .. } => Some(spec),
+        }
+    }
+
+    /// Encodes this section into its canonical `link_section` wire literal.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        match self {
+            Self::MarshalOnly => EXPORT_MARSHAL_SECTION.to_owned(),
+            Self::Chunk {
+                spec,
+                marshal: true,
+            } => format!("{EXPORT_CHUNK_PREFIX}{}.{}", spec.role.as_str(), spec.name),
+            Self::Chunk {
+                spec,
+                marshal: false,
+            } => format!("{RAW_CHUNK_PREFIX}{}.{}", spec.role.as_str(), spec.name),
+        }
+    }
 }
 
 /// Whether `name` is valid as both a chunk identifier and an emitted JS filename stem.
 #[must_use]
 pub fn is_valid_chunk_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+    ChunkName::parse(name).is_ok()
 }
 
-/// Encodes export marshaling and optional chunk metadata into a single `link_section` literal.
-///
-/// Returns `None` only when `marshal` is `false` and `chunk` is `None` (no `link_section` needed).
+/// Encodes an [`ExportSection`] into its `link_section` wire literal.
 #[must_use]
-pub fn encode_export_section(marshal: bool, chunk: Option<(&str, ChunkRole)>) -> Option<String> {
-    match (marshal, chunk) {
-        (true, None) => Some(EXPORT_MARSHAL_SECTION.to_owned()),
-        (true, Some((name, role))) => {
-            debug_assert!(is_valid_chunk_name(name), "invalid chunk name `{name}`");
-            Some(format!("{EXPORT_CHUNK_PREFIX}{}.{name}", role.as_str()))
-        }
-        (false, Some((name, role))) => {
-            debug_assert!(is_valid_chunk_name(name), "invalid chunk name `{name}`");
-            Some(format!("{RAW_CHUNK_PREFIX}{}.{name}", role.as_str()))
-        }
-        (false, None) => None,
-    }
+pub fn encode_export_section(section: &ExportSection) -> String {
+    section.encode()
 }
 
 /// Decodes a `#[js_export]` `link_section` emitted by [`encode_export_section`].
 #[must_use]
 pub fn parse_export_section(section: &str) -> Option<ExportSection> {
     if section == EXPORT_MARSHAL_SECTION {
-        return Some(ExportSection {
-            marshal: true,
-            chunk: None,
-        });
+        return Some(ExportSection::MarshalOnly);
     }
     if let Some(rest) = section.strip_prefix(EXPORT_CHUNK_PREFIX) {
-        let chunk = parse_role_and_name(rest)?;
-        return Some(ExportSection {
+        let spec = parse_role_and_name(rest)?;
+        return Some(ExportSection::Chunk {
+            spec,
             marshal: true,
-            chunk: Some(chunk),
         });
     }
     if let Some(rest) = section.strip_prefix(RAW_CHUNK_PREFIX) {
-        let chunk = parse_role_and_name(rest)?;
-        return Some(ExportSection {
+        let spec = parse_role_and_name(rest)?;
+        return Some(ExportSection::Chunk {
+            spec,
             marshal: false,
-            chunk: Some(chunk),
         });
     }
     None
 }
 
 fn parse_role_and_name(rest: &str) -> Option<ChunkSpec> {
-    let (role_raw, name) = rest.split_once('.')?;
+    let (role_raw, name_raw) = rest.split_once('.')?;
     let role = ChunkRole::parse(role_raw)?;
-    if !is_valid_chunk_name(name) {
-        return None;
-    }
-    Some(ChunkSpec {
-        name: name.to_owned(),
-        role,
-    })
+    let name = ChunkName::parse(name_raw).ok()?;
+    Some(ChunkSpec { name, role })
 }
 
 /// Per-field behavioral flags carried in a unified export/codec schema (`#[js(skip)]`,
 /// `#[js(default)]`, `#[js(skip_serializing_if_none)]`).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct ExportFieldFlags {
+///
+/// `Skip` is mutually exclusive with `skip_if_none` (and implies `Default::default()` on JS
+/// input), making `skip && skip_if_none` unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ExportFieldFlags {
     /// `#[js(skip)]`: omit from JS output and construct via `Default::default()` on JS input.
-    pub skip: bool,
-    /// `#[js(default)]`: construct via `Default::default()` when absent/`undefined`/`null` on JS input.
-    pub default: bool,
-    /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is `Option::None`.
-    pub skip_if_none: bool,
+    Skip,
+    /// Field is serialized/deserialized with optional fallback and `Option::None` omission.
+    Include {
+        /// `#[js(default)]`: construct via `Default::default()` when absent/`undefined`/`null` on
+        /// JS input.
+        default: bool,
+        /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is
+        /// `Option::None`.
+        skip_if_none: bool,
+    },
 }
 
-impl ExportFieldFlags {
-    /// Whether no behavioral flags are set.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        !self.skip && !self.default && !self.skip_if_none
+impl Default for ExportFieldFlags {
+    fn default() -> Self {
+        Self::NONE
     }
 }
 
-/// One variant tag rename entry inside an [`ExportSchemaWire`].
+impl ExportFieldFlags {
+    /// Ordinary included field with no behavioral flags set.
+    pub const NONE: Self = Self::Include {
+        default: false,
+        skip_if_none: false,
+    };
+
+    /// Whether no behavioral flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        matches!(
+            self,
+            Self::Include {
+                default: false,
+                skip_if_none: false,
+            }
+        )
+    }
+
+    /// Whether the field is skipped (`#[js(skip)]`).
+    #[must_use]
+    pub const fn is_skip(self) -> bool {
+        matches!(self, Self::Skip)
+    }
+
+    /// Whether the field carries `#[js(default)]`.
+    #[must_use]
+    pub const fn is_default(self) -> bool {
+        matches!(self, Self::Include { default: true, .. })
+    }
+
+    /// Whether the field carries `#[js(skip_serializing_if_none)]`.
+    #[must_use]
+    pub const fn skip_if_none(self) -> bool {
+        matches!(
+            self,
+            Self::Include {
+                skip_if_none: true,
+                ..
+            }
+        )
+    }
+
+    /// Whether JS→Rust decoding needs `Default::default()` (`skip` or `default`).
+    #[must_use]
+    pub const fn needs_default(self) -> bool {
+        matches!(self, Self::Skip | Self::Include { default: true, .. })
+    }
+}
+
+/// One variant tag rename entry inside an enum [`ExportSchemaWire`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportVariantWire {
     /// Rust variant identifier (with any leading `r#` stripped).
@@ -599,53 +814,136 @@ pub struct ExportVariantWire {
     pub js_name: String,
 }
 
-/// One field override entry inside an [`ExportSchemaWire`].
+/// One field override entry (common payload for struct and enum-variant fields).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportFieldWire {
-    /// `None` for struct fields; `Some(rust_variant)` for enum variant fields.
-    pub variant: Option<String>,
     /// Rust field identifier (with any leading `r#` stripped, or `"0"`, `"1"`, ... for tuple fields).
     pub rust_field: String,
     /// Explicit JavaScript property name override, if different from `rust_field`.
     pub js_name: Option<String>,
-    /// Behavioral flags (`skip`, `default`, `skip_if_none`).
+    /// Behavioral flags (`Skip`, or `Include { default, skip_if_none }`).
     pub flags: ExportFieldFlags,
+}
+
+/// One enum-variant field override entry inside [`ExportSchemaWire::Enum`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportVariantFieldWire {
+    /// Rust variant identifier (with any leading `r#` stripped).
+    pub variant: String,
+    /// Field rename and behavioral flags.
+    pub field: ExportFieldWire,
 }
 
 /// Unified struct/enum JS marshaling schema carried across crate boundaries via
 /// [`EXPORT_SCHEMA_CONST_NAME`], [`TO_JS_SCHEMA_CONST_NAME`], or [`FROM_JS_SCHEMA_CONST_NAME`].
+///
+/// Splitting `Empty`, `Struct`, and `Enum` prevents mixed struct/enum schemas: structs cannot
+/// carry enum tags, variant renames, or variant-scoped fields, and enums cannot carry variant-less
+/// struct fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ExportSchemaWire {
-    /// Optional custom enum discriminant property name (`#[js(tag = "..")]` / `#[js_export(tag = "..")]`).
-    pub tag: Option<String>,
-    /// Per-variant JavaScript tag name overrides.
-    pub variants: Vec<ExportVariantWire>,
-    /// Per-field JavaScript property renames and behavioral flags.
-    pub fields: Vec<ExportFieldWire>,
+pub enum ExportSchemaWire {
+    /// No schema overrides (`""` on the wire).
+    #[default]
+    Empty,
+    /// Struct field overrides.
+    Struct {
+        /// Per-field JavaScript property renames and behavioral flags.
+        fields: Vec<ExportFieldWire>,
+    },
+    /// Enum discriminant tag, variant renames, and variant-scoped field overrides.
+    Enum {
+        /// Optional custom enum discriminant property name (`#[js(tag = "..")]` / `#[js_export(tag = "..")]`).
+        tag: Option<String>,
+        /// Per-variant JavaScript tag name overrides.
+        variants: Vec<ExportVariantWire>,
+        /// Per-variant-field JavaScript property renames and behavioral flags.
+        fields: Vec<ExportVariantFieldWire>,
+    },
 }
 
 impl ExportSchemaWire {
+    /// Builds a normalized struct schema (`Empty` when `fields` has no effective entries).
+    #[must_use]
+    pub fn for_struct(fields: Vec<ExportFieldWire>) -> Self {
+        let fields: Vec<ExportFieldWire> = fields
+            .into_iter()
+            .filter(|f| f.js_name.is_some() || !f.flags.is_empty())
+            .collect();
+        if fields.is_empty() {
+            Self::Empty
+        } else {
+            Self::Struct { fields }
+        }
+    }
+
+    /// Builds a normalized enum schema (`Empty` when `tag`, `variants`, and `fields` are all empty).
+    #[must_use]
+    pub fn for_enum(
+        tag: Option<String>,
+        variants: Vec<ExportVariantWire>,
+        fields: Vec<ExportVariantFieldWire>,
+    ) -> Self {
+        let fields: Vec<ExportVariantFieldWire> = fields
+            .into_iter()
+            .filter(|f| f.field.js_name.is_some() || !f.field.flags.is_empty())
+            .collect();
+        if tag.is_none() && variants.is_empty() && fields.is_empty() {
+            Self::Empty
+        } else {
+            Self::Enum {
+                tag,
+                variants,
+                fields,
+            }
+        }
+    }
+
     /// Whether this schema has no tag, variant renames, or field overrides.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tag.is_none() && self.variants.is_empty() && self.fields.is_empty()
+        match self {
+            Self::Empty => true,
+            Self::Struct { fields } => fields.is_empty(),
+            Self::Enum {
+                tag,
+                variants,
+                fields,
+            } => tag.is_none() && variants.is_empty() && fields.is_empty(),
+        }
+    }
+
+    /// Returns the custom enum discriminant tag name, if present.
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Enum { tag, .. } => tag.as_deref(),
+            Self::Empty | Self::Struct { .. } => None,
+        }
     }
 
     /// Looks up a JavaScript variant tag rename for `rust_variant`.
     #[must_use]
     pub fn variant_js_name(&self, rust_variant: &str) -> Option<&str> {
-        self.variants
-            .iter()
-            .find(|v| v.rust_variant == rust_variant)
-            .map(|v| v.js_name.as_str())
+        match self {
+            Self::Enum { variants, .. } => variants
+                .iter()
+                .find(|v| v.rust_variant == rust_variant)
+                .map(|v| v.js_name.as_str()),
+            Self::Empty | Self::Struct { .. } => None,
+        }
     }
 
     /// Looks up the field override entry for `(variant, rust_field)`.
     #[must_use]
     pub fn field(&self, variant: Option<&str>, rust_field: &str) -> Option<&ExportFieldWire> {
-        self.fields
-            .iter()
-            .find(|f| f.variant.as_deref() == variant && f.rust_field == rust_field)
+        match (self, variant) {
+            (Self::Struct { fields }, None) => fields.iter().find(|f| f.rust_field == rust_field),
+            (Self::Enum { fields, .. }, Some(var)) => fields
+                .iter()
+                .find(|f| f.variant == var && f.field.rust_field == rust_field)
+                .map(|f| &f.field),
+            _ => None,
+        }
     }
 
     /// Looks up an explicit JavaScript property rename for `(variant, rust_field)`.
@@ -659,7 +957,7 @@ impl ExportSchemaWire {
     #[must_use]
     pub fn field_flags(&self, variant: Option<&str>, rust_field: &str) -> ExportFieldFlags {
         self.field(variant, rust_field)
-            .map_or(ExportFieldFlags::default(), |f| f.flags)
+            .map_or(ExportFieldFlags::NONE, |f| f.flags)
     }
 }
 
@@ -707,63 +1005,129 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+fn write_field_line(out: &mut String, variant: Option<&str>, f: &ExportFieldWire) {
+    if f.js_name.is_none() && f.flags.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("f\t");
+    if let Some(var) = variant {
+        escape_schema_token(var, out);
+    }
+    out.push('\t');
+    escape_schema_token(&f.rust_field, out);
+    out.push('\t');
+    if let Some(js_name) = &f.js_name {
+        escape_schema_token(js_name, out);
+    }
+    out.push('\t');
+    match f.flags {
+        ExportFieldFlags::Skip => out.push('s'),
+        ExportFieldFlags::Include {
+            default,
+            skip_if_none,
+        } => {
+            if default {
+                out.push('d');
+            }
+            if skip_if_none {
+                out.push('n');
+            }
+        }
+    }
+}
+
 /// Encodes an [`ExportSchemaWire`] into a lossless, deterministic, line-oriented string constant.
 #[must_use]
 pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
     let mut out = String::new();
-    let push_nl = |out: &mut String| {
-        if !out.is_empty() {
-            out.push('\n');
+    match schema {
+        ExportSchemaWire::Empty => {}
+        ExportSchemaWire::Struct { fields } => {
+            for f in fields {
+                write_field_line(&mut out, None, f);
+            }
         }
-    };
-    if let Some(tag) = &schema.tag {
-        push_nl(&mut out);
-        out.push_str("t\t");
-        escape_schema_token(tag, &mut out);
-    }
-    for v in &schema.variants {
-        push_nl(&mut out);
-        out.push_str("v\t");
-        escape_schema_token(&v.rust_variant, &mut out);
-        out.push('\t');
-        escape_schema_token(&v.js_name, &mut out);
-    }
-    for f in &schema.fields {
-        if f.js_name.is_none() && f.flags.is_empty() {
-            continue;
-        }
-        push_nl(&mut out);
-        out.push_str("f\t");
-        if let Some(var) = &f.variant {
-            escape_schema_token(var, &mut out);
-        }
-        out.push('\t');
-        escape_schema_token(&f.rust_field, &mut out);
-        out.push('\t');
-        if let Some(js_name) = &f.js_name {
-            escape_schema_token(js_name, &mut out);
-        }
-        out.push('\t');
-        if f.flags.skip {
-            out.push('s');
-        }
-        if f.flags.default {
-            out.push('d');
-        }
-        if f.flags.skip_if_none {
-            out.push('n');
+        ExportSchemaWire::Enum {
+            tag,
+            variants,
+            fields,
+        } => {
+            if let Some(tag) = tag {
+                out.push_str("t\t");
+                escape_schema_token(tag, &mut out);
+            }
+            for v in variants {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("v\t");
+                escape_schema_token(&v.rust_variant, &mut out);
+                out.push('\t');
+                escape_schema_token(&v.js_name, &mut out);
+            }
+            for f in fields {
+                write_field_line(&mut out, Some(&f.variant), &f.field);
+            }
         }
     }
     out
 }
 
+fn parse_field_flags(raw_flags: &str) -> Option<ExportFieldFlags> {
+    let mut skip = false;
+    let mut default = false;
+    let mut skip_if_none = false;
+    for ch in raw_flags.chars() {
+        match ch {
+            's' => {
+                if skip {
+                    return None;
+                }
+                skip = true;
+            }
+            'd' => {
+                if default {
+                    return None;
+                }
+                default = true;
+            }
+            'n' => {
+                if skip_if_none {
+                    return None;
+                }
+                skip_if_none = true;
+            }
+            _ => return None,
+        }
+    }
+    if skip {
+        if default || skip_if_none {
+            return None;
+        }
+        Some(ExportFieldFlags::Skip)
+    } else {
+        Some(ExportFieldFlags::Include {
+            default,
+            skip_if_none,
+        })
+    }
+}
+
 /// Parses an [`ExportSchemaWire`] encoded by [`encode_export_schema`].
+///
+/// Rejects malformed lines, invalid/conflicting field flags (such as `skip` combined with
+/// `skip_if_none` or `default`), duplicate `t` tag lines, and schemas that mix struct and enum
+/// entries.
 #[must_use]
 pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
-    let mut schema = ExportSchemaWire::default();
     if encoded.is_empty() {
-        return Some(schema);
+        return Some(ExportSchemaWire::Empty);
     }
+
+    let mut schema = ExportSchemaWire::Empty;
     for line in encoded.split('\n') {
         if line.is_empty() {
             continue;
@@ -771,41 +1135,79 @@ pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["t", raw_tag] => {
-                schema.tag = Some(unescape_schema_token(raw_tag)?);
+                let tag_val = unescape_schema_token(raw_tag)?;
+                match &mut schema {
+                    ExportSchemaWire::Empty => {
+                        schema = ExportSchemaWire::Enum {
+                            tag: Some(tag_val),
+                            variants: Vec::new(),
+                            fields: Vec::new(),
+                        };
+                    }
+                    ExportSchemaWire::Enum { tag, .. } => {
+                        if tag.is_some() {
+                            return None;
+                        }
+                        *tag = Some(tag_val);
+                    }
+                    ExportSchemaWire::Struct { .. } => return None,
+                }
             }
             ["v", raw_rust, raw_js] => {
-                schema.variants.push(ExportVariantWire {
+                let entry = ExportVariantWire {
                     rust_variant: unescape_schema_token(raw_rust)?,
                     js_name: unescape_schema_token(raw_js)?,
-                });
+                };
+                match &mut schema {
+                    ExportSchemaWire::Empty => {
+                        schema = ExportSchemaWire::Enum {
+                            tag: None,
+                            variants: vec![entry],
+                            fields: Vec::new(),
+                        };
+                    }
+                    ExportSchemaWire::Enum { variants, .. } => variants.push(entry),
+                    ExportSchemaWire::Struct { .. } => return None,
+                }
             }
             ["f", raw_var, raw_field, raw_js, raw_flags] => {
-                let variant = if raw_var.is_empty() {
-                    None
-                } else {
-                    Some(unescape_schema_token(raw_var)?)
-                };
                 let rust_field = unescape_schema_token(raw_field)?;
                 let js_name = if raw_js.is_empty() {
                     None
                 } else {
                     Some(unescape_schema_token(raw_js)?)
                 };
-                let mut flags = ExportFieldFlags::default();
-                for ch in raw_flags.chars() {
-                    match ch {
-                        's' => flags.skip = true,
-                        'd' => flags.default = true,
-                        'n' => flags.skip_if_none = true,
-                        _ => return None,
-                    }
-                }
-                schema.fields.push(ExportFieldWire {
-                    variant,
+                let flags = parse_field_flags(raw_flags)?;
+                let field = ExportFieldWire {
                     rust_field,
                     js_name,
                     flags,
-                });
+                };
+                if raw_var.is_empty() {
+                    match &mut schema {
+                        ExportSchemaWire::Empty => {
+                            schema = ExportSchemaWire::Struct {
+                                fields: vec![field],
+                            };
+                        }
+                        ExportSchemaWire::Struct { fields } => fields.push(field),
+                        ExportSchemaWire::Enum { .. } => return None,
+                    }
+                } else {
+                    let variant = unescape_schema_token(raw_var)?;
+                    let vfield = ExportVariantFieldWire { variant, field };
+                    match &mut schema {
+                        ExportSchemaWire::Empty => {
+                            schema = ExportSchemaWire::Enum {
+                                tag: None,
+                                variants: Vec::new(),
+                                fields: vec![vfield],
+                            };
+                        }
+                        ExportSchemaWire::Enum { fields, .. } => fields.push(vfield),
+                        ExportSchemaWire::Struct { .. } => return None,
+                    }
+                }
             }
             _ => return None,
         }
@@ -819,19 +1221,19 @@ mod tests {
 
     #[test]
     fn round_trips_all_export_section_shapes() {
-        assert_eq!(encode_export_section(false, None), None);
+        assert_eq!(ExportSection::from_parts(false, None), None);
         assert_eq!(
-            encode_export_section(true, None).as_deref(),
-            Some(EXPORT_MARSHAL_SECTION)
+            ExportSection::from_parts(true, None).map(|s| s.encode()),
+            Some(EXPORT_MARSHAL_SECTION.to_owned())
         );
         assert_eq!(
             parse_export_section(EXPORT_MARSHAL_SECTION),
-            Some(ExportSection {
-                marshal: true,
-                chunk: None,
-            })
+            Some(ExportSection::MarshalOnly)
         );
+        assert!(ExportSection::MarshalOnly.is_marshaled());
+        assert_eq!(ExportSection::MarshalOnly.chunk(), None);
 
+        let chunk_name = ChunkName::parse("counter-1").expect("valid chunk name");
         for role in [
             ChunkRole::Main,
             ChunkRole::Island,
@@ -839,17 +1241,19 @@ mod tests {
             ChunkRole::Procedure,
         ] {
             for marshal in [true, false] {
-                let encoded = encode_export_section(marshal, Some(("counter-1", role)))
-                    .expect("chunked export encodes");
+                let section = ExportSection::Chunk {
+                    spec: ChunkSpec {
+                        name: chunk_name.clone(),
+                        role,
+                    },
+                    marshal,
+                };
+                let encoded = encode_export_section(&section);
+                assert_eq!(parse_export_section(&encoded), Some(section.clone()));
+                assert_eq!(section.is_marshaled(), marshal);
                 assert_eq!(
-                    parse_export_section(&encoded),
-                    Some(ExportSection {
-                        marshal,
-                        chunk: Some(ChunkSpec {
-                            name: "counter-1".to_owned(),
-                            role,
-                        }),
-                    })
+                    section.chunk().map(|c| (c.name.as_str(), c.role)),
+                    Some(("counter-1", role))
                 );
             }
         }
@@ -857,11 +1261,23 @@ mod tests {
 
     #[test]
     fn rejects_malformed_chunk_sections_and_names() {
-        assert!(!is_valid_chunk_name(""));
-        assert!(!is_valid_chunk_name("a/b"));
-        assert!(!is_valid_chunk_name("a:b"));
-        assert!(!is_valid_chunk_name("a.b"));
-        assert!(!is_valid_chunk_name("a b"));
+        assert_eq!(ChunkName::parse(""), Err(ChunkNameError::Empty));
+        assert_eq!(
+            ChunkName::parse("a/b"),
+            Err(ChunkNameError::InvalidChar('/'))
+        );
+        assert_eq!(
+            ChunkName::parse("a:b"),
+            Err(ChunkNameError::InvalidChar(':'))
+        );
+        assert_eq!(
+            ChunkName::parse("a.b"),
+            Err(ChunkNameError::InvalidChar('.'))
+        );
+        assert_eq!(
+            ChunkName::parse("a b"),
+            Err(ChunkNameError::InvalidChar(' '))
+        );
         assert!(is_valid_chunk_name("counter_1-a$b"));
 
         assert_eq!(
@@ -875,6 +1291,37 @@ mod tests {
         );
         assert_eq!(parse_export_section("rcgjs.chunk.v1.shared.foo"), None);
         assert_eq!(parse_export_section("rcgjs.export.out.v1"), None);
+    }
+
+    #[test]
+    fn try_encode_symbol_apis_reject_invalid_names_without_panicking() {
+        assert_eq!(
+            try_encode_class_export("", ClassExportOp::Ctor),
+            Err(ExportSymbolError::EmptyClassName)
+        );
+        assert_eq!(
+            try_encode_class_export("1Widget", ClassExportOp::Ctor),
+            Err(ExportSymbolError::LeadingDigitClassName(
+                "1Widget".to_owned()
+            ))
+        );
+        for empty_op in [
+            ClassExportOp::Method(""),
+            ClassExportOp::ConsumingMethod(""),
+            ClassExportOp::StaticCtor(""),
+            ClassExportOp::StaticMethod(""),
+            ClassExportOp::Getter(""),
+            ClassExportOp::Setter(""),
+        ] {
+            assert_eq!(
+                try_encode_class_export("Widget", empty_op),
+                Err(ExportSymbolError::EmptyMemberName)
+            );
+        }
+        assert_eq!(
+            try_encode_default_export(""),
+            Err(ExportSymbolError::EmptyDefaultName)
+        );
     }
 
     #[test]
@@ -901,7 +1348,7 @@ mod tests {
                 ClassExportOp::StaticMethod("version"),
                 ClassExportOp::StaticMethod("$ver"),
             ] {
-                let encoded = encode_class_export(class_name, op);
+                let encoded = try_encode_class_export(class_name, op).expect("valid export");
                 assert!(
                     encoded.starts_with(CLASS_EXPORT_PREFIX),
                     "missing prefix: {encoded}"
@@ -947,18 +1394,16 @@ mod tests {
             parse_class_export("__mires_cls$Counter$__static$version"),
             Some(("Counter", ClassExportOp::StaticMethod("version")))
         );
-        // Length-prefixed form works even for class names without `$`.
         assert_eq!(
             parse_class_export("__mires_cls$7$Counter$new"),
             Some(("Counter", ClassExportOp::Ctor))
         );
-        // Dollar class names encode with length prefix and parse cleanly.
         assert_eq!(
-            encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")),
+            try_encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")).unwrap(),
             "__mires_cls$7$Foo$Bar$__take$$take"
         );
         assert_eq!(
-            encode_class_export("$Widget", ClassExportOp::Method("$get")),
+            try_encode_class_export("$Widget", ClassExportOp::Method("$get")).unwrap(),
             "__mires_cls$7$$Widget$$get"
         );
     }
@@ -1022,7 +1467,7 @@ mod tests {
     #[test]
     fn round_trips_default_exports_and_rejects_empty_or_unprefixed() {
         for local_name in ["app", "renderMarkdown", "App", "Foo$Bar", "$Widget"] {
-            let encoded = encode_default_export(local_name);
+            let encoded = try_encode_default_export(local_name).expect("valid default export");
             assert!(
                 encoded.starts_with(DEFAULT_EXPORT_PREFIX),
                 "missing default prefix: {encoded}"
@@ -1054,7 +1499,7 @@ mod tests {
     #[test]
     fn round_trips_default_exported_classes_for_all_ops() {
         for class_name in ["App", "Foo$Bar", "$Widget"] {
-            let wire_class = encode_default_export(class_name);
+            let wire_class = try_encode_default_export(class_name).expect("valid default");
             for op in [
                 ClassExportOp::Drop,
                 ClassExportOp::Ctor,
@@ -1068,7 +1513,7 @@ mod tests {
                 ClassExportOp::Getter("count"),
                 ClassExportOp::Setter("count"),
             ] {
-                let encoded = encode_class_export(&wire_class, op);
+                let encoded = try_encode_class_export(&wire_class, op).expect("valid class export");
                 assert!(
                     encoded
                         .bytes()
@@ -1094,7 +1539,7 @@ mod tests {
                 ClassExportOp::Method("__get$sneaky"),
                 ClassExportOp::Method("__set$sneaky"),
             ] {
-                let encoded = encode_class_export(class_name, op);
+                let encoded = try_encode_class_export(class_name, op).expect("valid export");
                 assert_eq!(parse_class_export(&encoded), Some((class_name, op)));
             }
         }
@@ -1139,14 +1584,40 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_unified_export_schema_including_escaped_keys_and_flags() {
-        let empty = ExportSchemaWire::default();
+    fn round_trips_struct_and_enum_schemas_and_rejects_mixed_or_conflicting_flags() {
+        let empty = ExportSchemaWire::Empty;
         assert_eq!(encode_export_schema(&empty), "");
         assert_eq!(parse_export_schema(""), Some(empty));
 
-        let schema = ExportSchemaWire {
-            tag: Some("event-type".to_owned()),
-            variants: vec![
+        let struct_schema = ExportSchemaWire::for_struct(vec![
+            ExportFieldWire {
+                rust_field: "user_name".to_owned(),
+                js_name: Some("userName".to_owned()),
+                flags: ExportFieldFlags::Include {
+                    default: true,
+                    skip_if_none: false,
+                },
+            },
+            ExportFieldWire {
+                rust_field: "secret".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Skip,
+            },
+        ]);
+        let encoded_struct = encode_export_schema(&struct_schema);
+        let decoded_struct = parse_export_schema(&encoded_struct).expect("struct schema parses");
+        assert_eq!(decoded_struct, struct_schema);
+        assert_eq!(
+            decoded_struct.field_js_name(None, "user_name"),
+            Some("userName")
+        );
+        assert!(decoded_struct.field_flags(None, "secret").is_skip());
+        assert!(decoded_struct.field_flags(None, "user_name").is_default());
+        assert_eq!(decoded_struct.tag(), None);
+
+        let enum_schema = ExportSchemaWire::for_enum(
+            Some("event-type".to_owned()),
+            vec![
                 ExportVariantWire {
                     rust_variant: "ResizeView".to_owned(),
                     js_name: "resize-view".to_owned(),
@@ -1156,56 +1627,67 @@ mod tests {
                     js_name: "ping%pong\t1\n2".to_owned(),
                 },
             ],
-            fields: vec![
-                ExportFieldWire {
-                    variant: None,
-                    rust_field: "user_name".to_owned(),
-                    js_name: Some("userName".to_owned()),
-                    flags: ExportFieldFlags {
-                        skip: false,
-                        default: true,
-                        skip_if_none: false,
+            vec![
+                ExportVariantFieldWire {
+                    variant: "ResizeView".to_owned(),
+                    field: ExportFieldWire {
+                        rust_field: "internal_cache".to_owned(),
+                        js_name: None,
+                        flags: ExportFieldFlags::Skip,
                     },
                 },
-                ExportFieldWire {
-                    variant: Some("ResizeView".to_owned()),
-                    rust_field: "internal_cache".to_owned(),
-                    js_name: None,
-                    flags: ExportFieldFlags {
-                        skip: true,
-                        default: false,
-                        skip_if_none: false,
-                    },
-                },
-                ExportFieldWire {
-                    variant: Some("ResizeView".to_owned()),
-                    rust_field: "label".to_owned(),
-                    js_name: Some("view-label=1".to_owned()),
-                    flags: ExportFieldFlags {
-                        skip: false,
-                        default: true,
-                        skip_if_none: true,
+                ExportVariantFieldWire {
+                    variant: "ResizeView".to_owned(),
+                    field: ExportFieldWire {
+                        rust_field: "label".to_owned(),
+                        js_name: Some("view-label=1".to_owned()),
+                        flags: ExportFieldFlags::Include {
+                            default: true,
+                            skip_if_none: true,
+                        },
                     },
                 },
             ],
-        };
-        let encoded = encode_export_schema(&schema);
-        let decoded = parse_export_schema(&encoded).expect("schema round-trips");
-        assert_eq!(decoded, schema);
-        assert_eq!(decoded.variant_js_name("ResizeView"), Some("resize-view"));
-        assert_eq!(decoded.field_js_name(None, "user_name"), Some("userName"));
-        assert!(
-            decoded
-                .field_flags(Some("ResizeView"), "internal_cache")
-                .skip
         );
-        assert!(
-            decoded
-                .field_flags(Some("ResizeView"), "label")
-                .skip_if_none
+        let encoded_enum = encode_export_schema(&enum_schema);
+        let decoded_enum = parse_export_schema(&encoded_enum).expect("enum schema parses");
+        assert_eq!(decoded_enum, enum_schema);
+        assert_eq!(decoded_enum.tag(), Some("event-type"));
+        assert_eq!(
+            decoded_enum.variant_js_name("ResizeView"),
+            Some("resize-view")
         );
-        assert!(decoded.field_flags(Some("ResizeView"), "label").default);
-        assert_eq!(parse_export_schema("bogus\tline"), None);
-        assert_eq!(parse_export_schema("f\t\tx\t\tz"), None);
+        assert!(decoded_enum
+            .field_flags(Some("ResizeView"), "internal_cache")
+            .is_skip());
+        assert!(decoded_enum
+            .field_flags(Some("ResizeView"), "label")
+            .skip_if_none());
+        assert!(decoded_enum
+            .field_flags(Some("ResizeView"), "label")
+            .is_default());
+
+        // Malformed lines, conflicting flags (`sn`, `sd`, duplicate), and mixed struct/enum schemas are rejected.
+        for bad in [
+            "bogus\tline",
+            "f\t\tx\t\tz",
+            "f\t\tx\t\tsn",
+            "f\t\tx\t\tsd",
+            "f\t\tx\t\tss",
+            "f\t\tx\t\tdd",
+            "f\t\tx\t\tnn",
+            "t\ta\nt\tb",
+            "t\tkind\nf\t\tx\tX\t",
+            "f\t\tx\tX\t\nt\tkind",
+            "f\t\tx\tX\t\nv\tA\ta",
+            "f\t\tx\tX\t\nf\tA\ty\tY\t",
+            "f\tA\ty\tY\t\nf\t\tx\tX\t",
+        ] {
+            assert_eq!(
+                parse_export_schema(bad),
+                None,
+                "invalid schema `{bad}` must be rejected"
+            );
+        }
     }
 }

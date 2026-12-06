@@ -19,9 +19,12 @@ use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind};
+use rcgjs_object::jir::types::{AdtKind, TypeId, TypeKind};
 
-use crate::plan::soa_vec::{SoaAggregate, SoaChildKind, SoaLayout, SoaPlan, SoaScalar};
+use crate::plan::soa_vec::{
+    SoaAggregate, SoaAggregateKind, SoaChildKind, SoaColIdx, SoaFieldKey, SoaLayout, SoaPlan,
+    SoaScalar,
+};
 
 use super::ast_util::is_zero_num;
 use super::call::Lowered;
@@ -48,34 +51,13 @@ pub fn decode_bool(raw: Expr) -> Expr {
 /// Recursively materializes a canonical JS object or tuple literal for `agg` from bound
 /// SoA column buffer `b` and index `o`.
 fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Expr, o: &Expr) -> Expr {
-    if agg.is_tuple {
-        let mut items = vec![jsast::undefined(); agg.total_fields];
-        for child in &agg.children {
-            let val = match &child.kind {
-                SoaChildKind::Leaf { col_idx } => {
-                    let f = &layout.fields[*col_idx];
-                    let raw = jsast::index(jsast::member(b.clone(), f.col_name.clone()), o.clone());
-                    if f.scalar.is_bool() {
-                        decode_bool(raw)
-                    } else {
-                        raw
-                    }
-                }
-                SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
-            };
-            if let Some(slot) = items.get_mut(child.field_idx as usize) {
-                *slot = val;
-            }
-        }
-        jsast::array(items)
-    } else {
-        let entries = agg
-            .children
-            .iter()
-            .map(|child| {
+    match agg.kind {
+        SoaAggregateKind::Tuple { total_fields } => {
+            let mut items = vec![jsast::undefined(); total_fields];
+            for child in &agg.children {
                 let val = match &child.kind {
-                    SoaChildKind::Leaf { col_idx } => {
-                        let f = &layout.fields[*col_idx];
+                    &SoaChildKind::Leaf { col_idx } => {
+                        let f = &layout.fields[col_idx];
                         let raw =
                             jsast::index(jsast::member(b.clone(), f.col_name.clone()), o.clone());
                         if f.scalar.is_bool() {
@@ -86,16 +68,41 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Expr, o: &Expr
                     }
                     SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
                 };
-                (
-                    child
-                        .js_key_name
-                        .clone()
-                        .unwrap_or_else(|| format!("_{}", child.field_idx)),
-                    val,
-                )
-            })
-            .collect();
-        jsast::object(entries)
+                if let Some(slot) = items.get_mut(child.field_idx as usize) {
+                    *slot = val;
+                }
+            }
+            jsast::array(items)
+        }
+        SoaAggregateKind::Struct => {
+            let entries = agg
+                .children
+                .iter()
+                .map(|child| {
+                    let val = match &child.kind {
+                        &SoaChildKind::Leaf { col_idx } => {
+                            let f = &layout.fields[col_idx];
+                            let raw = jsast::index(
+                                jsast::member(b.clone(), f.col_name.clone()),
+                                o.clone(),
+                            );
+                            if f.scalar.is_bool() {
+                                decode_bool(raw)
+                            } else {
+                                raw
+                            }
+                        }
+                        SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
+                    };
+                    let key = match &child.key {
+                        SoaFieldKey::StructProp(prop) => prop.clone(),
+                        SoaFieldKey::TuplePos(pos) => format!("_{pos}"),
+                    };
+                    (key, val)
+                })
+                .collect();
+            jsast::object(entries)
+        }
     }
 }
 
@@ -336,16 +343,16 @@ impl<'a> JsCx<'a> {
         let b = if matches!(buf, Expr::Ident(_)) {
             buf
         } else {
-            let (_, id) = self.temp(jsast::undefined());
-            seq.push(jsast::assign(id.clone(), buf));
-            id
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), buf));
+            jsast::id(name)
         };
         let o = if matches!(off, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
             off
         } else {
-            let (_, id) = self.temp(jsast::undefined());
-            seq.push(jsast::assign(id.clone(), off));
-            id
+            let name = self.alloc_temp();
+            seq.push(jsast::assign(jsast::AssignTarget::ident(name.clone()), off));
+            jsast::id(name)
         };
         let elem = build_soa_agg_expr(layout, agg, &b, &o);
         sequenced_vec(seq, elem)
@@ -361,115 +368,122 @@ impl<'a> JsCx<'a> {
         value: Expr,
         bind_reads: bool,
         stmts: &mut Vec<Stmt>,
-        out: &mut Vec<(usize, Expr)>,
+        out: &mut Vec<(SoaColIdx, Expr)>,
     ) {
-        if !agg.is_tuple {
-            if let Expr::Object(ref entries) = value {
-                let key_to_child: HashMap<&str, usize> = agg
-                    .children
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| Some((c.js_key_name.as_deref()?, i)))
-                    .collect();
-                let mut seen: BTreeSet<&str> = BTreeSet::new();
-                let can_peek = entries.iter().all(|(k, v)| {
-                    if key_to_child.contains_key(k.as_str()) {
-                        seen.insert(k.as_str())
-                    } else {
-                        jsast::is_droppable(v)
-                    }
-                }) && seen.len() == agg.children.len();
-                if can_peek {
-                    let Expr::Object(entries) = value else {
-                        unreachable!()
-                    };
-                    let len = entries.len();
-                    let later_impure: Vec<bool> = {
-                        let mut flags = vec![false; len];
-                        let mut any = bind_reads;
-                        for i in (0..len).rev() {
-                            flags[i] = any;
-                            if !jsast::is_droppable(&entries[i].1) {
-                                any = true;
-                            }
+        match agg.kind {
+            SoaAggregateKind::Struct => {
+                if let Expr::Object(ref entries) = value {
+                    let key_to_child: HashMap<&str, usize> = agg
+                        .children
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| Some((c.key.struct_prop()?, i)))
+                        .collect();
+                    let mut seen: BTreeSet<&str> = BTreeSet::new();
+                    let can_peek = entries.iter().all(|(k, v)| {
+                        if key_to_child.contains_key(k.as_str()) {
+                            seen.insert(k.as_str())
+                        } else {
+                            jsast::is_droppable(v)
                         }
-                        flags
-                    };
-                    for (idx, (k, v)) in entries.into_iter().enumerate() {
-                        let Some(&ci) = key_to_child.get(k.as_str()) else {
-                            continue;
+                    }) && seen.len() == agg.children.len();
+                    if can_peek {
+                        let Expr::Object(entries) = value else {
+                            unreachable!()
                         };
-                        let child = &agg.children[ci];
-                        match &child.kind {
-                            SoaChildKind::Leaf { col_idx } => {
-                                let atom = self.bind_atom(v, stmts);
-                                let rhs = if layout.fields[*col_idx].scalar.is_bool() {
-                                    encode_bool(atom)
-                                } else {
-                                    atom
-                                };
-                                out.push((*col_idx, rhs));
+                        let len = entries.len();
+                        let later_impure: Vec<bool> = {
+                            let mut flags = vec![false; len];
+                            let mut any = bind_reads;
+                            for i in (0..len).rev() {
+                                flags[i] = any;
+                                if !jsast::is_droppable(&entries[i].1) {
+                                    any = true;
+                                }
                             }
-                            SoaChildKind::Nested(sub) => {
-                                self.collect_agg_leaf_exprs(
-                                    layout,
-                                    sub,
-                                    v,
-                                    later_impure[idx],
-                                    stmts,
-                                    out,
-                                );
+                            flags
+                        };
+                        for (idx, (k, v)) in entries.into_iter().enumerate() {
+                            let Some(&ci) = key_to_child.get(k.as_str()) else {
+                                continue;
+                            };
+                            let child = &agg.children[ci];
+                            match &child.kind {
+                                &SoaChildKind::Leaf { col_idx } => {
+                                    let atom = self.bind_atom(v, stmts);
+                                    let rhs = if layout.fields[col_idx].scalar.is_bool() {
+                                        encode_bool(atom)
+                                    } else {
+                                        atom
+                                    };
+                                    out.push((col_idx, rhs));
+                                }
+                                SoaChildKind::Nested(sub) => {
+                                    self.collect_agg_leaf_exprs(
+                                        layout,
+                                        sub,
+                                        v,
+                                        later_impure[idx],
+                                        stmts,
+                                        out,
+                                    );
+                                }
                             }
                         }
+                        return;
                     }
-                    return;
                 }
             }
-        } else if let Expr::Array(ref items) = value {
-            if items.len() == agg.total_fields {
-                let Expr::Array(items) = value else {
-                    unreachable!()
-                };
-                let len = items.len();
-                let later_impure: Vec<bool> = {
-                    let mut flags = vec![false; len];
-                    let mut any = bind_reads;
-                    for i in (0..len).rev() {
-                        flags[i] = any;
-                        if !jsast::is_droppable(&items[i]) {
-                            any = true;
-                        }
-                    }
-                    flags
-                };
-                for (fi, item) in items.into_iter().enumerate() {
-                    if let Some(child) = agg.child(fi as u32) {
-                        match &child.kind {
-                            SoaChildKind::Leaf { col_idx } => {
-                                let atom = self.bind_atom(item, stmts);
-                                let rhs = if layout.fields[*col_idx].scalar.is_bool() {
-                                    encode_bool(atom)
-                                } else {
-                                    atom
-                                };
-                                out.push((*col_idx, rhs));
+            SoaAggregateKind::Tuple { total_fields } => {
+                if let Expr::Array(ref items) = value {
+                    if items.len() == total_fields && !items.iter().any(jsast::ArgOrElem::is_spread)
+                    {
+                        let Expr::Array(items) = value else {
+                            unreachable!()
+                        };
+                        let len = items.len();
+                        let later_impure: Vec<bool> = {
+                            let mut flags = vec![false; len];
+                            let mut any = bind_reads;
+                            for i in (0..len).rev() {
+                                flags[i] = any;
+                                if !jsast::is_droppable(items[i].expr()) {
+                                    any = true;
+                                }
                             }
-                            SoaChildKind::Nested(sub) => {
-                                self.collect_agg_leaf_exprs(
-                                    layout,
-                                    sub,
-                                    item,
-                                    later_impure[fi],
-                                    stmts,
-                                    out,
-                                );
+                            flags
+                        };
+                        for (fi, item) in items.into_iter().enumerate() {
+                            let item = item.into_expr();
+                            if let Some(child) = agg.child(fi as u32) {
+                                match &child.kind {
+                                    &SoaChildKind::Leaf { col_idx } => {
+                                        let atom = self.bind_atom(item, stmts);
+                                        let rhs = if layout.fields[col_idx].scalar.is_bool() {
+                                            encode_bool(atom)
+                                        } else {
+                                            atom
+                                        };
+                                        out.push((col_idx, rhs));
+                                    }
+                                    SoaChildKind::Nested(sub) => {
+                                        self.collect_agg_leaf_exprs(
+                                            layout,
+                                            sub,
+                                            item,
+                                            later_impure[fi],
+                                            stmts,
+                                            out,
+                                        );
+                                    }
+                                }
+                            } else if !jsast::is_droppable(&item) {
+                                stmts.push(jsast::expr_stmt(item));
                             }
                         }
-                    } else if !jsast::is_droppable(&item) {
-                        stmts.push(jsast::expr_stmt(item));
+                        return;
                     }
                 }
-                return;
             }
         }
 
@@ -482,19 +496,12 @@ impl<'a> JsCx<'a> {
             id
         };
         for child in &agg.children {
-            let raw = if agg.is_tuple {
-                jsast::index(v.clone(), jsast::num(child.field_idx as f64))
-            } else {
-                jsast::member(
-                    v.clone(),
-                    child
-                        .js_key_name
-                        .clone()
-                        .unwrap_or_else(|| format!("_{}", child.field_idx)),
-                )
+            let raw = match &child.key {
+                SoaFieldKey::TuplePos(pos) => jsast::index(v.clone(), jsast::num(*pos as f64)),
+                SoaFieldKey::StructProp(prop) => jsast::member(v.clone(), prop.clone()),
             };
             match &child.kind {
-                SoaChildKind::Leaf { col_idx } => {
+                &SoaChildKind::Leaf { col_idx } => {
                     let val = if bind_reads {
                         let (bind, id) = self.temp(raw);
                         stmts.push(bind);
@@ -502,12 +509,12 @@ impl<'a> JsCx<'a> {
                     } else {
                         raw
                     };
-                    let rhs = if layout.fields[*col_idx].scalar.is_bool() {
+                    let rhs = if layout.fields[col_idx].scalar.is_bool() {
                         encode_bool(val)
                     } else {
                         val
                     };
-                    out.push((*col_idx, rhs));
+                    out.push((col_idx, rhs));
                 }
                 SoaChildKind::Nested(sub) => {
                     self.collect_agg_leaf_exprs(layout, sub, raw, bind_reads, stmts, out);
@@ -553,7 +560,7 @@ impl<'a> JsCx<'a> {
         for (col_idx, rhs) in leaves {
             let col_name = layout.fields[col_idx].col_name.clone();
             stmts.push(jsast::assign_stmt(
-                jsast::index(jsast::member(b.clone(), col_name), o.clone()),
+                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), o.clone()),
                 rhs,
             ));
         }
@@ -605,7 +612,10 @@ impl<'a> JsCx<'a> {
             // column-by-column reads/writes are safe even when `dst === src`!).
             for f in &layout.fields {
                 stmts.push(jsast::assign_stmt(
-                    jsast::index(jsast::member(db.clone(), f.col_name.clone()), doff.clone()),
+                    jsast::AssignTarget::index(
+                        jsast::member(db.clone(), f.col_name.clone()),
+                        doff.clone(),
+                    ),
                     jsast::index(jsast::member(sb.clone(), f.col_name.clone()), soff.clone()),
                 ));
             }
@@ -670,15 +680,25 @@ impl<'a> JsCx<'a> {
                 let (ab, ao) = self.soa_unpack_slot_stmts(a_expr, &mut stmts);
                 let b_expr = self.expr_of(*b_v)?;
                 let (bb, bo) = self.soa_unpack_slot_stmts(b_expr, &mut stmts);
-                let (_, tmp) = self.temp(jsast::undefined());
+                let tmp_name = self.alloc_temp();
+                let tmp = jsast::id(tmp_name.clone());
                 for f in &layout.fields {
-                    let a_elem =
-                        jsast::index(jsast::member(ab.clone(), f.col_name.clone()), ao.clone());
-                    let b_elem =
-                        jsast::index(jsast::member(bb.clone(), f.col_name.clone()), bo.clone());
-                    stmts.push(jsast::assign_stmt(tmp.clone(), a_elem.clone()));
-                    stmts.push(jsast::assign_stmt(a_elem, b_elem.clone()));
-                    stmts.push(jsast::assign_stmt(b_elem, tmp.clone()));
+                    let a_col = jsast::member(ab.clone(), f.col_name.clone());
+                    let b_col = jsast::member(bb.clone(), f.col_name.clone());
+                    let a_elem = jsast::index(a_col.clone(), ao.clone());
+                    let b_elem = jsast::index(b_col.clone(), bo.clone());
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(tmp_name.clone()),
+                        a_elem,
+                    ));
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(a_col, ao.clone()),
+                        b_elem,
+                    ));
+                    stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(b_col, bo.clone()),
+                        tmp.clone(),
+                    ));
                 }
                 Ok(Some(Lowered::Done(stmts)))
             }
@@ -769,7 +789,8 @@ impl<'a> JsCx<'a> {
             };
             let b = self.bind_temp_if_needed(buf_raw, &mut setup);
             let off_is_zero = is_zero_num(&off_raw);
-            let (bl, l) = self.temp(off_raw);
+            let (bl, l_name) = self.temp_var(off_raw);
+            let l = jsast::id(l_name.clone());
             setup.push(bl);
             let r_init = if off_is_zero {
                 jsast::binary(BinOp::Sub, len_raw, jsast::num(1))
@@ -780,26 +801,37 @@ impl<'a> JsCx<'a> {
                     jsast::num(1),
                 )
             };
-            let (br, r) = self.temp(r_init);
+            let (br, r_name) = self.temp_var(r_init);
+            let r = jsast::id(r_name.clone());
             setup.push(br);
-            let (_, tmp) = self.temp(jsast::undefined());
+            let tmp_name = self.alloc_temp();
+            let tmp = jsast::id(tmp_name.clone());
             let mut body = Vec::with_capacity(layout.fields.len() * 3 + 2);
             for f in &layout.fields {
                 let col = jsast::member(b.clone(), f.col_name.clone());
                 let cl = jsast::index(col.clone(), l.clone());
-                let cr = jsast::index(col, r.clone());
-                body.push(jsast::assign_stmt(tmp.clone(), cl.clone()));
-                body.push(jsast::assign_stmt(cl, cr.clone()));
-                body.push(jsast::assign_stmt(cr, tmp.clone()));
+                let cr = jsast::index(col.clone(), r.clone());
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(tmp_name.clone()),
+                    cl,
+                ));
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(col.clone(), l.clone()),
+                    cr,
+                ));
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(col, r.clone()),
+                    tmp.clone(),
+                ));
             }
             body.push(jsast::expr_stmt(jsast::compound_assign(
                 CompoundOp::Add,
-                l.clone(),
+                jsast::AssignTarget::ident(l_name),
                 jsast::num(1),
             )));
             body.push(jsast::expr_stmt(jsast::compound_assign(
                 CompoundOp::Sub,
-                r.clone(),
+                jsast::AssignTarget::ident(r_name),
                 jsast::num(1),
             )));
             setup.push(jsast::while_(jsast::binary(BinOp::Lt, l, r), body));
@@ -845,33 +877,47 @@ impl<'a> JsCx<'a> {
             setup.push(bn);
             id
         };
-        let (bl, l) = self.temp(ao);
+        let (bl, l_name) = self.temp_var(ao);
+        let l = jsast::id(l_name.clone());
         setup.push(bl);
         let (bend, end) = self.temp(jsast::binary(BinOp::Add, l.clone(), n.clone()));
         setup.push(bend);
-        let (br, r) = self.temp(jsast::binary(
+        let (br, r_name) = self.temp_var(jsast::binary(
             BinOp::Sub,
             jsast::binary(BinOp::Add, bo, n),
             jsast::num(1),
         ));
+        let r = jsast::id(r_name.clone());
         setup.push(br);
-        let (_, tmp) = self.temp(jsast::undefined());
+        let tmp_name = self.alloc_temp();
+        let tmp = jsast::id(tmp_name.clone());
         let mut body = Vec::with_capacity(layout.fields.len() * 3 + 2);
         for f in &layout.fields {
-            let al = jsast::index(jsast::member(ab.clone(), f.col_name.clone()), l.clone());
-            let br_elem = jsast::index(jsast::member(bb.clone(), f.col_name.clone()), r.clone());
-            body.push(jsast::assign_stmt(tmp.clone(), al.clone()));
-            body.push(jsast::assign_stmt(al, br_elem.clone()));
-            body.push(jsast::assign_stmt(br_elem, tmp.clone()));
+            let a_col = jsast::member(ab.clone(), f.col_name.clone());
+            let b_col = jsast::member(bb.clone(), f.col_name.clone());
+            let al = jsast::index(a_col.clone(), l.clone());
+            let br_elem = jsast::index(b_col.clone(), r.clone());
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(tmp_name.clone()),
+                al,
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(a_col, l.clone()),
+                br_elem,
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(b_col, r.clone()),
+                tmp.clone(),
+            ));
         }
         body.push(jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Add,
-            l.clone(),
+            jsast::AssignTarget::ident(l_name),
             jsast::num(1),
         )));
         body.push(jsast::expr_stmt(jsast::compound_assign(
             CompoundOp::Sub,
-            r,
+            jsast::AssignTarget::ident(r_name),
             jsast::num(1),
         )));
         setup.push(jsast::while_(jsast::binary(BinOp::Lt, l, end), body));
@@ -900,7 +946,7 @@ impl<'a> JsCx<'a> {
         let val_expr = self.expr_of(*val_v)?;
 
         // Extract field fill values before mutating `v` (peeking through nested literals).
-        let mut leaf_pairs: Vec<(usize, Expr)> = Vec::with_capacity(layout.fields.len());
+        let mut leaf_pairs: Vec<(SoaColIdx, Expr)> = Vec::with_capacity(layout.fields.len());
         self.collect_agg_leaf_exprs(
             layout,
             &layout.root,
@@ -947,7 +993,10 @@ impl<'a> JsCx<'a> {
             jsast::binary(BinOp::Gt, nl.clone(), ol),
             grow_body,
         ));
-        setup.push(jsast::assign_stmt(jsast::member(v, "len"), nl));
+        setup.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(v, "len"),
+            nl,
+        ));
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -1133,13 +1182,16 @@ impl<'a> JsCx<'a> {
         let (bb, b) = self.temp(alloc_expr);
         setup.push(bb);
         match arr_expr {
-            Expr::Array(items) if items.len() == len as usize => {
+            Expr::Array(items)
+                if items.len() == len as usize
+                    && !items.iter().any(jsast::ArgOrElem::is_spread) =>
+            {
                 for (i, item) in items.into_iter().enumerate() {
                     setup.extend(self.soa_write_elem(
                         layout,
                         b.clone(),
                         jsast::num(i as f64),
-                        item,
+                        item.into_expr(),
                     )?);
                 }
             }
@@ -1156,7 +1208,8 @@ impl<'a> JsCx<'a> {
                         )?);
                     }
                 } else {
-                    let (bi, i) = self.temp(jsast::num(0));
+                    let (bi, i_name) = self.temp_var(jsast::num(0));
+                    let i = jsast::id(i_name.clone());
                     setup.push(bi);
                     let mut body = self.soa_write_elem(
                         layout,
@@ -1166,7 +1219,7 @@ impl<'a> JsCx<'a> {
                     )?;
                     body.push(jsast::expr_stmt(jsast::compound_assign(
                         CompoundOp::Add,
-                        i.clone(),
+                        jsast::AssignTarget::ident(i_name),
                         jsast::num(1),
                     )));
                     setup.push(jsast::while_(
@@ -1322,7 +1375,8 @@ impl<'a> JsCx<'a> {
                 let val_expr = self.expr_of(*val_v)?;
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
-                let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                let (bb, b_name) = self.temp_var(jsast::member(v.clone(), "buf"));
+                let b = jsast::id(b_name.clone());
                 setup.push(bb);
                 setup.push(jsast::if_(
                     jsast::binary(
@@ -1331,13 +1385,13 @@ impl<'a> JsCx<'a> {
                         jsast::member(jsast::member(b.clone(), "f0"), "length"),
                     ),
                     vec![jsast::assign_stmt(
-                        b.clone(),
+                        jsast::AssignTarget::ident(b_name),
                         jsast::call(jsast::id(layout.grow_name.as_str()), vec![v.clone()]),
                     )],
                 ));
                 setup.extend(self.soa_write_elem(layout, b.clone(), l.clone(), val_expr)?);
                 setup.push(jsast::assign_stmt(
-                    jsast::member(v, "len"),
+                    jsast::AssignTarget::member(v, "len"),
                     jsast::binary(BinOp::Add, l.clone(), jsast::num(1)),
                 ));
                 if !is_mut {
@@ -1366,8 +1420,7 @@ impl<'a> JsCx<'a> {
         let ret_ty = self.ty_of(res)?;
         let peeled_ret = table.peeled(ret_ty);
         let Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         }) = table.get(peeled_ret).map(|d| &d.kind)
         else {
@@ -1393,7 +1446,8 @@ impl<'a> JsCx<'a> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
-        let (_, res_id) = self.temp(jsast::undefined());
+        let res_name = self.alloc_temp();
+        let res_id = jsast::id(res_name.clone());
 
         let mut some_body = Vec::new();
         let (bl, l) = self.temp(jsast::binary(
@@ -1403,7 +1457,7 @@ impl<'a> JsCx<'a> {
         ));
         some_body.push(bl);
         some_body.push(jsast::assign_stmt(
-            jsast::member(v.clone(), "len"),
+            jsast::AssignTarget::member(v.clone(), "len"),
             l.clone(),
         ));
         let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
@@ -1417,11 +1471,17 @@ impl<'a> JsCx<'a> {
         else {
             return Ok(None);
         };
-        some_body.push(jsast::assign_stmt(res_id.clone(), some_expr));
+        some_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_name.clone()),
+            some_expr,
+        ));
 
         setup.push(jsast::if_else(
             jsast::binary(BinOp::StrictEq, jsast::member(v, "len"), jsast::num(0)),
-            vec![jsast::assign_stmt(res_id.clone(), none_expr)],
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(res_name),
+                none_expr,
+            )],
             some_body,
         ));
         Ok(Some(Lowered::Value(setup, res_id)))
@@ -1624,7 +1684,7 @@ pub fn needed_helper_items(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for layout in plan.layouts.values() {
+    for layout in plan.layouts().values() {
         let needed = SoaNeededHelpers::for_layout(layout, referenced);
         emit_soa_alloc_helpers(layout, &needed, existing, &mut out);
         emit_soa_capacity_helpers(layout, &needed, existing, &mut out);
@@ -2027,6 +2087,8 @@ fn emit_soa_copy_helper(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use std::num::NonZeroU64;
+
     use mires_jsast::ptr::{BUF, OFF};
     use rcgjs_object::item::JsName;
     use rcgjs_object::jir::types::TypeId;
@@ -2035,8 +2097,11 @@ mod tests {
         emit_soa_alloc_helpers, emit_soa_capacity_helpers, emit_soa_copy_helper, soa_packed_layout,
         soa_scalar_bytes, SoaNeededHelpers,
     };
+    use rcgjs_object::index_vec::Idx;
+
     use crate::plan::soa_vec::{
-        SoaAggregate, SoaChild, SoaChildKind, SoaField, SoaLayout, SoaScalar,
+        SoaAggregate, SoaAggregateKind, SoaChild, SoaChildKind, SoaColIdx, SoaField, SoaFieldKey,
+        SoaFields, SoaLayout, SoaScalar,
     };
 
     fn flat_root(ty: TypeId, specs: &[(&str, TypeId)]) -> SoaAggregate {
@@ -2046,15 +2111,16 @@ mod tests {
             field_to_child.insert(i as u32, i);
             children.push(SoaChild {
                 field_idx: i as u32,
-                js_key_name: Some(name.to_owned()),
+                key: SoaFieldKey::StructProp(name.to_owned()),
                 ty: fty,
-                kind: SoaChildKind::Leaf { col_idx: i },
+                kind: SoaChildKind::Leaf {
+                    col_idx: SoaColIdx::new(i),
+                },
             });
         }
         SoaAggregate {
             ty,
-            is_tuple: false,
-            total_fields: specs.len(),
+            kind: SoaAggregateKind::Struct,
             children,
             field_to_child,
         }
@@ -2065,7 +2131,7 @@ mod tests {
         let layout = SoaLayout {
             elem_ty: TypeId(1),
             root: flat_root(TypeId(1), &[("sym", TypeId(2)), ("freq", TypeId(3))]),
-            fields: vec![
+            fields: SoaFields::from(vec![
                 SoaField {
                     field_path: vec![0],
                     col_name: "f0".to_owned(),
@@ -2080,8 +2146,8 @@ mod tests {
                     scalar: SoaScalar::U32,
                     non_zero_zeroed: None,
                 },
-            ],
-            elem_size: 8,
+            ]),
+            elem_size: NonZeroU64::new(8).expect("non-zero"),
             min_cap: 4,
             max_elems: 1_000_000,
             id: 0,
@@ -2125,7 +2191,7 @@ mod tests {
     #[test]
     fn soa_alloc_and_shrink_pack_mixed_columns_into_single_aligned_array_buffer() {
         // Deliberately unsorted field declaration order: Bool (1), U16 (2), F64 (8), SmiU32 (4).
-        let fields = vec![
+        let fields = SoaFields::from(vec![
             SoaField {
                 field_path: vec![0],
                 col_name: "f0".to_owned(),
@@ -2154,7 +2220,7 @@ mod tests {
                 scalar: SoaScalar::SmiU32,
                 non_zero_zeroed: None,
             },
-        ];
+        ]);
         let layout = SoaLayout {
             elem_ty: TypeId(1),
             root: flat_root(
@@ -2167,7 +2233,7 @@ mod tests {
                 ],
             ),
             fields,
-            elem_size: 16,
+            elem_size: NonZeroU64::new(16).expect("non-zero"),
             min_cap: 4,
             max_elems: 2_147_483_647 / 16,
             id: 0,

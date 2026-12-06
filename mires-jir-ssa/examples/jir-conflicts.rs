@@ -29,12 +29,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use mires_jir_ssa::conflict::{self, DiffCause};
+use mires_jir_ssa::conflict::{self, BodyHashes, DiffCause};
 use rcgjs_object::jir::origin::OriginTable;
 use rcgjs_object::jir::semantic::Body;
 use rcgjs_object::jir::summary::{merge_headers, ItemSummary, NormalizedBody};
 use rcgjs_object::jir::Hash128;
-use rcgjs_object::object::{self, Object};
+use rcgjs_object::object::{self, RawObject};
 
 fn main() {
     let mut limit = 20usize;
@@ -69,7 +69,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mut objects: Vec<(String, Object)> = Vec::new();
+    let mut objects: Vec<(String, RawObject)> = Vec::new();
     for path in &paths {
         match std::fs::read(path) {
             Ok(bytes) => load(path, &bytes, &mut objects),
@@ -163,7 +163,7 @@ fn main() {
 }
 
 /// Reads one file into `objects`: an `ar` archive contributes each of its rcgjs members.
-fn load(path: &str, bytes: &[u8], objects: &mut Vec<(String, Object)>) {
+fn load(path: &str, bytes: &[u8], objects: &mut Vec<(String, RawObject)>) {
     let label = Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -182,7 +182,7 @@ fn load(path: &str, bytes: &[u8], objects: &mut Vec<(String, Object)>) {
     read_into(&label, bytes, objects);
 }
 
-fn read_into(label: &str, bytes: &[u8], objects: &mut Vec<(String, Object)>) {
+fn read_into(label: &str, bytes: &[u8], objects: &mut Vec<(String, RawObject)>) {
     if !object::is_object(bytes) {
         return;
     }
@@ -208,13 +208,13 @@ struct Group {
     cause: Option<DiffCause>,
     /// The first field the two representative normal forms disagree about.
     difference: Option<String>,
-    blob_hashes: Vec<Hash128>,
-    normalized_hashes: Vec<Hash128>,
+    /// Paired `(blob, normalized)` hashes aligned 1:1 with `entries`, once decoded and normalized.
+    hashes: Vec<Option<BodyHashes>>,
     paths: Vec<String>,
 }
 
 /// Every item, by JavaScript name, in object then item order.
-fn group(objects: &[(String, Object)]) -> Vec<Group> {
+fn group(objects: &[(String, RawObject)]) -> Vec<Group> {
     let mut table: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
     for (object_index, (_, object)) in objects.iter().enumerate() {
         for (item_index, summary) in object.summaries.iter().enumerate() {
@@ -235,19 +235,18 @@ fn group(objects: &[(String, Object)]) -> Vec<Group> {
             verdict: "identical",
             cause: None,
             difference: None,
-            blob_hashes: Vec::new(),
-            normalized_hashes: Vec::new(),
+            hashes: Vec::new(),
             paths: Vec::new(),
         })
         .collect()
 }
 
-fn summary_of(objects: &[(String, Object)], entry: Entry) -> &ItemSummary {
+fn summary_of(objects: &[(String, RawObject)], entry: Entry) -> &ItemSummary {
     &objects[entry.object].1.summaries[entry.item]
 }
 
 /// Decides what a group of same-named items is, decoding only what it has to.
-fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
+fn judge(objects: &[(String, RawObject)], mut group: Group) -> Group {
     let summaries: Vec<&ItemSummary> = group
         .entries
         .iter()
@@ -268,15 +267,15 @@ fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
         return group;
     }
 
-    group.blob_hashes = summaries
+    let blob_hashes: Vec<Hash128> = summaries
         .iter()
-        .filter_map(|summary| summary.body_hash)
+        .filter_map(|summary| summary.body_hash())
         .collect();
-    if group.blob_hashes.len() < 2 {
+    if blob_hashes.len() < 2 {
         group.verdict = "no-body";
         return group;
     }
-    let mut distinct = group.blob_hashes.clone();
+    let mut distinct = blob_hashes;
     distinct.sort();
     distinct.dedup();
     if distinct.len() == 1 {
@@ -285,12 +284,12 @@ fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
     }
 
     // The bytes differ. Decode and normalize; only then is there something to say.
-    let mut bodies: Vec<(Entry, Body, OriginTable)> = Vec::new();
-    for entry in &group.entries {
+    let mut bodies: Vec<(usize, Entry, Body, OriginTable)> = Vec::new();
+    for (entry_index, entry) in group.entries.iter().enumerate() {
         let (_, object) = &objects[entry.object];
         let summary = &object.summaries[entry.item];
         match object.decode_verified(summary) {
-            Ok(Some((body, origins))) => bodies.push((*entry, body, origins)),
+            Ok(Some((body, origins))) => bodies.push((entry_index, *entry, body, origins)),
             Ok(None) => {}
             Err(err) => {
                 group.verdict = "different";
@@ -302,28 +301,37 @@ fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
     }
     let normalized: Vec<NormalizedBody> = bodies
         .iter()
-        .map(|(entry, body, _)| NormalizedBody::of(body, &objects[entry.object].1.interns))
+        .map(|(_, entry, body, _)| NormalizedBody::of(body, &objects[entry.object].1.interns))
         .collect();
-    group.normalized_hashes = normalized.iter().map(NormalizedBody::hash).collect();
+    let normalized_hashes: Vec<Hash128> = normalized.iter().map(NormalizedBody::hash).collect();
+    group.hashes = vec![None; group.entries.len()];
+    for ((entry_index, entry, _, _), &normalized_hash) in bodies.iter().zip(&normalized_hashes) {
+        if let Some(blob) = summary_of(objects, *entry).body_hash() {
+            group.hashes[*entry_index] = Some(BodyHashes {
+                blob,
+                normalized: normalized_hash,
+            });
+        }
+    }
     group.paths = group
         .entries
         .iter()
         .map(|entry| item_path(objects, *entry))
         .collect();
 
-    let mut distinct = group.normalized_hashes.clone();
+    let mut distinct = normalized_hashes.clone();
     distinct.sort();
     distinct.dedup();
     if distinct.len() == 1 {
         group.verdict = "normalized-identical";
         // The writer must have reached the same conclusion, or the index lies about the body.
-        for (index, entry) in group.entries.iter().enumerate() {
-            let stored = summary_of(objects, *entry).semantic_hash;
-            if stored.is_some() && stored != Some(group.normalized_hashes[index]) {
+        for ((_, entry, _, _), &normalized_hash) in bodies.iter().zip(&normalized_hashes) {
+            let stored = summary_of(objects, *entry).semantic_hash();
+            if stored.is_some() && stored != Some(normalized_hash) {
                 group.difference = Some(format!(
                     "summary says {} and the body normalizes to {}",
                     stored.unwrap_or_default(),
-                    group.normalized_hashes[index]
+                    normalized_hash
                 ));
             }
         }
@@ -331,17 +339,15 @@ fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
     }
 
     // Two representatives: the one the merge rule would keep, and the first that differs from it.
-    let keep = group
-        .normalized_hashes
+    let keep = normalized_hashes
         .iter()
         .enumerate()
         .min_by_key(|(_, hash)| **hash)
         .map(|(index, _)| index)
         .unwrap_or(0);
-    let other = group
-        .normalized_hashes
+    let other = normalized_hashes
         .iter()
-        .position(|hash| *hash != group.normalized_hashes[keep])
+        .position(|hash| *hash != normalized_hashes[keep])
         .unwrap_or(0);
     group.verdict = "different";
     group.difference = Some(
@@ -351,13 +357,13 @@ fn judge(objects: &[(String, Object)], mut group: Group) -> Group {
     group.cause = Some(conflict::cause(
         &normalized[keep],
         &normalized[other],
-        Some((&bodies[keep].2, &bodies[other].2)),
+        Some((&bodies[keep].3, &bodies[other].3)),
     ));
     group
 }
 
 /// The item's path as its origin table records it, prefixed by the object it came from.
-fn item_path(objects: &[(String, Object)], entry: Entry) -> String {
+fn item_path(objects: &[(String, RawObject)], entry: Entry) -> String {
     let (label, object) = &objects[entry.object];
     let summary = &object.summaries[entry.item];
     let path = object
@@ -369,19 +375,20 @@ fn item_path(objects: &[(String, Object)], entry: Entry) -> String {
     format!("{label} :: {path}")
 }
 
-fn print_group(objects: &[(String, Object)], group: &Group) {
+fn print_group(objects: &[(String, RawObject)], group: &Group) {
     println!("  {}", group.name);
     for (index, entry) in group.entries.iter().enumerate() {
         let summary = summary_of(objects, *entry);
-        let blob = summary
-            .body_hash
-            .map(|hash| hash.to_string())
-            .unwrap_or_else(|| "-".to_owned());
-        let normalized = group
-            .normalized_hashes
-            .get(index)
-            .map(Hash128::to_string)
-            .unwrap_or_else(|| "-".to_owned());
+        let (blob, normalized) = match group.hashes.get(index).copied().flatten() {
+            Some(hashes) => (hashes.blob.to_string(), hashes.normalized.to_string()),
+            None => (
+                summary
+                    .body_hash()
+                    .map(|hash| hash.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
+                "-".to_owned(),
+            ),
+        };
         let path = group
             .paths
             .get(index)

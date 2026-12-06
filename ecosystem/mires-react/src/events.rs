@@ -14,32 +14,32 @@ use mires::{js_bindings, js_opaque, HostHandle, HostValue, JsFn, JsValue};
 /// Base React synthetic event handle (`React.SyntheticEvent`).
 #[js_opaque(ts = "React.SyntheticEvent")]
 #[derive(Clone, Copy)]
-pub struct SyntheticEvent(pub HostHandle);
+pub struct SyntheticEvent(HostHandle);
 
 /// React mouse event handle (`React.MouseEvent`).
 #[js_opaque(ts = "React.MouseEvent", extends = SyntheticEvent)]
 #[derive(Clone, Copy)]
-pub struct MouseEvent(pub HostHandle);
+pub struct MouseEvent(HostHandle);
 
 /// React form input change event handle (`React.ChangeEvent<HTMLInputElement>`).
 #[js_opaque(ts = "React.ChangeEvent<HTMLInputElement>", extends = SyntheticEvent)]
 #[derive(Clone, Copy)]
-pub struct ChangeEvent(pub HostHandle);
+pub struct ChangeEvent(HostHandle);
 
 /// React form submission/reset event handle (`React.FormEvent`).
 #[js_opaque(ts = "React.FormEvent", extends = SyntheticEvent)]
 #[derive(Clone, Copy)]
-pub struct FormEvent(pub HostHandle);
+pub struct FormEvent(HostHandle);
 
 /// React keyboard event handle (`React.KeyboardEvent`).
 #[js_opaque(ts = "React.KeyboardEvent", extends = SyntheticEvent)]
 #[derive(Clone, Copy)]
-pub struct KeyboardEvent(pub HostHandle);
+pub struct KeyboardEvent(HostHandle);
 
 /// React focus/blur event handle (`React.FocusEvent`).
 #[js_opaque(ts = "React.FocusEvent", extends = SyntheticEvent)]
 #[derive(Clone, Copy)]
-pub struct FocusEvent(pub HostHandle);
+pub struct FocusEvent(HostHandle);
 
 macro_rules! impl_synthetic_event_methods {
     ($($ty:ty),* $(,)?) => {

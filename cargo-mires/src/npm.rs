@@ -70,6 +70,14 @@ fn is_none_or_empty_map(map: &Option<&BTreeMap<String, String>>) -> bool {
     map.is_none_or(BTreeMap::is_empty)
 }
 
+/// Mutually exclusive `"import"` (ESM) vs `"default"` (script) package export target.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum EntryCondition {
+    Import(String),
+    Default(String),
+}
+
 /// Conditional exports for `"."` and `"./<chunk>"` subpaths.
 ///
 /// `types` is placed first because TypeScript's `node16`/`bundler` module resolution
@@ -78,25 +86,16 @@ fn is_none_or_empty_map(map: &Option<&BTreeMap<String, String>>) -> bool {
 struct ExportConditions {
     #[serde(skip_serializing_if = "Option::is_none")]
     types: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    import: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    default: Option<String>,
+    #[serde(flatten)]
+    entry: EntryCondition,
 }
 
 fn conditions_for(format: OutputFormat, entry: String, dts: Option<String>) -> ExportConditions {
-    match format {
-        OutputFormat::Esm => ExportConditions {
-            types: dts,
-            import: Some(entry),
-            default: None,
-        },
-        OutputFormat::Script => ExportConditions {
-            types: dts,
-            import: None,
-            default: Some(entry),
-        },
-    }
+    let entry = match format {
+        OutputFormat::Esm => EntryCondition::Import(entry),
+        OutputFormat::Script => EntryCondition::Default(entry),
+    };
+    ExportConditions { types: dts, entry }
 }
 
 /// Render a deterministic, pretty-printed `package.json` string (with trailing newline).

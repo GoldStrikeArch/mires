@@ -7,8 +7,8 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
 use crate::{
-    js_bindings, native_promise_from_future, on_settled, promise_from_future, task, HostHandle,
-    HostValue, JsValue,
+    js_bindings, native_promise_from_future, on_settled, promise_from_future, task, HostCallReturn,
+    HostHandle, HostReturn, HostValue, JsValue,
 };
 
 /// A native JavaScript `Promise`.
@@ -131,9 +131,37 @@ impl<T> TypedPromise<T> {
         self.inner
     }
 
-    /// Converts a Rust future into a [`TypedPromise<T>`].
+    /// Converts a Rust future producing `Result<T, JsValue>` into a [`TypedPromise<T>`].
+    ///
+    /// Unlike [`from_raw_future`](Self::from_raw_future), this enforces at compile time that the
+    /// resolved Rust value matches `T` (`()` or any [`HostValue`]).
+    ///
+    /// ```compile_fail
+    /// use mires_js::{JsValue, TypedPromise};
+    ///
+    /// // Mismatched future output (`JsValue` instead of `i32`) is rejected at compile time.
+    /// let _bad: TypedPromise<i32> =
+    ///     TypedPromise::from_future(async { Ok(JsValue::undefined()) });
+    /// ```
     #[must_use]
     pub fn from_future<F>(future: F) -> Self
+    where
+        T: HostReturn,
+        F: Future<Output = Result<T, JsValue>> + 'static,
+    {
+        Self::from_promise(Promise::from_future(async move {
+            future.await.map(HostReturn::into_js_value)
+        }))
+    }
+
+    /// Converts an already-erased Rust future producing `Result<JsValue, JsValue>` into a
+    /// [`TypedPromise<T>`] without checking that the resolved value matches `T`.
+    ///
+    /// Prefer [`from_future`](Self::from_future) in application code. This escape hatch exists for
+    /// macro-generated export wrappers that marshal `T` to a host [`JsValue`] before resolving the
+    /// promise.
+    #[must_use]
+    pub fn from_raw_future<F>(future: F) -> Self
     where
         F: Future<Output = Result<JsValue, JsValue>> + 'static,
     {
@@ -144,6 +172,36 @@ impl<T> TypedPromise<T> {
     #[must_use]
     pub fn as_value(self) -> JsValue {
         self.inner.as_value()
+    }
+}
+
+/// A typed host Promise or thenable as a Rust future, returned by [`TypedPromise::into_future`].
+pub struct TypedPromiseFuture<T> {
+    inner: PromiseFuture,
+    _marker: core::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: HostCallReturn> Future for TypedPromiseFuture<T> {
+    type Output = Result<T, JsValue>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.get_mut().inner).poll(context) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(value)) => Poll::Ready(T::try_from_js_value(value)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
+impl<T: HostCallReturn> IntoFuture for TypedPromise<T> {
+    type Output = Result<T, JsValue>;
+    type IntoFuture = TypedPromiseFuture<T>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        TypedPromiseFuture {
+            inner: await_promise(self.as_value()),
+            _marker: core::marker::PhantomData,
+        }
     }
 }
 
@@ -175,7 +233,7 @@ js_bindings! {
 
 /// How far a host value has settled.
 enum PromiseState {
-    Fresh,
+    Fresh(JsValue),
     Waiting(Waker),
     Settled(Result<JsValue, JsValue>),
     Done,
@@ -183,7 +241,6 @@ enum PromiseState {
 
 /// A host Promise or thenable as a Rust future.
 pub struct PromiseFuture {
-    value: JsValue,
     state: Rc<Cell<PromiseState>>,
 }
 
@@ -205,12 +262,12 @@ fn poll_promise_state<S>(
     subscribe: S,
 ) -> Poll<Result<JsValue, JsValue>>
 where
-    S: FnOnce(Rc<Cell<PromiseState>>) -> Result<(), JsValue>,
+    S: FnOnce(JsValue, Rc<Cell<PromiseState>>) -> Result<(), JsValue>,
 {
     match state_cell.replace(PromiseState::Done) {
-        PromiseState::Fresh => {
+        PromiseState::Fresh(value) => {
             state_cell.set(PromiseState::Waiting(context.waker().clone()));
-            if let Err(error) = subscribe(Rc::clone(state_cell)) {
+            if let Err(error) = subscribe(value, Rc::clone(state_cell)) {
                 state_cell.set(PromiseState::Done);
                 return Poll::Ready(Err(error));
             }
@@ -231,8 +288,7 @@ impl Future for PromiseFuture {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let me = self.get_mut();
-        let value = me.value;
-        poll_promise_state(&me.state, context, |shared| {
+        poll_promise_state(&me.state, context, |value, shared| {
             crate::try_host(|| {
                 let shared = Rc::clone(&shared);
                 on_settled(value, move |settled, ok| {
@@ -254,8 +310,7 @@ impl Future for PromiseFuture {
 #[must_use]
 pub fn await_promise(value: JsValue) -> PromiseFuture {
     PromiseFuture {
-        value,
-        state: Rc::new(Cell::new(PromiseState::Fresh)),
+        state: Rc::new(Cell::new(PromiseState::Fresh(value))),
     }
 }
 
@@ -468,22 +523,25 @@ mod tests {
 
     #[test]
     fn promise_future_updates_waker_and_resolves_once() {
-        let state = Rc::new(Cell::new(PromiseState::Fresh));
+        let state = Rc::new(Cell::new(PromiseState::Fresh(JsValue::from_raw(5))));
         let w1 = CountWake::new();
         let w2 = CountWake::new();
         let mut subscribed = None;
+        let mut seen_value = None;
 
         let poll1 = with_local_context(&w1, |cx| {
-            poll_promise_state(&state, cx, |shared| {
+            poll_promise_state(&state, cx, |value, shared| {
+                seen_value = Some(value.raw());
                 subscribed = Some(shared);
                 Ok(())
             })
         });
         assert!(poll1.is_pending());
+        assert_eq!(seen_value, Some(5));
 
         // Re-poll with a new waker before settlement replaces the stored waker.
         let poll2 = with_local_context(&w2, |cx| {
-            poll_promise_state(&state, cx, |_| unreachable!("must not resubscribe"))
+            poll_promise_state(&state, cx, |_, _| unreachable!("must not resubscribe"))
         });
         assert!(poll2.is_pending());
 
@@ -497,7 +555,7 @@ mod tests {
         assert_eq!(w2.count(), 1);
 
         let poll3 = with_local_context(&w2, |cx| {
-            poll_promise_state(&state, cx, |_| unreachable!("must not resubscribe"))
+            poll_promise_state(&state, cx, |_, _| unreachable!("must not resubscribe"))
         });
         match poll3 {
             Poll::Ready(Ok(value)) => assert_eq!(value.raw(), 42),
@@ -507,12 +565,12 @@ mod tests {
 
     #[test]
     fn promise_future_delivers_rejection() {
-        let state = Rc::new(Cell::new(PromiseState::Fresh));
+        let state = Rc::new(Cell::new(PromiseState::Fresh(JsValue::from_raw(3))));
         let wake = CountWake::new();
         let mut subscribed = None;
 
         assert!(with_local_context(&wake, |cx| {
-            poll_promise_state(&state, cx, |shared| {
+            poll_promise_state(&state, cx, |_, shared| {
                 subscribed = Some(shared);
                 Ok(())
             })
@@ -523,7 +581,7 @@ mod tests {
         assert_eq!(wake.count(), 1);
 
         let poll2 = with_local_context(&wake, |cx| {
-            poll_promise_state(&state, cx, |_| unreachable!("must not resubscribe"))
+            poll_promise_state(&state, cx, |_, _| unreachable!("must not resubscribe"))
         });
         match poll2 {
             Poll::Ready(Err(error)) => assert_eq!(error.raw(), 7),
@@ -534,12 +592,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "PromiseFuture polled after completion")]
     fn promise_future_panics_when_polled_after_ready() {
-        let state = Rc::new(Cell::new(PromiseState::Fresh));
+        let state = Rc::new(Cell::new(PromiseState::Fresh(JsValue::from_raw(1))));
         let wake = CountWake::new();
         let mut subscribed = None;
 
         let _ = with_local_context(&wake, |cx| {
-            poll_promise_state(&state, cx, |shared| {
+            poll_promise_state(&state, cx, |_, shared| {
                 subscribed = Some(shared);
                 Ok(())
             })
@@ -547,21 +605,22 @@ mod tests {
         settle_promise_state(&subscribed.unwrap(), Ok(JsValue::from_raw(1)));
 
         assert!(
-            with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_| Ok(()))).is_ready()
+            with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_, _| Ok(())))
+                .is_ready()
         );
-        let _ = with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_| Ok(())));
+        let _ = with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_, _| Ok(())));
     }
 
     #[test]
     #[should_panic(expected = "PromiseFuture polled after completion")]
     fn promise_future_subscription_error_transitions_to_done() {
-        let state = Rc::new(Cell::new(PromiseState::Fresh));
+        let state = Rc::new(Cell::new(PromiseState::Fresh(JsValue::from_raw(2))));
         let wake = CountWake::new();
         let mut subscribed = None;
 
         // Simulate a thenable that invokes settlement synchronously and then throws.
         let poll1 = with_local_context(&wake, |cx| {
-            poll_promise_state(&state, cx, |shared| {
+            poll_promise_state(&state, cx, |_, shared| {
                 settle_promise_state(&shared, Ok(JsValue::from_raw(10)));
                 subscribed = Some(shared);
                 Err(JsValue::from_raw(55))
@@ -577,7 +636,7 @@ mod tests {
         assert_eq!(wake.count(), 1);
 
         // Polling again after subscription error must panic as poll-after-completion.
-        let _ = with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_| Ok(())));
+        let _ = with_local_context(&wake, |cx| poll_promise_state(&state, cx, |_, _| Ok(())));
     }
 
     #[test]
@@ -618,5 +677,27 @@ mod tests {
         assert_eq!(typed.into_promise().raw(), 123);
         let as_promise: Promise = cloned.into();
         assert_eq!(as_promise.raw(), 123);
+
+        // `PromiseFuture` holds only its shared state pointer once `Fresh(JsValue)` owns the value.
+        assert_eq!(
+            core::mem::size_of::<PromiseFuture>(),
+            core::mem::size_of::<Rc<Cell<PromiseState>>>()
+        );
+
+        fn check_typed_promise_futures(
+            p_unit: TypedPromise<()>,
+            p_i32: TypedPromise<i32>,
+            p_str: TypedPromise<crate::JsString>,
+        ) {
+            let _: TypedPromise<()> = TypedPromise::from_future(async { Ok(()) });
+            let _: TypedPromise<i32> = TypedPromise::from_future(async { Ok(42_i32) });
+            let _: TypedPromise<String> =
+                TypedPromise::from_raw_future(async { Ok(JsValue::undefined()) });
+            let _f_unit: TypedPromiseFuture<()> = p_unit.into_future();
+            let _f_i32: TypedPromiseFuture<i32> = p_i32.into_future();
+            let _f_str: TypedPromiseFuture<crate::JsString> = p_str.into_future();
+        }
+        let _keep: fn(TypedPromise<()>, TypedPromise<i32>, TypedPromise<crate::JsString>) =
+            check_typed_promise_futures;
     }
 }

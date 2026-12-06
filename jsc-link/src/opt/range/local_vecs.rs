@@ -13,17 +13,55 @@ use super::super::cfg::mask;
 use super::super::witness::LocalVecRoot;
 use super::{width_max, Analysis, Bound, LocalBoundedVecFact, LocalElemBound, Rel, Site};
 
-/// Tracks borrows, slices, element references, writes, loads, and escape disqualification for
-/// candidate local `Vec<u32|usize|u16|u8, Global>` roots.
+/// How a candidate local `Vec` root was initialized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VecInit {
+    /// Constructed empty (`Vec::new` / `with_capacity`), so no pre-existing zero elements exist.
+    Empty,
+    /// Constructed zero-filled (`vec![0; n]`) in `block`, requiring `len >= 1` for `< len`.
+    ZeroedAt(RBlockId),
+}
+
+/// Lifecycle state of a tracked local `Vec` root.
+enum VecRootState {
+    /// Non-escaping candidate initialized via `init`, accumulating every observed element write.
+    Tracked {
+        init: VecInit,
+        writes: Vec<LocalVecWrite>,
+    },
+    /// Disqualified from element-bound inference (escaped, non-unsigned, multi-stored, etc.).
+    Disqualified,
+}
+
+/// Mutually exclusive provenance role of an SSA value derived from a tracked local `Vec` root.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VecValueRole {
+    /// Direct borrow of the `Vec` (`&v` / `&mut v`).
+    RootBorrow(LocalVecRoot),
+    /// Slice view (`&[T]` / `&mut [T]`) derived from the `Vec`.
+    Slice(LocalVecRoot),
+    /// Element reference (`&T` / `&mut T`) indexed from the `Vec` or its slice.
+    ElemRef(LocalVecRoot),
+    /// Plain scalar element loaded via `Deref` of an [`Self::ElemRef`].
+    LoadedElem(LocalVecRoot),
+}
+
+impl VecValueRole {
+    /// Owning root if this value aliases the `Vec`'s storage (escaping it disqualifies the root);
+    /// `None` for plain copied scalar [`Self::LoadedElem`] values.
+    const fn aliasing_root(self) -> Option<LocalVecRoot> {
+        match self {
+            Self::RootBorrow(r) | Self::Slice(r) | Self::ElemRef(r) => Some(r),
+            Self::LoadedElem(_) => None,
+        }
+    }
+}
+
+/// Tracks candidate local `Vec<u32|usize|u16|u8, Global>` roots and derived value roles.
 #[derive(Default)]
 struct LocalVecTracker {
-    root_borrows: BTreeMap<ValueId, LocalVecRoot>,
-    slice_to_root: BTreeMap<ValueId, LocalVecRoot>,
-    elem_ref_to_root: BTreeMap<ValueId, LocalVecRoot>,
-    init_zeroed_block: BTreeMap<LocalVecRoot, (RBlockId, bool)>,
-    disq: BTreeSet<LocalVecRoot>,
-    root_writes: BTreeMap<LocalVecRoot, Vec<LocalVecWrite>>,
-    load_to_root: BTreeMap<ValueId, LocalVecRoot>,
+    roots: BTreeMap<LocalVecRoot, VecRootState>,
+    roles: BTreeMap<ValueId, VecValueRole>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,20 +72,51 @@ struct LocalVecWrite {
 }
 
 impl LocalVecTracker {
-    fn root_of(&self, v: ValueId) -> Option<LocalVecRoot> {
-        self.root_borrows
-            .get(&v)
-            .or_else(|| self.slice_to_root.get(&v))
-            .or_else(|| self.elem_ref_to_root.get(&v))
-            .copied()
+    fn is_disqualified(&self, root: LocalVecRoot) -> bool {
+        matches!(self.roots.get(&root), Some(VecRootState::Disqualified))
+    }
+
+    fn is_tracked(&self, root: LocalVecRoot) -> bool {
+        matches!(self.roots.get(&root), Some(VecRootState::Tracked { .. }))
+    }
+
+    fn track(&mut self, root: LocalVecRoot, init: VecInit) {
+        self.roots.insert(
+            root,
+            VecRootState::Tracked {
+                init,
+                writes: Vec::new(),
+            },
+        );
+    }
+
+    fn disqualify(&mut self, root: LocalVecRoot) {
+        self.roots.insert(root, VecRootState::Disqualified);
+    }
+
+    fn record_write(&mut self, root: LocalVecRoot, write: LocalVecWrite) {
+        if let Some(VecRootState::Tracked { writes, .. }) = self.roots.get_mut(&root) {
+            writes.push(write);
+        }
+    }
+
+    fn role(&self, v: ValueId) -> Option<VecValueRole> {
+        self.roles.get(&v).copied()
+    }
+
+    fn loaded_root(&self, v: ValueId) -> Option<LocalVecRoot> {
+        match self.role(v) {
+            Some(VecValueRole::LoadedElem(r)) => Some(r),
+            _ => None,
+        }
     }
 
     fn disqualify_value(&mut self, v: ValueId) {
-        if self.init_zeroed_block.contains_key(&LocalVecRoot::Value(v)) {
-            self.disq.insert(LocalVecRoot::Value(v));
+        if self.is_tracked(LocalVecRoot::Value(v)) {
+            self.disqualify(LocalVecRoot::Value(v));
         }
-        if let Some(r) = self.root_of(v) {
-            self.disq.insert(r);
+        if let Some(r) = self.role(v).and_then(VecValueRole::aliasing_root) {
+            self.disqualify(r);
         }
     }
 }
@@ -106,13 +175,12 @@ impl LocalVecProveCx<'_> {
         bound: LocalElemBound,
     ) -> bool {
         let ic = self.analysis.canon(inner);
-        let load_to_root = &self.tracker.load_to_root;
         // Co-inductive: copying from the same vec preserves its bound!
-        if load_to_root.get(&ic) == Some(&self_root) {
+        if self.tracker.loaded_root(ic) == Some(self_root) {
             return true;
         }
         // Loaded from another already-proven vec with the same `len_c`!
-        if let Some(&other_r) = load_to_root.get(&ic) {
+        if let Some(other_r) = self.tracker.loaded_root(ic) {
             if let Some(&(ol, ob)) = self.proven.get(&other_r) {
                 if ol == len_c
                     && matches!(
@@ -129,7 +197,7 @@ impl LocalVecProveCx<'_> {
                 }
             }
         }
-        let active_facts: Vec<usize> = self.analysis.entry_facts[block.0 as usize]
+        let active_facts: Vec<usize> = self.analysis.entry_facts[block]
             .iter()
             .copied()
             .chain(self.analysis.facts.iter().enumerate().filter_map(|(i, f)| {
@@ -137,7 +205,7 @@ impl LocalVecProveCx<'_> {
                     .then_some(i)
             }))
             .collect();
-        let active_ne: Vec<usize> = self.analysis.entry_ne_facts[block.0 as usize]
+        let active_ne: Vec<usize> = self.analysis.entry_ne_facts[block]
             .iter()
             .copied()
             .chain(self.analysis.ne_facts.iter().enumerate().filter_map(|(i, f)| {
@@ -150,12 +218,12 @@ impl LocalVecProveCx<'_> {
         if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
             self.analysis.def_kind(self.func, ic)
         {
-            let max = self.analysis.widths[ic.0 as usize].map_or(u128::MAX, width_max);
+            let max = self.analysis.widths[ic].map_or(u128::MAX, width_max);
             let c = mask(*bits, *bytes).min(max);
             let len_lo = self
                 .analysis
                 .interval_under(len_c, &active_facts, &active_ne)
-                .map_or(0, |iv| iv.lo);
+                .map_or(0, |iv| iv.lo());
             return match bound {
                 LocalElemBound::Lt => c < len_lo,
                 LocalElemBound::Le => c <= len_lo,
@@ -171,7 +239,7 @@ impl LocalVecProveCx<'_> {
                 self.analysis
                     .interval_under(len_c, &active_facts, &active_ne),
             ) {
-                if xiv.hi < liv.lo {
+                if xiv.hi() < liv.lo() {
                     return true;
                 }
             }
@@ -196,17 +264,17 @@ impl LocalVecProveCx<'_> {
                     {
                         let k = mask(*kb, *bytes);
                         let lc = self.analysis.canon(*l);
-                        if let Some(&or) = load_to_root.get(&lc) {
+                        if let Some(or) = self.tracker.loaded_root(lc) {
                             if let Some(&(ol, ob)) = self.proven.get(&or) {
                                 if ol == len_c {
                                     let liv =
                                         self.analysis.interval_under(lc, &active_facts, &active_ne);
                                     if (ob == LocalElemBound::Le
                                         && k == 1
-                                        && liv.is_some_and(|iv| iv.lo >= 1))
+                                        && liv.is_some_and(|iv| iv.lo() >= 1))
                                         || (ob == LocalElemBound::LePlusOne
                                             && k == 2
-                                            && liv.is_some_and(|iv| iv.lo >= 2))
+                                            && liv.is_some_and(|iv| iv.lo() >= 2))
                                     {
                                         return true;
                                     }
@@ -217,7 +285,7 @@ impl LocalVecProveCx<'_> {
                 }
             }
             // Or `x` is directly loaded from an already-proven `Lt` vec!
-            if let Some(&or) = load_to_root.get(&xc) {
+            if let Some(or) = self.tracker.loaded_root(xc) {
                 if self.proven.get(&or) == Some(&(len_c, LocalElemBound::Lt)) {
                     return true;
                 }
@@ -277,7 +345,7 @@ impl Analysis {
                 .and_then(|e| table.int_info(table.peeled(e)))
                 .is_some_and(|(signed, _)| !signed)
         };
-        let init_kind_of = |v: ValueId| -> Option<bool> {
+        let init_kind_of = |v: ValueId, block: RBlockId| -> Option<VecInit> {
             let cv = self.canon(v);
             match self.def_kind(func, cv) {
                 Some(OpKind::Call {
@@ -289,11 +357,11 @@ impl Analysis {
                             | StandardOperation::NativeVecWithCapacity,
                         ),
                     ..
-                }) => Some(true),
+                }) => Some(VecInit::Empty),
                 Some(OpKind::Call {
                     semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
                     ..
-                }) => Some(false),
+                }) => Some(VecInit::ZeroedAt(block)),
                 Some(OpKind::Call {
                     semantic: CallSemantic::Standard(StandardOperation::VecFromElem),
                     args,
@@ -304,16 +372,15 @@ impl Analysis {
                         Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
                     ) =>
                 {
-                    Some(false)
+                    Some(VecInit::ZeroedAt(block))
                 }
                 _ => None,
             }
         };
 
-        for (ci, cell) in func.cells.iter().enumerate() {
-            let cid = CellId(ci as u32);
+        for (cid, cell) in func.cells.iter_enumerated() {
             if !is_unsigned_vec(cell.ty) {
-                tracker.disq.insert(LocalVecRoot::Cell(cid));
+                tracker.disqualify(LocalVecRoot::Cell(cid));
             }
         }
 
@@ -321,71 +388,67 @@ impl Analysis {
             for op in func.blocks[b].all_ops() {
                 if let Some(res) = op.result {
                     if is_unsigned_vec(func.values[res].ty) {
-                        if let Some(is_empty) = init_kind_of(res) {
-                            tracker
-                                .init_zeroed_block
-                                .insert(LocalVecRoot::Value(res), (b, is_empty));
+                        if let Some(init) = init_kind_of(res, b) {
+                            tracker.track(LocalVecRoot::Value(res), init);
                         }
                     }
                 }
                 match &op.kind {
                     OpKind::RawView { root, .. } => match root {
-                        Root::Cell(c) => {
-                            tracker.disq.insert(LocalVecRoot::Cell(*c));
-                        }
+                        Root::Cell(c) => tracker.disqualify(LocalVecRoot::Cell(*c)),
                         Root::Value(v) => {
-                            tracker.disq.insert(LocalVecRoot::Value(*v));
-                            if let Some(r) = tracker.root_of(*v) {
-                                tracker.disq.insert(r);
+                            tracker.disqualify(LocalVecRoot::Value(*v));
+                            if let Some(r) = tracker.role(*v).and_then(VecValueRole::aliasing_root)
+                            {
+                                tracker.disqualify(r);
                             }
                         }
                     },
                     OpKind::CellStore { cell, v }
-                        if !tracker.disq.contains(&LocalVecRoot::Cell(*cell)) =>
+                        if !tracker.is_disqualified(LocalVecRoot::Cell(*cell)) =>
                     {
                         // Moving a freshly constructed SSA Vec into a cell transfers tracking to the cell.
-                        tracker.disq.insert(LocalVecRoot::Value(*v));
+                        tracker.disqualify(LocalVecRoot::Value(*v));
                         let cnt = cell_stores.entry(*cell).or_insert(0);
                         *cnt += 1;
                         if *cnt > 1 {
-                            tracker.disq.insert(LocalVecRoot::Cell(*cell));
-                        } else if let Some(is_empty) = init_kind_of(*v) {
-                            tracker
-                                .init_zeroed_block
-                                .insert(LocalVecRoot::Cell(*cell), (b, is_empty));
+                            tracker.disqualify(LocalVecRoot::Cell(*cell));
+                        } else if let Some(init) = init_kind_of(*v, b) {
+                            tracker.track(LocalVecRoot::Cell(*cell), init);
                         } else {
-                            tracker.disq.insert(LocalVecRoot::Cell(*cell));
+                            tracker.disqualify(LocalVecRoot::Cell(*cell));
                         }
                     }
-                    OpKind::CellLoad(c) if !tracker.disq.contains(&LocalVecRoot::Cell(*c)) => {
-                        tracker.disq.insert(LocalVecRoot::Cell(*c));
+                    OpKind::CellLoad(c) if !tracker.is_disqualified(LocalVecRoot::Cell(*c)) => {
+                        tracker.disqualify(LocalVecRoot::Cell(*c));
                     }
                     OpKind::BorrowView { root, path, .. } => {
                         if let Some(res) = op.result {
                             match (root, path.as_slice()) {
                                 (Root::Cell(c), [])
-                                    if !tracker.disq.contains(&LocalVecRoot::Cell(*c)) =>
+                                    if !tracker.is_disqualified(LocalVecRoot::Cell(*c)) =>
                                 {
-                                    tracker.root_borrows.insert(res, LocalVecRoot::Cell(*c));
+                                    tracker.roles.insert(
+                                        res,
+                                        VecValueRole::RootBorrow(LocalVecRoot::Cell(*c)),
+                                    );
                                 }
                                 (Root::Cell(c), _) => {
-                                    tracker.disq.insert(LocalVecRoot::Cell(*c));
+                                    tracker.disqualify(LocalVecRoot::Cell(*c));
                                 }
                                 (Root::Value(v), [])
-                                    if tracker
-                                        .init_zeroed_block
-                                        .contains_key(&LocalVecRoot::Value(*v))
-                                        && !tracker.disq.contains(&LocalVecRoot::Value(*v)) =>
+                                    if tracker.is_tracked(LocalVecRoot::Value(*v)) =>
                                 {
-                                    tracker.root_borrows.insert(res, LocalVecRoot::Value(*v));
+                                    tracker.roles.insert(
+                                        res,
+                                        VecValueRole::RootBorrow(LocalVecRoot::Value(*v)),
+                                    );
                                 }
                                 (Root::Value(v), [] | [Proj::Deref]) => {
-                                    if let Some(&r) = tracker.slice_to_root.get(v) {
-                                        tracker.slice_to_root.insert(res, r);
-                                    } else if let Some(&r) = tracker.root_borrows.get(v) {
-                                        tracker.root_borrows.insert(res, r);
-                                    } else if let Some(&r) = tracker.elem_ref_to_root.get(v) {
-                                        tracker.elem_ref_to_root.insert(res, r);
+                                    if let Some(role) = tracker.role(*v) {
+                                        if role.aliasing_root().is_some() {
+                                            tracker.roles.insert(res, role);
+                                        }
                                     }
                                 }
                                 (
@@ -393,14 +456,16 @@ impl Analysis {
                                     [Proj::Deref, Proj::Index(_)]
                                     | [Proj::Deref, Proj::ConstantIndex { .. }],
                                 ) => {
-                                    if let Some(&r) = tracker.slice_to_root.get(v) {
-                                        tracker.elem_ref_to_root.insert(res, r);
+                                    if let Some(VecValueRole::Slice(r)) = tracker.role(*v) {
+                                        tracker.roles.insert(res, VecValueRole::ElemRef(r));
                                     }
                                 }
                                 (Root::Value(v), _) => {
-                                    tracker.disq.insert(LocalVecRoot::Value(*v));
-                                    if let Some(r) = tracker.root_of(*v) {
-                                        tracker.disq.insert(r);
+                                    tracker.disqualify(LocalVecRoot::Value(*v));
+                                    if let Some(r) =
+                                        tracker.role(*v).and_then(VecValueRole::aliasing_root)
+                                    {
+                                        tracker.disqualify(r);
                                     }
                                 }
                             }
@@ -408,14 +473,10 @@ impl Analysis {
                     }
                     OpKind::Copy(s) | OpKind::Move(s) => {
                         if let Some(res) = op.result {
-                            if let Some(&r) = tracker.root_borrows.get(s) {
-                                tracker.root_borrows.insert(res, r);
-                            }
-                            if let Some(&r) = tracker.slice_to_root.get(s) {
-                                tracker.slice_to_root.insert(res, r);
-                            }
-                            if let Some(&r) = tracker.elem_ref_to_root.get(s) {
-                                tracker.elem_ref_to_root.insert(res, r);
+                            if let Some(role) = tracker.role(*s) {
+                                if role.aliasing_root().is_some() {
+                                    tracker.roles.insert(res, role);
+                                }
                             }
                         }
                     }
@@ -431,8 +492,8 @@ impl Analysis {
                         ..
                     } => {
                         if let (Some(res), Some(&a0)) = (op.result, args.first()) {
-                            if let Some(&r) = tracker.root_borrows.get(&a0) {
-                                tracker.slice_to_root.insert(res, r);
+                            if let Some(VecValueRole::RootBorrow(r)) = tracker.role(a0) {
+                                tracker.roles.insert(res, VecValueRole::Slice(r));
                             }
                         }
                     }
@@ -445,8 +506,8 @@ impl Analysis {
                         ..
                     } => {
                         if let (Some(res), Some(&a0)) = (op.result, args.first()) {
-                            if let Some(&r) = tracker.root_borrows.get(&a0) {
-                                tracker.elem_ref_to_root.insert(res, r);
+                            if let Some(VecValueRole::RootBorrow(r)) = tracker.role(a0) {
+                                tracker.roles.insert(res, VecValueRole::ElemRef(r));
                             }
                         }
                     }
@@ -468,42 +529,36 @@ impl Analysis {
             for (oi, op) in blk.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Deref(ptr) => {
-                        if let (Some(res), Some(&r)) =
-                            (op.result, tracker.elem_ref_to_root.get(ptr))
+                        if let (Some(res), Some(VecValueRole::ElemRef(r))) =
+                            (op.result, tracker.role(*ptr))
                         {
-                            tracker.load_to_root.insert(res, r);
-                            tracker.load_to_root.insert(self.canon(res), r);
+                            tracker.roles.insert(res, VecValueRole::LoadedElem(r));
+                            tracker
+                                .roles
+                                .insert(self.canon(res), VecValueRole::LoadedElem(r));
                         }
                     }
-                    OpKind::StoreThrough { ptr, v } => {
-                        if let Some(&r) = tracker.elem_ref_to_root.get(ptr) {
-                            tracker
-                                .root_writes
-                                .entry(r)
-                                .or_default()
-                                .push(LocalVecWrite {
+                    OpKind::StoreThrough { ptr, v } => match tracker.role(*ptr) {
+                        Some(VecValueRole::ElemRef(r)) => {
+                            tracker.record_write(
+                                r,
+                                LocalVecWrite {
                                     block: b,
                                     op_idx: oi,
                                     val: *v,
-                                });
-                        } else if let Some(&r) = tracker
-                            .root_borrows
-                            .get(ptr)
-                            .or_else(|| tracker.slice_to_root.get(ptr))
-                        {
-                            tracker.disq.insert(r);
+                                },
+                            );
                         }
-                    }
+                        Some(VecValueRole::RootBorrow(r) | VecValueRole::Slice(r)) => {
+                            tracker.disqualify(r);
+                        }
+                        Some(VecValueRole::LoadedElem(_)) | None => {}
+                    },
                     OpKind::Call { semantic, args, .. } => {
-                        let first_root = args
-                            .first()
-                            .and_then(|a| {
-                                tracker
-                                    .root_borrows
-                                    .get(a)
-                                    .or_else(|| tracker.slice_to_root.get(a))
-                            })
-                            .copied();
+                        let first_root = args.first().and_then(|&a| match tracker.role(a) {
+                            Some(VecValueRole::RootBorrow(r) | VecValueRole::Slice(r)) => Some(r),
+                            _ => None,
+                        });
                         let allowed_on_first = matches!(
                             semantic,
                             CallSemantic::Standard(
@@ -533,7 +588,7 @@ impl Analysis {
                         );
                         if let Some(r) = first_root {
                             if !allowed_on_first {
-                                tracker.disq.insert(r);
+                                tracker.disqualify(r);
                             } else if matches!(
                                 semantic,
                                 CallSemantic::Standard(
@@ -541,15 +596,14 @@ impl Analysis {
                                 )
                             ) && args.len() >= 2
                             {
-                                tracker
-                                    .root_writes
-                                    .entry(r)
-                                    .or_default()
-                                    .push(LocalVecWrite {
+                                tracker.record_write(
+                                    r,
+                                    LocalVecWrite {
                                         block: b,
                                         op_idx: oi,
                                         val: args[1],
-                                    });
+                                    },
+                                );
                             }
                         }
                         for (ai, &a) in args.iter().enumerate() {
@@ -580,11 +634,15 @@ impl Analysis {
     /// Third pass: fixpoint over surviving non-escaping roots checking whether every write obeys a
     /// candidate `(len_canon, LocalElemBound)` against any bounds-check length in `func`.
     fn prove_element_bounds(&mut self, func: &Func, table: &TypeTable, tracker: &LocalVecTracker) {
-        let surviving_roots: Vec<LocalVecRoot> = tracker
-            .init_zeroed_block
-            .keys()
-            .copied()
-            .filter(|r| !tracker.disq.contains(r) && tracker.root_writes.contains_key(r))
+        let surviving_roots: Vec<(LocalVecRoot, VecInit, &[LocalVecWrite])> = tracker
+            .roots
+            .iter()
+            .filter_map(|(&root, state)| match state {
+                VecRootState::Tracked { init, writes } if !writes.is_empty() => {
+                    Some((root, *init, writes.as_slice()))
+                }
+                _ => None,
+            })
             .collect();
         if surviving_roots.is_empty() {
             return;
@@ -613,39 +671,36 @@ impl Analysis {
         let mut proven: BTreeMap<LocalVecRoot, (ValueId, LocalElemBound)> = BTreeMap::new();
         for _round in 0..3 {
             let mut changed = false;
-            for &root in &surviving_roots {
+            for &(root, init, writes) in &surviving_roots {
                 if proven.contains_key(&root) {
                     continue;
                 }
-                let Some(&(init_b, is_empty)) = tracker.init_zeroed_block.get(&root) else {
-                    continue;
-                };
-                let Some(writes) = tracker.root_writes.get(&root) else {
-                    continue;
-                };
                 'len_loop: for &len_c in &target_lens {
                     for bound in [
                         LocalElemBound::Lt,
                         LocalElemBound::Le,
                         LocalElemBound::LePlusOne,
                     ] {
-                        if !is_empty && bound == LocalElemBound::Lt {
-                            let len_pos =
-                                self.interval_in(len_c, init_b).is_some_and(|iv| iv.lo >= 1);
-                            if !len_pos {
+                        if let VecInit::ZeroedAt(init_b) = init {
+                            if bound == LocalElemBound::Lt
+                                && !self
+                                    .interval_in(len_c, init_b)
+                                    .is_some_and(|iv| iv.lo() >= 1)
+                            {
                                 continue;
                             }
                         }
                         let len_iv_max_ok = match bound {
                             LocalElemBound::Lt => true,
                             LocalElemBound::Le => {
-                                let w = self.widths[len_c.0 as usize].unwrap_or(32);
-                                self.interval(len_c).is_some_and(|iv| iv.hi < width_max(w))
+                                let w = self.widths[len_c].unwrap_or(32);
+                                self.interval(len_c)
+                                    .is_some_and(|iv| iv.hi() < width_max(w))
                             }
                             LocalElemBound::LePlusOne => {
-                                let w = self.widths[len_c.0 as usize].unwrap_or(32);
+                                let w = self.widths[len_c].unwrap_or(32);
                                 self.interval(len_c)
-                                    .is_some_and(|iv| iv.hi + 1 < width_max(w))
+                                    .is_some_and(|iv| iv.hi() + 1 < width_max(w))
                             }
                         };
                         if !len_iv_max_ok {
@@ -681,8 +736,8 @@ impl Analysis {
                 len_canon,
                 bound,
             });
-            for (&lv, &lr) in &tracker.load_to_root {
-                if lr == vec_root {
+            for (&lv, &role) in &tracker.roles {
+                if role == VecValueRole::LoadedElem(vec_root) {
                     self.load_to_local_vec.insert(lv, idx);
                 }
             }

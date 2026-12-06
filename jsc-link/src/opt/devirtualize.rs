@@ -3,17 +3,17 @@
 //!
 //! Three shapes:
 //!
-//! * a [`Callee::Indirect`] call whose function operand traces through `Copy`/`Move` to a constant
+//! * a [`RCallee::Indirect`] call whose function operand traces through `Copy`/`Move` to a constant
 //!   function reference ([`ConstTree::Global`] at offset 0) or `ReifyFnPointer` coercion;
-//! * a [`Callee::Virtual`] call whose receiver traces through `Copy`/`Move`/`Subtype`/reborrow
+//! * a [`RCallee::Virtual`] call whose receiver traces through `Copy`/`Move`/`Subtype`/reborrow
 //!   `BorrowView([Deref])` to the unsizing [`OpKind::Cast`] of a plain reference, so the vtable is
 //!   the compile-time constant of one concrete type (supporting cross-crate targets by interning
 //!   missing target names into the caller's shared [`Interns`] universe);
-//! * a [`Callee::Virtual`] call on a plain `&dyn Trait` / `&mut dyn Trait` receiver whose
+//! * a [`RCallee::Virtual`] call on a plain `&dyn Trait` / `&mut dyn Trait` receiver whose
 //!   principal trait has **exactly one** live vtable across a verified closed world (no declined
 //!   non-standard functions, no supertrait upcast/transmute/host/export escape hatches): inserts
 //!   `data = OpKind::Deref(fat)` (`fat.$p`) immediately before the call and rewrites the dispatch
-//!   to `Callee::Direct`.
+//!   to [`RCallee::Direct`].
 //!
 //! A rewrite happens only when the target's body is one the lane also built, with a positionally
 //! aligned signature and no trailing caller `Location`, so the direct lowering spells exactly the
@@ -28,14 +28,14 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
 use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
+    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
-    TypeId, VtableEntry,
+    BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, HostPayload,
+    ItemId, TypeId, VtableMethod,
 };
 use crate::jir::types::{TypeKind, TypeTable, TypeWalk};
-use crate::jir::BodyKind;
 use crate::lower::js::unsize::VtableIndex;
 
 use super::cfg::{Cfg, DefUse};
@@ -68,23 +68,40 @@ enum ReceiverRewrite {
     DerefDyn { fat: ValueId, dyn_ty: TypeId },
 }
 
-/// One planned rewrite before cross-crate link-name interning.
-struct PlannedRewrite {
+/// Opaque pointer-backed key identifying one shared `Interns` universe.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct InternsKey(usize);
+
+impl InternsKey {
+    fn of(interns: &Interns) -> Self {
+        Self(std::ptr::from_ref(interns) as usize)
+    }
+}
+
+/// One devirtualization rewrite, parameterized by target name representation (`TargetName` while
+/// planning, `StrId` after cross-crate interning).
+struct DevirtRewrite<N> {
     block: RBlockId,
     op: usize,
     item: ItemId,
-    target_name: TargetName,
+    target: N,
     receiver: ReceiverRewrite,
 }
 
-/// One resolved rewrite ready to apply to a cloned [`Func`].
-struct ResolvedRewrite {
-    block: RBlockId,
-    op: usize,
-    item: ItemId,
-    link_name: StrId,
-    receiver: ReceiverRewrite,
+impl<N> DevirtRewrite<N> {
+    fn map_target<M>(self, f: impl FnOnce(N) -> M) -> DevirtRewrite<M> {
+        DevirtRewrite {
+            block: self.block,
+            op: self.op,
+            item: self.item,
+            target: f(self.target),
+            receiver: self.receiver,
+        }
+    }
 }
+
+type PlannedRewrite = DevirtRewrite<TargetName>;
+type ResolvedRewrite = DevirtRewrite<StrId>;
 
 /// Single-implementor entry in [`ChaIndex`]: the unique live vtable item for a principal trait.
 struct ChaUniqueVtable {
@@ -92,37 +109,40 @@ struct ChaUniqueVtable {
     concrete: TypeId,
 }
 
+/// Per-principal accumulation state while scanning the live program for CHA.
+enum ChaSlot {
+    Unique(ChaUniqueVtable),
+    Disqualified,
+}
+
 /// Closed-world Class Hierarchy Analysis (CHA) index over the linked program's live items.
-#[derive(Default)]
 struct ChaIndex {
     unique: BTreeMap<DefinitionId, ChaUniqueVtable>,
 }
 
-impl ChaIndex {
-    fn build<S>(
+/// Whether the linked program satisfies closed-world CHA preconditions.
+enum WorldClosure {
+    Open,
+    Closed(ChaIndex),
+}
+
+impl WorldClosure {
+    fn analyze<S>(
         items: &BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         live: &BTreeSet<JsName>,
     ) -> Self {
         if live.is_empty() {
-            return Self::default();
+            return Self::Open;
         }
-        let mut by_principal: BTreeMap<DefinitionId, Vec<(JsName, TypeId)>> = BTreeMap::new();
-        let mut disqualified: BTreeSet<DefinitionId> = BTreeSet::new();
+        let mut slots: BTreeMap<DefinitionId, ChaSlot> = BTreeMap::new();
 
         for name in live {
             let Some(item) = items.get(name) else {
-                return Self::default();
+                return Self::Open;
             };
-            if !scan_live_item_for_cha(
-                name,
-                item,
-                items,
-                funcs,
-                &mut by_principal,
-                &mut disqualified,
-            ) {
-                return Self::default();
+            if !scan_live_item_for_cha(name, item, items, funcs, &mut slots) {
+                return Self::Open;
             }
         }
 
@@ -131,37 +151,57 @@ impl ChaIndex {
                 continue;
             }
             let Ok(func) = res else {
-                return Self::default();
+                return Self::Open;
             };
             let Some(item) = items.get(name) else {
-                return Self::default();
+                return Self::Open;
             };
             let Some(interns) = item.jir.interns() else {
-                return Self::default();
+                return Self::Open;
             };
-            if !scan_func_for_cha(item, func, &interns.types, &mut disqualified) {
-                return Self::default();
+            if !scan_func_for_cha(item, func, &interns.types, &mut slots) {
+                return Self::Open;
             }
         }
 
-        let mut unique = BTreeMap::new();
-        for (principal, mut vtables) in by_principal {
-            if !disqualified.contains(&principal) && vtables.len() == 1 {
-                let (vtable_name, concrete) = vtables.pop().expect("checked len == 1");
-                unique.insert(
-                    principal,
-                    ChaUniqueVtable {
-                        vtable_name,
-                        concrete,
-                    },
-                );
-            }
-        }
-        Self { unique }
+        let unique = slots
+            .into_iter()
+            .filter_map(|(principal, slot)| match slot {
+                ChaSlot::Unique(vtable) => Some((principal, vtable)),
+                ChaSlot::Disqualified => None,
+            })
+            .collect();
+        Self::Closed(ChaIndex { unique })
     }
 }
 
-fn collect_dyn_principals(ty: TypeId, types: &TypeTable, out: &mut BTreeSet<DefinitionId>) -> bool {
+fn record_cha_vtable(
+    slots: &mut BTreeMap<DefinitionId, ChaSlot>,
+    principal: DefinitionId,
+    vtable_name: JsName,
+    concrete: TypeId,
+) {
+    match slots.get_mut(&principal) {
+        None => {
+            slots.insert(
+                principal,
+                ChaSlot::Unique(ChaUniqueVtable {
+                    vtable_name,
+                    concrete,
+                }),
+            );
+        }
+        Some(slot) => {
+            *slot = ChaSlot::Disqualified;
+        }
+    }
+}
+
+fn disqualify_dyn_principals(
+    ty: TypeId,
+    types: &TypeTable,
+    slots: &mut BTreeMap<DefinitionId, ChaSlot>,
+) -> bool {
     let mut complete = true;
     types.visit_types(ty, TypeWalk::ThroughPointers, &mut |cur| {
         if !complete {
@@ -172,7 +212,7 @@ fn collect_dyn_principals(ty: TypeId, types: &TypeTable, out: &mut BTreeSet<Defi
             Some(TypeKind::Dynamic {
                 principal: Some(p), ..
             }) => {
-                out.insert(*p);
+                slots.insert(*p, ChaSlot::Disqualified);
             }
             _ => {}
         }
@@ -185,47 +225,33 @@ fn scan_live_item_for_cha<S>(
     item: &LinkItem,
     items: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
-    by_principal: &mut BTreeMap<DefinitionId, Vec<(JsName, TypeId)>>,
-    disqualified: &mut BTreeSet<DefinitionId>,
+    slots: &mut BTreeMap<DefinitionId, ChaSlot>,
 ) -> bool {
     match item.kind {
         ItemKind::Vtable => {
-            let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+            let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
                 return false;
             };
-            let BodyKind::Vtable {
-                concrete,
-                trait_ref,
-                entries,
-            } = &body.kind
-            else {
+            let Some(vtable) = body.as_vtable() else {
                 return false;
             };
-            if let Some(principal) = *trait_ref {
-                by_principal
-                    .entry(principal)
-                    .or_default()
-                    .push((name.clone(), *concrete));
+            if let Some(principal) = vtable.trait_ref {
+                record_cha_vtable(slots, principal, name.clone(), vtable.concrete);
             }
-            for entry in entries {
-                if let VtableEntry::TraitVPtr(super_str) = entry {
+            for method in &vtable.methods {
+                if let VtableMethod::TraitVPtr(super_str) = method {
                     let Some(super_name) = interns.str(*super_str) else {
                         return false;
                     };
-                    let Some(super_body) =
-                        items.get(super_name).and_then(|it| it.jir.body.as_ref())
+                    let Some(super_vtable) = items
+                        .get(super_name)
+                        .and_then(|it| it.jir.body())
+                        .and_then(|b| b.as_vtable())
                     else {
                         return false;
                     };
-                    let BodyKind::Vtable {
-                        trait_ref: super_trait,
-                        ..
-                    } = &super_body.kind
-                    else {
-                        return false;
-                    };
-                    if let Some(sup_p) = *super_trait {
-                        disqualified.insert(sup_p);
+                    if let Some(sup_p) = super_vtable.trait_ref {
+                        slots.insert(sup_p, ChaSlot::Disqualified);
                     }
                 }
             }
@@ -238,51 +264,59 @@ fn scan_live_item_for_cha<S>(
             // During post-repr Phase O, committed native stdlib bodies are temporarily lifted out
             // of `funcs`. They are standard container operations, not user trait implementations,
             // so verify their signature carries no unclosed `dyn` boundary and keep CHA active.
-            let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+            let (Some(func), Some(interns)) =
+                (item.jir.body().and_then(|b| b.as_fn()), item.jir.interns())
+            else {
                 return false;
             };
-            if !matches!(body.semantic, BodySemantic::Standard(_)) {
+            if !matches!(func.semantic, BodySemantic::Standard(_)) {
                 return false;
             }
-            for &arg_ty in &body.signature.arguments {
-                if !collect_dyn_principals(arg_ty, &interns.types, disqualified) {
+            for &arg_ty in &func.signature.arguments {
+                if !disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            collect_dyn_principals(body.signature.result, &interns.types, disqualified)
+            disqualify_dyn_principals(func.signature.result, &interns.types, slots)
         }
         ItemKind::Import => {
-            let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+            let (Some(func), Some(interns)) =
+                (item.jir.body().and_then(|b| b.as_fn()), item.jir.interns())
+            else {
                 return false;
             };
-            for &arg_ty in &body.signature.arguments {
-                if !collect_dyn_principals(arg_ty, &interns.types, disqualified) {
+            for &arg_ty in &func.signature.arguments {
+                if !disqualify_dyn_principals(arg_ty, &interns.types, slots) {
                     return false;
                 }
             }
-            collect_dyn_principals(body.signature.result, &interns.types, disqualified)
+            disqualify_dyn_principals(func.signature.result, &interns.types, slots)
         }
         ItemKind::Static => {
-            let is_boundary = item.linkage.exported || item.linkage.root || item.dts.is_some();
+            let is_boundary =
+                item.linkage.is_exported() || item.linkage.is_root() || item.dts.is_some();
             if !is_boundary {
                 return true;
             }
-            let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+            let (Some(static_body), Some(interns)) = (
+                item.jir.body().and_then(|b| b.as_static()),
+                item.jir.interns(),
+            ) else {
                 return false;
             };
-            collect_dyn_principals(body.signature.result, &interns.types, disqualified)
+            disqualify_dyn_principals(static_body.ty, &interns.types, slots)
         }
         ItemKind::Alloc | ItemKind::Const => true,
     }
 }
 
 fn is_js_boundary_item(item: &LinkItem) -> bool {
-    item.linkage.exported
-        || item.linkage.root
+    item.linkage.is_exported()
+        || item.linkage.is_root()
         || item.dts.is_some()
-        || item.jir.body.as_ref().is_some_and(|body| {
+        || item.jir.body().and_then(|b| b.as_fn()).is_some_and(|func| {
             matches!(
-                body.semantic,
+                func.semantic,
                 BodySemantic::JsExport
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
@@ -297,15 +331,15 @@ fn scan_func_for_cha(
     item: &LinkItem,
     func: &Func,
     types: &TypeTable,
-    disqualified: &mut BTreeSet<DefinitionId>,
+    slots: &mut BTreeMap<DefinitionId, ChaSlot>,
 ) -> bool {
     if is_js_boundary_item(item) {
         for &arg_ty in &func.sig.arguments {
-            if !collect_dyn_principals(arg_ty, types, disqualified) {
+            if !disqualify_dyn_principals(arg_ty, types, slots) {
                 return false;
             }
         }
-        if !collect_dyn_principals(func.sig.result, types, disqualified) {
+        if !disqualify_dyn_principals(func.sig.result, types, slots) {
             return false;
         }
     }
@@ -314,7 +348,7 @@ fn scan_func_for_cha(
             match &op.kind {
                 OpKind::Zombie(_)
                 | OpKind::Call {
-                    semantic: CallSemantic::RawJavaScript,
+                    semantic: CallSemantic::Host(HostPayload::Block(_)),
                     ..
                 } => return false,
                 OpKind::Cast {
@@ -322,7 +356,7 @@ fn scan_func_for_cha(
                     to,
                     ..
                 } => {
-                    if !collect_dyn_principals(*to, types, disqualified) {
+                    if !disqualify_dyn_principals(*to, types, slots) {
                         return false;
                     }
                 }
@@ -331,7 +365,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !collect_dyn_principals(ty, types, disqualified) {
+                        if !disqualify_dyn_principals(ty, types, slots) {
                             return false;
                         }
                     }
@@ -341,7 +375,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !collect_dyn_principals(ty, types, disqualified) {
+                        if !disqualify_dyn_principals(ty, types, slots) {
                             return false;
                         }
                     }
@@ -356,19 +390,19 @@ fn scan_func_for_cha(
                                     | TypeKind::RawPointer { mutable: true, .. }
                             )
                         );
-                        if mutable_ptr && !collect_dyn_principals(ty, types, disqualified) {
+                        if mutable_ptr && !disqualify_dyn_principals(ty, types, slots) {
                             return false;
                         }
                     }
                 }
                 OpKind::Host { args, .. }
                 | OpKind::Call {
-                    host: Some(_),
+                    semantic: CallSemantic::Host(_),
                     args,
                     ..
                 }
                 | OpKind::Call {
-                    callee: Callee::Foreign { .. } | Callee::Runtime { .. },
+                    callee: RCallee::Foreign { .. } | RCallee::Runtime { .. },
                     args,
                     ..
                 } => {
@@ -376,7 +410,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(res) else {
                             return false;
                         };
-                        if !collect_dyn_principals(ty, types, disqualified) {
+                        if !disqualify_dyn_principals(ty, types, slots) {
                             return false;
                         }
                     }
@@ -384,7 +418,7 @@ fn scan_func_for_cha(
                         let Some(ty) = func.ty(arg) else {
                             return false;
                         };
-                        if !collect_dyn_principals(ty, types, disqualified) {
+                        if !disqualify_dyn_principals(ty, types, slots) {
                             return false;
                         }
                     }
@@ -405,10 +439,10 @@ pub fn run<S>(
     live: &BTreeSet<JsName>,
 ) -> DevirtStats {
     let mut stats = DevirtStats::default();
-    let cha = ChaIndex::build(items, funcs, live);
+    let world = WorldClosure::analyze(items, funcs, live);
 
     // 1. Plan rewrites with immutable borrows of `funcs` and `items`.
-    let mut planned_by_caller: Vec<(JsName, usize, Vec<PlannedRewrite>)> = Vec::new();
+    let mut planned_by_caller: Vec<(JsName, InternsKey, Vec<PlannedRewrite>)> = Vec::new();
     for (name, res) in funcs.iter() {
         let Ok(func) = res else {
             continue;
@@ -416,10 +450,9 @@ pub fn run<S>(
         let Some(caller_interns) = items.get(name).and_then(|item| item.jir.interns()) else {
             continue;
         };
-        let rewrites = plan(func, caller_interns, funcs, items, vtables, &cha);
+        let rewrites = plan(func, caller_interns, funcs, items, vtables, &world);
         if !rewrites.is_empty() {
-            let universe_key = std::ptr::from_ref(caller_interns) as usize;
-            planned_by_caller.push((name.clone(), universe_key, rewrites));
+            planned_by_caller.push((name.clone(), InternsKey::of(caller_interns), rewrites));
         }
     }
     if planned_by_caller.is_empty() {
@@ -428,14 +461,14 @@ pub fn run<S>(
 
     // 2. Resolve any cross-crate target names by cloning each affected `Interns` universe once
     //    and appending missing link-name strings (preserving all existing `StrId`s).
-    let mut pending_interns: BTreeMap<usize, Interns> = BTreeMap::new();
-    let mut resolved_by_caller: Vec<(JsName, usize, bool, Vec<ResolvedRewrite>)> =
+    let mut pending_interns: BTreeMap<InternsKey, Interns> = BTreeMap::new();
+    let mut resolved_by_caller: Vec<(JsName, InternsKey, bool, Vec<ResolvedRewrite>)> =
         Vec::with_capacity(planned_by_caller.len());
     for (name, universe_key, planned) in planned_by_caller {
         let mut needed_intern = false;
         let mut resolved = Vec::with_capacity(planned.len());
         for rewrite in planned {
-            let link_name = match rewrite.target_name {
+            resolved.push(rewrite.map_target(|target_name| match target_name {
                 TargetName::Existing(id) => id,
                 TargetName::Intern(target) => {
                     needed_intern = true;
@@ -448,20 +481,13 @@ pub fn run<S>(
                     });
                     owned.intern_str(&target)
                 }
-            };
-            resolved.push(ResolvedRewrite {
-                block: rewrite.block,
-                op: rewrite.op,
-                item: rewrite.item,
-                link_name,
-                receiver: rewrite.receiver,
-            });
+            }));
         }
         resolved_by_caller.push((name, universe_key, needed_intern, resolved));
     }
 
     // 3. Apply and verify each caller transactionally.
-    let mut committed_universes: BTreeSet<usize> = BTreeSet::new();
+    let mut committed_universes: BTreeSet<InternsKey> = BTreeSet::new();
     let mut committed_funcs: Vec<(JsName, VerifiedFunc<S>, u32)> = Vec::new();
     for (name, universe_key, needed_intern, rewrites) in resolved_by_caller {
         let Some(Ok(func)) = funcs.get(&name) else {
@@ -480,7 +506,7 @@ pub fn run<S>(
             |rewritten| apply_rewrites(rewritten, &rewrites),
             |_, _| true,
         ) {
-            TxOutcome::Unchanged | TxOutcome::RolledBack => {}
+            TxOutcome::Unchanged | TxOutcome::RolledBack(_) => {}
             TxOutcome::Committed {
                 func: rewritten,
                 payload: applied_count,
@@ -496,16 +522,12 @@ pub fn run<S>(
     // 4. Commit updated `Arc<Interns>` universes for committed cross-crate rewrites, then install
     //    the verified `Func`s.
     if !committed_universes.is_empty() {
-        let shared: BTreeMap<usize, Arc<Interns>> = committed_universes
+        let shared: BTreeMap<InternsKey, Arc<Interns>> = committed_universes
             .into_iter()
             .filter_map(|uk| Some((uk, Arc::new(pending_interns.remove(&uk)?))))
             .collect();
         for item in items.values_mut() {
-            let Some(uk) = item
-                .jir
-                .interns()
-                .map(|interns| std::ptr::from_ref(interns) as usize)
-            else {
+            let Some(uk) = item.jir.interns().map(InternsKey::of) else {
                 continue;
             };
             if let Some(updated) = shared.get(&uk) {
@@ -554,31 +576,16 @@ fn apply_rewrites(rewritten: &mut Func, rewrites: &[ResolvedRewrite]) -> Option<
             ReceiverRewrite::Keep | ReceiverRewrite::ReplaceThin(_) => None,
         };
         let block = &mut rewritten.blocks[rewrite.block];
-        let call_op = if is_invoke {
-            let RTerm::Invoke { op, .. } = &mut block.term else {
-                continue;
-            };
-            op.as_mut()
-        } else {
-            let Some(op) = block.plain_ops.get_mut(rewrite.op) else {
-                continue;
-            };
-            op
-        };
-        let OpKind::Call {
-            callee,
-            function,
-            args,
-            ..
-        } = &mut call_op.kind
-        else {
+        let Some(mut call_op) = block.op_mut(rewrite.op) else {
             continue;
         };
-        *callee = Callee::Direct {
-            item: rewrite.item,
-            link_name: rewrite.link_name,
+        let Some(ThrowingOpMut::Call { callee, args, .. }) = call_op.as_throwing_mut() else {
+            continue;
         };
-        *function = None;
+        *callee = RCallee::Direct {
+            item: rewrite.item,
+            link_name: rewrite.target,
+        };
         match (rewrite.receiver, deref_insert) {
             (ReceiverRewrite::Keep, _) => {}
             (ReceiverRewrite::ReplaceThin(receiver), _) => {
@@ -606,9 +613,9 @@ struct PlanCx<'a, S> {
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &'a BTreeMap<JsName, LinkItem>,
     vtables: &'a VtableIndex,
-    cha: &'a ChaIndex,
+    world: &'a WorldClosure,
     def_use: DefUse,
-    forwarded: BTreeMap<u32, ValueId>,
+    forwarded: BTreeMap<ValueId, ValueId>,
 }
 
 impl<'a, S> PlanCx<'a, S> {
@@ -618,21 +625,21 @@ impl<'a, S> PlanCx<'a, S> {
         funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         items: &'a BTreeMap<JsName, LinkItem>,
         vtables: &'a VtableIndex,
-        cha: &'a ChaIndex,
+        world: &'a WorldClosure,
     ) -> Self {
         // Every value's defining op, for the constant traces, plus the one incoming argument of
         // each single-predecessor block's parameters (an inlined body's entry takes that shape,
         // and the constant a caller passed flows through it).
         let def_use = DefUse::of(func);
         let incoming = Cfg::incoming_args(func);
-        let mut forwarded: BTreeMap<u32, ValueId> = BTreeMap::new();
-        for block in &func.blocks {
-            let [args] = incoming[block.id.0 as usize].as_slice() else {
+        let mut forwarded: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            let [args] = incoming[block_id.0 as usize].as_slice() else {
                 continue;
             };
             for (position, param) in block.params.iter().enumerate() {
                 if let Some(arg) = args.get(position) {
-                    forwarded.insert(param.0, *arg);
+                    forwarded.insert(*param, *arg);
                 }
             }
         }
@@ -642,7 +649,7 @@ impl<'a, S> PlanCx<'a, S> {
             funcs,
             items,
             vtables,
-            cha,
+            world,
             def_use,
             forwarded,
         }
@@ -656,7 +663,7 @@ impl<'a, S> PlanCx<'a, S> {
                     other => return Some(other),
                 }
             } else {
-                v = *self.forwarded.get(&v.0)?;
+                v = *self.forwarded.get(&v)?;
             }
         }
         None
@@ -696,7 +703,7 @@ impl<'a, S> PlanCx<'a, S> {
                     other => return Some(other),
                 }
             } else {
-                v = *self.forwarded.get(&v.0)?;
+                v = *self.forwarded.get(&v)?;
             }
         }
         None
@@ -711,9 +718,9 @@ impl<'a, S> PlanCx<'a, S> {
         for _ in 0..64 {
             match self.resolve(v)? {
                 OpKind::Const(ConstTree::Global {
-                    target: GlobalReference::Function { item, link_name },
+                    target: GlobalReference::Function(func_ref),
                     offset: 0,
-                }) => return Some((*item, *link_name)),
+                }) => return Some((func_ref.item, func_ref.link_name)),
                 OpKind::Cast {
                     kind: CastKind::PointerCoercion,
                     v: inner,
@@ -746,7 +753,7 @@ impl<'a, S> PlanCx<'a, S> {
         let target = self.funcs.get(name)?.as_ref().ok()?.as_func();
         (!target.sig.abi.caller_location
             && target.sig.abi.spread.is_none()
-            && target.params.len() == args)
+            && target.params().len() == args)
             .then_some(target)
     }
 
@@ -804,10 +811,8 @@ impl<'a, S> PlanCx<'a, S> {
             .iter()
             .find_map(|key| self.vtables.get(&(*key, principal)))?;
         let vtable = self.items.get(vtable_name.as_str())?;
-        let BodyKind::Vtable { entries, .. } = &vtable.jir.body.as_ref()?.kind else {
-            return None;
-        };
-        let VtableEntry::Method(method) = entries.get(slot as usize)? else {
+        let vtable_body = vtable.jir.body()?.as_vtable()?;
+        let VtableMethod::Method(method) = vtable_body.method_at_slot(slot)? else {
             return None;
         };
         let target = vtable.jir.interns()?.str(method.link_name)?;
@@ -858,23 +863,24 @@ impl<'a, S> PlanCx<'a, S> {
         if fat_principal != call_principal {
             return None;
         }
-        let unique = self.cha.unique.get(&call_principal)?;
-        let vtable = self.items.get(&unique.vtable_name)?;
-        let BodyKind::Vtable { entries, .. } = &vtable.jir.body.as_ref()?.kind else {
+        let WorldClosure::Closed(cha) = self.world else {
             return None;
         };
-        let VtableEntry::Method(method) = entries.get(slot as usize)? else {
+        let unique = cha.unique.get(&call_principal)?;
+        let vtable = self.items.get(&unique.vtable_name)?;
+        let vtable_body = vtable.jir.body()?.as_vtable()?;
+        let VtableMethod::Method(method) = vtable_body.method_at_slot(slot)? else {
             return None;
         };
         let target_str = vtable.jir.interns()?.str(method.link_name)?;
         let target_func = self.aligned_by_name(target_str, args.len())?;
-        let target_param0 = *target_func.params.first()?;
+        let target_param0 = *target_func.params().first()?;
         if target_func.values[target_param0].carrier != Carrier::Baseline {
             return None;
         }
         // When CHA runs post-repr, every forwarded argument and the return value must agree on
         // `Carrier::Baseline` with the concrete callee so we never cross a carrier boundary.
-        for (&arg, &param) in args.iter().skip(1).zip(target_func.params.iter().skip(1)) {
+        for (&arg, &param) in args.iter().skip(1).zip(target_func.params().iter().skip(1)) {
             if self.func.values[arg].carrier != Carrier::Baseline
                 || target_func.values[param].carrier != Carrier::Baseline
             {
@@ -906,7 +912,7 @@ impl<'a, S> PlanCx<'a, S> {
             return None;
         }
         let concrete_desc = callee_table.get(concrete_pt)?;
-        if !concrete_desc.layout.sized || concrete_desc.layout.zst {
+        if !concrete_desc.layout.is_sized() || concrete_desc.layout.is_zst() {
             return None;
         }
         if result.is_some() && callee_table.is_zst(target_func.sig.result) {
@@ -928,44 +934,45 @@ fn plan<S>(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     items: &BTreeMap<JsName, LinkItem>,
     vtables: &VtableIndex,
-    cha: &ChaIndex,
+    world: &WorldClosure,
 ) -> Vec<PlannedRewrite> {
-    let cx = PlanCx::new(func, caller_interns, funcs, items, vtables, cha);
+    let cx = PlanCx::new(func, caller_interns, funcs, items, vtables, world);
     let mut rewrites = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.all_ops().enumerate() {
             let OpKind::Call {
                 callee,
-                function,
                 args,
                 track_caller: CallerLocation::None | CallerLocation::NotTracked,
-                host: None,
-                ..
+                semantic,
             } = &op.kind
             else {
                 continue;
             };
+            if semantic.is_host() {
+                continue;
+            }
             let planned = match callee {
-                Callee::Indirect { .. } => function.and_then(|f| {
-                    cx.fn_target(f).and_then(|(item, link_name)| {
+                RCallee::Indirect { function, .. } => {
+                    cx.fn_target(*function).and_then(|(item, link_name)| {
                         cx.aligned(link_name, args.len())?;
                         Some(PlannedRewrite {
                             block: block_id,
                             op: op_index,
                             item,
-                            target_name: TargetName::Existing(link_name),
+                            target: TargetName::Existing(link_name),
                             receiver: ReceiverRewrite::Keep,
                         })
                     })
-                }),
-                Callee::Virtual { slot, receiver } => cx
+                }
+                RCallee::Virtual { slot, receiver } => cx
                     .virtual_target(args, *slot, *receiver)
                     .or_else(|| cx.cha_virtual_target(args, op.result, *slot, *receiver))
-                    .map(|(item, target_name, receiver)| PlannedRewrite {
+                    .map(|(item, target, receiver)| PlannedRewrite {
                         block: block_id,
                         op: op_index,
                         item,
-                        target_name,
+                        target,
                         receiver,
                     }),
                 _ => None,
@@ -982,7 +989,7 @@ mod tests {
     use crate::item::{ItemMap, Linkage};
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, Body, DirectItemRef, Signature};
-    use crate::jir::types::{IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
     use crate::jir::OriginId;
 
     const O: OriginId = OriginId(0);
@@ -1025,18 +1032,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: true,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -1045,7 +1047,6 @@ mod tests {
                 peeled: I32,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1057,11 +1058,7 @@ mod tests {
             kind: TypeKind::FnPtr {
                 sig: crate::jir::SigId(0),
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1071,7 +1068,6 @@ mod tests {
                 peeled: FN_PTR,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1108,10 +1104,10 @@ mod tests {
             b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Const(ConstTree::Global {
-                    target: GlobalReference::Function {
+                    target: GlobalReference::Function(DirectItemRef {
                         item: item(2),
                         link_name: g,
-                    },
+                    }),
                     offset: 0,
                 }),
                 FN_PTR,
@@ -1123,12 +1119,13 @@ mod tests {
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect { signature: FN_PTR },
-                function: Some(function),
+                callee: RCallee::Indirect {
+                    function,
+                    signature: FN_PTR,
+                },
                 args: vec![p],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -1163,7 +1160,7 @@ mod tests {
     }
 
     fn link_item(name: &str, kind: ItemKind, interns: Arc<Interns>) -> LinkItem {
-        let mut item = LinkItem {
+        LinkItem {
             name: JsName::new(name.to_owned()),
             kind,
             js: String::new(),
@@ -1177,10 +1174,12 @@ mod tests {
             dts: None,
             optimization: Default::default(),
             allocator_provider: Default::default(),
-            jir: Default::default(),
-        };
-        item.jir.use_shared_interns(interns);
-        item
+            jir: crate::item::LinkJir::from_summary_with_interns(
+                crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None)
+                    .with_kind(kind),
+                interns,
+            ),
+        }
     }
 
     fn devirt(
@@ -1216,8 +1215,7 @@ mod tests {
             matches!(
                 &op.kind,
                 OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
-                    function: None,
+                    callee: RCallee::Direct { link_name, .. },
                     ..
                 } if link_name.0 == g
             )
@@ -1250,10 +1248,10 @@ mod tests {
         let function = b.op(
             FuncBuilder::ENTRY,
             OpKind::Const(ConstTree::Global {
-                target: GlobalReference::Function {
+                target: GlobalReference::Function(DirectItemRef {
                     item: item(2),
                     link_name: g,
-                },
+                }),
                 offset: 0,
             }),
             FN_PTR,
@@ -1262,12 +1260,13 @@ mod tests {
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Indirect { signature: FN_PTR },
-                function: Some(function),
+                callee: RCallee::Indirect {
+                    function,
+                    signature: FN_PTR,
+                },
                 args: vec![p, q],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -1321,26 +1320,32 @@ mod tests {
         let cases: Vec<rcgjs_interp::InputCase> = vec![
             Box::new(|_| {
                 vec![
-                    rcgjs_interp::Value::int(0, 32, true),
-                    rcgjs_interp::Value::int(7, 32, true),
+                    rcgjs_interp::Value::from_int(0, rcgjs_interp::IntWidth::W32, true),
+                    rcgjs_interp::Value::from_int(7, rcgjs_interp::IntWidth::W32, true),
                 ]
             }),
             Box::new(|_| {
                 vec![
-                    rcgjs_interp::Value::int((-99_i32) as u32 as u128, 32, true),
-                    rcgjs_interp::Value::int(123, 32, true),
+                    rcgjs_interp::Value::from_int(
+                        (-99_i32) as u32 as u128,
+                        rcgjs_interp::IntWidth::W32,
+                        true,
+                    ),
+                    rcgjs_interp::Value::from_int(123, rcgjs_interp::IntWidth::W32, true),
                 ]
             }),
         ];
-        rcgjs_interp::compare_funcs_with_callees(
+        rcgjs_interp::compare_funcs_resolved(
             &f_before,
             &f_after,
             &interns.types,
             &interns,
             &hooks,
-            Some(&callees),
-            Some(&callees),
-            false,
+            rcgjs_interp::CalleeResolution::WithMaps {
+                before: Some(&callees),
+                after: Some(&callees),
+                trace: rcgjs_interp::ResolvedCallTrace::Keep,
+            },
             &cases,
         )
         .expect("devirtualization must preserve observable JIR-R semantics");
@@ -1357,7 +1362,6 @@ mod tests {
             peeled,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1369,12 +1373,7 @@ mod tests {
                 pointee: I32,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: base_js(REF_I32),
         });
         interns.intern_type(TypeDescriptor {
@@ -1385,7 +1384,6 @@ mod tests {
                 auto: Vec::new(),
             },
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: base_js(DYN_TRAIT),
         });
         interns.intern_type(TypeDescriptor {
@@ -1395,12 +1393,7 @@ mod tests {
                 pointee: DYN_TRAIT,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::MIN),
             js: base_js(REF_DYN_TRAIT),
         });
         interns.intern_type(TypeDescriptor {
@@ -1408,19 +1401,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 ..base_js(U32)
             },
@@ -1454,29 +1441,31 @@ mod tests {
     ) -> LinkItem {
         let mut vt_interns = dyn_interns();
         let method_str = vt_interns.intern_str(method_name);
-        let mut vt = link_item(name, ItemKind::Vtable, Arc::new(vt_interns));
-        vt.jir.body = Some(Body {
+        let vt_interns = Arc::new(vt_interns);
+        let mut vt = link_item(name, ItemKind::Vtable, Arc::clone(&vt_interns));
+        let body = Body::Vtable(rcgjs_object::jir::semantic::VtableBody {
             item: item(30),
-            kind: BodyKind::Vtable {
-                concrete,
-                trait_ref: Some(TRAIT_DEF),
-                entries: vec![
-                    VtableEntry::Drop(None),
-                    VtableEntry::Size(4),
-                    VtableEntry::Align(4),
-                    VtableEntry::Method(DirectItemRef {
-                        item: method_item,
-                        link_name: method_str,
-                    }),
-                ],
-            },
-            semantic: BodySemantic::Ordinary,
-            signature: Signature {
-                arguments: Vec::new(),
-                result: I32,
-                abi: AbiSignature::default(),
-            },
+            concrete,
+            trait_ref: Some(TRAIT_DEF),
+            drop_in_place: None,
+            size: 4,
+            align: std::num::NonZeroU64::new(4).unwrap(),
+            methods: vec![VtableMethod::Method(DirectItemRef {
+                item: method_item,
+                link_name: method_str,
+            })],
         });
+        vt.jir = crate::item::LinkJir::from_decoded(
+            crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(body.item()),
+            )
+            .with_kind(ItemKind::Vtable),
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            vt_interns,
+            crate::opts::StrRepr::Bytes,
+        );
         vt
     }
 
@@ -1512,15 +1501,13 @@ mod tests {
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Virtual {
+                callee: RCallee::Virtual {
                     slot: 3,
                     receiver: DYN_TRAIT,
                 },
-                function: None,
                 args: vec![fat],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -1576,7 +1563,7 @@ mod tests {
                 .flat_map(|blk| blk.all_ops())
                 .find_map(|op| match &op.kind {
                     OpKind::Call {
-                        callee: Callee::Direct { link_name, .. },
+                        callee: RCallee::Direct { link_name, .. },
                         args,
                         ..
                     } => Some((updated_interns.str(*link_name), args.clone())),
@@ -1602,15 +1589,13 @@ mod tests {
         let r = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Virtual {
+                callee: RCallee::Virtual {
                     slot: 3,
                     receiver: DYN_TRAIT,
                 },
-                function: None,
                 args: vec![fat],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             I32,
             O,
@@ -1640,7 +1625,9 @@ mod tests {
 
             let mut items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
             let mut caller_item = link_item("caller", ItemKind::Fn, Arc::new(dyn_interns()));
-            caller_item.linkage.exported = export_caller;
+            if export_caller {
+                caller_item.linkage = Linkage::exported("caller".into());
+            }
             items.insert(JsName::new("caller".to_owned()), caller_item);
             items.insert(
                 JsName::new("concrete_method".to_owned()),
@@ -1683,7 +1670,7 @@ mod tests {
         assert!(matches!(
             &ops[1].kind,
             OpKind::Call {
-                callee: Callee::Direct { link_name, .. },
+                callee: RCallee::Direct { link_name, .. },
                 args,
                 ..
             } if out_interns.str(*link_name) == Some("concrete_method")

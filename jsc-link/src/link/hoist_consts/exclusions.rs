@@ -8,7 +8,7 @@ use crate::jsast::{self, Expr, Stmt, Visit};
 use crate::jslex::{self, TokenKind};
 
 use super::tag_encode::collect_boundary_exclusions;
-use super::{par_chunks, LoweredRow};
+use super::{par_chunks, LoweredEntry, LoweredRow};
 
 pub(super) struct ProgramExclusions {
     pub(super) raw_tokens: BTreeSet<String>,
@@ -247,14 +247,16 @@ pub(super) fn collect_program_exclusions(
 ) -> ProgramExclusions {
     let lowered_ok: BTreeSet<&JsName> = lowered
         .iter()
-        .filter_map(|(name, res, _, _)| res.is_ok().then_some(name))
+        .map(LoweredEntry::from_row)
+        .filter_map(|entry| entry.item().map(|_| entry.name))
         .collect();
     let lowered_dts: BTreeSet<&JsName> = lowered
         .iter()
-        .filter_map(|(name, res, _, _)| {
-            res.as_ref()
-                .ok()
-                .and_then(|item| item.dts.as_ref().map(|_| name))
+        .map(LoweredEntry::from_row)
+        .filter_map(|entry| {
+            entry
+                .item()
+                .and_then(|item| item.dts.as_ref().map(|_| entry.name))
         })
         .collect();
 
@@ -288,8 +290,8 @@ pub(super) fn collect_program_exclusions(
             crate::par::map(&chunks, |range| {
                 let mut tokens = BTreeSet::new();
                 let mut strings = BTreeSet::new();
-                for (_, res, _, _) in &lowered[range.clone()] {
-                    if let Ok(item) = res {
+                for row in &lowered[range.clone()] {
+                    if let Some(item) = LoweredEntry::from_row(row).item() {
                         collect_raw_from_stmt(&item.decl, &mut tokens, &mut strings);
                     }
                 }

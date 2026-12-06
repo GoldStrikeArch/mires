@@ -1,13 +1,14 @@
 //! Universal flat `Vec<T, Global>` call-site lowering (`StandardOperation::is_native_vec` and
 //! `StandardOperation::VecResize`).
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, Expr};
 use mires_jsast::ptr;
 use rcgjs_object::jir::semantic::StandardOperation;
-use rcgjs_object::jir::types::{NominalForm, PointerForm, TypeId, TypeKind};
+use rcgjs_object::jir::types::{AdtKind, PointerForm, TypeId, TypeKind};
 
-use super::super::ast_util::{TA_CTORS, TA_SUFFIXES};
+use super::super::ast_util::{call_rt, TypedArrayKind};
 use super::super::{value, JsCx, Res};
 use super::Lowered;
 
@@ -46,19 +47,33 @@ pub(in super::super) fn resolve_vec_call_target(
     }
 }
 
+/// Exhaustive backing storage representation for a universal flat `Vec<T, Global>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeVecStorage {
+    /// Zero-sized element (`{ buf: undefined, len }`, capacity = `u32::MAX`).
+    Zst,
+    /// Numeric ES2018 TypedArray (`{ buf: new <TA>(cap), len }`; never needs drop or tracking).
+    TypedArray(TypedArrayKind),
+    /// Plain JavaScript `Array` (`{ buf, len }`).
+    JsArray {
+        /// Packed-array invariant (`buf.length === len`, grows via `.push`, shrinks via `.length`).
+        packed: bool,
+        /// Whether indirect slot pointees require `__rt.nv_box_track_*` registration.
+        tracked: bool,
+        /// Whether popped elements require clearing the vacated slot to `undefined` for GC.
+        needs_drop: bool,
+    },
+}
+
 /// Precomputed layout and representation metadata for a native `Vec<T, Global>`.
 struct NativeVecInfo {
     vec_ty: TypeId,
     elem_ty: TypeId,
     peeled_elem: TypeId,
-    is_zst: bool,
     align: u64,
-    ta_kind: Option<u8>,
-    packed_arr: bool,
     min_cap: u64,
     max_elems: u64,
-    tracked: bool,
-    needs_drop: bool,
+    storage: NativeVecStorage,
 }
 
 impl NativeVecInfo {
@@ -67,15 +82,9 @@ impl NativeVecInfo {
         let heap = cx.heap();
         let elem_ty = crate::analysis::heap::global_vec_elem_ty(table, vec_ty)?;
         let elem_desc = table.get(elem_ty)?;
-        let is_zst = elem_desc.layout.zst;
-        let elem_size = elem_desc.layout.size.unwrap_or(0);
-        let align = elem_desc.layout.align.unwrap_or(1).max(1);
-        let ta_kind = if is_zst {
-            None
-        } else {
-            crate::analysis::heap::native_vec_ta_kind(table, cx.interns, elem_ty)
-        };
-        let packed_arr = !is_zst && ta_kind.is_none() && heap.is_packed_arr_vec(table, vec_ty);
+        let is_zst = elem_desc.layout.is_zst();
+        let elem_size = elem_desc.layout.size().unwrap_or(0);
+        let align = elem_desc.layout.align().unwrap_or(1).max(1);
         let min_cap: u64 = if elem_size == 1 {
             8
         } else if elem_size <= 1024 {
@@ -87,23 +96,30 @@ impl NativeVecInfo {
             .checked_div(elem_size)
             .unwrap_or(4_294_967_295);
         let peeled_elem = table.peeled(elem_ty);
-        let tracked = !is_zst
-            && ta_kind.is_none()
-            && heap.needs_box_tracking(table, elem_ty)
-            && table.is_indirect(peeled_elem)
-            && value::is_slot_pointee(table, peeled_elem);
+        let storage = if is_zst {
+            NativeVecStorage::Zst
+        } else if let Some(kind) = TypedArrayKind::from_native_vec_elem(table, cx.interns, elem_ty)
+        {
+            NativeVecStorage::TypedArray(kind)
+        } else {
+            let packed = heap.is_packed_arr_vec(table, vec_ty);
+            let tracked = heap.needs_box_tracking(table, elem_ty)
+                && table.is_indirect(peeled_elem)
+                && value::is_slot_pointee(table, peeled_elem);
+            NativeVecStorage::JsArray {
+                packed,
+                tracked,
+                needs_drop: elem_desc.layout.needs_drop(),
+            }
+        };
         Some(Self {
             vec_ty,
             elem_ty,
             peeled_elem,
-            is_zst,
             align,
-            ta_kind,
-            packed_arr,
             min_cap,
             max_elems,
-            tracked,
-            needs_drop: elem_desc.layout.needs_drop,
+            storage,
         })
     }
 }
@@ -124,29 +140,38 @@ impl JsCx<'_> {
         let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
             return Ok(None);
         };
-        if info.is_zst || info.needs_drop || info.tracked {
-            return Ok(None);
-        }
         let Some(elem_desc) = table.get(info.elem_ty) else {
             return Ok(None);
         };
-        if info.ta_kind.is_none() {
-            if elem_desc.js.is_indirect || elem_desc.js.needs_clone {
-                return Ok(None);
-            }
-            let Some(pdesc) = table.get(info.peeled_elem) else {
-                return Ok(None);
-            };
-            let is_copy_prim = pdesc.js.is_primitive_enum
-                || matches!(
-                    pdesc.kind,
-                    TypeKind::Bool
-                        | TypeKind::Char
-                        | TypeKind::Float { .. }
-                        | TypeKind::Integer { .. }
-                );
-            if !is_copy_prim {
-                return Ok(None);
+        match info.storage {
+            NativeVecStorage::Zst => return Ok(None),
+            NativeVecStorage::TypedArray(_) => {}
+            NativeVecStorage::JsArray { tracked: true, .. }
+            | NativeVecStorage::JsArray {
+                needs_drop: true, ..
+            } => return Ok(None),
+            NativeVecStorage::JsArray {
+                tracked: false,
+                needs_drop: false,
+                ..
+            } => {
+                if elem_desc.js.is_indirect || elem_desc.js.needs_clone {
+                    return Ok(None);
+                }
+                let Some(pdesc) = table.get(info.peeled_elem) else {
+                    return Ok(None);
+                };
+                let is_copy_prim = table.is_primitive_enum(info.peeled_elem)
+                    || matches!(
+                        pdesc.kind,
+                        TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Float(_)
+                            | TypeKind::Integer { .. }
+                    );
+                if !is_copy_prim {
+                    return Ok(None);
+                }
             }
         }
 
@@ -161,113 +186,122 @@ impl JsCx<'_> {
         let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(b_ol);
 
-        if let Some(k) = info.ta_kind {
-            let suffix = TA_SUFFIXES[k as usize];
-            let grow_body = vec![
-                jsast::if_(
-                    jsast::binary(
-                        jsast::BinOp::Gt,
-                        nl.clone(),
-                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
+        match info.storage {
+            NativeVecStorage::Zst => unreachable!("filtered above"),
+            NativeVecStorage::TypedArray(kind) => {
+                let grow_body = vec![
+                    jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::Gt,
+                            nl.clone(),
+                            jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                        ),
+                        vec![jsast::expr_stmt(call_rt(
+                            kind.reserve_helper(),
+                            vec![
+                                v.clone(),
+                                ol.clone(),
+                                jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
+                                jsast::num(info.min_cap as f64),
+                                Expr::Bool(false),
+                                jsast::num(info.max_elems as f64),
+                            ],
+                        ))],
                     ),
-                    vec![jsast::expr_stmt(jsast::rt_call(
-                        format!("nv_reserve_{suffix}"),
-                        vec![
-                            v.clone(),
-                            ol.clone(),
-                            jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
-                            jsast::num(info.min_cap as f64),
-                            Expr::Bool(false),
+                    jsast::expr_stmt(jsast::method_call(
+                        jsast::member(v.clone(), "buf"),
+                        "fill",
+                        vec![val, ol.clone(), nl.clone()],
+                    )),
+                ];
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
+                    grow_body,
+                ));
+            }
+            NativeVecStorage::JsArray { packed: true, .. } => {
+                // Packed-array `NativeVec` maintains `v.buf.length === v.len` on both grow and
+                // shrink. Growing pushes elements rather than extending `.length` + `.fill(...)`,
+                // which would permanently transition V8's `PACKED_*` elements kind to
+                // `HOLEY_ELEMENTS`.
+                let (b_buf, b) = self.temp(jsast::member(v.clone(), "buf"));
+                let (b_i, i_name) = self.temp_var(ol.clone());
+                let i = jsast::id(i_name.clone());
+                let grow_body = vec![
+                    jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::Gt,
+                            nl.clone(),
                             jsast::num(info.max_elems as f64),
-                        ],
-                    ))],
-                ),
-                jsast::expr_stmt(jsast::method_call(
-                    jsast::member(v.clone(), "buf"),
-                    "fill",
-                    vec![val, ol.clone(), nl.clone()],
-                )),
-            ];
-            setup.push(jsast::if_(
-                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
-                grow_body,
-            ));
-        } else if info.packed_arr {
-            // Packed-array `NativeVec` maintains `v.buf.length === v.len` on both grow and shrink.
-            // Growing pushes elements rather than extending `.length` + `.fill(...)`, which would
-            // permanently transition V8's `PACKED_*` elements kind to `HOLEY_ELEMENTS`.
-            let (b_buf, b) = self.temp(jsast::member(v.clone(), "buf"));
-            let (b_i, i) = self.temp(ol.clone());
-            let grow_body = vec![
-                jsast::if_(
-                    jsast::binary(
-                        jsast::BinOp::Gt,
-                        nl.clone(),
-                        jsast::num(info.max_elems as f64),
+                        ),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::JsAbort,
+                            vec![jsast::string("capacity overflow")],
+                        ))],
                     ),
-                    vec![jsast::expr_stmt(jsast::rt_call(
-                        "js_abort",
-                        vec![jsast::string("capacity overflow")],
-                    ))],
-                ),
-                b_buf,
-                b_i,
-                jsast::while_(
-                    jsast::binary(jsast::BinOp::Lt, i.clone(), nl.clone()),
-                    vec![
-                        jsast::expr_stmt(jsast::method_call(b, "push", vec![val])),
-                        jsast::expr_stmt(jsast::compound_assign(
-                            jsast::CompoundOp::Add,
-                            i,
-                            jsast::num(1),
-                        )),
-                    ],
-                ),
-            ];
-            let shrink_body = vec![jsast::assign_stmt(
-                jsast::member(jsast::member(v.clone(), "buf"), "length"),
-                nl.clone(),
-            )];
-            setup.push(jsast::if_else(
-                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol.clone()),
-                grow_body,
-                vec![jsast::if_(
-                    jsast::binary(jsast::BinOp::Lt, nl.clone(), ol),
-                    shrink_body,
-                )],
-            ));
-        } else {
-            let grow_body = vec![
-                jsast::if_(
-                    jsast::binary(
-                        jsast::BinOp::Gt,
-                        nl.clone(),
-                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
-                    ),
-                    vec![jsast::expr_stmt(jsast::rt_call(
-                        "nv_reserve_arr",
+                    b_buf,
+                    b_i,
+                    jsast::while_(
+                        jsast::binary(jsast::BinOp::Lt, i, nl.clone()),
                         vec![
-                            v.clone(),
-                            ol.clone(),
-                            jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
-                            jsast::num(info.min_cap as f64),
-                            Expr::Bool(false),
-                            jsast::num(info.max_elems as f64),
+                            jsast::expr_stmt(jsast::method_call(b, "push", vec![val])),
+                            jsast::expr_stmt(jsast::compound_assign(
+                                jsast::CompoundOp::Add,
+                                jsast::AssignTarget::ident(i_name),
+                                jsast::num(1),
+                            )),
                         ],
-                    ))],
-                ),
-                jsast::expr_stmt(jsast::method_call(
-                    jsast::member(v.clone(), "buf"),
-                    "fill",
-                    vec![val, ol.clone(), nl.clone()],
-                )),
-            ];
-            setup.push(jsast::if_(
-                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
-                grow_body,
-            ));
+                    ),
+                ];
+                let shrink_body = vec![jsast::assign_stmt(
+                    jsast::AssignTarget::member(jsast::member(v.clone(), "buf"), "length"),
+                    nl.clone(),
+                )];
+                setup.push(jsast::if_else(
+                    jsast::binary(jsast::BinOp::Gt, nl.clone(), ol.clone()),
+                    grow_body,
+                    vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::Lt, nl.clone(), ol),
+                        shrink_body,
+                    )],
+                ));
+            }
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                let grow_body = vec![
+                    jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::Gt,
+                            nl.clone(),
+                            jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                        ),
+                        vec![jsast::expr_stmt(call_rt(
+                            ShimHelper::NvReserveArr,
+                            vec![
+                                v.clone(),
+                                ol.clone(),
+                                jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
+                                jsast::num(info.min_cap as f64),
+                                Expr::Bool(false),
+                                jsast::num(info.max_elems as f64),
+                            ],
+                        ))],
+                    ),
+                    jsast::expr_stmt(jsast::method_call(
+                        jsast::member(v.clone(), "buf"),
+                        "fill",
+                        vec![val, ol.clone(), nl.clone()],
+                    )),
+                ];
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
+                    grow_body,
+                ));
+            }
         }
-        setup.push(jsast::assign_stmt(jsast::member(v, "len"), nl));
+        setup.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(v, "len"),
+            nl,
+        ));
         Ok(Some(Lowered::Done(setup)))
     }
 
@@ -361,7 +395,7 @@ impl JsCx<'_> {
         let [cap_v] = args else {
             return Ok(None);
         };
-        if info.is_zst {
+        if matches!(info.storage, NativeVecStorage::Zst) {
             let cap_e = self.expr_of(*cap_v)?;
             let mut setup = Vec::new();
             if !jsast::is_droppable(&cap_e) {
@@ -385,62 +419,53 @@ impl JsCx<'_> {
                 return Ok(Some(Lowered::value(empty)));
             }
             if c <= u128::from(info.max_elems) {
-                if let Some(k) = info.ta_kind {
-                    return Ok(Some(Lowered::value(jsast::object_of(vec![
-                        (
-                            "buf",
-                            jsast::new(jsast::id(TA_CTORS[k as usize]), vec![jsast::num(c as f64)]),
-                        ),
-                        ("len", jsast::num(0)),
-                    ]))));
-                }
-                if info.packed_arr {
-                    return Ok(Some(Lowered::value(jsast::object_of(vec![
-                        ("buf", jsast::array(Vec::new())),
-                        ("len", jsast::num(0)),
-                    ]))));
-                }
+                let buf = match info.storage {
+                    NativeVecStorage::Zst => unreachable!("handled above"),
+                    NativeVecStorage::TypedArray(kind) => kind.new_expr(jsast::num(c as f64)),
+                    NativeVecStorage::JsArray { packed: true, .. } => jsast::array(Vec::new()),
+                    NativeVecStorage::JsArray { packed: false, .. } => {
+                        jsast::new(jsast::id("Array"), vec![jsast::num(c as f64)])
+                    }
+                };
                 return Ok(Some(Lowered::value(jsast::object_of(vec![
-                    (
-                        "buf",
-                        jsast::new(jsast::id("Array"), vec![jsast::num(c as f64)]),
-                    ),
+                    ("buf", buf),
                     ("len", jsast::num(0)),
                 ]))));
             }
         }
         let cap = self.expr_of(*cap_v)?;
-        if let Some(k) = info.ta_kind {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                format!("nv_with_cap_{}", TA_SUFFIXES[k as usize]),
+        match info.storage {
+            NativeVecStorage::Zst => unreachable!("handled above"),
+            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
+                kind.with_cap_helper(),
                 vec![cap, jsast::num(info.max_elems as f64)],
-            ))))
-        } else if info.packed_arr {
-            let mut setup = Vec::new();
-            let cap = self.bind_atom(cap, &mut setup);
-            setup.push(jsast::if_(
-                jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    "js_abort",
-                    vec![jsast::string("capacity overflow")],
-                ))],
-            ));
-            Ok(Some(Lowered::Value(
-                setup,
-                jsast::object_of(vec![
-                    ("buf", jsast::array(Vec::new())),
-                    ("len", jsast::num(0)),
-                ]),
-            )))
-        } else {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "nv_with_cap_arr",
+            )))),
+            NativeVecStorage::JsArray { packed: true, .. } => {
+                let mut setup = Vec::new();
+                let cap = self.bind_atom(cap, &mut setup);
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ));
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![
+                        ("buf", jsast::array(Vec::new())),
+                        ("len", jsast::num(0)),
+                    ]),
+                )))
+            }
+            NativeVecStorage::JsArray { packed: false, .. } => Ok(Some(Lowered::value(call_rt(
+                ShimHelper::NvWithCapArr,
                 vec![
                     cap,
                     jsast::num(info.align as f64),
                     jsast::num(info.max_elems as f64),
                 ],
-            ))))
+            )))),
         }
     }
 
@@ -452,19 +477,55 @@ impl JsCx<'_> {
         let [n_v] = args else {
             return Ok(None);
         };
-        if info.is_zst {
-            let n = self.expr_of(*n_v)?;
-            return Ok(Some(Lowered::value(jsast::object_of(vec![
-                ("buf", jsast::undefined()),
-                ("len", n),
-            ]))));
-        }
-        if let Some(k) = info.ta_kind {
-            if crate::analysis::heap::ta_zero_is_numeric_zero(
-                self.table,
-                self.interns,
-                info.elem_ty,
-            ) {
+        match info.storage {
+            NativeVecStorage::Zst => {
+                let n = self.expr_of(*n_v)?;
+                Ok(Some(Lowered::value(jsast::object_of(vec![
+                    ("buf", jsast::undefined()),
+                    ("len", n),
+                ]))))
+            }
+            NativeVecStorage::TypedArray(kind) => {
+                if crate::analysis::heap::ta_zero_is_numeric_zero(
+                    self.table,
+                    self.interns,
+                    info.elem_ty,
+                ) {
+                    if let Some(c) = self.const_scalar_u128(*n_v) {
+                        if c == 0 {
+                            let Some(empty) = value::empty_native_vec_expr_for_heap(
+                                self.table,
+                                self.interns,
+                                info.vec_ty,
+                                self.heap(),
+                            ) else {
+                                return Ok(None);
+                            };
+                            return Ok(Some(Lowered::value(empty)));
+                        }
+                        if c <= u128::from(info.max_elems) {
+                            return Ok(Some(Lowered::value(jsast::object_of(vec![
+                                ("buf", kind.new_expr(jsast::num(c as f64))),
+                                ("len", jsast::num(c as f64)),
+                            ]))));
+                        }
+                    }
+                    let n = self.expr_of(*n_v)?;
+                    return Ok(Some(Lowered::value(call_rt(
+                        kind.zeroed_helper(),
+                        vec![n, jsast::num(info.max_elems as f64)],
+                    ))));
+                }
+                // Non-zero numeric JS representation for all-zero bytes (e.g. a fieldless `IntTag`
+                // enum whose zero-byte variant has index != 0): allocate TypedArray and `.fill(zero)`.
+                let Some(zero) = value::zero_value_for_heap_plan(
+                    self.table,
+                    self.interns,
+                    info.elem_ty,
+                    self.heap(),
+                ) else {
+                    return Ok(None);
+                };
                 if let Some(c) = self.const_scalar_u128(*n_v) {
                     if c == 0 {
                         let Some(empty) = value::empty_native_vec_expr_for_heap(
@@ -478,131 +539,95 @@ impl JsCx<'_> {
                         return Ok(Some(Lowered::value(empty)));
                     }
                     if c <= u128::from(info.max_elems) {
-                        return Ok(Some(Lowered::value(jsast::object_of(vec![
-                            (
-                                "buf",
-                                jsast::new(
-                                    jsast::id(TA_CTORS[k as usize]),
-                                    vec![jsast::num(c as f64)],
-                                ),
-                            ),
-                            ("len", jsast::num(c as f64)),
-                        ]))));
+                        let (bind_b, b) = self.temp(kind.new_expr(jsast::num(c as f64)));
+                        let setup = vec![
+                            bind_b,
+                            jsast::expr_stmt(jsast::method_call(b.clone(), "fill", vec![zero])),
+                        ];
+                        return Ok(Some(Lowered::Value(
+                            setup,
+                            jsast::object_of(vec![("buf", b), ("len", jsast::num(c as f64))]),
+                        )));
                     }
                 }
                 let n = self.expr_of(*n_v)?;
-                return Ok(Some(Lowered::value(jsast::rt_call(
-                    format!("nv_zeroed_{}", TA_SUFFIXES[k as usize]),
-                    vec![n, jsast::num(info.max_elems as f64)],
-                ))));
+                let mut setup = Vec::new();
+                let n_atom = self.bind_atom(n, &mut setup);
+                let (bind_v, v) = self.temp(call_rt(
+                    kind.zeroed_helper(),
+                    vec![n_atom.clone(), jsast::num(info.max_elems as f64)],
+                ));
+                setup.push(bind_v);
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::Gt, n_atom, jsast::num(0)),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        jsast::member(v.clone(), "buf"),
+                        "fill",
+                        vec![zero],
+                    ))],
+                ));
+                Ok(Some(Lowered::Value(setup, v)))
             }
-            // Non-zero numeric JS representation for all-zero bytes (e.g. a fieldless `IntTag`
-            // enum whose zero-byte variant has index != 0): allocate TypedArray and `.fill(zero)`.
-            let Some(zero) = value::zero_value_for_heap_plan(
-                self.table,
-                self.interns,
-                info.elem_ty,
-                self.heap(),
-            ) else {
-                return Ok(None);
-            };
-            if let Some(c) = self.const_scalar_u128(*n_v) {
-                if c == 0 {
-                    let Some(empty) = value::empty_native_vec_expr_for_heap(
-                        self.table,
-                        self.interns,
-                        info.vec_ty,
-                        self.heap(),
-                    ) else {
-                        return Ok(None);
+            NativeVecStorage::JsArray {
+                packed, tracked, ..
+            } => {
+                let Some(zero) = value::zero_value_for_heap_plan(
+                    self.table,
+                    self.interns,
+                    info.elem_ty,
+                    self.heap(),
+                ) else {
+                    return Ok(None);
+                };
+                let n = self.expr_of(*n_v)?;
+                if !self.table.is_indirect(info.peeled_elem) {
+                    if packed {
+                        Ok(Some(Lowered::value(call_rt(
+                            ShimHelper::NvZeroedArrP,
+                            vec![n, jsast::num(info.max_elems as f64), zero],
+                        ))))
+                    } else {
+                        Ok(Some(Lowered::value(call_rt(
+                            ShimHelper::NvZeroedArr,
+                            vec![
+                                n,
+                                jsast::num(info.align as f64),
+                                jsast::num(info.max_elems as f64),
+                                zero,
+                            ],
+                        ))))
+                    }
+                } else if packed {
+                    let helper = if tracked {
+                        ShimHelper::NvZeroedArrFnTrackedP
+                    } else {
+                        ShimHelper::NvZeroedArrFnP
                     };
-                    return Ok(Some(Lowered::value(empty)));
-                }
-                if c <= u128::from(info.max_elems) {
-                    let (bind_b, b) = self.temp(jsast::new(
-                        jsast::id(TA_CTORS[k as usize]),
-                        vec![jsast::num(c as f64)],
-                    ));
-                    let setup = vec![
-                        bind_b,
-                        jsast::expr_stmt(jsast::method_call(b.clone(), "fill", vec![zero])),
-                    ];
-                    return Ok(Some(Lowered::Value(
-                        setup,
-                        jsast::object_of(vec![("buf", b), ("len", jsast::num(c as f64))]),
-                    )));
+                    Ok(Some(Lowered::value(call_rt(
+                        helper,
+                        vec![
+                            n,
+                            jsast::num(info.max_elems as f64),
+                            jsast::arrow(Vec::new(), zero),
+                        ],
+                    ))))
+                } else {
+                    let helper = if tracked {
+                        ShimHelper::NvZeroedArrFnTracked
+                    } else {
+                        ShimHelper::NvZeroedArrFn
+                    };
+                    Ok(Some(Lowered::value(call_rt(
+                        helper,
+                        vec![
+                            n,
+                            jsast::num(info.align as f64),
+                            jsast::num(info.max_elems as f64),
+                            jsast::arrow(Vec::new(), zero),
+                        ],
+                    ))))
                 }
             }
-            let n = self.expr_of(*n_v)?;
-            let mut setup = Vec::new();
-            let n_atom = self.bind_atom(n, &mut setup);
-            let (bind_v, v) = self.temp(jsast::rt_call(
-                format!("nv_zeroed_{}", TA_SUFFIXES[k as usize]),
-                vec![n_atom.clone(), jsast::num(info.max_elems as f64)],
-            ));
-            setup.push(bind_v);
-            setup.push(jsast::if_(
-                jsast::binary(jsast::BinOp::Gt, n_atom, jsast::num(0)),
-                vec![jsast::expr_stmt(jsast::method_call(
-                    jsast::member(v.clone(), "buf"),
-                    "fill",
-                    vec![zero],
-                ))],
-            ));
-            return Ok(Some(Lowered::Value(setup, v)));
-        }
-        let Some(zero) =
-            value::zero_value_for_heap_plan(self.table, self.interns, info.elem_ty, self.heap())
-        else {
-            return Ok(None);
-        };
-        let n = self.expr_of(*n_v)?;
-        if !self.table.is_indirect(info.peeled_elem) {
-            if info.packed_arr {
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nv_zeroed_arr_p",
-                    vec![n, jsast::num(info.max_elems as f64), zero],
-                ))))
-            } else {
-                Ok(Some(Lowered::value(jsast::rt_call(
-                    "nv_zeroed_arr",
-                    vec![
-                        n,
-                        jsast::num(info.align as f64),
-                        jsast::num(info.max_elems as f64),
-                        zero,
-                    ],
-                ))))
-            }
-        } else if info.packed_arr {
-            let helper = if info.tracked {
-                "nv_zeroed_arr_fn_tracked_p"
-            } else {
-                "nv_zeroed_arr_fn_p"
-            };
-            Ok(Some(Lowered::value(jsast::rt_call(
-                helper,
-                vec![
-                    n,
-                    jsast::num(info.max_elems as f64),
-                    jsast::arrow(Vec::new(), zero),
-                ],
-            ))))
-        } else {
-            let helper = if info.tracked {
-                "nv_zeroed_arr_fn_tracked"
-            } else {
-                "nv_zeroed_arr_fn"
-            };
-            Ok(Some(Lowered::value(jsast::rt_call(
-                helper,
-                vec![
-                    n,
-                    jsast::num(info.align as f64),
-                    jsast::num(info.max_elems as f64),
-                    jsast::arrow(Vec::new(), zero),
-                ],
-            ))))
         }
     }
 
@@ -621,7 +646,7 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let len = *length;
-        if info.is_zst {
+        if matches!(info.storage, NativeVecStorage::Zst) {
             let arr_e = self.expr_of(*arr_v)?;
             let mut setup = Vec::new();
             if !jsast::is_droppable(&arr_e) {
@@ -652,43 +677,43 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::Value(setup, empty)));
         }
         let arr_expr = self.expr_of(*arr_v)?;
-        if let Some(k) = info.ta_kind {
-            return Ok(Some(Lowered::value(jsast::object_of(vec![
-                (
-                    "buf",
-                    jsast::new(jsast::id(TA_CTORS[k as usize]), vec![arr_expr]),
-                ),
+        match info.storage {
+            NativeVecStorage::Zst => unreachable!("handled above"),
+            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(jsast::object_of(vec![
+                ("buf", kind.new_expr(arr_expr)),
                 ("len", jsast::num(len as f64)),
-            ]))));
-        }
-        let fresh_owned = {
-            let mut cur = *arr_v;
-            for _ in 0..8 {
-                if let Some(OpKind::Move(inner)) = self.def_of(cur).map(|d| &d.kind) {
-                    cur = *inner;
+            ])))),
+            NativeVecStorage::JsArray { tracked, .. } => {
+                let fresh_owned = {
+                    let mut cur = *arr_v;
+                    for _ in 0..8 {
+                        if let Some(OpKind::Move(inner)) = self.def_of(cur).map(|d| &d.kind) {
+                            cur = *inner;
+                        } else {
+                            break;
+                        }
+                    }
+                    match self.def_of(cur).map(|d| &d.kind) {
+                        Some(OpKind::Aggregate { .. } | OpKind::Repeat { .. }) => true,
+                        // `OpKind::Copy` already deep-clones `[T; N]` in `emit.rs` when `needs_clone` holds.
+                        Some(OpKind::Copy(_)) => table.needs_clone(arr_ty),
+                        _ => false,
+                    }
+                };
+                let mut owned_arr = if fresh_owned {
+                    arr_expr
                 } else {
-                    break;
+                    value::clone_expr_with(table, self.interns, arr_ty, arr_expr, self.nested_clone)
+                };
+                if tracked {
+                    owned_arr = call_rt(ShimHelper::NvBoxTrackArr, vec![owned_arr]);
                 }
+                Ok(Some(Lowered::value(jsast::object_of(vec![
+                    ("buf", owned_arr),
+                    ("len", jsast::num(len as f64)),
+                ]))))
             }
-            match self.def_of(cur).map(|d| &d.kind) {
-                Some(OpKind::Aggregate { .. } | OpKind::Repeat { .. }) => true,
-                // `OpKind::Copy` already deep-clones `[T; N]` in `emit.rs` when `needs_clone` holds.
-                Some(OpKind::Copy(_)) => table.needs_clone(arr_ty),
-                _ => false,
-            }
-        };
-        let mut owned_arr = if fresh_owned {
-            arr_expr
-        } else {
-            value::clone_expr_with(table, self.interns, arr_ty, arr_expr, self.nested_clone)
-        };
-        if info.tracked {
-            owned_arr = jsast::rt_call("nv_box_track_arr", vec![owned_arr]);
         }
-        Ok(Some(Lowered::value(jsast::object_of(vec![
-            ("buf", owned_arr),
-            ("len", jsast::num(len as f64)),
-        ]))))
     }
 
     fn lower_native_vec_from_raw_parts(
@@ -702,29 +727,28 @@ impl JsCx<'_> {
         let ptr = self.expr_of(*ptr_v)?;
         let len = self.expr_of(*len_v)?;
         let cap = self.expr_of(*cap_v)?;
-        if info.is_zst {
-            let mut setup = Vec::new();
-            if !jsast::is_droppable(&ptr) {
-                setup.push(jsast::expr_stmt(ptr));
+        match info.storage {
+            NativeVecStorage::Zst => {
+                let mut setup = Vec::new();
+                if !jsast::is_droppable(&ptr) {
+                    setup.push(jsast::expr_stmt(ptr));
+                }
+                if !jsast::is_droppable(&cap) {
+                    setup.push(jsast::expr_stmt(cap));
+                }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::object_of(vec![("buf", jsast::undefined()), ("len", len)]),
+                )))
             }
-            if !jsast::is_droppable(&cap) {
-                setup.push(jsast::expr_stmt(cap));
-            }
-            return Ok(Some(Lowered::Value(
-                setup,
-                jsast::object_of(vec![("buf", jsast::undefined()), ("len", len)]),
-            )));
-        }
-        if let Some(k) = info.ta_kind {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "nv_from_raw_ta",
-                vec![ptr, len, cap, jsast::num(f64::from(k))],
-            ))))
-        } else {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "nv_from_raw_arr",
+            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
+                ShimHelper::NvFromRawTa,
+                vec![ptr, len, cap, jsast::num(f64::from(kind.raw_tag()))],
+            )))),
+            NativeVecStorage::JsArray { .. } => Ok(Some(Lowered::value(call_rt(
+                ShimHelper::NvFromRawArr,
                 vec![ptr, len, cap, jsast::num(info.align as f64)],
-            ))))
+            )))),
         }
     }
 
@@ -737,9 +761,10 @@ impl JsCx<'_> {
         let [v_v] = args else {
             return Ok(None);
         };
+        let is_zst = matches!(info.storage, NativeVecStorage::Zst);
         match operation {
             StandardOperation::NativeVecCapacity => {
-                if info.is_zst {
+                if is_zst {
                     let ve = self.expr_of(*v_v)?;
                     let mut setup = Vec::new();
                     if !jsast::is_droppable(&ve) {
@@ -754,7 +779,7 @@ impl JsCx<'_> {
                 ))))
             }
             StandardOperation::NativeVecAsPtr | StandardOperation::NativeVecAsMutPtr => {
-                if info.is_zst {
+                if is_zst {
                     let ve = self.expr_of(*v_v)?;
                     let mut setup = Vec::new();
                     if !jsast::is_droppable(&ve) {
@@ -772,7 +797,7 @@ impl JsCx<'_> {
                 let mut setup = Vec::new();
                 let v_expr = self.expr_of(*v_v)?;
                 let v = self.bind_temp_if_needed(v_expr, &mut setup);
-                let buf = if info.is_zst {
+                let buf = if is_zst {
                     jsast::num(info.align as f64)
                 } else {
                     jsast::member(v.clone(), "buf")
@@ -826,67 +851,83 @@ impl JsCx<'_> {
         let v = self.expr_of(*v_v)?;
         let used = self.expr_of(*used_v)?;
         let add = self.expr_of(*add_v)?;
-        if info.is_zst || info.packed_arr {
-            let limit = if info.is_zst {
-                4_294_967_295.0
-            } else {
-                info.max_elems as f64
-            };
-            let mut setup = Vec::new();
-            if !jsast::is_droppable(&v) {
-                setup.push(jsast::expr_stmt(v));
+        match info.storage {
+            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+                let limit = if matches!(info.storage, NativeVecStorage::Zst) {
+                    4_294_967_295.0
+                } else {
+                    info.max_elems as f64
+                };
+                let mut setup = Vec::new();
+                if !jsast::is_droppable(&v) {
+                    setup.push(jsast::expr_stmt(v));
+                }
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::binary(jsast::BinOp::Add, used, add),
+                        jsast::num(limit),
+                    ),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ));
+                Ok(Some(Lowered::Done(setup)))
             }
-            setup.push(jsast::if_(
-                jsast::binary(
-                    jsast::BinOp::Gt,
-                    jsast::binary(jsast::BinOp::Add, used, add),
-                    jsast::num(limit),
-                ),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    "js_abort",
-                    vec![jsast::string("capacity overflow")],
-                ))],
-            ));
-            return Ok(Some(Lowered::Done(setup)));
+            NativeVecStorage::TypedArray(kind) => {
+                let mut setup = Vec::new();
+                let v = self.bind_temp_if_needed(v, &mut setup);
+                let used = self.bind_atom(used, &mut setup);
+                let add = self.bind_atom(add, &mut setup);
+                let call = call_rt(
+                    kind.reserve_helper(),
+                    vec![
+                        v.clone(),
+                        used.clone(),
+                        add.clone(),
+                        jsast::num(info.min_cap as f64),
+                        Expr::Bool(exact),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                );
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::binary(jsast::BinOp::Add, used, add),
+                        jsast::member(jsast::member(v, "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(call)],
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                let mut setup = Vec::new();
+                let v = self.bind_temp_if_needed(v, &mut setup);
+                let used = self.bind_atom(used, &mut setup);
+                let add = self.bind_atom(add, &mut setup);
+                let call = call_rt(
+                    ShimHelper::NvReserveArr,
+                    vec![
+                        v.clone(),
+                        used.clone(),
+                        add.clone(),
+                        jsast::num(info.min_cap as f64),
+                        Expr::Bool(exact),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                );
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        jsast::binary(jsast::BinOp::Add, used, add),
+                        jsast::member(jsast::member(v, "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(call)],
+                ));
+                Ok(Some(Lowered::Done(setup)))
+            }
         }
-        let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(v, &mut setup);
-        let used = self.bind_atom(used, &mut setup);
-        let add = self.bind_atom(add, &mut setup);
-        let call = if let Some(k) = info.ta_kind {
-            jsast::rt_call(
-                format!("nv_reserve_{}", TA_SUFFIXES[k as usize]),
-                vec![
-                    v.clone(),
-                    used.clone(),
-                    add.clone(),
-                    jsast::num(info.min_cap as f64),
-                    Expr::Bool(exact),
-                    jsast::num(info.max_elems as f64),
-                ],
-            )
-        } else {
-            jsast::rt_call(
-                "nv_reserve_arr",
-                vec![
-                    v.clone(),
-                    used.clone(),
-                    add.clone(),
-                    jsast::num(info.min_cap as f64),
-                    Expr::Bool(exact),
-                    jsast::num(info.max_elems as f64),
-                ],
-            )
-        };
-        setup.push(jsast::if_(
-            jsast::binary(
-                jsast::BinOp::Gt,
-                jsast::binary(jsast::BinOp::Add, used, add),
-                jsast::member(jsast::member(v, "buf"), "length"),
-            ),
-            vec![jsast::expr_stmt(call)],
-        ));
-        Ok(Some(Lowered::Done(setup)))
     }
 
     fn lower_native_vec_try_reserve(
@@ -901,41 +942,40 @@ impl JsCx<'_> {
         let v = self.expr_of(*v_v)?;
         let used = self.expr_of(*used_v)?;
         let add = self.expr_of(*add_v)?;
-        if info.is_zst || info.packed_arr {
-            let limit = if info.is_zst {
-                4_294_967_295.0
-            } else {
-                info.max_elems as f64
-            };
-            let mut setup = Vec::new();
-            if !jsast::is_droppable(&v) {
-                setup.push(jsast::expr_stmt(v));
+        match info.storage {
+            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+                let limit = if matches!(info.storage, NativeVecStorage::Zst) {
+                    4_294_967_295.0
+                } else {
+                    info.max_elems as f64
+                };
+                let mut setup = Vec::new();
+                if !jsast::is_droppable(&v) {
+                    setup.push(jsast::expr_stmt(v));
+                }
+                Ok(Some(Lowered::Value(
+                    setup,
+                    jsast::binary(
+                        jsast::BinOp::Le,
+                        jsast::binary(jsast::BinOp::Add, used, add),
+                        jsast::num(limit),
+                    ),
+                )))
             }
-            return Ok(Some(Lowered::Value(
-                setup,
-                jsast::binary(
-                    jsast::BinOp::Le,
-                    jsast::binary(jsast::BinOp::Add, used, add),
-                    jsast::num(limit),
-                ),
-            )));
-        }
-        if let Some(k) = info.ta_kind {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "nv_try_reserve_ta",
+            NativeVecStorage::TypedArray(kind) => Ok(Some(Lowered::value(call_rt(
+                ShimHelper::NvTryReserveTa,
                 vec![
                     v,
                     used,
                     add,
                     jsast::num(info.min_cap as f64),
                     Expr::Bool(exact),
-                    jsast::num(f64::from(k)),
+                    jsast::num(f64::from(kind.raw_tag())),
                     jsast::num(info.max_elems as f64),
                 ],
-            ))))
-        } else {
-            Ok(Some(Lowered::value(jsast::rt_call(
-                "nv_try_reserve_arr",
+            )))),
+            NativeVecStorage::JsArray { packed: false, .. } => Ok(Some(Lowered::value(call_rt(
+                ShimHelper::NvTryReserveArr,
                 vec![
                     v,
                     used,
@@ -944,7 +984,7 @@ impl JsCx<'_> {
                     Expr::Bool(exact),
                     jsast::num(info.max_elems as f64),
                 ],
-            ))))
+            )))),
         }
     }
 
@@ -960,23 +1000,27 @@ impl JsCx<'_> {
         let v = self.expr_of(*v_v)?;
         let target = self.expr_of(*target_v)?;
         let mut setup = Vec::new();
-        if info.is_zst || info.packed_arr {
-            if !jsast::is_droppable(&v) {
-                setup.push(jsast::expr_stmt(v));
+        match info.storage {
+            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+                if !jsast::is_droppable(&v) {
+                    setup.push(jsast::expr_stmt(v));
+                }
+                if !jsast::is_droppable(&target) {
+                    setup.push(jsast::expr_stmt(target));
+                }
             }
-            if !jsast::is_droppable(&target) {
-                setup.push(jsast::expr_stmt(target));
+            NativeVecStorage::TypedArray(kind) => {
+                setup.push(jsast::expr_stmt(call_rt(
+                    ShimHelper::NvShrinkTa,
+                    vec![v, target, jsast::num(f64::from(kind.raw_tag()))],
+                )));
             }
-        } else if let Some(k) = info.ta_kind {
-            setup.push(jsast::expr_stmt(jsast::rt_call(
-                "nv_shrink_ta",
-                vec![v, target, jsast::num(f64::from(k))],
-            )));
-        } else {
-            setup.push(jsast::expr_stmt(jsast::rt_call(
-                "nv_shrink_arr",
-                vec![v, target, jsast::num(info.align as f64)],
-            )));
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                setup.push(jsast::expr_stmt(call_rt(
+                    ShimHelper::NvShrinkArr,
+                    vec![v, target, jsast::num(info.align as f64)],
+                )));
+            }
         }
         if is_try {
             Ok(Some(Lowered::Value(setup, Expr::Bool(true))))
@@ -994,38 +1038,41 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let v = self.expr_of(*v_v)?;
-        if info.is_zst || info.packed_arr {
-            let limit = if info.is_zst {
-                4_294_967_295.0
-            } else {
-                info.max_elems as f64
-            };
-            return Ok(Some(Lowered::Done(vec![jsast::if_(
-                jsast::binary(jsast::BinOp::Ge, jsast::member(v, "len"), jsast::num(limit)),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    "js_abort",
-                    vec![jsast::string("capacity overflow")],
-                ))],
-            )])));
-        }
-        if let Some(k) = info.ta_kind {
-            Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::rt_call(
-                format!("nv_grow_{}", TA_SUFFIXES[k as usize]),
-                vec![
-                    v,
-                    jsast::num(info.min_cap as f64),
-                    jsast::num(info.max_elems as f64),
-                ],
-            ))])))
-        } else {
-            Ok(Some(Lowered::Done(vec![jsast::expr_stmt(jsast::rt_call(
-                "nv_grow_one_arr",
-                vec![
-                    v,
-                    jsast::num(info.min_cap as f64),
-                    jsast::num(info.max_elems as f64),
-                ],
-            ))])))
+        match info.storage {
+            NativeVecStorage::Zst | NativeVecStorage::JsArray { packed: true, .. } => {
+                let limit = if matches!(info.storage, NativeVecStorage::Zst) {
+                    4_294_967_295.0
+                } else {
+                    info.max_elems as f64
+                };
+                Ok(Some(Lowered::Done(vec![jsast::if_(
+                    jsast::binary(jsast::BinOp::Ge, jsast::member(v, "len"), jsast::num(limit)),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                )])))
+            }
+            NativeVecStorage::TypedArray(kind) => {
+                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(call_rt(
+                    kind.grow_helper(),
+                    vec![
+                        v,
+                        jsast::num(info.min_cap as f64),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                ))])))
+            }
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                Ok(Some(Lowered::Done(vec![jsast::expr_stmt(call_rt(
+                    ShimHelper::NvGrowOneArr,
+                    vec![
+                        v,
+                        jsast::num(info.min_cap as f64),
+                        jsast::num(info.max_elems as f64),
+                    ],
+                ))])))
+            }
         }
     }
 
@@ -1044,154 +1091,189 @@ impl JsCx<'_> {
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
         let val_expr = self.expr_of(*val_v)?;
-        if info.is_zst {
-            if !jsast::is_droppable(&val_expr) {
-                setup.push(jsast::expr_stmt(val_expr));
+        match info.storage {
+            NativeVecStorage::Zst => {
+                if !jsast::is_droppable(&val_expr) {
+                    setup.push(jsast::expr_stmt(val_expr));
+                }
+                let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+                setup.push(bl);
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        l.clone(),
+                        jsast::num(4_294_967_295.0),
+                    ),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::JsAbort,
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v, "len"),
+                    jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
+                ));
+                if is_mut {
+                    Ok(Some(Lowered::Value(setup, jsast::num(info.align as f64))))
+                } else {
+                    Ok(Some(Lowered::Done(setup)))
+                }
             }
-            let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
-            setup.push(bl);
-            setup.push(jsast::if_(
-                jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    l.clone(),
-                    jsast::num(4_294_967_295.0),
-                ),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    "js_abort",
-                    vec![jsast::string("capacity overflow")],
-                ))],
-            ));
-            setup.push(jsast::assign_stmt(
-                jsast::member(v, "len"),
-                jsast::binary(jsast::BinOp::Add, l, jsast::num(1)),
-            ));
-            return if is_mut {
-                Ok(Some(Lowered::Value(setup, jsast::num(info.align as f64))))
-            } else {
-                Ok(Some(Lowered::Done(setup)))
-            };
-        }
-        if info.packed_arr {
-            if !is_mut && !info.tracked {
+            NativeVecStorage::JsArray {
+                packed: true,
+                tracked,
+                ..
+            } => {
+                if !is_mut && !tracked {
+                    let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                    setup.push(bb);
+                    setup.push(jsast::expr_stmt(jsast::method_call(
+                        b.clone(),
+                        "push",
+                        vec![val_expr],
+                    )));
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v, "len"),
+                        jsast::member(b, "length"),
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
+                let val = self.bind_temp_if_needed(val_expr, &mut setup);
                 let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
                 setup.push(bb);
+                let (bl, l) = self.temp(jsast::member(b.clone(), "length"));
+                setup.push(bl);
                 setup.push(jsast::expr_stmt(jsast::method_call(
                     b.clone(),
                     "push",
-                    vec![val_expr],
+                    vec![val.clone()],
                 )));
                 setup.push(jsast::assign_stmt(
-                    jsast::member(v, "len"),
-                    jsast::member(b, "length"),
+                    jsast::AssignTarget::member(v, "len"),
+                    jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
                 ));
-                return Ok(Some(Lowered::Done(setup)));
+                if tracked {
+                    setup.push(jsast::expr_stmt(call_rt(
+                        ShimHelper::NvBoxTrackSlot,
+                        vec![b.clone(), l.clone(), val.clone()],
+                    )));
+                }
+                if !is_mut {
+                    return Ok(Some(Lowered::Done(setup)));
+                }
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                let ret_ty = self.ty_of(res)?;
+                let ret_expr = match self.table.pointer_form(ret_ty) {
+                    Some(PointerForm::Thin) => val,
+                    Some(PointerForm::Slot) => ptr::slot(b, l),
+                    _ => return Ok(None),
+                };
+                Ok(Some(Lowered::Value(setup, ret_expr)))
             }
-            let val = self.bind_temp_if_needed(val_expr, &mut setup);
-            let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
-            setup.push(bb);
-            let (bl, l) = self.temp(jsast::member(b.clone(), "length"));
-            setup.push(bl);
-            setup.push(jsast::expr_stmt(jsast::method_call(
-                b.clone(),
-                "push",
-                vec![val.clone()],
-            )));
-            setup.push(jsast::assign_stmt(
-                jsast::member(v, "len"),
-                jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
-            ));
-            if info.tracked {
-                setup.push(jsast::expr_stmt(jsast::rt_call(
-                    "nv_box_track_slot",
-                    vec![b.clone(), l.clone(), val.clone()],
-                )));
-            }
-            if !is_mut {
-                return Ok(Some(Lowered::Done(setup)));
-            }
-            let Some(res) = op.result else {
-                return Ok(None);
-            };
-            let ret_ty = self.ty_of(res)?;
-            let ret_expr = match self.table.pointer_form(ret_ty) {
-                Some(PointerForm::Thin) => val,
-                Some(PointerForm::Slot) => ptr::slot(b, l),
-                _ => return Ok(None),
-            };
-            return Ok(Some(Lowered::Value(setup, ret_expr)));
-        }
-        let val = if is_mut || info.tracked {
-            self.bind_temp_if_needed(val_expr, &mut setup)
-        } else {
-            val_expr
-        };
-        let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
-        setup.push(bl);
-        if let Some(k) = info.ta_kind {
-            setup.push(jsast::if_(
-                jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    l.clone(),
-                    jsast::member(jsast::member(v.clone(), "buf"), "length"),
-                ),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    format!("nv_grow_{}", TA_SUFFIXES[k as usize]),
-                    vec![
-                        v.clone(),
-                        jsast::num(info.min_cap as f64),
-                        jsast::num(info.max_elems as f64),
-                    ],
-                ))],
-            ));
-            setup.push(jsast::assign_stmt(
-                jsast::index(jsast::member(v.clone(), "buf"), l.clone()),
-                val.clone(),
-            ));
-        } else {
-            setup.push(jsast::if_(
-                jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    l.clone(),
-                    jsast::member(jsast::member(v.clone(), "buf"), "length"),
-                ),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    "nv_grow_one_arr",
-                    vec![
-                        v.clone(),
-                        jsast::num(info.min_cap as f64),
-                        jsast::num(info.max_elems as f64),
-                    ],
-                ))],
-            ));
-            if info.tracked {
-                setup.push(jsast::expr_stmt(jsast::rt_call(
-                    "nv_box_track_slot",
-                    vec![jsast::member(v.clone(), "buf"), l.clone(), val.clone()],
-                )));
-            } else {
+            NativeVecStorage::TypedArray(kind) => {
+                let val = if is_mut {
+                    self.bind_temp_if_needed(val_expr, &mut setup)
+                } else {
+                    val_expr
+                };
+                let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+                setup.push(bl);
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        l.clone(),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(call_rt(
+                        kind.grow_helper(),
+                        vec![
+                            v.clone(),
+                            jsast::num(info.min_cap as f64),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ))],
+                ));
                 setup.push(jsast::assign_stmt(
-                    jsast::index(jsast::member(v.clone(), "buf"), l.clone()),
+                    jsast::AssignTarget::index(jsast::member(v.clone(), "buf"), l.clone()),
                     val.clone(),
                 ));
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
+                ));
+                if !is_mut {
+                    return Ok(Some(Lowered::Done(setup)));
+                }
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                let ret_ty = self.ty_of(res)?;
+                let ret_expr = match self.table.pointer_form(ret_ty) {
+                    Some(PointerForm::Thin) => val,
+                    Some(PointerForm::Slot) => ptr::slot(jsast::member(v, "buf"), l),
+                    _ => return Ok(None),
+                };
+                Ok(Some(Lowered::Value(setup, ret_expr)))
+            }
+            NativeVecStorage::JsArray {
+                packed: false,
+                tracked,
+                ..
+            } => {
+                let val = if is_mut || tracked {
+                    self.bind_temp_if_needed(val_expr, &mut setup)
+                } else {
+                    val_expr
+                };
+                let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+                setup.push(bl);
+                setup.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        l.clone(),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(call_rt(
+                        ShimHelper::NvGrowOneArr,
+                        vec![
+                            v.clone(),
+                            jsast::num(info.min_cap as f64),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ))],
+                ));
+                if tracked {
+                    setup.push(jsast::expr_stmt(call_rt(
+                        ShimHelper::NvBoxTrackSlot,
+                        vec![jsast::member(v.clone(), "buf"), l.clone(), val.clone()],
+                    )));
+                } else {
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(jsast::member(v.clone(), "buf"), l.clone()),
+                        val.clone(),
+                    ));
+                }
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
+                ));
+                if !is_mut {
+                    return Ok(Some(Lowered::Done(setup)));
+                }
+                let Some(res) = op.result else {
+                    return Ok(None);
+                };
+                let ret_ty = self.ty_of(res)?;
+                let ret_expr = match self.table.pointer_form(ret_ty) {
+                    Some(PointerForm::Thin) => val,
+                    Some(PointerForm::Slot) => ptr::slot(jsast::member(v, "buf"), l),
+                    _ => return Ok(None),
+                };
+                Ok(Some(Lowered::Value(setup, ret_expr)))
             }
         }
-        setup.push(jsast::assign_stmt(
-            jsast::member(v.clone(), "len"),
-            jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
-        ));
-        if !is_mut {
-            return Ok(Some(Lowered::Done(setup)));
-        }
-        let Some(res) = op.result else {
-            return Ok(None);
-        };
-        let ret_ty = self.ty_of(res)?;
-        let ret_expr = match self.table.pointer_form(ret_ty) {
-            Some(PointerForm::Thin) => val,
-            Some(PointerForm::Slot) => ptr::slot(jsast::member(v, "buf"), l),
-            _ => return Ok(None),
-        };
-        Ok(Some(Lowered::Value(setup, ret_expr)))
     }
 
     fn lower_native_vec_pop(
@@ -1210,8 +1292,7 @@ impl JsCx<'_> {
         let ret_ty = self.ty_of(res)?;
         let peeled_ret = table.peeled(ret_ty);
         let Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
         }) = table.get(peeled_ret).map(|d| &d.kind)
         else {
@@ -1237,43 +1318,57 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
-        let (_, res_id) = self.temp(jsast::undefined());
+        let res_name = self.alloc_temp();
+        let res_id = jsast::id(res_name.clone());
 
         let mut some_body = Vec::new();
-        let elem_expr = if info.packed_arr {
-            let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
-            some_body.push(bb);
-            let (be, e) = self.temp(jsast::method_call(b.clone(), "pop", Vec::new()));
-            some_body.push(be);
-            some_body.push(jsast::assign_stmt(
-                jsast::member(v.clone(), "len"),
-                jsast::member(b, "length"),
-            ));
-            e
-        } else {
-            let (bl, l) = self.temp(jsast::binary(
-                jsast::BinOp::Sub,
-                jsast::member(v.clone(), "len"),
-                jsast::num(1),
-            ));
-            some_body.push(bl);
-            some_body.push(jsast::assign_stmt(
-                jsast::member(v.clone(), "len"),
-                l.clone(),
-            ));
-            if info.is_zst {
-                jsast::undefined()
-            } else if info.ta_kind.is_none() && info.needs_drop {
+        let elem_expr = match info.storage {
+            NativeVecStorage::JsArray { packed: true, .. } => {
                 let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
                 some_body.push(bb);
-                let (be, e) = self.temp(jsast::index(b.clone(), l.clone()));
+                let (be, e) = self.temp(jsast::method_call(b.clone(), "pop", Vec::new()));
                 some_body.push(be);
-                some_body.push(jsast::assign_stmt(jsast::index(b, l), jsast::undefined()));
+                some_body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    jsast::member(b, "length"),
+                ));
                 e
-            } else {
-                let (be, e) = self.temp(jsast::index(jsast::member(v.clone(), "buf"), l));
-                some_body.push(be);
-                e
+            }
+            storage => {
+                let (bl, l) = self.temp(jsast::binary(
+                    jsast::BinOp::Sub,
+                    jsast::member(v.clone(), "len"),
+                    jsast::num(1),
+                ));
+                some_body.push(bl);
+                some_body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v.clone(), "len"),
+                    l.clone(),
+                ));
+                match storage {
+                    NativeVecStorage::Zst => jsast::undefined(),
+                    NativeVecStorage::JsArray {
+                        needs_drop: true, ..
+                    } => {
+                        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                        some_body.push(bb);
+                        let (be, e) = self.temp(jsast::index(b.clone(), l.clone()));
+                        some_body.push(be);
+                        some_body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(b, l),
+                            jsast::undefined(),
+                        ));
+                        e
+                    }
+                    NativeVecStorage::TypedArray(_)
+                    | NativeVecStorage::JsArray {
+                        needs_drop: false, ..
+                    } => {
+                        let (be, e) = self.temp(jsast::index(jsast::member(v.clone(), "buf"), l));
+                        some_body.push(be);
+                        e
+                    }
+                }
             }
         };
         let some_fields = match value::key_name(self.interns, some_key) {
@@ -1284,7 +1379,10 @@ impl JsCx<'_> {
         else {
             return Ok(None);
         };
-        some_body.push(jsast::assign_stmt(res_id.clone(), some_expr));
+        some_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_name.clone()),
+            some_expr,
+        ));
 
         setup.push(jsast::if_else(
             jsast::binary(
@@ -1292,7 +1390,10 @@ impl JsCx<'_> {
                 jsast::member(v, "len"),
                 jsast::num(0),
             ),
-            vec![jsast::assign_stmt(res_id.clone(), none_expr)],
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(res_name),
+                none_expr,
+            )],
             some_body,
         ));
         Ok(Some(Lowered::Value(setup, res_id)))
@@ -1309,7 +1410,7 @@ impl JsCx<'_> {
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_temp_if_needed(v_expr, &mut setup);
-        if info.is_zst {
+        if matches!(info.storage, NativeVecStorage::Zst) {
             return Ok(Some(Lowered::Value(
                 setup,
                 ptr::fat_slice(
@@ -1321,54 +1422,64 @@ impl JsCx<'_> {
         }
         let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(bl);
-        let buf = if let Some(k) = info.ta_kind {
-            let (bb, b) = self.temp(jsast::member(v, "buf"));
-            setup.push(bb);
-            let (bo, out) = self.temp(jsast::cond(
-                jsast::binary(
-                    jsast::BinOp::StrictEq,
-                    jsast::member(b.clone(), "length"),
-                    l.clone(),
-                ),
-                b.clone(),
-                jsast::cond(
-                    jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
-                    jsast::rt_call("_nv_et", vec![jsast::num(f64::from(k))]),
-                    jsast::method_call(b, "slice", vec![jsast::num(0), l.clone()]),
-                ),
-            ));
-            setup.push(bo);
-            out
-        } else if info.packed_arr {
-            jsast::cond(
-                jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
-                jsast::rt_call("_nv_ea", vec![jsast::num(info.align as f64)]),
-                jsast::member(v, "buf"),
-            )
-        } else {
-            let (_, b_id) = self.temp(jsast::undefined());
-            setup.push(jsast::if_else(
-                jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
-                vec![jsast::assign_stmt(
-                    b_id.clone(),
-                    jsast::rt_call("_nv_ea", vec![jsast::num(info.align as f64)]),
-                )],
-                vec![
-                    jsast::assign_stmt(b_id.clone(), jsast::member(v, "buf")),
-                    jsast::if_(
-                        jsast::binary(
-                            jsast::BinOp::Gt,
-                            jsast::member(b_id.clone(), "length"),
-                            l.clone(),
-                        ),
-                        vec![jsast::assign_stmt(
-                            jsast::member(b_id.clone(), "length"),
-                            l.clone(),
-                        )],
+        let buf = match info.storage {
+            NativeVecStorage::Zst => unreachable!("handled above"),
+            NativeVecStorage::TypedArray(kind) => {
+                let (bb, b) = self.temp(jsast::member(v, "buf"));
+                setup.push(bb);
+                let (bo, out) = self.temp(jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::member(b.clone(), "length"),
+                        l.clone(),
                     ),
-                ],
-            ));
-            b_id
+                    b.clone(),
+                    jsast::cond(
+                        jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
+                        call_rt(
+                            ShimHelper::NvEt,
+                            vec![jsast::num(f64::from(kind.raw_tag()))],
+                        ),
+                        jsast::method_call(b, "slice", vec![jsast::num(0), l.clone()]),
+                    ),
+                ));
+                setup.push(bo);
+                out
+            }
+            NativeVecStorage::JsArray { packed: true, .. } => jsast::cond(
+                jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
+                call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
+                jsast::member(v, "buf"),
+            ),
+            NativeVecStorage::JsArray { packed: false, .. } => {
+                let b_name = self.alloc_temp();
+                let b_id = jsast::id(b_name.clone());
+                setup.push(jsast::if_else(
+                    jsast::binary(jsast::BinOp::StrictEq, l.clone(), jsast::num(0)),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident(b_name.clone()),
+                        call_rt(ShimHelper::NvEa, vec![jsast::num(info.align as f64)]),
+                    )],
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(b_name),
+                            jsast::member(v, "buf"),
+                        ),
+                        jsast::if_(
+                            jsast::binary(
+                                jsast::BinOp::Gt,
+                                jsast::member(b_id.clone(), "length"),
+                                l.clone(),
+                            ),
+                            vec![jsast::assign_stmt(
+                                jsast::AssignTarget::member(b_id.clone(), "length"),
+                                l.clone(),
+                            )],
+                        ),
+                    ],
+                ));
+                b_id
+            }
         };
         Ok(Some(Lowered::Value(
             setup,
@@ -1383,16 +1494,15 @@ mod v6_2d_tests {
     use crate::analysis::heap::HeapPlan;
     use crate::lower::js::ProgramPlans;
     use mires_jir_ssa::repr::{FuncBuilder, RTerm};
-    use rcgjs_object::item::Linkage;
+    use rcgjs_object::item::JsName;
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
-    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{
         AllocatorIdentity, JsFacts, LayoutFacts, PointerForm, RepresentationCandidate,
-        TypeDescriptor, TypeMeta, TypeTable,
+        TypeDescriptor, TypeTable,
     };
-    use rcgjs_object::object::{BlobRef, ItemKind};
     use rcgjs_object::opts::Opts;
 
     fn run_resize_lowering(
@@ -1416,7 +1526,6 @@ mod v6_2d_tests {
             unsized_tail: None,
             peeled: id,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1427,15 +1536,8 @@ mod v6_2d_tests {
             id: unit_ty,
             name: None,
             kind: TypeKind::Tuple(Vec::new()),
-            layout: LayoutFacts {
-                size: Some(0),
-                align: Some(1),
-                sized: true,
-                zst: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::zst(),
             js: base_js(unit_ty),
-            meta: TypeMeta::default(),
         });
         let mut elem_js = base_js(elem_ty);
         elem_js.is_indirect = is_indirect;
@@ -1444,19 +1546,13 @@ mod v6_2d_tests {
             id: elem_ty,
             name: None,
             kind: elem_kind,
-            layout: LayoutFacts {
-                size: Some(1),
-                align: Some(1),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
             js: elem_js,
-            meta: TypeMeta::default(),
         });
-        let vec_meta = TypeMeta {
+        let vec_meta = rcgjs_object::jir::types::AdtMeta {
             candidate: RepresentationCandidate::Vec,
             allocator: AllocatorIdentity::Global,
-            ..TypeMeta::default()
+            ..Default::default()
         };
         let mut vec_js = base_js(vec_ty);
         vec_js.is_indirect = true;
@@ -1468,19 +1564,15 @@ mod v6_2d_tests {
                     crate_id: 0,
                     local_hash: 1,
                 },
-                form: NominalForm::Struct,
                 args: vec![elem_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: vec_meta,
             },
-            layout: LayoutFacts {
-                size: Some(24),
-                align: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
             js: vec_js,
-            meta: vec_meta,
         });
         let mut ref_js = base_js(mut_vec_ty);
         ref_js.pointer_form = Some(PointerForm::Thin);
@@ -1491,36 +1583,23 @@ mod v6_2d_tests {
                 pointee: vec_ty,
                 mutable: true,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(8),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
             js: ref_js,
-            meta: TypeMeta::default(),
         });
         let mut usize_js = base_js(usize_ty);
         usize_js.int = Some(rcgjs_object::jir::types::IntFacts {
             signed: false,
-            bits: 32,
-            repr: rcgjs_object::jir::types::IntRepr::Number,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         });
         table.insert(TypeDescriptor {
             id: usize_ty,
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: usize_js,
-            meta: TypeMeta::default(),
         });
 
         let mut b = FuncBuilder::new(
@@ -1557,31 +1636,7 @@ mod v6_2d_tests {
         if packed_arr {
             heap.packed_arr_vec_types.insert(vec_ty);
         }
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "test".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        let summary = ItemSummary::synthetic_available(JsName::from("test"), None);
         let mut cx = JsCx::with_plans(
             &func,
             &plan,
@@ -1634,10 +1689,12 @@ mod v6_2d_tests {
                     crate_id: 0,
                     local_hash: 99,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             true,
             false,

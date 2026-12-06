@@ -34,7 +34,8 @@
 //!   marshaling helper for `#[js_export] async fn`.
 //! - `BodySemantic::JsMarshalToJs` (`link_section = "rcgjs.export.tojs.v1"`) and
 //!   `BodySemantic::JsMarshalFromJs` (`link_section = "rcgjs.export.fromjs.v1"`): compiler-driven
-//!   `MarshalPool` intrinsics backing `mires::marshal_to_js` / `marshal_from_js`.
+//!   2-phase [`MarshalRecorder`] / [`FinalizedMarshalPool`] intrinsics backing
+//!   `mires::marshal_to_js` / `marshal_from_js`.
 
 mod classify;
 mod codec;
@@ -46,6 +47,7 @@ mod tests;
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, Expr, Stmt};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::Signature;
@@ -54,45 +56,63 @@ use rcgjs_object::jir::types::{
 };
 
 use crate::analysis::heap::HeapPlan;
+use crate::lower::bstr::{ByteStrExpr, FatStrSliceExpr, HostStrExpr};
 
 use classify::{
-    classify_return, needs_conversion, should_peel_transparent, ConvertMode, Dir, ReturnPlan,
-    WireStyle,
+    classify_return, needs_conversion, should_peel_transparent, ConvertMode, OutputStyle,
+    ReturnPlan,
 };
 use helpers::MarshalEmitter;
 
-pub use helpers::MarshalPool;
+pub use helpers::{FinalizedMarshalPool, MarshalRecorder};
+
+#[inline]
+pub(super) fn rt_call(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+    jsast::rt_call(helper.name(), args)
+}
+
+#[inline]
+pub(super) fn rt_member(helper: ShimHelper) -> Expr {
+    jsast::member(jsast::id("__rt"), helper.name())
+}
 
 /// Type and runtime-representation context for JS↔Rust boundary marshaling.
 pub struct BoundaryCx<'a> {
     pub table: &'a TypeTable,
     pub interns: &'a Interns,
     pub heap: &'a HeapPlan,
-    pub bstr: bool,
-    pub fat_str: bool,
+    pub str_repr: crate::lower::StrWireRepr,
 }
 
 impl BoundaryCx<'_> {
     #[inline]
     pub(super) fn converts_str_refs(&self) -> bool {
-        self.bstr || self.fat_str
+        self.str_repr != crate::lower::StrWireRepr::Utf16
     }
 
     #[inline]
     pub(super) fn str_ref_in(&self, expr: Expr) -> Expr {
-        if self.fat_str {
-            jsast::rt_call("str_bytes", vec![expr])
-        } else {
-            jsast::rt_call("bstr_in", vec![expr])
+        match self.str_repr {
+            crate::lower::StrWireRepr::FatSlice => HostStrExpr::from_host(expr)
+                .encode_to_fat_slice()
+                .into_expr(),
+            crate::lower::StrWireRepr::Bytes => {
+                HostStrExpr::from_host(expr).encode_to_bytes().into_expr()
+            }
+            crate::lower::StrWireRepr::Utf16 => expr,
         }
     }
 
     #[inline]
     pub(super) fn str_ref_out(&self, expr: Expr) -> Expr {
-        if self.fat_str {
-            jsast::rt_call("fstr_out", vec![expr])
-        } else {
-            jsast::rt_call("bstr_out", vec![expr])
+        match self.str_repr {
+            crate::lower::StrWireRepr::FatSlice => FatStrSliceExpr::from_slice(expr)
+                .decode_to_host()
+                .into_expr(),
+            crate::lower::StrWireRepr::Bytes => {
+                ByteStrExpr::from_bytes(expr).decode_to_host().into_expr()
+            }
+            crate::lower::StrWireRepr::Utf16 => expr,
         }
     }
 }
@@ -124,8 +144,8 @@ pub fn needs_js_export_wrapper_with_checks(
         return false;
     }
     let convert_str_refs = cx.converts_str_refs();
-    let in_mode = ConvertMode::export_with_checks(Dir::JsToRust, convert_str_refs, boundary_checks);
-    let out_mode = ConvertMode::export(Dir::RustToJs, convert_str_refs);
+    let in_mode = ConvertMode::export_in(convert_str_refs, boundary_checks);
+    let out_mode = ConvertMode::export_out(convert_str_refs);
     let ret_needs = match classify_return(cx, sig.result) {
         ReturnPlan::Result(_) => return true,
         ReturnPlan::Zst => false,
@@ -137,18 +157,13 @@ pub fn needs_js_export_wrapper_with_checks(
         || ret_needs
 }
 
-/// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)` using a
-/// shared [`MarshalPool`] so cyclic ADTs and reused marshalers are emitted once as named helpers
-/// (`$m_in_N` / `$m_out_N`) across all exports in the module or chunk graph.
-///
-/// Returns `None` when [`needs_js_export_wrapper_with_checks`] is `false` (zero wrapper overhead).
-pub fn build_js_export_wrapper_with_pool(
+pub(super) fn build_export_wrapper_in_pool(
     cx: &BoundaryCx<'_>,
     export_name: &str,
     inner_name: &str,
     sig: &Signature,
     loc_arg: Option<(String, Expr)>,
-    pool: &mut MarshalPool,
+    pool: &mut FinalizedMarshalPool,
 ) -> Option<Stmt> {
     let boundary_checks = pool.boundary_checks();
     if !needs_js_export_wrapper_with_checks(cx, sig, boundary_checks) {
@@ -184,9 +199,9 @@ pub fn build_js_export_wrapper_with_pool(
     Some(jsast::function(export_name.to_owned(), params, body))
 }
 
-/// Standalone single-export wrapper builder: records `sig` into a local [`MarshalPool`] and embeds
-/// any synthesized helpers inside the wrapper function body so the returned statement is
-/// self-contained.
+/// Standalone single-export wrapper builder: records `sig` into a local [`MarshalRecorder`],
+/// finalizes it into a [`FinalizedMarshalPool`], and embeds any synthesized helpers inside the
+/// wrapper function body so the returned statement is self-contained.
 #[cfg(test)]
 pub fn build_js_export_wrapper(
     cx: &BoundaryCx<'_>,
@@ -207,11 +222,11 @@ pub fn build_js_export_wrapper_with_checks(
     loc_arg: Option<(String, Expr)>,
     boundary_checks: bool,
 ) -> Option<Stmt> {
-    let mut pool = MarshalPool::new().with_boundary_checks(boundary_checks);
-    pool.record_signature(cx, sig);
-    let mut decl =
-        build_js_export_wrapper_with_pool(cx, export_name, inner_name, sig, loc_arg, &mut pool)?;
-    let helpers = pool.take_helpers();
+    let mut recorder = MarshalRecorder::new().with_boundary_checks(boundary_checks);
+    recorder.record_signature(cx, sig);
+    let mut pool = recorder.finalize();
+    let mut decl = pool.build_export_wrapper(cx, export_name, inner_name, sig, loc_arg)?;
+    let helpers = pool.finish();
     if !helpers.is_empty() {
         if let Stmt::FunctionDecl { body, .. } = &mut decl {
             let mut combined: Vec<Stmt> = helpers.into_iter().map(|(_, stmt)| stmt).collect();
@@ -234,8 +249,9 @@ pub fn lower_export_out_body(cx: &BoundaryCx<'_>, param_name: &str, value_ty: Ty
     if cx.table.is_zst(value_ty) {
         return vec![jsast::ret(jsast::undefined())];
     }
-    let mut pool = MarshalPool::new();
-    pool.record_return(cx, value_ty);
+    let mut recorder = MarshalRecorder::new();
+    recorder.record_return(cx, value_ty);
+    let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
         match classify_return(cx, value_ty) {
@@ -247,7 +263,7 @@ pub fn lower_export_out_body(cx: &BoundaryCx<'_>, param_name: &str, value_ty: Ty
             ReturnPlan::Value(_) => vec![jsast::ret(jsast::id(param_name))],
         }
     };
-    prepend_helpers(&mut pool, stmts)
+    prepend_helpers(pool, stmts)
 }
 
 /// Lowers the complete body of an internal `BodySemantic::JsMarshalToJs` intrinsic
@@ -265,16 +281,17 @@ pub fn lower_marshal_to_js_body(
     value_ty: TypeId,
 ) -> Vec<Stmt> {
     let Some((raw_expr, target_ty)) =
-        unwrap_shared_ref_for_marshal(cx, param_name, value_ty, WireStyle::Export)
+        unwrap_shared_ref_for_marshal(cx, param_name, value_ty, OutputStyle::Export)
     else {
         return vec![jsast::ret(jsast::undefined())];
     };
-    let mut pool = MarshalPool::with_reserved([param_name.to_owned()]);
-    pool.record_type(
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+    recorder.record_type(
         cx,
         target_ty,
-        ConvertMode::export(Dir::RustToJs, cx.converts_str_refs()),
+        ConvertMode::export_out(cx.converts_str_refs()),
     );
+    let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
         let expr = if emitter.needs_rust_to_js_value(target_ty) {
@@ -284,7 +301,7 @@ pub fn lower_marshal_to_js_body(
         };
         vec![jsast::ret(expr)]
     };
-    prepend_helpers(&mut pool, stmts)
+    prepend_helpers(pool, stmts)
 }
 
 /// Lowers the complete body of an internal `BodySemantic::JsMarshalFromJs` intrinsic
@@ -293,8 +310,8 @@ pub fn lower_marshal_to_js_body(
 /// - ZST return types (`()`) emit `return undefined;`.
 /// - Identity types emit bare `return $p0;`.
 /// - All other types (structs, enums, `Result`, `Option`, `Vec`, `String`, `Box`, cyclic ADTs,
-///   host maps/sets, tuples, arrays) convert `param_name` via [`MarshalPool`] in `Dir::JsToRust`,
-///   hoisting any cyclic or shared `$m_in_N` helpers at the top of the body.
+///   host maps/sets, tuples, arrays) convert `param_name` via [`FinalizedMarshalPool`] in
+///   `Dir::JsToRust`, hoisting any cyclic or shared `$m_in_N` helpers at the top of the body.
 pub fn lower_marshal_from_js_body(
     cx: &BoundaryCx<'_>,
     param_name: &str,
@@ -303,12 +320,13 @@ pub fn lower_marshal_from_js_body(
     if cx.table.is_zst(ret_ty) {
         return vec![jsast::ret(jsast::undefined())];
     }
-    let mut pool = MarshalPool::with_reserved([param_name.to_owned()]);
-    pool.record_type(
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+    recorder.record_type(
         cx,
         ret_ty,
-        ConvertMode::export(Dir::JsToRust, cx.converts_str_refs()),
+        ConvertMode::export_in(cx.converts_str_refs(), false),
     );
+    let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_wrapper(cx, &mut pool);
         let expr = if emitter.needs_js_to_rust_value(ret_ty) {
@@ -318,27 +336,28 @@ pub fn lower_marshal_from_js_body(
         };
         vec![jsast::ret(expr)]
     };
-    prepend_helpers(&mut pool, stmts)
+    prepend_helpers(pool, stmts)
 }
 
 /// Lowers the complete body of a compiler-driven `#[derive(ToJs)]` method
-/// (`BodySemantic::JsCodecToJs`, `fn to_js(&self) -> JsValue`) using [`WireStyle::JsonCodec`].
+/// (`BodySemantic::JsCodecToJs`, `fn to_js(&self) -> JsValue`) using [`OutputStyle::JsonCodec`].
 pub fn lower_codec_to_js_body(
     cx: &BoundaryCx<'_>,
     param_name: &str,
     value_ty: TypeId,
 ) -> Vec<Stmt> {
     let Some((raw_expr, target_ty)) =
-        unwrap_shared_ref_for_marshal(cx, param_name, value_ty, WireStyle::JsonCodec)
+        unwrap_shared_ref_for_marshal(cx, param_name, value_ty, OutputStyle::JsonCodec)
     else {
         return vec![jsast::ret(jsast::null())];
     };
-    let mut pool = MarshalPool::with_reserved([param_name.to_owned()]);
-    pool.record_type(
+    let mut recorder = MarshalRecorder::with_reserved([param_name.to_owned()]);
+    recorder.record_type(
         cx,
         target_ty,
-        ConvertMode::json_codec(Dir::RustToJs, cx.converts_str_refs()),
+        ConvertMode::json_codec_out(cx.converts_str_refs()),
     );
+    let mut pool = recorder.finalize();
     let stmts = {
         let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
         let expr = if emitter.needs_rust_to_js_value(target_ty) {
@@ -348,12 +367,12 @@ pub fn lower_codec_to_js_body(
         };
         vec![jsast::ret(expr)]
     };
-    prepend_helpers(&mut pool, stmts)
+    prepend_helpers(pool, stmts)
 }
 
 /// Lowers the complete body of a compiler-driven `#[derive(FromJs)]` method
 /// (`BodySemantic::JsCodecFromJs`, `fn from_js(value: JsValue) -> Result<T, JsDecodeError>`)
-/// using [`WireStyle::JsonCodec`].
+/// using `InputStyle::JsonCodec`.
 ///
 /// Returns `None` if `result_ty` is not a valid `Result<T, E>` descriptor.
 pub fn lower_codec_from_js_body(
@@ -362,18 +381,20 @@ pub fn lower_codec_from_js_body(
     result_ty: TypeId,
 ) -> Option<Vec<Stmt>> {
     let res = classify::result_info(cx.table, cx.interns, result_ty)?;
-    let mut pool = MarshalPool::with_reserved([
+    let mut recorder = MarshalRecorder::with_reserved([
         param_name.to_owned(),
         "$ok".to_owned(),
         "$e".to_owned(),
         "$msg".to_owned(),
         "$err".to_owned(),
     ]);
-    pool.record_type(
+    recorder.record_type(
         cx,
         res.ok_ty,
-        ConvertMode::json_codec(Dir::JsToRust, cx.converts_str_refs()),
+        ConvertMode::json_codec_in(cx.converts_str_refs()),
     );
+    codec::record_decode_error(cx, res.err_ty, &mut recorder);
+    let mut pool = recorder.finalize();
     let try_body = {
         let mut emitter = MarshalEmitter::new_json_codec(cx, &mut pool);
         let ok_expr = if emitter.needs_js_to_rust_value(res.ok_ty) {
@@ -412,7 +433,7 @@ pub fn lower_codec_from_js_body(
         binding: "$e".to_owned(),
         handler,
     }];
-    Some(prepend_helpers(&mut pool, stmts))
+    Some(prepend_helpers(pool, stmts))
 }
 
 /// Unwraps outer shared reference layers (`&T`, `&&T`, ...) passed to `marshal_to_js` or
@@ -421,21 +442,22 @@ fn unwrap_shared_ref_for_marshal(
     cx: &BoundaryCx<'_>,
     param_name: &str,
     value_ty: TypeId,
-    style: WireStyle,
+    style: OutputStyle,
 ) -> Option<(Expr, TypeId)> {
+    let is_json_codec = style == OutputStyle::JsonCodec;
     let mut expr = jsast::id(param_name);
     let mut ty = value_ty;
     let mut seen = BTreeSet::new();
     let mut slot_depth = 0usize;
     while seen.insert(ty) {
-        if style == WireStyle::Export && cx.table.is_zst(ty) {
+        if !is_json_codec && cx.table.is_zst(ty) {
             return None;
         }
         let Some(desc) = cx.table.get(ty) else {
             break;
         };
-        if desc.meta.boundary_kind != BoundaryKind::None
-            || desc.meta.boundary == PinnedBoundary::Host
+        if desc.boundary_kind() != BoundaryKind::None
+            || desc.boundary() == PinnedBoundary::Host
             || desc.js.crosses_transparent_union
         {
             break;
@@ -445,7 +467,7 @@ fn unwrap_shared_ref_for_marshal(
             continue;
         }
         if let Some(transparent) = desc.js.transparent {
-            if should_peel_transparent(cx, ty, desc, style) {
+            if should_peel_transparent(cx, ty, desc, is_json_codec) {
                 ty = transparent.ty;
                 continue;
             }
@@ -461,7 +483,7 @@ fn unwrap_shared_ref_for_marshal(
             break;
         };
         if cx.table.is_zst(pointee) {
-            if style == WireStyle::JsonCodec {
+            if is_json_codec {
                 expr = jsast::undefined();
                 ty = pointee;
                 break;
@@ -470,9 +492,10 @@ fn unwrap_shared_ref_for_marshal(
         }
         if form == PointerForm::Slot {
             expr = match cx.table.get(cx.table.peeled(pointee)).map(|d| &d.kind) {
-                Some(TypeKind::Array { length, .. }) => {
-                    jsast::rt_call("read_array", vec![expr, jsast::num(*length as f64)])
-                }
+                Some(TypeKind::Array { length, .. }) => rt_call(
+                    ShimHelper::ReadArray,
+                    vec![expr, jsast::num(*length as f64)],
+                ),
                 _ if matches!(expr, Expr::Ident(_)) => mires_jsast::ptr::slot_element(expr),
                 _ => {
                     let tmp = format!("$ms{slot_depth}");
@@ -487,14 +510,14 @@ fn unwrap_shared_ref_for_marshal(
         }
         ty = pointee;
     }
-    if style == WireStyle::Export && cx.table.is_zst(ty) {
+    if !is_json_codec && cx.table.is_zst(ty) {
         return None;
     }
     Some((expr, ty))
 }
 
-fn prepend_helpers(pool: &mut MarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt> {
-    let helpers = pool.take_helpers();
+fn prepend_helpers(pool: FinalizedMarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt> {
+    let helpers = pool.finish();
     if helpers.is_empty() {
         return stmts;
     }
@@ -506,11 +529,11 @@ fn prepend_helpers(pool: &mut MarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt> {
 /// Whether a JS caller value of Rust type `ty` requires marshaling into Rust's representation.
 #[cfg(test)]
 pub fn needs_js_to_rust(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(cx, ty, ConvertMode::export(Dir::JsToRust, false))
+    needs_conversion(cx, ty, ConvertMode::export_in(false, false))
 }
 
 /// Whether a Rust value of type `ty` requires marshaling into a JS value for JS callers.
 #[cfg(test)]
 pub fn needs_rust_to_js(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
-    needs_conversion(cx, ty, ConvertMode::export(Dir::RustToJs, false))
+    needs_conversion(cx, ty, ConvertMode::export_out(false))
 }

@@ -6,12 +6,12 @@
 //! under one item), and a direct call names its target by `link_name`. An edge points from a
 //! caller to everything whose *body* the caller's effects depend on:
 //!
-//! * the callee of a plain direct call ([`Callee::Direct`]), except a [`CallSemantic::Standard`]
+//! * the callee of a plain direct call ([`RCallee::Direct`]), except a [`CallSemantic::Standard`]
 //!   call the semantic-operation registry covers, whose contract
-//!   ([`crate::lower::semantic_ops::SemanticOp::effects`]) stands in for the body;
+//!   ([`crate::lower::semantic_ops::SemanticOp::effect_mask`]) stands in for the body;
 //! * the drop glue a [`OpKind::Drop`] names directly;
 //! * every reified target of a fn-pointer signature the caller dispatches through
-//!   ([`Callee::Indirect`]), where the program-wide reference scan ([`refs::scan_op`]) bounds that
+//!   ([`RCallee::Indirect`]), where the program-wide reference scan ([`refs::scan_op`]) bounds that
 //!   signature's target set. An unbounded signature contributes no edge; the effects transfer
 //!   treats such a call as unknowable instead.
 //!
@@ -23,12 +23,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::{Idx, IndexVec};
+
 use crate::analysis::refs::{self, RefScan};
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, OpKind};
-use crate::jir::semantic::{CallSemantic, Callee, DropGlue, ItemId, TypeId};
+use crate::jir::repr::{Func, OpKind, RCallee};
+use crate::jir::semantic::{CallSemantic, DropGlue, ItemId, TypeId};
+
+/// Dense index identifying one strongly connected component in [`Callgraph::sccs`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SccId(pub u32);
+
+impl Idx for SccId {
+    #[inline]
+    fn new(idx: usize) -> Self {
+        Self(idx as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// The direct-call graph of one lane pass, with its condensation.
 #[derive(Clone, Debug, Default)]
@@ -38,7 +56,7 @@ pub struct Callgraph {
     /// transfer must see the call and find no summary.
     pub callees: BTreeMap<JsName, BTreeSet<JsName>>,
     /// The program-wide reified fn-pointer targets by fn-pointer type: the bound on
-    /// [`Callee::Indirect`] dispatch where one exists. Targets are items, as the reference
+    /// [`RCallee::Indirect`] dispatch where one exists. Targets are items, as the reference
     /// scan records them; [`Callgraph::by_item`] maps each to its bodies.
     pub fn_pointer_targets: BTreeMap<TypeId, BTreeSet<ItemId>>,
     /// Every name whose `Func` carries the item: more than one where rustc emitted an item and
@@ -46,7 +64,7 @@ pub struct Callgraph {
     pub by_item: BTreeMap<ItemId, BTreeSet<JsName>>,
     /// Strongly connected components in reverse topological order (callees before callers),
     /// members sorted by name.
-    pub sccs: Vec<Vec<JsName>>,
+    pub sccs: IndexVec<SccId, Vec<JsName>>,
 }
 
 impl Callgraph {
@@ -61,44 +79,44 @@ impl Callgraph {
                 .is_some_and(|callees| callees.contains(name))
     }
 
-    /// Groups indices into [`Self::sccs`] into bottom-up topological wavefront levels.
+    /// Groups [`SccId`]s into [`Self::sccs`] into bottom-up topological wavefront levels.
     ///
     /// Level 0 contains SCCs with no outgoing edge to a different SCC; level `k > 0` contains
-    /// SCCs whose deepest cross-SCC callee sits at level `k - 1`. Within each level, SCC indices
+    /// SCCs whose deepest cross-SCC callee sits at level `k - 1`. Within each level, [`SccId`]s
     /// stay in ascending order and have no inter-SCC dependencies on one another.
-    pub fn scc_wavefronts(&self) -> Vec<Vec<usize>> {
+    pub fn scc_wavefronts(&self) -> Vec<Vec<SccId>> {
         if self.sccs.is_empty() {
             return Vec::new();
         }
-        let mut scc_of: BTreeMap<&JsName, usize> = BTreeMap::new();
-        for (scc_idx, members) in self.sccs.iter().enumerate() {
+        let mut scc_of: BTreeMap<&JsName, SccId> = BTreeMap::new();
+        for (scc_id, members) in self.sccs.iter_enumerated() {
             for name in members {
-                scc_of.insert(name, scc_idx);
+                scc_of.insert(name, scc_id);
             }
         }
         // `self.sccs` is in reverse topological order (callees before callers), so every
         // cross-SCC callee has already been assigned its level before its caller is visited.
-        let mut levels = vec![0usize; self.sccs.len()];
+        let mut levels: IndexVec<SccId, usize> = IndexVec::from_elem(0usize, self.sccs.len());
         let mut max_level = 0usize;
-        for (scc_idx, members) in self.sccs.iter().enumerate() {
+        for (scc_id, members) in self.sccs.iter_enumerated() {
             let mut level = 0usize;
             for name in members {
                 if let Some(callees) = self.callees.get(name) {
                     for callee in callees {
                         if let Some(&callee_scc) = scc_of.get(callee) {
-                            if callee_scc != scc_idx {
+                            if callee_scc != scc_id {
                                 level = level.max(levels[callee_scc] + 1);
                             }
                         }
                     }
                 }
             }
-            levels[scc_idx] = level;
+            levels[scc_id] = level;
             max_level = max_level.max(level);
         }
         let mut waves = vec![Vec::new(); max_level + 1];
-        for (scc_idx, &level) in levels.iter().enumerate() {
-            waves[level].push(scc_idx);
+        for (scc_id, &level) in levels.iter_enumerated() {
+            waves[level].push(scc_id);
         }
         waves
     }
@@ -184,11 +202,11 @@ fn edge_targets(
             args,
             ..
         } => match callee {
-            Callee::Direct { link_name, .. } => {
+            RCallee::Direct { link_name, .. } => {
                 let covered = matches!(
                     semantic,
                     CallSemantic::Standard(operation)
-                        if crate::lower::semantic_ops::call_effects_entry(
+                        if crate::lower::semantic_ops::call_effect_mask(
                             *operation,
                             types,
                             func,
@@ -201,7 +219,7 @@ fn edge_targets(
                     out.extend(resolve(link_name));
                 }
             }
-            Callee::Indirect { signature } => {
+            RCallee::Indirect { signature, .. } => {
                 if let Some(targets) = fn_pointer_targets.get(signature) {
                     for target in targets {
                         if let Some(names) = by_item.get(target) {
@@ -213,10 +231,10 @@ fn edge_targets(
             _ => {}
         },
         OpKind::Drop {
-            glue: DropGlue::Direct { link_name, .. },
+            glue: DropGlue::Direct(target),
             ..
         } => {
-            out.extend(resolve(link_name));
+            out.extend(resolve(&target.link_name));
         }
         _ => {}
     }
@@ -226,7 +244,10 @@ fn edge_targets(
 ///
 /// `order` fixes node numbering and the DFS root order; the result lists components in reverse
 /// topological order of the condensation.
-fn tarjan<T: Clone + Ord>(order: &[T], edges: &BTreeMap<T, BTreeSet<T>>) -> Vec<Vec<T>> {
+fn tarjan<T: Clone + Ord>(
+    order: &[T],
+    edges: &BTreeMap<T, BTreeSet<T>>,
+) -> IndexVec<SccId, Vec<T>> {
     let index_of: BTreeMap<&T, usize> = order
         .iter()
         .enumerate()
@@ -284,7 +305,7 @@ mod tests {
     fn a_chain_condenses_to_singletons_callees_first() {
         let order = [id(1), id(2), id(3)];
         let sccs = tarjan(&order, &edges(&[(1, 2), (2, 3)]));
-        assert_eq!(sccs, vec![vec![id(3)], vec![id(2)], vec![id(1)]]);
+        assert_eq!(sccs.as_slice(), &[vec![id(3)], vec![id(2)], vec![id(1)]]);
     }
 
     #[test]
@@ -294,7 +315,10 @@ mod tests {
             &[id(1), id(2), id(3), id(4)],
             &edges(&[(1, 2), (2, 3), (3, 2), (3, 4)]),
         );
-        assert_eq!(sccs, vec![vec![id(4)], vec![id(2), id(3)], vec![id(1)]]);
+        assert_eq!(
+            sccs.as_slice(),
+            &[vec![id(4)], vec![id(2), id(3)], vec![id(1)]]
+        );
     }
 
     #[test]
@@ -311,7 +335,7 @@ mod tests {
     #[test]
     fn edges_to_missing_nodes_are_ignored_by_the_condensation() {
         let sccs = tarjan(&[id(1)], &edges(&[(1, 9)]));
-        assert_eq!(sccs, vec![vec![id(1)]]);
+        assert_eq!(sccs.as_slice(), &[vec![id(1)]]);
     }
 
     #[test]
@@ -319,7 +343,7 @@ mod tests {
         let name = |n: u64| JsName::new(format!("f{n}"));
         let graph = Callgraph {
             callees: BTreeMap::from([(name(1), BTreeSet::from([name(1)]))]),
-            sccs: vec![vec![name(1)]],
+            sccs: IndexVec::from(vec![vec![name(1)]]),
             ..Callgraph::default()
         };
         assert!(graph.recursive(&name(1)));
@@ -343,12 +367,12 @@ mod tests {
                 ..Callgraph::default()
             }
         };
-        let assert_invariants = |graph: &Callgraph, waves: &[Vec<usize>]| {
-            let mut level_of_scc: BTreeMap<usize, usize> = BTreeMap::new();
-            let mut scc_of_node: BTreeMap<&JsName, usize> = BTreeMap::new();
-            for (scc_idx, members) in graph.sccs.iter().enumerate() {
+        let assert_invariants = |graph: &Callgraph, waves: &[Vec<SccId>]| {
+            let mut level_of_scc: BTreeMap<SccId, usize> = BTreeMap::new();
+            let mut scc_of_node: BTreeMap<&JsName, SccId> = BTreeMap::new();
+            for (scc_id, members) in graph.sccs.iter_enumerated() {
                 for m in members {
-                    scc_of_node.insert(m, scc_idx);
+                    scc_of_node.insert(m, scc_id);
                 }
             }
             for (level, wave) in waves.iter().enumerate() {
@@ -357,8 +381,8 @@ mod tests {
                     wave.windows(2).all(|w| w[0] < w[1]),
                     "scc indices inside a wave must be strictly ascending"
                 );
-                for &scc_idx in wave {
-                    assert!(level_of_scc.insert(scc_idx, level).is_none());
+                for &scc_id in wave {
+                    assert!(level_of_scc.insert(scc_id, level).is_none());
                 }
             }
             assert_eq!(level_of_scc.len(), graph.sccs.len());

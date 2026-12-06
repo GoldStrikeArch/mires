@@ -114,13 +114,14 @@ fn shim_item(
     debug_path: String,
 ) -> JsItem {
     let js = format_shim_fn(&name, params, body_stmt);
+    let js_name = JsName::new(name);
     JsItem::new_raw(
-        JsName::new(name.clone()),
+        js_name.clone(),
         ItemKind::Alloc,
         js,
         refs,
         Vec::new(),
-        Linkage::fixed(name),
+        Linkage::fixed(js_name),
         debug_path,
     )
 }

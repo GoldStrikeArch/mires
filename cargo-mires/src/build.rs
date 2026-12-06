@@ -1,27 +1,28 @@
 //! Build & check orchestration, Cargo invocation, and artifact publishing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mires_config::{BuildJsonOutput, JsonChunkInfo, SafeRelPath, IPC_JSON_SCHEMA};
+use mires_config::{
+    BuildJsonOutput, EntryRole, JsonChunkInfo, SafeRelPath, Sha256Hex, IPC_JSON_SCHEMA,
+};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::cli::{
-    check_cfg_expr, BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat, PanicMode,
-    RuntimeMode,
+    BuildCliOptions, CfgSpec, DiscoverChunks, MessageFormat, OutputFormat, PanicMode,
+    ResolvedRuntime,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
-use crate::metadata::{self, PackageContext, ResolvedConfig, SelectedTarget};
+use crate::metadata::{self, PackageContext, ResolvedConfig, ResolvedNpmConfig, SelectedTarget};
 use crate::npm::{self, NpmChunkExport, NpmPackageInput};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
 use crate::util::{
     append_ext, find_artifact_manifest as find_single_artifact_manifest, fingerprint,
-    print_artifact_summary, target_rustflags_env_name,
+    print_artifact_summary, target_rustflags_env_name, TempFileGuard,
 };
 use crate::wrapper::{self, CodegenConfig, WrapperConfig, WrapperMode};
 
@@ -60,10 +61,7 @@ struct PublishedArtifacts {
     dts: Option<PathBuf>,
     runtime_file: Option<PathBuf>,
     package_json: Option<PathBuf>,
-    manifest_path: Option<PathBuf>,
-    manifest: Option<serde_json::Value>,
-    chunks: Vec<JsonChunkInfo>,
-    external_imports: Vec<String>,
+    manifest: Option<PublishedManifest>,
     local_assets: Vec<PathBuf>,
 }
 
@@ -83,48 +81,69 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let emit_args = build_emit_args(&ctx.config);
     let link_args = build_link_args(&ctx);
 
-    let record_file = temp_record_path(&ctx.package.name);
-    let artifact_path =
-        run_cargo_rustc(opts, &ctx, &toolchain, &emit_args, &link_args, &record_file)?;
+    let record_file = TempFileGuard::new(temp_record_path(&ctx.package.name));
+    let artifact_path = run_cargo_rustc(
+        opts,
+        &ctx,
+        &toolchain,
+        &emit_args,
+        &link_args,
+        record_file.path(),
+    )?;
 
-    let recorded_raw = fs::read_to_string(&record_file)
+    let recorded_raw = fs::read_to_string(record_file.path())
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty());
-    let _ = fs::remove_file(&record_file);
+    drop(record_file);
 
     let published = publish_artifacts(&ctx, &toolchain, &artifact_path, recorded_raw.as_deref())?;
     let elapsed_secs = started.elapsed().as_secs_f64();
 
     match ctx.config.message_format {
-        MessageFormat::Human => print_build_summary(
-            &ctx,
-            &published.emitted,
-            &published.external_imports,
-            opts.verbose,
-            elapsed_secs,
-        ),
+        MessageFormat::Human => {
+            let external_imports = published
+                .manifest
+                .as_ref()
+                .map_or(&[][..], |m| m.external_imports.as_slice());
+            print_build_summary(
+                &ctx,
+                &published.emitted,
+                external_imports,
+                opts.verbose,
+                elapsed_secs,
+            );
+        }
         MessageFormat::Json => {
             let dep_files = merge_dep_files(
                 metadata::collect_dep_files(&ctx, opts),
                 &published.local_assets,
             );
+            let (manifest_path, manifest, chunks, external_imports) = match published.manifest {
+                Some(m) => (
+                    Some(m.manifest_path),
+                    Some(m.manifest),
+                    m.chunks,
+                    m.external_imports,
+                ),
+                None => (None, None, Vec::new(), Vec::new()),
+            };
             let output = BuildJsonOutput {
                 schema: IPC_JSON_SCHEMA,
                 package: ctx.package.name,
-                profile: ctx.config.profile.as_str().to_owned(),
-                format: ctx.config.format.as_str().to_owned(),
-                runtime: ctx.config.runtime.as_str().to_owned(),
+                profile: ctx.config.profile,
+                format: ctx.config.format,
+                runtime: ctx.config.runtime.mode(),
                 out_dir: ctx.config.out_dir,
                 program: published.program,
                 source_map: published.source_map,
                 dts: published.dts,
                 runtime_file: published.runtime_file,
                 package_json: published.package_json,
-                manifest_path: published.manifest_path,
-                manifest: published.manifest,
-                chunks: published.chunks,
-                external_imports: published.external_imports,
+                manifest_path,
+                manifest,
+                chunks,
+                external_imports,
                 dep_files,
                 elapsed_secs,
             };
@@ -152,7 +171,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
-    let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
+    let rustflags_env = target_rustflags_env_name(toolchain.target.name());
     let existing_rustflags = env::var(&rustflags_env).ok();
     let global_rustflags = env::var("RUSTFLAGS").ok();
     let effective = effective_cfgs(
@@ -164,9 +183,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
 
     let wrapper_config_json = WrapperConfig {
         mode: WrapperMode::Check,
-        target: toolchain.target_arg.clone(),
-        target_name: toolchain.target_name.clone(),
-        is_json_target: toolchain.is_json_target,
+        target: toolchain.target.clone(),
         sysroot: toolchain.sysroot_dir.clone(),
         panic: ctx.config.panic,
         cfgs: effective,
@@ -176,11 +193,11 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
 
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("check");
-    if toolchain.is_json_target {
+    if toolchain.target.is_json() {
         cmd.arg("-Z").arg("json-target-spec");
     }
     cmd.arg("--target")
-        .arg(&toolchain.target_arg)
+        .arg(toolchain.target.rustc_arg().as_ref())
         .arg("--manifest-path")
         .arg(&ctx.package.manifest_path)
         .arg("-p")
@@ -224,7 +241,7 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
     let config = &ctx.config;
     let mut args = vec![
         format!("js-modules={}", config.format.as_str()),
-        format!("js-runtime={}", config.runtime.as_str()),
+        format!("js-runtime={}", config.runtime.mode().as_str()),
         format!("js-dts={}", if config.dts { "on" } else { "off" }),
         format!(
             "js-source-map={}",
@@ -247,14 +264,16 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         args.push("js-minify=locals".to_owned());
     }
 
-    if config.format == OutputFormat::Esm && config.runtime == RuntimeMode::External {
-        args.push(format!("js-shim-module={}", config.shim_module));
+    if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
+        (config.format, &config.runtime)
+    {
+        args.push(format!("js-shim-module={shim_module}"));
     }
 
     for chunk in &config.chunks {
         args.push(format!("js-chunk={}:{}", chunk.name, chunk.entry));
-        if let Some(role) = &chunk.role {
-            args.push(format!("js-chunk-role={}:{role}", chunk.name));
+        if let Some(role) = chunk.role {
+            args.push(format!("js-chunk-role={}:{}", chunk.name, role.as_str()));
         }
     }
     if let Some(shared) = &config.shared_chunk {
@@ -277,9 +296,16 @@ pub(crate) const DEFAULT_GETRANDOM_BACKEND_CFG: &str = "getrandom_backend=\"cust
 
 const GETRANDOM_BACKEND_KEY: &str = "getrandom_backend";
 
-/// Extracts the identifier key from a `--cfg` specification (`"foo"` -> `"foo"`,
+pub(crate) fn default_getrandom_backend_cfg() -> CfgSpec {
+    CfgSpec::KeyValue {
+        key: GETRANDOM_BACKEND_KEY.to_owned(),
+        value: "\"custom\"".to_owned(),
+    }
+}
+
+/// Extracts the identifier key from a raw `RUSTFLAGS` `--cfg` token (`"foo"` -> `"foo"`,
 /// `"foo=\"bar\""` -> `"foo"`).
-pub(crate) fn cfg_spec_key(spec: &str) -> &str {
+fn cfg_spec_key(spec: &str) -> &str {
     let trimmed = spec.trim();
     match trimmed.split_once('=') {
         Some((key, _)) => key.trim(),
@@ -383,18 +409,16 @@ pub(crate) fn rustflags_has_cfg(flags: &str, key: &str) -> bool {
 /// is already supplied in `cfgs`, `target_rustflags` (`CARGO_TARGET_*_RUSTFLAGS`), or
 /// `global_rustflags` (`RUSTFLAGS`).
 pub(crate) fn effective_cfgs(
-    cfgs: &[String],
+    cfgs: &[CfgSpec],
     target_rustflags: Option<&str>,
     global_rustflags: Option<&str>,
-) -> Vec<String> {
+) -> Vec<CfgSpec> {
     let mut out = cfgs.to_vec();
-    let user_specified = out
-        .iter()
-        .any(|spec| cfg_spec_key(spec) == GETRANDOM_BACKEND_KEY)
+    let user_specified = out.iter().any(|spec| spec.key() == GETRANDOM_BACKEND_KEY)
         || target_rustflags.is_some_and(|flags| rustflags_has_cfg(flags, GETRANDOM_BACKEND_KEY))
         || global_rustflags.is_some_and(|flags| rustflags_has_cfg(flags, GETRANDOM_BACKEND_KEY));
     if !user_specified {
-        out.push(DEFAULT_GETRANDOM_BACKEND_CFG.to_owned());
+        out.push(default_getrandom_backend_cfg());
     }
     out
 }
@@ -402,7 +426,7 @@ pub(crate) fn effective_cfgs(
 pub(crate) fn build_target_rustflags(
     existing: Option<&str>,
     build_fp: Option<&str>,
-    cfgs: &[String],
+    cfgs: &[CfgSpec],
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(existing) = existing.filter(|s| !s.trim().is_empty()) {
@@ -414,9 +438,7 @@ pub(crate) fn build_target_rustflags(
     }
     for spec in cfgs {
         parts.push(format!("--cfg {spec}"));
-        if let Some(expr) = check_cfg_expr(spec) {
-            parts.push(format!("--check-cfg={expr}"));
-        }
+        parts.push(format!("--check-cfg={}", spec.check_cfg_expr()));
     }
     parts.join(" ")
 }
@@ -453,13 +475,17 @@ pub(crate) fn compute_build_fp(
     toolchain: &ToolchainInfo,
     panic: PanicMode,
     emit_args: &[String],
-    cfgs: &[String],
+    cfgs: &[CfgSpec],
 ) -> String {
     let sysroot = toolchain.sysroot_dir.to_string_lossy();
     let emit_joined = emit_args.join("\n");
-    let cfgs_joined = cfgs.join("\n");
+    let cfgs_joined: String = cfgs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     fingerprint(&[
-        &toolchain.dylib_sha256,
+        toolchain.dylib_sha256.as_str(),
         sysroot.as_ref(),
         panic.as_str(),
         &emit_joined,
@@ -479,7 +505,7 @@ pub(crate) fn compute_link_fp(
 ) -> String {
     let link_joined = link_args.join("\n");
     let mut parts: Vec<String> = Vec::with_capacity(2 + link_env_overrides.len());
-    parts.push(toolchain.jsc_link_sha256.clone());
+    parts.push(toolchain.jsc_link_sha256.as_str().to_owned());
     parts.push(link_joined);
     for (key, value) in link_env_overrides {
         parts.push(format!("{key}={value}"));
@@ -499,7 +525,7 @@ fn run_cargo_rustc(
     let wrapper_exe = env::current_exe()
         .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
-    let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
+    let rustflags_env = target_rustflags_env_name(toolchain.target.name());
     let existing_rustflags = env::var(&rustflags_env).ok();
     let global_rustflags = env::var("RUSTFLAGS").ok();
     let effective = effective_cfgs(
@@ -517,19 +543,19 @@ fn run_cargo_rustc(
 
     let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
-        mode: WrapperMode::Build(CodegenConfig {
-            backend: toolchain.dylib_path.clone(),
-            producer: toolchain.dylib_sha256.clone(),
-            overflow_checks: dev_checks,
-            debug_assertions: dev_checks,
-            emit_args: emit_args.to_vec(),
-            link_args: link_args.to_vec(),
-            jsc_link: toolchain.jsc_link_path.clone(),
+        mode: WrapperMode::Build {
+            codegen: CodegenConfig {
+                backend: toolchain.dylib_path.clone(),
+                producer: toolchain.dylib_sha256.clone(),
+                overflow_checks: dev_checks,
+                debug_assertions: dev_checks,
+                emit_args: emit_args.to_vec(),
+                link_args: link_args.to_vec(),
+                jsc_link: toolchain.jsc_link_path.clone(),
+            },
             record_file: Some(record_file.to_path_buf()),
-        }),
-        target: toolchain.target_arg.clone(),
-        target_name: toolchain.target_name.clone(),
-        is_json_target: toolchain.is_json_target,
+        },
+        target: toolchain.target.clone(),
         sysroot: toolchain.sysroot_dir.clone(),
         panic: ctx.config.panic,
         cfgs: effective,
@@ -539,11 +565,11 @@ fn run_cargo_rustc(
 
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("rustc");
-    if toolchain.is_json_target {
+    if toolchain.target.is_json() {
         cmd.arg("-Z").arg("json-target-spec");
     }
     cmd.arg("--target")
-        .arg(&toolchain.target_arg)
+        .arg(toolchain.target.rustc_arg().as_ref())
         .arg("--message-format=json-render-diagnostics")
         .arg("--manifest-path")
         .arg(&ctx.package.manifest_path)
@@ -577,7 +603,6 @@ fn run_cargo_rustc(
         .map_err(|err| io_err("failed to invoke `cargo rustc`", err))?;
 
     if !output.status.success() {
-        let _ = fs::remove_file(record_file);
         return Err(command_failed(
             "cargo rustc",
             format!("exited with {}", output.status),
@@ -782,63 +807,69 @@ fn publish_artifacts(
 
     let mut runtime_file: Option<PathBuf> = None;
     let mut runtime_rel_name: Option<String> = None;
-    if ctx.config.runtime == RuntimeMode::External {
-        if let Some(shim_rel) = external_shim_relative_path(&ctx.config) {
-            let manifest_path = manifest_src.as_ref().ok_or_else(|| {
-                MiresError::Build(format!(
-                    "external runtime requested, but no artifact manifest was found beside `{}`",
-                    raw_artifact.display()
-                ))
-            })?;
-            let minify_shim = ctx.config.profile.is_release();
-            let out_shim_path = publish_external_runtime_shim(
-                &toolchain.jsc_link_path,
-                ctx.config.format,
-                minify_shim,
-                manifest_path,
-                out_dir,
-                &shim_rel,
-            )?;
-            let shim_bytes = fs::metadata(&out_shim_path).map(|m| m.len()).unwrap_or(0);
-            emitted.push(EmittedFile {
-                path: out_shim_path.clone(),
-                relative_name: shim_rel.clone(),
-                bytes: shim_bytes,
-            });
-            runtime_file = Some(out_shim_path);
-            runtime_rel_name = Some(shim_rel);
-        }
+    if let Some(shim_rel) = external_shim_relative_path(&ctx.config) {
+        let manifest_path = manifest_src.as_ref().ok_or_else(|| {
+            MiresError::Build(format!(
+                "external runtime requested, but no artifact manifest was found beside `{}`",
+                raw_artifact.display()
+            ))
+        })?;
+        let minify_shim = ctx.config.profile.is_release();
+        let out_shim_path = publish_external_runtime_shim(
+            &toolchain.jsc_link_path,
+            ctx.config.format,
+            minify_shim,
+            manifest_path,
+            out_dir,
+            &shim_rel,
+        )?;
+        let shim_bytes = fs::metadata(&out_shim_path).map(|m| m.len()).unwrap_or(0);
+        emitted.push(EmittedFile {
+            path: out_shim_path.clone(),
+            relative_name: shim_rel.clone(),
+            bytes: shim_bytes,
+        });
+        runtime_file = Some(out_shim_path);
+        runtime_rel_name = Some(shim_rel);
     }
 
     // Always inspect the linker artifact manifest when present (even when no explicit CLI/metadata
     // chunks were configured) so auto-discovered `#[js_export(chunk = ...)]` outputs and the
     // deployment manifest itself are published to `out_dir`.
-    let published_manifest = if let Some(ref src_manifest) = manifest_src {
-        publish_manifest_and_chunks(
+    let published_manifest = match manifest_src.as_deref() {
+        Some(src_manifest) => Some(publish_manifest_and_chunks(
             src_manifest,
             &raw_artifact,
             stem,
             out_dir,
             runtime_rel_name.as_deref(),
             &mut emitted,
-        )?
-    } else {
-        PublishedManifest::default()
+        )?),
+        None => None,
     };
 
-    let local_assets = if let Some(ref manifest) = published_manifest.manifest {
-        publish_local_js_assets(manifest, &ctx.package.manifest_dir, out_dir, &mut emitted)?
+    let local_assets = if let Some(ref published) = published_manifest {
+        publish_local_js_assets(
+            &published.doc,
+            &ctx.package.manifest_dir,
+            out_dir,
+            &mut emitted,
+        )?
     } else {
         Vec::new()
     };
 
-    let package_json = if ctx.config.npm {
+    let package_json = if let Some(npm_config) = &ctx.config.npm {
+        let chunks = published_manifest
+            .as_ref()
+            .map_or(&[][..], |m| m.chunks.as_slice());
         Some(publish_npm_package_json(
             ctx,
+            npm_config,
             out_dir,
             &out_js_name,
             emitted_dts_name.as_deref(),
-            &published_manifest.chunks,
+            chunks,
             &mut emitted,
         )?)
     } else {
@@ -852,16 +883,14 @@ fn publish_artifacts(
         dts: published_dts,
         runtime_file,
         package_json,
-        manifest_path: published_manifest.manifest_path,
-        manifest: published_manifest.manifest,
-        chunks: published_manifest.chunks,
-        external_imports: published_manifest.external_imports,
+        manifest: published_manifest,
         local_assets,
     })
 }
 
 fn publish_npm_package_json(
     ctx: &PackageContext,
+    npm_config: &ResolvedNpmConfig,
     out_dir: &Path,
     out_js_name: &str,
     emitted_dts_name: Option<&str>,
@@ -871,7 +900,7 @@ fn publish_npm_package_json(
     let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
     let owned_chunks: Vec<(String, String, Option<String>)> = chunks
         .iter()
-        .filter(|chunk| chunk.role != "shared")
+        .filter(|chunk| chunk.role != EntryRole::Shared)
         .filter_map(|chunk| {
             let entry_file = chunk
                 .path
@@ -908,7 +937,7 @@ fn publish_npm_package_json(
             dts_file: emitted_dts_name,
             chunks: &npm_chunks,
             files: &rel_files,
-            npm_config: Some(&ctx.config.npm_config),
+            npm_config: Some(npm_config),
         },
     )?;
     let pkg_bytes = fs::metadata(&pkg_path).map(|m| m.len()).unwrap_or(0);
@@ -1013,7 +1042,10 @@ pub(crate) fn emit_external_runtime(
 /// paths (empty, backslashes, `.`/`..`, or non-normal components) return `None` so local shim
 /// emission is cleanly skipped.
 fn external_shim_relative_path(config: &ResolvedConfig) -> Option<String> {
-    external_shim_relative_path_str(&config.shim_module)
+    config
+        .runtime
+        .shim_module()
+        .and_then(external_shim_relative_path_str)
 }
 
 pub(crate) fn external_shim_relative_path_str(shim_module: &str) -> Option<String> {
@@ -1129,10 +1161,44 @@ fn find_artifact_manifest(raw: &Path, uplifted: &Path) -> Option<PathBuf> {
     find_single_artifact_manifest(raw).or_else(|| find_single_artifact_manifest(uplifted))
 }
 
-#[derive(Default)]
+/// Typed view of a linker `.artifacts.json` manifest used during artifact publishing.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactManifestDoc {
+    #[serde(default)]
+    pub entries: BTreeMap<String, ArtifactEntryDoc>,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, ArtifactFileDoc>,
+}
+
+/// Entry descriptor inside [`ArtifactManifestDoc::entries`].
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactEntryDoc {
+    #[serde(default)]
+    pub role: Option<EntryRole>,
+    #[serde(default)]
+    pub program: Option<String>,
+}
+
+/// Artifact descriptor inside [`ArtifactManifestDoc::artifacts`].
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ArtifactFileDoc {
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<Sha256Hex>,
+    #[serde(default)]
+    pub source_map: Option<String>,
+    #[serde(default)]
+    pub declarations: Option<String>,
+    #[serde(default)]
+    pub imports: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Clone, Debug)]
 struct PublishedManifest {
-    manifest_path: Option<PathBuf>,
-    manifest: Option<serde_json::Value>,
+    manifest_path: PathBuf,
+    manifest: serde_json::Value,
+    doc: ArtifactManifestDoc,
     chunks: Vec<JsonChunkInfo>,
     external_imports: Vec<String>,
 }
@@ -1142,17 +1208,11 @@ struct PublishedManifest {
 ///
 /// Inspects every artifact's `imports` map and collects specifiers whose mapped target is
 /// `null`, excluding relative (`./` / `../`) chunk, runtime, and local asset imports.
-pub fn extract_external_imports(manifest: &serde_json::Value) -> Vec<String> {
-    let Some(artifacts) = manifest.get("artifacts").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
+pub fn extract_external_imports(doc: &ArtifactManifestDoc) -> Vec<String> {
     let mut external = BTreeSet::new();
-    for artifact in artifacts.values() {
-        let Some(imports) = artifact.get("imports").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (specifier, target) in imports {
-            if target.is_null()
+    for artifact in doc.artifacts.values() {
+        for (specifier, target) in &artifact.imports {
+            if target.is_none()
                 && !specifier.is_empty()
                 && !specifier.starts_with("./")
                 && !specifier.starts_with("../")
@@ -1167,25 +1227,19 @@ pub fn extract_external_imports(manifest: &serde_json::Value) -> Vec<String> {
 /// Extract safe relative paths (e.g. `"helper.js"`, `"sub/util.mjs"`) for `./...` imports in
 /// `manifest.artifacts[*].imports` that are not already known emitted files in `out_dir`.
 pub fn extract_local_asset_candidates(
-    manifest: &serde_json::Value,
+    doc: &ArtifactManifestDoc,
     known_emitted: &BTreeSet<String>,
 ) -> Vec<String> {
-    let Some(artifacts) = manifest.get("artifacts").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
     let mut candidates = BTreeSet::new();
-    for artifact in artifacts.values() {
-        let Some(imports) = artifact.get("imports").and_then(|v| v.as_object()) else {
-            continue;
-        };
-        for (specifier, target) in imports {
-            if !target.is_null() {
+    for artifact in doc.artifacts.values() {
+        for (specifier, target) in &artifact.imports {
+            if target.is_some() {
                 continue;
             }
             let Some(rel) = external_shim_relative_path_str(specifier) else {
                 continue;
             };
-            if known_emitted.contains(&rel) || artifacts.contains_key(&rel) {
+            if known_emitted.contains(&rel) || doc.artifacts.contains_key(&rel) {
                 continue;
             }
             candidates.insert(rel);
@@ -1195,7 +1249,7 @@ pub fn extract_local_asset_candidates(
 }
 
 fn publish_local_js_assets(
-    manifest: &serde_json::Value,
+    doc: &ArtifactManifestDoc,
     manifest_dir: &Path,
     out_dir: &Path,
     emitted: &mut Vec<EmittedFile>,
@@ -1204,7 +1258,7 @@ fn publish_local_js_assets(
         .iter()
         .map(|file| file.relative_name.clone())
         .collect();
-    let candidates = extract_local_asset_candidates(manifest, &known_emitted);
+    let candidates = extract_local_asset_candidates(doc, &known_emitted);
     let mut local_assets = Vec::new();
 
     for rel in candidates {
@@ -1270,7 +1324,13 @@ fn publish_manifest_and_chunks(
             manifest_src.display()
         ))
     })?;
-    let external_imports = extract_external_imports(&parsed);
+    let doc: ArtifactManifestDoc = serde_json::from_value(parsed.clone()).map_err(|err| {
+        MiresError::Build(format!(
+            "failed to decode artifact manifest `{}`: {err}",
+            manifest_src.display()
+        ))
+    })?;
+    let external_imports = extract_external_imports(&doc);
 
     let out_manifest_name = format!("{stem}.artifacts.json");
     let out_manifest_path = out_dir.join(&out_manifest_name);
@@ -1290,8 +1350,9 @@ fn publish_manifest_and_chunks(
 
     let Some(src_dir) = manifest_src.parent() else {
         return Ok(PublishedManifest {
-            manifest_path: Some(out_manifest_path),
-            manifest: Some(parsed),
+            manifest_path: out_manifest_path,
+            manifest: parsed,
+            doc,
             chunks: Vec::new(),
             external_imports,
         });
@@ -1307,30 +1368,29 @@ fn publish_manifest_and_chunks(
 
     let mut copied: BTreeSet<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
 
-    if let Some(artifacts) = parsed.get("artifacts").and_then(|v| v.as_object()) {
-        for (name, artifact_val) in artifacts {
-            if Some(name.as_str()) == raw_name
-                || raw_map_name.as_deref() == Some(name.as_str())
-                || raw_dts_name.as_deref() == Some(name.as_str())
-                || runtime_rel_name == Some(name.as_str())
-            {
-                continue;
-            }
-            copy_extra_artifact(src_dir, out_dir, name, &mut copied, emitted)?;
+    for (name, artifact_doc) in &doc.artifacts {
+        if Some(name.as_str()) == raw_name
+            || raw_map_name.as_deref() == Some(name.as_str())
+            || raw_dts_name.as_deref() == Some(name.as_str())
+            || runtime_rel_name == Some(name.as_str())
+        {
+            continue;
+        }
+        copy_extra_artifact(src_dir, out_dir, name, &mut copied, emitted)?;
 
-            if let Some(map_name) = artifact_val.get("source_map").and_then(|v| v.as_str()) {
-                copy_extra_artifact(src_dir, out_dir, map_name, &mut copied, emitted)?;
-            }
-            if let Some(dts_name) = artifact_val.get("declarations").and_then(|v| v.as_str()) {
-                copy_extra_artifact(src_dir, out_dir, dts_name, &mut copied, emitted)?;
-            }
+        if let Some(map_name) = artifact_doc.source_map.as_deref() {
+            copy_extra_artifact(src_dir, out_dir, map_name, &mut copied, emitted)?;
+        }
+        if let Some(dts_name) = artifact_doc.declarations.as_deref() {
+            copy_extra_artifact(src_dir, out_dir, dts_name, &mut copied, emitted)?;
         }
     }
 
-    let chunks = extract_published_chunks(&parsed, raw_name, out_dir);
+    let chunks = extract_published_chunks(&doc, raw_name, out_dir)?;
     Ok(PublishedManifest {
-        manifest_path: Some(out_manifest_path),
-        manifest: Some(parsed),
+        manifest_path: out_manifest_path,
+        manifest: parsed,
+        doc,
         chunks,
         external_imports,
     })
@@ -1370,18 +1430,13 @@ fn copy_extra_artifact(
 }
 
 fn extract_published_chunks(
-    manifest: &serde_json::Value,
+    doc: &ArtifactManifestDoc,
     raw_name: Option<&str>,
     out_dir: &Path,
-) -> Vec<JsonChunkInfo> {
-    let Some(entries) = manifest.get("entries").and_then(|v| v.as_object()) else {
-        return Vec::new();
-    };
-    let artifacts = manifest.get("artifacts").and_then(|v| v.as_object());
-
+) -> Result<Vec<JsonChunkInfo>> {
     let mut chunks = Vec::new();
-    for (name, entry_val) in entries {
-        let Some(prog_rel) = entry_val.get("program").and_then(|v| v.as_str()) else {
+    for (name, entry_doc) in &doc.entries {
+        let Some(prog_rel) = entry_doc.program.as_deref() else {
             continue;
         };
         if raw_name == Some(prog_rel) {
@@ -1391,16 +1446,11 @@ fn extract_published_chunks(
         if !path.is_file() {
             continue;
         }
-        let role = entry_val
-            .get("role")
-            .and_then(|v| v.as_str())
-            .unwrap_or("main")
-            .to_owned();
-        let art = artifacts.and_then(|map| map.get(prog_rel));
+        let role = entry_doc.role.unwrap_or(EntryRole::Main);
+        let art = doc.artifacts.get(prog_rel);
 
         let source_map = art
-            .and_then(|a| a.get("source_map"))
-            .and_then(|v| v.as_str())
+            .and_then(|a| a.source_map.as_deref())
             .map(|rel| out_dir.join(rel))
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -1409,8 +1459,7 @@ fn extract_published_chunks(
             });
 
         let dts = art
-            .and_then(|a| a.get("declarations"))
-            .and_then(|v| v.as_str())
+            .and_then(|a| a.declarations.as_deref())
             .map(|rel| out_dir.join(rel))
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -1423,14 +1472,16 @@ fn extract_published_chunks(
             });
 
         let (bytes, sha256) = match (
-            art.and_then(|a| a.get("bytes")).and_then(|v| v.as_u64()),
-            art.and_then(|a| a.get("sha256")).and_then(|v| v.as_str()),
+            art.and_then(|a| a.bytes),
+            art.and_then(|a| a.sha256.clone()),
         ) {
-            (Some(b), Some(h)) => (b, h.to_owned()),
-            _ => match fs::read(&path) {
-                Ok(raw) => (raw.len() as u64, format!("{:x}", Sha256::digest(&raw))),
-                Err(_) => (0, String::new()),
-            },
+            (Some(b), Some(h)) => (b, h),
+            _ => {
+                let raw = fs::read(&path).map_err(|err| {
+                    io_err(format!("failed to read chunk `{}`", path.display()), err)
+                })?;
+                (raw.len() as u64, mires_config::sha256_bytes(&raw))
+            }
         };
 
         chunks.push(JsonChunkInfo {
@@ -1443,7 +1494,7 @@ fn extract_published_chunks(
             bytes,
         });
     }
-    chunks
+    Ok(chunks)
 }
 
 /// Rewrite a trailing `//# sourceMappingURL=...` comment to point at `new_map_name`.
@@ -1655,15 +1706,13 @@ export function add(a, b) { return a + b; }
                 cargo_release: false,
                 debug_names: false,
                 format: OutputFormat::Esm,
-                runtime: RuntimeMode::Inline,
+                runtime: ResolvedRuntime::Inline,
                 dts: true,
                 source_map: true,
-                npm: false,
-                npm_config: metadata::ResolvedNpmConfig::default(),
+                npm: None,
                 panic: PanicMode::Unwind,
                 panic_fmt: crate::cli::PanicFmt::Full,
                 out_dir,
-                shim_module: "./shim.mjs".to_owned(),
                 chunks: Vec::new(),
                 shared_chunk: None,
                 discover_chunks: DiscoverChunks::Auto,
@@ -1677,20 +1726,21 @@ export function add(a, b) { return a + b; }
     #[test]
     fn build_link_args_emits_discover_chunks_roles_shared_and_shim_module() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
-        ctx.config.runtime = RuntimeMode::External;
-        ctx.config.shim_module = "topcoat-dom".to_owned();
+        ctx.config.runtime = ResolvedRuntime::External {
+            shim_module: "topcoat-dom".to_owned(),
+        };
         ctx.config.discover_chunks = DiscoverChunks::On;
         ctx.config.shared_chunk = Some("common".to_owned());
         ctx.config.chunks = vec![
             metadata::ChunkRequest {
                 name: "app".to_owned(),
                 entry: "boot".to_owned(),
-                role: Some("main".to_owned()),
+                role: Some(EntryRole::Main),
             },
             metadata::ChunkRequest {
                 name: "counter".to_owned(),
                 entry: "__island_counter".to_owned(),
-                role: Some("island".to_owned()),
+                role: Some(EntryRole::Island),
             },
         ];
 
@@ -1750,7 +1800,10 @@ export function add(a, b) { return a + b; }
         let flags = build_target_rustflags(
             Some("-C opt-level=2"),
             Some("deadbeef"),
-            &["topcoat_client".to_owned(), "mode=\"csr\"".to_owned()],
+            &[
+                CfgSpec::parse("topcoat_client").unwrap(),
+                CfgSpec::parse("mode=\"csr\"").unwrap(),
+            ],
         );
         assert!(flags.starts_with("-C opt-level=2 "));
         assert!(flags.contains("--cfg mires --check-cfg=cfg(mires)"));
@@ -1763,32 +1816,27 @@ export function add(a, b) { return a + b; }
     fn getrandom_backend_default_injection_and_opt_outs() {
         // Default injects `getrandom_backend="custom"`.
         let default_cfgs = effective_cfgs(&[], None, None);
-        assert_eq!(default_cfgs, vec![DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()]);
+        assert_eq!(default_cfgs, vec![default_getrandom_backend_cfg()]);
         let default_flags = build_target_rustflags(None, None, &default_cfgs);
         assert!(default_flags.contains("--cfg getrandom_backend=\"custom\""));
         assert!(default_flags.contains("--check-cfg=cfg(getrandom_backend,values(any()))"));
 
         // Opt-out via CLI / metadata `--cfg getrandom_backend="unsupported"`.
-        let cli_opt_out = effective_cfgs(
-            &["getrandom_backend=\"unsupported\"".to_owned()],
-            None,
-            None,
-        );
-        assert_eq!(
-            cli_opt_out,
-            vec!["getrandom_backend=\"unsupported\"".to_owned()]
-        );
-        assert!(!cli_opt_out.contains(&DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()));
+        let unsupported = CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap();
+        let cli_opt_out = effective_cfgs(std::slice::from_ref(&unsupported), None, None);
+        assert_eq!(cli_opt_out, vec![unsupported]);
+        assert!(!cli_opt_out.contains(&default_getrandom_backend_cfg()));
 
         // Opt-out via global `RUSTFLAGS` (various quote and `=` forms).
+        let client_cfg = CfgSpec::parse("client").unwrap();
         for rustflags in [
             "--cfg getrandom_backend=\"unsupported\"",
             "--cfg=getrandom_backend=\"wasm_js\"",
             "--cfg 'getrandom_backend=\"unsupported\"'",
             "-C opt-level=2 --cfg \"getrandom_backend=\\\"custom\\\"\"",
         ] {
-            let cfgs = effective_cfgs(&["client".to_owned()], None, Some(rustflags));
-            assert_eq!(cfgs, vec!["client".to_owned()], "RUSTFLAGS={rustflags}");
+            let cfgs = effective_cfgs(std::slice::from_ref(&client_cfg), None, Some(rustflags));
+            assert_eq!(cfgs, vec![client_cfg.clone()], "RUSTFLAGS={rustflags}");
         }
 
         // Opt-out via `CARGO_TARGET_*_RUSTFLAGS`.
@@ -1802,31 +1850,35 @@ export function add(a, b) { return a + b; }
             None,
             Some("--check-cfg=cfg(getrandom_backend,values(any()))"),
         );
-        assert_eq!(check_only, vec![DEFAULT_GETRANDOM_BACKEND_CFG.to_owned()]);
+        assert_eq!(check_only, vec![default_getrandom_backend_cfg()]);
     }
 
     #[test]
     fn bare_external_shim_specifier_skips_local_shim_emission() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
-        ctx.config.runtime = RuntimeMode::External;
-        ctx.config.shim_module = "./runtime.mjs".to_owned();
+        ctx.config.runtime = ResolvedRuntime::External {
+            shim_module: "./runtime.mjs".to_owned(),
+        };
         assert_eq!(
             external_shim_relative_path(&ctx.config).as_deref(),
             Some("runtime.mjs")
         );
 
-        ctx.config.shim_module = "topcoat-dom".to_owned();
+        ctx.config.runtime = ResolvedRuntime::External {
+            shim_module: "topcoat-dom".to_owned(),
+        };
         assert_eq!(external_shim_relative_path(&ctx.config), None);
 
         ctx.config.format = OutputFormat::Script;
-        ctx.config.shim_module = "solid-js/web".to_owned();
+        ctx.config.runtime = ResolvedRuntime::External {
+            shim_module: "solid-js/web".to_owned(),
+        };
         assert_eq!(external_shim_relative_path(&ctx.config), None);
     }
 
     #[test]
     fn external_shim_relative_path_validates_local_specifiers() {
         let mut ctx = sample_context(PathBuf::from("/ws/dist"));
-        ctx.config.runtime = RuntimeMode::External;
 
         for (specifier, expected) in [
             ("./shim.mjs", Some("shim.mjs")),
@@ -1841,7 +1893,9 @@ export function add(a, b) { return a + b; }
             (".//abs.js", None),
             ("./sub/", None),
         ] {
-            ctx.config.shim_module = specifier.to_owned();
+            ctx.config.runtime = ResolvedRuntime::External {
+                shim_module: specifier.to_owned(),
+            };
             assert_eq!(
                 external_shim_relative_path(&ctx.config).as_deref(),
                 expected,
@@ -1891,8 +1945,8 @@ export function add(a, b) { return a + b; }
         .unwrap();
         fs::write(deps.join("shared.js"), shared_bytes).unwrap();
 
-        let island_sha = format!("{:x}", Sha256::digest(island_bytes));
-        let shared_sha = format!("{:x}", Sha256::digest(shared_bytes));
+        let island_sha = mires_config::sha256_bytes(island_bytes);
+        let shared_sha = mires_config::sha256_bytes(shared_bytes);
         let manifest_json = serde_json::json!({
             "schema": 2,
             "entries": {
@@ -1907,7 +1961,7 @@ export function add(a, b) { return a + b; }
                 "counter.js": {
                     "kind": "program",
                     "bytes": island_bytes.len(),
-                    "sha256": island_sha,
+                    "sha256": island_sha.as_str(),
                     "source_map": "counter.js.map",
                     "declarations": "counter.d.ts"
                 },
@@ -1916,7 +1970,7 @@ export function add(a, b) { return a + b; }
                 "shared.js": {
                     "kind": "program",
                     "bytes": shared_bytes.len(),
-                    "sha256": shared_sha
+                    "sha256": shared_sha.as_str()
                 }
             }
         });
@@ -1928,18 +1982,19 @@ export function add(a, b) { return a + b; }
 
         // No explicit chunks configured; runtime is External with bare specifier (`topcoat-dom`).
         let mut ctx = sample_context(out_dir.clone());
-        ctx.config.runtime = RuntimeMode::External;
-        ctx.config.shim_module = "topcoat-dom".to_owned();
+        ctx.config.runtime = ResolvedRuntime::External {
+            shim_module: "topcoat-dom".to_owned(),
+        };
         let toolchain = ToolchainInfo {
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::new(),
-            dylib_sha256: String::new(),
+            dylib_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             jsc_link_path: PathBuf::from("/nonexistent/jsc-link"),
-            jsc_link_sha256: String::new(),
+            jsc_link_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
             sysroot_dir: PathBuf::new(),
-            target_arg: "mires32-unwind".to_owned(),
-            target_name: "mires32-unwind".to_owned(),
-            is_json_target: false,
+            target: sysroot::TargetSpec::Builtin {
+                name: "mires32-unwind".to_owned(),
+            },
         };
 
         let published =
@@ -1948,9 +2003,10 @@ export function add(a, b) { return a + b; }
         assert_eq!(published.source_map, Some(out_dir.join("demo.mjs.map")));
         assert_eq!(published.dts, Some(out_dir.join("demo.d.mts")));
         assert_eq!(published.runtime_file, None);
+        let pub_manifest = published.manifest.as_ref().expect("published manifest");
         assert_eq!(
-            published.manifest_path,
-            Some(out_dir.join("demo.artifacts.json"))
+            pub_manifest.manifest_path,
+            out_dir.join("demo.artifacts.json")
         );
         assert!(out_dir.join("demo.artifacts.json").is_file());
         assert!(out_dir.join("counter.js").is_file());
@@ -1959,11 +2015,11 @@ export function add(a, b) { return a + b; }
         assert!(out_dir.join("shared.js").is_file());
 
         assert_eq!(
-            published.chunks,
+            pub_manifest.chunks,
             vec![
                 JsonChunkInfo {
                     name: "counter".to_owned(),
-                    role: "island".to_owned(),
+                    role: EntryRole::Island,
                     path: out_dir.join("counter.js"),
                     source_map: Some(out_dir.join("counter.js.map")),
                     dts: Some(out_dir.join("counter.d.ts")),
@@ -1972,7 +2028,7 @@ export function add(a, b) { return a + b; }
                 },
                 JsonChunkInfo {
                     name: "shared".to_owned(),
-                    role: "shared".to_owned(),
+                    role: EntryRole::Shared,
                     path: out_dir.join("shared.js"),
                     source_map: None,
                     dts: None,
@@ -1985,17 +2041,18 @@ export function add(a, b) { return a + b; }
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn sample_toolchain(dylib_sha: &str, jsc_link_sha: &str) -> ToolchainInfo {
+    fn sample_toolchain(dylib_tag: &str, jsc_link_tag: &str) -> ToolchainInfo {
         ToolchainInfo {
             channel: "nightly".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
-            dylib_sha256: dylib_sha.to_owned(),
+            dylib_sha256: mires_config::sha256_bytes(dylib_tag.as_bytes()),
             jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: jsc_link_sha.to_owned(),
+            jsc_link_sha256: mires_config::sha256_bytes(jsc_link_tag.as_bytes()),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
-            target_arg: "mires32-unwind".to_owned(),
-            target_name: "mires32-unwind".to_owned(),
-            is_json_target: true,
+            target: sysroot::TargetSpec::Json {
+                spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
+                name: "mires32-unwind".to_owned(),
+            },
         }
     }
 
@@ -2009,7 +2066,7 @@ export function add(a, b) { return a + b; }
             "js-runtime=external".to_owned(),
             "js-shim-module=./shim.mjs".to_owned(),
         ];
-        let cfgs = vec!["client".to_owned()];
+        let cfgs = vec![CfgSpec::parse("client").unwrap()];
 
         let build1 = compute_build_fp(&tc1, PanicMode::Unwind, &emit_args, &cfgs);
         let build2 = compute_build_fp(&tc2, PanicMode::Unwind, &emit_args, &cfgs);
@@ -2099,7 +2156,12 @@ export function add(a, b) { return a + b; }
         );
         assert_ne!(
             base,
-            compute_build_fp(&tc, PanicMode::Unwind, &emit, &["custom_cfg".to_owned()])
+            compute_build_fp(
+                &tc,
+                PanicMode::Unwind,
+                &emit,
+                &[CfgSpec::parse("custom_cfg").unwrap()],
+            )
         );
     }
 
@@ -2137,9 +2199,10 @@ export function add(a, b) { return a + b; }
                 }
             }
         });
+        let doc: ArtifactManifestDoc = serde_json::from_value(manifest).unwrap();
 
         assert_eq!(
-            extract_external_imports(&manifest),
+            extract_external_imports(&doc),
             vec![
                 "@scope/ui/button".to_owned(),
                 "chart.js".to_owned(),
@@ -2152,8 +2215,9 @@ export function add(a, b) { return a + b; }
 
     #[test]
     fn extract_external_imports_returns_empty_without_external_entries() {
-        assert!(extract_external_imports(&serde_json::json!({})).is_empty());
-        let local_only = serde_json::json!({
+        let empty_doc: ArtifactManifestDoc = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(extract_external_imports(&empty_doc).is_empty());
+        let local_only: ArtifactManifestDoc = serde_json::from_value(serde_json::json!({
             "artifacts": {
                 "app.mjs": {
                     "imports": {
@@ -2162,7 +2226,8 @@ export function add(a, b) { return a + b; }
                     }
                 }
             }
-        });
+        }))
+        .unwrap();
         assert!(extract_external_imports(&local_only).is_empty());
     }
 
@@ -2213,8 +2278,7 @@ export function add(a, b) { return a + b; }
         let mut ctx = sample_context(out_dir);
         ctx.config.source_map = false;
         ctx.config.dts = false;
-        ctx.config.npm = true;
-        ctx.config.npm_config = metadata::ResolvedNpmConfig {
+        ctx.config.npm = Some(metadata::ResolvedNpmConfig {
             name: Some("@org/demo".to_owned()),
             dependencies: std::collections::BTreeMap::from([(
                 "chart.js".to_owned(),
@@ -2227,14 +2291,15 @@ export function add(a, b) { return a + b; }
             side_effects: Some(false),
             keywords: vec!["mires".to_owned()],
             repository: Some("https://github.com/org/demo".to_owned()),
-        };
+        });
 
         let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
         let published =
             publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
 
+        let pub_manifest = published.manifest.expect("published manifest");
         assert_eq!(
-            published.external_imports,
+            pub_manifest.external_imports,
             vec!["@org/runtime".to_owned(), "chart.js".to_owned()]
         );
 
@@ -2257,19 +2322,19 @@ export function add(a, b) { return a + b; }
         let json_output = BuildJsonOutput {
             schema: 1,
             package: ctx.package.name,
-            profile: ctx.config.profile.as_str().to_owned(),
-            format: ctx.config.format.as_str().to_owned(),
-            runtime: ctx.config.runtime.as_str().to_owned(),
+            profile: ctx.config.profile,
+            format: ctx.config.format,
+            runtime: ctx.config.runtime.mode(),
             out_dir: ctx.config.out_dir,
             program: published.program,
             source_map: published.source_map,
             dts: published.dts,
             runtime_file: published.runtime_file,
             package_json: published.package_json,
-            manifest_path: published.manifest_path,
-            manifest: published.manifest,
-            chunks: published.chunks,
-            external_imports: published.external_imports,
+            manifest_path: Some(pub_manifest.manifest_path),
+            manifest: Some(pub_manifest.manifest),
+            chunks: pub_manifest.chunks,
+            external_imports: pub_manifest.external_imports,
             dep_files: Vec::new(),
             elapsed_secs: 0.1,
         };
@@ -2347,7 +2412,7 @@ export function add(a, b) { return a + b; }
                 "btn.mjs": {
                     "kind": "program",
                     "bytes": chunk_js.len(),
-                    "sha256": format!("{:x}", Sha256::digest(chunk_js)),
+                    "sha256": mires_config::sha256_bytes(chunk_js).as_str(),
                     "imports": {
                         "./helper.js": null
                     }
@@ -2408,7 +2473,14 @@ export function add(a, b) { return a + b; }
         );
 
         // Relative `./...` and `../...` imports are never reported as external npm packages.
-        assert_eq!(published.external_imports, vec!["react".to_owned()]);
+        assert_eq!(
+            published
+                .manifest
+                .as_ref()
+                .expect("manifest")
+                .external_imports,
+            vec!["react".to_owned()]
+        );
 
         // Same-file in-place out_dir does not truncate crate-local JS assets.
         let mut same_dir_ctx = sample_context(crate_dir.clone());

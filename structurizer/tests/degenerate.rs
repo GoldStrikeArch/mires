@@ -3,7 +3,7 @@
 mod support;
 
 use expect_test::expect;
-use structurizer::{structure, Block, BlockId, Cfg, Options, StructureError, Term};
+use structurizer::{structure, Block, BlockId, Cfg, DispatchStats, Options, StructureError, Term};
 use support::*;
 
 #[test]
@@ -169,12 +169,12 @@ fn diamond_chain(n: u32) -> Cfg<S, S> {
 fn deep_nesting_falls_back_instead_of_overflowing() {
     // Well inside the nesting limit: one region tree, no fallback.
     let out = structure(diamond_chain(200), &Options::default()).unwrap();
-    assert_eq!(out.stats.dispatch_fallbacks, 0);
+    assert_eq!(out.stats.dispatch, DispatchStats::None);
 
     // Past it: the whole body becomes one dispatch loop, whatever its size.
     for n in [400, 1600, 3200] {
         let out = structure(diamond_chain(n), &Options::default()).unwrap();
-        assert_eq!(out.stats.dispatch_fallbacks, 1, "{n} branches");
+        assert_eq!(out.stats.dispatch, DispatchStats::WholeBody, "{n} branches");
         assert!(!out.stats.irreducible);
     }
 }
@@ -207,8 +207,7 @@ fn long_straight_line_goto_chain_does_not_overflow_small_stack() {
                 &Options::default(),
             )
             .unwrap();
-            assert_eq!(out.stats.dispatch_fallbacks, 0);
-            assert!(!out.stats.whole_body_dispatch);
+            assert_eq!(out.stats.dispatch, DispatchStats::None);
         })
         .expect("spawn small-stack test thread");
     handle.join().expect("small-stack thread must not overflow");

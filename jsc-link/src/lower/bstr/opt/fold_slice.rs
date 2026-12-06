@@ -1,15 +1,16 @@
 //! Folds byte-slice roundtrips over `__rt.bstr_bytes` directly into `.slice(...)`, and folds
 //! constant `__rt.bstr_char` / `__rt.bstr_of` / `__rt.bstr_in` / `__rt.bstr_out` expressions.
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::ptr;
 
 use crate::jsast::{self, BinOp, Expr};
 
 use super::super::super::js::ast_util::{
-    exact_u32, exact_u8, expr_has_side_effect, ident_member, is_simple_atom, is_zero_num, rt_call,
+    exact_u32, exact_u8, expr_has_side_effect, ident_member, is_simple_atom, is_zero_num,
 };
-use super::super::byte_string;
-use super::{is_ascii_str_lit, strip_u32_wrap, unwrap_rt_unary};
+use super::super::{byte_string, ByteStrExpr};
+use super::{is_ascii_str_lit, rt_shim_call, strip_u32_wrap, unwrap_rt_unary};
 
 /// Folds constant byte-string helper calls:
 /// - `__rt.bstr_char(N)` for a constant valid Unicode scalar `N` -> UTF-8 byte-string literal;
@@ -17,30 +18,43 @@ use super::{is_ascii_str_lit, strip_u32_wrap, unwrap_rt_unary};
 /// - `__rt.bstr_of([b0, b1, ...], off, len)` with constant in-bounds byte literals -> literal;
 /// - `__rt.bstr_in("ASCII")` / `__rt.bstr_out("ASCII")` -> `"ASCII"`.
 pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
-    match rt_call(expr)? {
-        ("bstr_char", [n]) => {
+    match rt_shim_call(expr)? {
+        (ShimHelper::BstrChar, [jsast::ArgOrElem::Value(n)]) => {
             let ch = char::from_u32(exact_u32(n)?)?;
             let mut buf = [0u8; 4];
-            Some(jsast::string(byte_string(ch.encode_utf8(&mut buf))))
+            Some(
+                ByteStrExpr::from_encoded_literal(byte_string(ch.encode_utf8(&mut buf)))
+                    .into_expr(),
+            )
         }
-        ("bstr_of", [buf, off, len]) => {
+        (
+            ShimHelper::BstrOf,
+            [jsast::ArgOrElem::Value(buf), jsast::ArgOrElem::Value(off), jsast::ArgOrElem::Value(len)],
+        ) => {
             if is_zero_num(len) && !expr_has_side_effect(buf) && !expr_has_side_effect(off) {
-                return Some(jsast::string(""));
+                return Some(ByteStrExpr::empty().into_expr());
             }
             let Expr::Array(elems) = buf else {
                 return None;
             };
+            if elems.iter().any(jsast::ArgOrElem::is_spread) {
+                return None;
+            }
             let start = exact_u32(off)? as usize;
             let count = exact_u32(len)? as usize;
             let end = start.checked_add(count)?;
             let slice = elems.get(start..end)?;
             let out: String = slice
                 .iter()
-                .map(|e| exact_u8(e).map(char::from))
+                .map(|e| e.as_value().and_then(exact_u8).map(char::from))
                 .collect::<Option<_>>()?;
-            Some(jsast::string(out))
+            Some(ByteStrExpr::from_encoded_literal(out).into_expr())
         }
-        ("bstr_in" | "bstr_out", [s]) if is_ascii_str_lit(s) => Some(s.clone()),
+        (ShimHelper::BstrIn | ShimHelper::BstrOut, [jsast::ArgOrElem::Value(s)])
+            if is_ascii_str_lit(s) =>
+        {
+            Some(s.clone())
+        }
         _ => None,
     }
 }
@@ -50,28 +64,34 @@ pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
 /// directly into `S.slice(D, E)` / `S.slice(D, D + L)` with zero byte-array allocation.
 pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
     let (h_name, sfp_rhs, bstr_of_expr) = match_temp_seq(expr)?;
-    let (member, bstr_of_args) = rt_call(bstr_of_expr)?;
-    if member != "bstr_of"
-        || bstr_of_args.len() != 3
-        || ident_member(&bstr_of_args[0], ptr::BUF) != Some(h_name)
-        || ident_member(&bstr_of_args[1], ptr::OFF) != Some(h_name)
-        || ident_member(&bstr_of_args[2], ptr::LEN) != Some(h_name)
+    let (
+        ShimHelper::BstrOf,
+        [jsast::ArgOrElem::Value(arg_buf), jsast::ArgOrElem::Value(arg_off), jsast::ArgOrElem::Value(arg_len)],
+    ) = rt_shim_call(bstr_of_expr)?
+    else {
+        return None;
+    };
+    if ident_member(arg_buf, ptr::BUF) != Some(h_name)
+        || ident_member(arg_off, ptr::OFF) != Some(h_name)
+        || ident_member(arg_len, ptr::LEN) != Some(h_name)
     {
         return None;
     }
-    let (sfp_name, sfp_args) = rt_call(sfp_rhs)?;
-    if !matches!(sfp_name, "sfp" | "slice_from_parts") || sfp_args.len() != 2 {
+    let (
+        ShimHelper::Sfp | ShimHelper::SliceFromParts,
+        [jsast::ArgOrElem::Value(sfp_ptr), jsast::ArgOrElem::Value(len_expr)],
+    ) = rt_shim_call(sfp_rhs)?
+    else {
         return None;
-    }
-    let (s_expr, j_temp, start_expr) = match_bstr_bytes_ptr(&sfp_args[0])?;
-    let len_expr = &sfp_args[1];
+    };
+    let (s_expr, j_temp, start_expr) = match_bstr_bytes_ptr(sfp_ptr)?;
 
     let mut seq = Vec::new();
     let recv = if is_simple_atom(s_expr) {
         s_expr.clone()
     } else {
         let j = j_temp?;
-        seq.push(jsast::assign(jsast::id(j), s_expr.clone()));
+        seq.push(jsast::assign(jsast::AssignTarget::ident(j), s_expr.clone()));
         jsast::id(j)
     };
 
@@ -81,7 +101,10 @@ pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
             let start_val = if is_simple_atom(start) {
                 start.clone()
             } else {
-                seq.push(jsast::assign(jsast::id(h_name), start.clone()));
+                seq.push(jsast::assign(
+                    jsast::AssignTarget::ident(h_name),
+                    start.clone(),
+                ));
                 jsast::id(h_name)
             };
             let end_val = match match_end_minus_start(len_expr, start) {
@@ -105,10 +128,7 @@ fn match_temp_seq(expr: &Expr) -> Option<(&str, &Expr, &Expr)> {
     let Expr::Seq(items) = expr else {
         return None;
     };
-    let [Expr::Assign(lhs, rhs), tail] = items.as_slice() else {
-        return None;
-    };
-    let Expr::Ident(name) = lhs.as_ref() else {
+    let [Expr::Assign(jsast::AssignTarget::Ident(name), rhs), tail] = items.as_slice() else {
         return None;
     };
     name.starts_with("$t")
@@ -119,7 +139,7 @@ fn match_temp_seq(expr: &Expr) -> Option<(&str, &Expr, &Expr)> {
 /// `__rt.bstr_bytes(s_expr)` (with or without a `+ start` offset).
 fn match_bstr_bytes_ptr(expr: &Expr) -> Option<(&Expr, Option<&str>, Option<&Expr>)> {
     if let Some((g_name, base_rhs, tail)) = match_temp_seq(expr) {
-        if let Some(s) = unwrap_rt_unary(base_rhs, "bstr_bytes") {
+        if let Some(s) = unwrap_rt_unary(base_rhs, ShimHelper::BstrBytes) {
             if is_buf_off_copy(tail, g_name) {
                 return Some((s, Some(g_name), None));
             }
@@ -146,11 +166,11 @@ fn is_buf_off_copy(expr: &Expr, var: &str) -> bool {
 }
 
 fn match_base_bstr_bytes(expr: &Expr) -> Option<(&Expr, Option<&str>)> {
-    if let Some(s) = unwrap_rt_unary(expr, "bstr_bytes") {
+    if let Some(s) = unwrap_rt_unary(expr, ShimHelper::BstrBytes) {
         return Some((s, None));
     }
     let (j_name, rhs, tail) = match_temp_seq(expr)?;
-    let s = unwrap_rt_unary(rhs, "bstr_bytes")?;
+    let s = unwrap_rt_unary(rhs, ShimHelper::BstrBytes)?;
     is_buf_off_copy(tail, j_name).then_some((s, Some(j_name)))
 }
 

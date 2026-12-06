@@ -11,20 +11,162 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use mires_marker_abi::export::{
-    encode_class_export, encode_default_export, parse_class_export, parse_default_export,
-    ClassExportOp, CLASS_EXPORT_PREFIX, DEFAULT_EXPORT_PREFIX,
+    parse_class_export, parse_default_export, try_encode_class_export, try_encode_default_export,
+    ClassExportOp, ExportSymbolError, CLASS_EXPORT_PREFIX, DEFAULT_EXPORT_PREFIX,
 };
 pub use rcgjs_object::dts::{Dts, DtsParam, DtsTypeDecl};
 
+/// Whether an exported function or class is emitted as a named export or the module's default
+/// export.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ExportStyle {
+    #[default]
+    Named,
+    Default,
+}
+
+impl ExportStyle {
+    fn merge(&mut self, other: Self) {
+        if other == Self::Default {
+            *self = Self::Default;
+        }
+    }
+}
+
+/// Kind of static member on a synthesized TypeScript `class` declaration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StaticMemberKind {
+    /// Static constructor (`__static_ctor$<method>`): return type is always the enclosing class.
+    Ctor,
+    /// Plain static method (`__static$<method>`): return type comes from its [`Dts`] signature.
+    Method,
+}
+
+struct MemberSig<'a> {
+    dts: &'a Dts,
+    renames: &'a BTreeMap<String, String>,
+}
+
+struct NamedMember<'a> {
+    name: &'a str,
+    sig: MemberSig<'a>,
+}
+
+struct StaticMember<'a> {
+    name: &'a str,
+    sig: MemberSig<'a>,
+    kind: StaticMemberKind,
+}
+
+struct FreeFnDts<'a> {
+    name: &'a str,
+    style: ExportStyle,
+    sig: MemberSig<'a>,
+}
+
+/// Classified exported item placed into either a synthesized class or the module's free functions.
+enum PlacedItem<'a> {
+    ClassMember {
+        class_name: &'a str,
+        style: ExportStyle,
+        op: ClassExportOp<'a>,
+        sig: Option<MemberSig<'a>>,
+    },
+    FreeFn(FreeFnDts<'a>),
+}
+
+fn split_default_export(name: &str) -> (&str, ExportStyle) {
+    match parse_default_export(name) {
+        Some(stripped) => (stripped, ExportStyle::Default),
+        None => (name, ExportStyle::Named),
+    }
+}
+
+fn classify_export<'a>(
+    item: &'a rcgjs_object::item::LinkItem,
+    renames: &'a BTreeMap<String, String>,
+) -> Option<PlacedItem<'a>> {
+    if !item.linkage.is_exported() {
+        return None;
+    }
+    let name = item
+        .linkage
+        .fixed_name_str()
+        .unwrap_or_else(|| item.name.as_str());
+    if let Some((raw_class_name, op)) = parse_class_export(name) {
+        let (class_name, style) = split_default_export(raw_class_name);
+        let sig = item.dts.as_ref().map(|dts| MemberSig { dts, renames });
+        return Some(PlacedItem::ClassMember {
+            class_name,
+            style,
+            op,
+            sig,
+        });
+    }
+    let dts = item.dts.as_ref()?;
+    let (fn_name, style) = split_default_export(name);
+    Some(PlacedItem::FreeFn(FreeFnDts {
+        name: fn_name,
+        style,
+        sig: MemberSig { dts, renames },
+    }))
+}
+
 #[derive(Default)]
 struct ClassDts<'a> {
-    is_default: bool,
-    ctor: Option<(&'a Dts, &'a BTreeMap<String, String>)>,
-    getters: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
-    setters: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
-    methods: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
-    static_members: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>, bool)>,
+    style: ExportStyle,
+    ctor: Option<MemberSig<'a>>,
+    getters: Vec<NamedMember<'a>>,
+    setters: Vec<NamedMember<'a>>,
+    methods: Vec<NamedMember<'a>>,
+    static_members: Vec<StaticMember<'a>>,
     has_drop: bool,
+}
+
+impl<'a> ClassDts<'a> {
+    fn add_member(&mut self, op: ClassExportOp<'a>, sig: Option<MemberSig<'a>>) {
+        match op {
+            ClassExportOp::Drop => self.has_drop = true,
+            ClassExportOp::Ctor => {
+                if let Some(sig) = sig {
+                    self.ctor = Some(sig);
+                }
+            }
+            ClassExportOp::Method(name) | ClassExportOp::ConsumingMethod(name) => {
+                if let Some(sig) = sig {
+                    self.methods.push(NamedMember { name, sig });
+                }
+            }
+            ClassExportOp::StaticCtor(name) => {
+                if let Some(sig) = sig {
+                    self.static_members.push(StaticMember {
+                        name,
+                        sig,
+                        kind: StaticMemberKind::Ctor,
+                    });
+                }
+            }
+            ClassExportOp::StaticMethod(name) => {
+                if let Some(sig) = sig {
+                    self.static_members.push(StaticMember {
+                        name,
+                        sig,
+                        kind: StaticMemberKind::Method,
+                    });
+                }
+            }
+            ClassExportOp::Getter(name) => {
+                if let Some(sig) = sig {
+                    self.getters.push(NamedMember { name, sig });
+                }
+            }
+            ClassExportOp::Setter(name) => {
+                if let Some(sig) = sig {
+                    self.setters.push(NamedMember { name, sig });
+                }
+            }
+        }
+    }
 }
 
 fn format_params(params: &[DtsParam], renames: &BTreeMap<String, String>) -> String {
@@ -212,8 +354,7 @@ struct CollectedTypes {
 fn is_class_drop_export(item: &rcgjs_object::item::LinkItem) -> bool {
     let name = item
         .linkage
-        .fixed_name
-        .as_deref()
+        .fixed_name_str()
         .unwrap_or_else(|| item.name.as_str());
     matches!(parse_class_export(name), Some((_, ClassExportOp::Drop)))
 }
@@ -226,7 +367,7 @@ fn collect_module_types(items: &[&rcgjs_object::item::LinkItem]) -> CollectedTyp
     let mut reserved: BTreeSet<String> = BTreeSet::new();
 
     for item in items {
-        if !item.linkage.exported || is_class_drop_export(item) {
+        if !item.linkage.is_exported() || is_class_drop_export(item) {
             continue;
         }
         let Some(dts) = &item.dts else { continue };
@@ -237,7 +378,7 @@ fn collect_module_types(items: &[&rcgjs_object::item::LinkItem]) -> CollectedTyp
 
     let mut per_item_renames = Vec::with_capacity(items.len());
     for item in items {
-        if !item.linkage.exported || is_class_drop_export(item) {
+        if !item.linkage.is_exported() || is_class_drop_export(item) {
             per_item_renames.push(BTreeMap::new());
             continue;
         }
@@ -394,64 +535,21 @@ pub fn module_dts(label: &str, items: &[&rcgjs_object::item::LinkItem]) -> Strin
     }
 
     let mut classes: BTreeMap<&str, ClassDts<'_>> = BTreeMap::new();
-    let mut free_fns: Vec<(&str, bool, &Dts, &BTreeMap<String, String>)> = Vec::new();
+    let mut free_fns: Vec<FreeFnDts<'_>> = Vec::new();
     for (item, renames) in items.iter().zip(&per_item_renames) {
-        if !item.linkage.exported {
-            continue;
-        }
-        let name = item
-            .linkage
-            .fixed_name
-            .as_deref()
-            .unwrap_or_else(|| item.name.as_str());
-        if let Some((raw_class_name, op)) = parse_class_export(name) {
-            let (class_name, is_default) = match parse_default_export(raw_class_name) {
-                Some(stripped) => (stripped, true),
-                None => (raw_class_name, false),
-            };
-            let entry = classes.entry(class_name).or_default();
-            entry.is_default |= is_default;
-            match op {
-                ClassExportOp::Drop => entry.has_drop = true,
-                ClassExportOp::Ctor => {
-                    if let Some(dts) = &item.dts {
-                        entry.ctor = Some((dts, renames));
-                    }
-                }
-                ClassExportOp::Method(method) | ClassExportOp::ConsumingMethod(method) => {
-                    if let Some(dts) = &item.dts {
-                        entry.methods.push((method, dts, renames));
-                    }
-                }
-                ClassExportOp::StaticCtor(method) => {
-                    if let Some(dts) = &item.dts {
-                        entry.static_members.push((method, dts, renames, true));
-                    }
-                }
-                ClassExportOp::StaticMethod(method) => {
-                    if let Some(dts) = &item.dts {
-                        entry.static_members.push((method, dts, renames, false));
-                    }
-                }
-                ClassExportOp::Getter(prop) => {
-                    if let Some(dts) = &item.dts {
-                        entry.getters.push((prop, dts, renames));
-                    }
-                }
-                ClassExportOp::Setter(prop) => {
-                    if let Some(dts) = &item.dts {
-                        entry.setters.push((prop, dts, renames));
-                    }
-                }
+        match classify_export(item, renames) {
+            Some(PlacedItem::ClassMember {
+                class_name,
+                style,
+                op,
+                sig,
+            }) => {
+                let entry = classes.entry(class_name).or_default();
+                entry.style.merge(style);
+                entry.add_member(op, sig);
             }
-            continue;
-        }
-        if let Some(dts) = &item.dts {
-            let (fn_name, is_default) = match parse_default_export(name) {
-                Some(stripped) => (stripped, true),
-                None => (name, false),
-            };
-            free_fns.push((fn_name, is_default, dts, renames));
+            Some(PlacedItem::FreeFn(free_fn)) => free_fns.push(free_fn),
+            None => {}
         }
     }
 
@@ -460,16 +558,15 @@ pub fn module_dts(label: &str, items: &[&rcgjs_object::item::LinkItem]) -> Strin
     if !free_fns.is_empty() || classes.is_empty() {
         out.push('\n');
     }
-    for (name, is_default, dts, renames) in free_fns {
-        let params = format_params(&dts.params, renames);
-        let ret = rename_ts_type_idents(&dts.ret, renames);
-        push_jsdoc(&mut out, "", dts, renames, true);
-        let prefix = if is_default {
-            "export default function"
-        } else {
-            "export declare function"
+    for free_fn in free_fns {
+        let params = format_params(&free_fn.sig.dts.params, free_fn.sig.renames);
+        let ret = rename_ts_type_idents(&free_fn.sig.dts.ret, free_fn.sig.renames);
+        push_jsdoc(&mut out, "", free_fn.sig.dts, free_fn.sig.renames, true);
+        let prefix = match free_fn.style {
+            ExportStyle::Default => "export default function",
+            ExportStyle::Named => "export declare function",
         };
-        out.push_str(&format!("{prefix} {name}({params}): {ret};\n"));
+        out.push_str(&format!("{prefix} {}({params}): {ret};\n", free_fn.name));
     }
 
     if classes.values().any(|cls| cls.has_drop) {
@@ -484,10 +581,9 @@ pub fn module_dts(label: &str, items: &[&rcgjs_object::item::LinkItem]) -> Strin
 
     for (class_name, cls) in classes {
         out.push('\n');
-        let decl_prefix = if cls.is_default {
-            "export default class"
-        } else {
-            "export declare class"
+        let decl_prefix = match cls.style {
+            ExportStyle::Default => "export default class",
+            ExportStyle::Named => "export declare class",
         };
         if cls.has_drop {
             out.push_str(&format!(
@@ -496,38 +592,45 @@ pub fn module_dts(label: &str, items: &[&rcgjs_object::item::LinkItem]) -> Strin
         } else {
             out.push_str(&format!("{decl_prefix} {class_name} {{\n"));
         }
-        if let Some((ctor, renames)) = cls.ctor {
-            push_jsdoc(&mut out, "  ", ctor, renames, false);
+        if let Some(ctor) = cls.ctor {
+            push_jsdoc(&mut out, "  ", ctor.dts, ctor.renames, false);
             out.push_str(&format!(
                 "  constructor({});\n",
-                format_params(&ctor.params, renames)
+                format_params(&ctor.dts.params, ctor.renames)
             ));
         }
-        for (prop, dts, renames) in cls.getters {
-            push_jsdoc(&mut out, "  ", dts, renames, false);
-            let ret = rename_ts_type_idents(&dts.ret, renames);
-            out.push_str(&format!("  get {prop}(): {ret};\n"));
+        for getter in cls.getters {
+            push_jsdoc(&mut out, "  ", getter.sig.dts, getter.sig.renames, false);
+            let ret = rename_ts_type_idents(&getter.sig.dts.ret, getter.sig.renames);
+            out.push_str(&format!("  get {}(): {ret};\n", getter.name));
         }
-        for (prop, dts, renames) in cls.setters {
-            push_jsdoc(&mut out, "  ", dts, renames, false);
-            let param = format_setter_param(dts.params.get(1..).unwrap_or(&[]), renames);
-            out.push_str(&format!("  set {prop}({param});\n"));
+        for setter in cls.setters {
+            push_jsdoc(&mut out, "  ", setter.sig.dts, setter.sig.renames, false);
+            let param = format_setter_param(
+                setter.sig.dts.params.get(1..).unwrap_or(&[]),
+                setter.sig.renames,
+            );
+            out.push_str(&format!("  set {}({param});\n", setter.name));
         }
-        for (method, dts, renames) in cls.methods {
-            push_jsdoc(&mut out, "  ", dts, renames, false);
-            let params = format_params(dts.params.get(1..).unwrap_or(&[]), renames);
-            let ret = rename_ts_type_idents(&dts.ret, renames);
-            out.push_str(&format!("  {method}({params}): {ret};\n"));
+        for method in cls.methods {
+            push_jsdoc(&mut out, "  ", method.sig.dts, method.sig.renames, false);
+            let params = format_params(
+                method.sig.dts.params.get(1..).unwrap_or(&[]),
+                method.sig.renames,
+            );
+            let ret = rename_ts_type_idents(&method.sig.dts.ret, method.sig.renames);
+            out.push_str(&format!("  {}({params}): {ret};\n", method.name));
         }
-        for (method, dts, renames, is_ctor) in cls.static_members {
-            push_jsdoc(&mut out, "  ", dts, renames, false);
-            let params = format_params(&dts.params, renames);
-            let ret = if is_ctor {
-                class_name.to_owned()
-            } else {
-                rename_ts_type_idents(&dts.ret, renames)
+        for member in cls.static_members {
+            push_jsdoc(&mut out, "  ", member.sig.dts, member.sig.renames, false);
+            let params = format_params(&member.sig.dts.params, member.sig.renames);
+            let ret = match member.kind {
+                StaticMemberKind::Ctor => class_name.to_owned(),
+                StaticMemberKind::Method => {
+                    rename_ts_type_idents(&member.sig.dts.ret, member.sig.renames)
+                }
             };
-            out.push_str(&format!("  static {method}({params}): {ret};\n"));
+            out.push_str(&format!("  static {}({params}): {ret};\n", member.name));
         }
         if cls.has_drop {
             out.push_str("  free(): void;\n");
@@ -619,7 +722,7 @@ mod tests {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.to_owned()),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             order: None,
@@ -690,7 +793,7 @@ mod tests {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.to_owned()),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             order: None,
@@ -759,7 +862,7 @@ mod tests {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.to_owned()),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             order: None,
@@ -854,7 +957,7 @@ mod tests {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.to_owned()),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             order: None,
@@ -1056,7 +1159,7 @@ export declare class Counter extends __MiresDisposableBase {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -1067,9 +1170,12 @@ export declare class Counter extends __MiresDisposableBase {
             jir: Default::default(),
         };
 
-        let foo_drop = make_item(encode_class_export("Foo$Bar", ClassExportOp::Drop), None);
+        let foo_drop = make_item(
+            try_encode_class_export("Foo$Bar", ClassExportOp::Drop).unwrap(),
+            None,
+        );
         let foo_ctor = make_item(
-            encode_class_export("Foo$Bar", ClassExportOp::Ctor),
+            try_encode_class_export("Foo$Bar", ClassExportOp::Ctor).unwrap(),
             Some(Dts {
                 params: vec![param("seed", "number")],
                 ret: "number".to_owned(),
@@ -1080,7 +1186,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let foo_get = make_item(
-            encode_class_export("Foo$Bar", ClassExportOp::Method("$get")),
+            try_encode_class_export("Foo$Bar", ClassExportOp::Method("$get")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_self", "number")],
                 ret: "number".to_owned(),
@@ -1091,7 +1197,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let foo_take = make_item(
-            encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")),
+            try_encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_self", "number")],
                 ret: "string".to_owned(),
@@ -1101,9 +1207,12 @@ export declare class Counter extends __MiresDisposableBase {
                 docs: Vec::new(),
             }),
         );
-        let widget_drop = make_item(encode_class_export("$Widget", ClassExportOp::Drop), None);
+        let widget_drop = make_item(
+            try_encode_class_export("$Widget", ClassExportOp::Drop).unwrap(),
+            None,
+        );
         let widget_from = make_item(
-            encode_class_export("$Widget", ClassExportOp::StaticCtor("$from")),
+            try_encode_class_export("$Widget", ClassExportOp::StaticCtor("$from")).unwrap(),
             Some(Dts {
                 params: Vec::new(),
                 ret: "number".to_owned(),
@@ -1181,7 +1290,7 @@ export declare class Counter extends __MiresDisposableBase {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -1193,7 +1302,7 @@ export declare class Counter extends __MiresDisposableBase {
         };
 
         let default_fn = make_item(
-            encode_default_export("renderApp"),
+            try_encode_default_export("renderApp").unwrap(),
             Some(Dts {
                 params: vec![param("title", "string"), opt_param("dark", "boolean")],
                 ret: "string".to_owned(),
@@ -1231,10 +1340,13 @@ export declare class Counter extends __MiresDisposableBase {
             "{fn_dts}"
         );
 
-        let wire_app = encode_default_export("App");
-        let app_drop = make_item(encode_class_export(&wire_app, ClassExportOp::Drop), None);
+        let wire_app = try_encode_default_export("App").unwrap();
+        let app_drop = make_item(
+            try_encode_class_export(&wire_app, ClassExportOp::Drop).unwrap(),
+            None,
+        );
         let app_ctor = make_item(
-            encode_class_export(&wire_app, ClassExportOp::Ctor),
+            try_encode_class_export(&wire_app, ClassExportOp::Ctor).unwrap(),
             Some(Dts {
                 params: vec![param("initial", "number")],
                 ret: "number".to_owned(),
@@ -1245,7 +1357,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let app_render = make_item(
-            encode_class_export(&wire_app, ClassExportOp::Method("render")),
+            try_encode_class_export(&wire_app, ClassExportOp::Method("render")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_self", "number")],
                 ret: "string".to_owned(),
@@ -1256,7 +1368,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let app_from_zero = make_item(
-            encode_class_export(&wire_app, ClassExportOp::StaticCtor("fromZero")),
+            try_encode_class_export(&wire_app, ClassExportOp::StaticCtor("fromZero")).unwrap(),
             Some(Dts {
                 params: Vec::new(),
                 ret: "number".to_owned(),
@@ -1291,9 +1403,9 @@ export declare class Counter extends __MiresDisposableBase {
         );
 
         // Drop-less default class emits `export default class Name {`.
-        let wire_bare = encode_default_export("Bare");
+        let wire_bare = try_encode_default_export("Bare").unwrap();
         let bare_static = make_item(
-            encode_class_export(&wire_bare, ClassExportOp::StaticMethod("ping")),
+            try_encode_class_export(&wire_bare, ClassExportOp::StaticMethod("ping")).unwrap(),
             Some(Dts {
                 params: Vec::new(),
                 ret: "void".to_owned(),
@@ -1320,7 +1432,7 @@ export declare class Counter extends __MiresDisposableBase {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -1331,9 +1443,12 @@ export declare class Counter extends __MiresDisposableBase {
             jir: Default::default(),
         };
 
-        let drop_fn = make_item(encode_class_export("Counter", ClassExportOp::Drop), None);
+        let drop_fn = make_item(
+            try_encode_class_export("Counter", ClassExportOp::Drop).unwrap(),
+            None,
+        );
         let get_count = make_item(
-            encode_class_export("Counter", ClassExportOp::Getter("count")),
+            try_encode_class_export("Counter", ClassExportOp::Getter("count")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_self", "number")],
                 ret: "number".to_owned(),
@@ -1344,7 +1459,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let set_count = make_item(
-            encode_class_export("Counter", ClassExportOp::Setter("count")),
+            try_encode_class_export("Counter", ClassExportOp::Setter("count")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_self", "number"), param("value", "number")],
                 ret: "void".to_owned(),
@@ -1355,7 +1470,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let set_label = make_item(
-            encode_class_export("Counter", ClassExportOp::Setter("label")),
+            try_encode_class_export("Counter", ClassExportOp::Setter("label")).unwrap(),
             Some(Dts {
                 params: vec![
                     param("__mires_self", "number"),
@@ -1405,7 +1520,7 @@ export declare class Counter extends __MiresDisposableBase {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.clone()),
+            linkage: Linkage::exported(JsName::new(name.clone())),
             debug_path: name,
             crate_name: "demo".to_owned(),
             order: None,
@@ -1417,7 +1532,7 @@ export declare class Counter extends __MiresDisposableBase {
         };
 
         let drop_fn = make_item(
-            encode_class_export("Counter", ClassExportOp::Drop),
+            try_encode_class_export("Counter", ClassExportOp::Drop).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_ptr", "HostBox<Counter>")],
                 ret: "void".to_owned(),
@@ -1432,7 +1547,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let ctor_fn = make_item(
-            encode_class_export("Counter", ClassExportOp::Ctor),
+            try_encode_class_export("Counter", ClassExportOp::Ctor).unwrap(),
             Some(Dts {
                 params: vec![param("initial", "number")],
                 ret: "HostBox<Counter>".to_owned(),
@@ -1443,7 +1558,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let get_val = make_item(
-            encode_class_export("Counter", ClassExportOp::Getter("value")),
+            try_encode_class_export("Counter", ClassExportOp::Getter("value")).unwrap(),
             Some(Dts {
                 params: vec![param("__mires_ptr", "HostBox<Counter>")],
                 ret: "number".to_owned(),
@@ -1454,7 +1569,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let set_val = make_item(
-            encode_class_export("Counter", ClassExportOp::Setter("value")),
+            try_encode_class_export("Counter", ClassExportOp::Setter("value")).unwrap(),
             Some(Dts {
                 params: vec![
                     param(
@@ -1471,7 +1586,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let add_fn = make_item(
-            encode_class_export("Counter", ClassExportOp::Method("add")),
+            try_encode_class_export("Counter", ClassExportOp::Method("add")).unwrap(),
             Some(Dts {
                 params: vec![
                     param("__mires_ptr", "HostBox<Counter>"),
@@ -1486,7 +1601,8 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let take_fn = make_item(
-            encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue")),
+            try_encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue"))
+                .unwrap(),
             Some(Dts {
                 params: vec![param("__mires_ptr", "HostBox<Counter>")],
                 ret: "number".to_owned(),
@@ -1497,7 +1613,7 @@ export declare class Counter extends __MiresDisposableBase {
             }),
         );
         let static_ctor = make_item(
-            encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero")),
+            try_encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero")).unwrap(),
             Some(Dts {
                 params: Vec::new(),
                 ret: "HostBox<Counter>".to_owned(),
@@ -1580,7 +1696,7 @@ export declare class Counter extends __MiresDisposableBase {
             js: String::new(),
             refs: Default::default(),
             zombies: Vec::new(),
-            linkage: Linkage::exported(name.to_owned()),
+            linkage: Linkage::exported(JsName::new(name.to_owned())),
             debug_path: name.to_owned(),
             crate_name: "demo".to_owned(),
             order: None,

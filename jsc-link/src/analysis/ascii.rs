@@ -17,9 +17,9 @@ use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::refs::{self, RefScan};
 use crate::analysis::std_index::StdCrateIndex;
 use crate::item::{JsName, LinkItem};
-use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RTerm, Root, ValueId};
+use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation, TypeId,
+    BinaryOp, CallSemantic, CastKind, ConstTree, ItemId, StandardOperation, TypeId,
 };
 use crate::jir::types::{RepresentationCandidate, TypeKind, TypeTable, VariantDescriptor};
 use crate::jir::{Interns, StrId};
@@ -93,6 +93,61 @@ impl<'a> FuncAsciiFacts<'a> {
     }
 }
 
+/// String payload kind carried by one variant of a tracked 2-variant enum.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EnumStrKind {
+    SharedStr,
+    OwnedString,
+}
+
+impl EnumStrKind {
+    fn ascii_type(self) -> AsciiType {
+        match self {
+            Self::SharedStr => AsciiType::SharedStr,
+            Self::OwnedString => AsciiType::OwnedString,
+        }
+    }
+}
+
+/// Live tracked-string payload field of one enum variant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EnumStrField {
+    field: u32,
+    kind: EnumStrKind,
+}
+
+/// Non-empty specification of which variants of a 2-variant enum carry a tracked string field.
+///
+/// Makes the illegal `(None, None)` state unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EnumStrSpec {
+    V0Only(EnumStrField),
+    V1Only(EnumStrField),
+    Both { v0: EnumStrField, v1: EnumStrField },
+}
+
+impl EnumStrSpec {
+    fn new(v0: Option<EnumStrField>, v1: Option<EnumStrField>) -> Option<Self> {
+        match (v0, v1) {
+            (Some(v0), Some(v1)) => Some(Self::Both { v0, v1 }),
+            (Some(v0), None) => Some(Self::V0Only(v0)),
+            (None, Some(v1)) => Some(Self::V1Only(v1)),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns `Some(field_opt)` for valid variants `0 | 1`, or `None` for out-of-range variants.
+    fn variant(self, variant: u32) -> Option<Option<EnumStrField>> {
+        match (self, variant) {
+            (Self::V0Only(f), 0) | (Self::V1Only(f), 1) => Some(Some(f)),
+            (Self::V0Only(_), 1) | (Self::V1Only(_), 0) => Some(None),
+            (Self::Both { v0, .. }, 0) => Some(Some(v0)),
+            (Self::Both { v1, .. }, 1) => Some(Some(v1)),
+            _ => None,
+        }
+    }
+}
+
 /// What ASCII-trackable value shape an SSA value has in JIR.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AsciiType {
@@ -108,12 +163,7 @@ enum AsciiType {
     /// 2-variant enum (e.g. `Option<&str>`, `Option<String>`, `Result<String, E>`,
     /// `Result<String, &str>`) where each variant carries at most one live field and at least one
     /// variant carries a `SharedStr` or `OwnedString` field. Never published directly.
-    EnumStr {
-        /// `(field_index, is_owned_string)` for variant 0, if its live payload is a tracked string.
-        v0: Option<(u32, bool)>,
-        /// `(field_index, is_owned_string)` for variant 1, if its live payload is a tracked string.
-        v1: Option<(u32, bool)>,
-    },
+    EnumStr(EnumStrSpec),
     /// Any other type/carrier (`MaybeNonAscii` always).
     Other,
 }
@@ -207,7 +257,7 @@ where
     // 2. Build per-function value metadata, intra-procedural rules, and direct call edges.
     let mut incoming_calls: IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>> =
         IndexVec::from_fn(program.len(), |idx| {
-            vec![Vec::new(); program.func(idx).params.len()]
+            vec![Vec::new(); program.func(idx).params().len()]
         });
     let mut force_open_idx: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, program.len());
 
@@ -283,8 +333,8 @@ where
     // Items outside `funcs` (statics, vtables, `NativeBody` overrides, declined/baseline items)
     // may call or take pointers to anything in their `refs`.
     for (name, item) in input.table {
-        if item.linkage.exported
-            || item.linkage.root
+        if item.linkage.is_exported()
+            || item.linkage.is_root()
             || input.roots.contains(name)
             || !input.defined.contains(name)
             || !input.live.contains(name)
@@ -445,35 +495,37 @@ impl<'a> AsciiFuncCx<'a> {
             for op in block.all_ops() {
                 // Record direct call edges regardless of whether the result is trackable.
                 if let OpKind::Call {
-                    callee: Callee::Direct { item, link_name },
-                    function: None,
+                    callee: RCallee::Direct { item, link_name },
                     args,
-                    host: None,
+                    semantic,
                     ..
                 } = &op.kind
                 {
-                    if let Some(target_name) = resolve_callee(
-                        self.caller_name,
-                        *item,
-                        *link_name,
-                        self.interns,
-                        self.repr,
-                        self.abi,
-                    ) {
-                        if let Some(callee_idx) = self.program.idx_of(target_name) {
-                            let callee = self.program.func(callee_idx);
-                            let expected = args.len() + usize::from(callee.sig.abi.caller_location);
-                            if callee.params.len() == expected {
-                                for (i, &arg) in args.iter().enumerate() {
-                                    calls.incoming_calls[callee_idx][i]
-                                        .push((calls.caller_idx, arg));
+                    if !semantic.is_host() {
+                        if let Some(target_name) = resolve_callee(
+                            self.caller_name,
+                            *item,
+                            *link_name,
+                            self.interns,
+                            self.repr,
+                            self.abi,
+                        ) {
+                            if let Some(callee_idx) = self.program.idx_of(target_name) {
+                                let callee = self.program.func(callee_idx);
+                                let expected =
+                                    args.len() + usize::from(callee.sig.abi.caller_location);
+                                if callee.params().len() == expected {
+                                    for (i, &arg) in args.iter().enumerate() {
+                                        calls.incoming_calls[callee_idx][i]
+                                            .push((calls.caller_idx, arg));
+                                    }
+                                } else {
+                                    calls.force_open_idx[callee_idx] = true;
                                 }
-                            } else {
-                                calls.force_open_idx[callee_idx] = true;
                             }
+                        } else {
+                            calls.open_items.insert(*item);
                         }
-                    } else {
-                        calls.open_items.insert(*item);
                     }
                 }
 
@@ -519,24 +571,16 @@ impl<'a> AsciiFuncCx<'a> {
                         fields,
                         ..
                     } => match r_ty {
-                        AsciiType::EnumStr { v0, v1 } => {
-                            let spec = match *variant {
-                                0 => v0,
-                                1 => v1,
-                                _ => {
-                                    rules[result] = Rule::Never;
-                                    continue;
-                                }
+                        AsciiType::EnumStr(spec) => {
+                            let Some(field_spec) = spec.variant(*variant) else {
+                                rules[result] = Rule::Never;
+                                continue;
                             };
-                            match spec {
+                            match field_spec {
                                 None => Rule::Root,
-                                Some((fidx, is_owned)) => {
-                                    let expected_ty = if is_owned {
-                                        AsciiType::OwnedString
-                                    } else {
-                                        AsciiType::SharedStr
-                                    };
-                                    if let Some(&fv) = fields.get(fidx as usize) {
+                                Some(EnumStrField { field, kind }) => {
+                                    let expected_ty = kind.ascii_type();
+                                    if let Some(&fv) = fields.get(field as usize) {
                                         if self.val_types[fv] == expected_ty {
                                             Rule::Single(fv)
                                         } else {
@@ -558,38 +602,25 @@ impl<'a> AsciiFuncCx<'a> {
                         && !self.disqualified.contains(base) =>
                     {
                         match self.val_types[*base] {
-                            AsciiType::EnumStr { v0, v1 } => {
-                                let spec = match *variant {
-                                    0 => v0,
-                                    1 => v1,
-                                    _ => None,
-                                };
-                                match spec {
-                                    Some((fidx, is_owned))
-                                        if *field == fidx
-                                            && r_ty
-                                                == if is_owned {
-                                                    AsciiType::OwnedString
-                                                } else {
-                                                    AsciiType::SharedStr
-                                                } =>
-                                    {
-                                        Rule::Single(*base)
-                                    }
-                                    _ => Rule::Never,
+                            AsciiType::EnumStr(spec) => match spec.variant(*variant).flatten() {
+                                Some(EnumStrField { field: fidx, kind })
+                                    if *field == fidx && r_ty == kind.ascii_type() =>
+                                {
+                                    Rule::Single(*base)
                                 }
-                            }
+                                _ => Rule::Never,
+                            },
                             _ => Rule::Never,
                         }
                     }
                     OpKind::Call {
                         callee,
-                        function: None,
                         args,
                         semantic,
-                        host: None,
                         ..
-                    } => self.classify_call_result(r_ty, *semantic, callee, args),
+                    } if !semantic.is_host() && !matches!(callee, RCallee::Indirect { .. }) => {
+                        self.classify_call_result(r_ty, semantic, callee, args)
+                    }
                     _ => Rule::Never,
                 };
                 if r_ty == AsciiType::OwnedString {
@@ -636,13 +667,13 @@ impl<'a> AsciiFuncCx<'a> {
     fn classify_call_result(
         &self,
         r_ty: AsciiType,
-        semantic: CallSemantic,
-        callee: &Callee,
+        semantic: &CallSemantic,
+        callee: &RCallee,
         args: &[ValueId],
     ) -> Rule {
         let is_owned_ret = matches!(r_ty, AsciiType::HostString | AsciiType::OwnedString);
         if let CallSemantic::Standard(std_op) = semantic {
-            match std_op {
+            match *std_op {
                 StandardOperation::IntToString
                 | StandardOperation::BoolToString
                 | StandardOperation::F64SpecToString
@@ -699,7 +730,7 @@ impl<'a> AsciiFuncCx<'a> {
                 StandardOperation::StrGet
                 | StandardOperation::StrStripPrefix
                 | StandardOperation::StrStripSuffix
-                    if matches!(r_ty, AsciiType::EnumStr { .. }) =>
+                    if matches!(r_ty, AsciiType::EnumStr(_)) =>
                 {
                     if let Some(&recv) = args.first() {
                         if self.val_types[recv] == AsciiType::SharedStr {
@@ -739,7 +770,7 @@ impl<'a> AsciiFuncCx<'a> {
             }
         }
 
-        let Callee::Direct { item, link_name } = callee else {
+        let RCallee::Direct { item, link_name } = callee else {
             return Rule::Never;
         };
         let Some(target) = resolve_callee(
@@ -773,11 +804,11 @@ fn wire_entry_params(
         if states[idx].is_open {
             continue;
         }
-        let param_count = states[idx].func.params.len();
+        let param_count = states[idx].func.params().len();
         for (param_idx, incoming_slot) in
             incoming_calls[idx].iter_mut().enumerate().take(param_count)
         {
-            let val = states[idx].func.params[param_idx];
+            let val = states[idx].func.params()[param_idx];
             if states[idx].disqualified.contains(&val) {
                 continue;
             }
@@ -799,6 +830,21 @@ fn wire_entry_params(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AsciiNodeId(u32);
+
+impl Idx for AsciiNodeId {
+    #[inline]
+    fn new(idx: usize) -> Self {
+        Self(idx as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AsciiNode {
     Value(FuncIdx, ValueId),
@@ -815,13 +861,14 @@ fn solve_ascii_fixpoints(
         func_offsets.push(total_nodes);
         total_nodes += state.rules.len() + 1;
     }
-    let val_node = |f: FuncIdx, v: ValueId| func_offsets[f] + v.index();
-    let ret_node = |f: FuncIdx| func_offsets[f] + states[f].rules.len();
+    let val_node = |f: FuncIdx, v: ValueId| AsciiNodeId::new(func_offsets[f] + v.index());
+    let ret_node = |f: FuncIdx| AsciiNodeId::new(func_offsets[f] + states[f].rules.len());
 
-    let mut node_kind: Vec<AsciiNode> = Vec::with_capacity(total_nodes);
-    let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
-    let mut gfp_solver: WorklistSolver<bool> =
-        WorklistSolver::with_states(vec![false; total_nodes]);
+    let mut node_kind: IndexVec<AsciiNodeId, AsciiNode> = IndexVec::with_capacity(total_nodes);
+    let mut rev_deps: IndexVec<AsciiNodeId, Vec<AsciiNodeId>> =
+        IndexVec::from_elem(Vec::new(), total_nodes);
+    let mut gfp_solver: WorklistSolver<AsciiNodeId, bool> =
+        WorklistSolver::with_states(IndexVec::from_elem(false, total_nodes));
 
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
@@ -884,8 +931,8 @@ fn solve_ascii_fixpoints(
 
     // Phase B: Least Fixpoint for groundedness from constructive Roots over values proven in
     // Phase A.
-    let mut lfp_solver: WorklistSolver<bool> =
-        WorklistSolver::with_states(vec![false; total_nodes]);
+    let mut lfp_solver: WorklistSolver<AsciiNodeId, bool> =
+        WorklistSolver::with_states(IndexVec::from_elem(false, total_nodes));
     for (f_idx, state) in states.iter_enumerated() {
         for (val, rule) in state.rules.iter_enumerated() {
             if matches!(rule, Rule::Root) {
@@ -1208,12 +1255,14 @@ fn audit_mut_string_ref_uses(cx: &OwnedStringCx<'_>, state: &mut OwnedStringStat
                     *use_counts.entry(*v).or_insert(0) += 1;
                 }
                 OpKind::Call {
+                    callee,
                     semantic: CallSemantic::Standard(std_op),
                     args,
-                    host: None,
-                    function: None,
                     ..
-                } if touched.len() == 1 && args.first().copied() == Some(touched[0].0) => {
+                } if !matches!(callee, RCallee::Indirect { .. })
+                    && touched.len() == 1
+                    && args.first().copied() == Some(touched[0].0) =>
+                {
                     let (r, target) = touched[0];
                     *use_counts.entry(r).or_insert(0) += 1;
                     audit_mut_string_std_call(cx, *std_op, args, target, state);
@@ -1330,7 +1379,7 @@ fn finalize_owned_string_analysis(func: &Func, mut state: OwnedStringState) -> O
             .is_some_and(|deps| !deps.is_empty());
         // Entry function parameters wire `Rule::FuncParam` later without merging `val_mut_deps`;
         // keep mutated entry parameters disqualified so non-ASCII appends cannot be missed.
-        if has_mut_deps && func.params.contains(&v) {
+        if has_mut_deps && func.params().contains(&v) {
             continue;
         }
         out.accounted_mut_values.insert(v);
@@ -1393,8 +1442,8 @@ fn unsigned_upper_bound(
         Some(TypeKind::Char) => 32,
         Some(TypeKind::Integer {
             signed: false,
-            bits,
-        }) if *bits <= 64 => *bits,
+            width,
+        }) if width.bits() <= 64 => width.bits(),
         _ => return None,
     };
     let type_max: u64 = if bit_width >= 64 {
@@ -1529,7 +1578,7 @@ fn is_shared_str_ref(table: &TypeTable, ty: TypeId) -> bool {
 fn is_owned_string_ty(table: &TypeTable, ty: TypeId) -> bool {
     table
         .get(table.peeled(ty))
-        .is_some_and(|d| d.meta.candidate == RepresentationCandidate::String)
+        .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
 }
 
 fn is_mut_slice_ref(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
@@ -1557,7 +1606,7 @@ fn is_shared_u8_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
                 table.get(table.peeled(*elem)).map(|d| &d.kind),
                 Some(TypeKind::Integer {
                     signed: false,
-                    bits: 8,
+                    width: crate::jir::types::IntWidth::W8,
                 })
             )
         )
@@ -1641,12 +1690,12 @@ where
         if path_matches(
             "slice::<impl [T]>::reverse",
             "core::slice::<impl [T]>::reverse",
-        ) && func.params.len() == 1
+        ) && func.params().len() == 1
             && type_table.is_zst(func.sig.result)
         {
-            if let Some(p0_ty) = func.values.get(func.params[0]).map(|v| v.ty) {
+            if let Some(p0_ty) = func.values.get(func.params()[0]).map(|v| v.ty) {
                 if let Some(elem) = is_mut_slice_ref(type_table, p0_ty) {
-                    if type_table.get(elem).is_some_and(|d| d.layout.sized) {
+                    if type_table.get(elem).is_some_and(|d| d.layout.is_sized()) {
                         insert_with_clones(&mut out.reverse);
                     }
                 }
@@ -1654,18 +1703,18 @@ where
         } else if path_matches(
             "slice::<impl [T]>::reverse::revswap",
             "core::slice::<impl [T]>::reverse::revswap",
-        ) && func.params.len() == 3
+        ) && func.params().len() == 3
             && type_table.is_zst(func.sig.result)
         {
-            let p0_ty = func.values.get(func.params[0]).map(|v| v.ty);
-            let p1_ty = func.values.get(func.params[1]).map(|v| v.ty);
-            let p2_ty = func.values.get(func.params[2]).map(|v| v.ty);
+            let p0_ty = func.values.get(func.params()[0]).map(|v| v.ty);
+            let p1_ty = func.values.get(func.params()[1]).map(|v| v.ty);
+            let p2_ty = func.values.get(func.params()[2]).map(|v| v.ty);
             let is_usize = p2_ty.is_some_and(|ty| {
                 matches!(
                     type_table.get(type_table.peeled(ty)).map(|d| &d.kind),
                     Some(TypeKind::Integer {
                         signed: false,
-                        bits: 32,
+                        width: crate::jir::types::IntWidth::W32,
                     })
                 )
             });
@@ -1674,7 +1723,7 @@ where
                     p0_ty.and_then(|t| is_mut_slice_ref(type_table, t)),
                     p1_ty.and_then(|t| is_mut_slice_ref(type_table, t)),
                 ) {
-                    if e0 == e1 && type_table.get(e0).is_some_and(|d| d.layout.sized) {
+                    if e0 == e1 && type_table.get(e0).is_some_and(|d| d.layout.is_sized()) {
                         insert_with_clones(&mut out.revswap);
                     }
                 }
@@ -1685,7 +1734,7 @@ where
         ) || path_matches(
             "slice::<impl [T]>::ends_with",
             "core::slice::<impl [T]>::ends_with",
-        )) && func.params.len() == 2
+        )) && func.params().len() == 2
             && matches!(
                 type_table
                     .get(type_table.peeled(func.sig.result))
@@ -1695,11 +1744,11 @@ where
         {
             let p0_ok = func
                 .values
-                .get(func.params[0])
+                .get(func.params()[0])
                 .is_some_and(|v| is_shared_u8_slice_ref(type_table, v.ty));
             let p1_ok = func
                 .values
-                .get(func.params[1])
+                .get(func.params()[1])
                 .is_some_and(|v| is_shared_u8_slice_ref(type_table, v.ty));
             if p0_ok && p1_ok {
                 if origin_path.ends_with("starts_with") {
@@ -1763,7 +1812,7 @@ where
             continue;
         }
         if !func.sig.abi.caller_location
-            || func.params.len() != 4
+            || func.params().len() != 4
             || input.abi.call_signature(func.item).is_some()
         {
             continue;
@@ -1777,7 +1826,7 @@ where
         ) {
             continue;
         }
-        let [p0, p1, p2, _p3] = func.params.as_slice() else {
+        let [p0, p1, p2, _p3] = func.params() else {
             continue;
         };
         let p0_ty = func.values.get(*p0).map(|v| v.ty);
@@ -1789,7 +1838,7 @@ where
                     type_table.get(type_table.peeled(ty)).map(|d| &d.kind),
                     Some(TypeKind::Integer {
                         signed: false,
-                        bits: 32,
+                        width: crate::jir::types::IntWidth::W32,
                     })
                 )
             })
@@ -1830,7 +1879,7 @@ fn classify_value_type(
     let peeled = table.peeled(ty);
     let variants = table.variants(peeled);
     if variants.len() == 2 {
-        let variant_str_field = |v: &VariantDescriptor| -> Option<Option<(u32, bool)>> {
+        let variant_str_field = |v: &VariantDescriptor| -> Option<Option<EnumStrField>> {
             let mut live = v
                 .fields
                 .iter()
@@ -1843,9 +1892,15 @@ fn classify_value_type(
                 return None;
             }
             if is_shared_str_ref(table, field.ty) {
-                Some(Some((fidx as u32, false)))
+                Some(Some(EnumStrField {
+                    field: fidx as u32,
+                    kind: EnumStrKind::SharedStr,
+                }))
             } else if is_owned_string_ty(table, field.ty) {
-                Some(Some((fidx as u32, true)))
+                Some(Some(EnumStrField {
+                    field: fidx as u32,
+                    kind: EnumStrKind::OwnedString,
+                }))
             } else {
                 Some(None)
             }
@@ -1854,8 +1909,8 @@ fn classify_value_type(
             variant_str_field(&variants[0]),
             variant_str_field(&variants[1]),
         ) {
-            if v0.is_some() || v1.is_some() {
-                return AsciiType::EnumStr { v0, v1 };
+            if let Some(spec) = EnumStrSpec::new(v0, v1) {
+                return AsciiType::EnumStr(spec);
             }
         }
     }
@@ -1881,21 +1936,21 @@ fn is_ascii_const(
 ) -> bool {
     match expected {
         AsciiType::SharedStr => is_ascii_str_const(interns, tree),
-        AsciiType::EnumStr { v0, v1 } => match tree {
-            ConstTree::Variant { variant, fields } => {
-                let spec = match *variant {
-                    0 => v0,
-                    1 => v1,
-                    _ => return false,
-                };
-                match spec {
-                    None => true,
-                    Some((fidx, false)) => fields
-                        .get(fidx as usize)
-                        .is_some_and(|f| is_ascii_str_const(interns, f)),
-                    Some((_, true)) => false,
-                }
-            }
+        AsciiType::EnumStr(spec) => match tree {
+            ConstTree::Variant { variant, fields } => match spec.variant(*variant) {
+                None => false,
+                Some(None) => true,
+                Some(Some(EnumStrField {
+                    field,
+                    kind: EnumStrKind::SharedStr,
+                })) => fields
+                    .get(field as usize)
+                    .is_some_and(|f| is_ascii_str_const(interns, f)),
+                Some(Some(EnumStrField {
+                    kind: EnumStrKind::OwnedString,
+                    ..
+                })) => false,
+            },
             _ => false,
         },
         AsciiType::HostString | AsciiType::OwnedString | AsciiType::Other => false,
@@ -1909,11 +1964,11 @@ fn is_ascii_const(
 )]
 mod tests {
     use super::*;
-    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RCallee, RTerm, SwitchCase};
     use rcgjs_object::item::{ItemKind, ItemMap, LinkJir};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta,
+        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TypeDescriptor,
     };
     use rcgjs_object::jir::{CallerLocation, InlineHint, OriginId};
     use rcgjs_object::object::Linkage;
@@ -1933,7 +1988,6 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1943,7 +1997,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1976,9 +2029,11 @@ mod tests {
                     local_hash: 10,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         ));
         interns.types.insert(desc(BOOL_TY, TypeKind::Bool));
@@ -1986,7 +2041,7 @@ mod tests {
             USIZE_TY,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
         ));
         interns.types.insert(desc(NEVER_TY, TypeKind::Never));
@@ -1998,30 +2053,28 @@ mod tests {
                     local_hash: 11,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: none_str,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: some_str,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: STR_REF,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: none_str,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_str,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: STR_REF,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         ));
         (interns, ascii_str, non_ascii_str, callee_link, helper_link)
@@ -2110,15 +2163,13 @@ mod tests {
         let trimmed = callee_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(99),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![p],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrTrim),
-                host: None,
             },
             STR_REF,
             o,
@@ -2137,15 +2188,13 @@ mod tests {
         let cy_res = cycle_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(3),
                     link_name: cycle_str,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
@@ -2183,15 +2232,13 @@ mod tests {
         caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id_in(CORE_CRATE_ID, 200),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![lit_ascii, slice_idx_arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrIndex),
-                host: None,
             },
             STR_REF,
             o,
@@ -2202,15 +2249,13 @@ mod tests {
         let base_str = other_str_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(90),
                     link_name: helper_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
-                host: None,
             },
             STRING_TY,
             o,
@@ -2228,15 +2273,13 @@ mod tests {
         let base_as_str = other_str_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(91),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![base_borrow],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -2244,15 +2287,13 @@ mod tests {
         let host_mutated = other_str_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(90),
                     link_name: helper_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
-                host: None,
             },
             STRING_TY,
             o,
@@ -2280,15 +2321,13 @@ mod tests {
         let host_mut_as_str = other_str_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(91),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![host_mut_borrow],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -2300,15 +2339,13 @@ mod tests {
         let int_str = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(90),
                     link_name: helper_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
-                host: None,
             },
             STRING_TY,
             o,
@@ -2326,15 +2363,13 @@ mod tests {
         let as_str = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(91),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![int_str_ref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -2342,15 +2377,13 @@ mod tests {
         let opt_strip = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(92),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![lit_ascii, lit_wide],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrStripPrefix),
-                host: None,
             },
             OPT_STR,
             o,
@@ -2368,15 +2401,13 @@ mod tests {
         let call_callee = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(1),
                     link_name: callee_link,
                 },
-                function: None,
                 args: vec![unwrapped],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
@@ -2384,15 +2415,13 @@ mod tests {
         caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(2),
                     link_name: mixed_str,
                 },
-                function: None,
                 args: vec![lit_ascii],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
@@ -2400,15 +2429,13 @@ mod tests {
         caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(2),
                     link_name: mixed_str,
                 },
-                function: None,
                 args: vec![lit_wide],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
@@ -2416,22 +2443,23 @@ mod tests {
         caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(4),
                     link_name: exported_str,
                 },
-                function: None,
                 args: vec![lit_ascii],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
         );
         let loop_b = caller_b.block();
         let loop_phi = caller_b.block_param(loop_b, STR_REF, o);
-        caller_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(loop_b, vec![lit_ascii]));
+        caller_b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(loop_b, vec![lit_ascii])),
+        );
         // Back-edge feeds `lit_wide` into `loop_phi` -> `loop_phi` MUST NOT be KnownAscii.
         let cond = caller_b.op(
             loop_b,
@@ -2444,8 +2472,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL_TY,
-                cases: vec![(0, loop_b, vec![lit_wide])],
-                default: (loop_b, vec![loop_phi]),
+                cases: vec![SwitchCase::new(0, BlockTarget::new(loop_b, vec![lit_wide]))],
+                default: BlockTarget::new(loop_b, vec![loop_phi]),
             },
         );
         let mut caller_func = caller_b.finish();
@@ -2494,7 +2522,7 @@ mod tests {
         );
         table.insert(
             JsName::new("exported".to_owned()),
-            link_item("exported", Linkage::exported("exported".to_owned()), ""),
+            link_item("exported", Linkage::exported("exported".into()), ""),
         );
         table.insert(
             JsName::new("caller".to_owned()),
@@ -2510,14 +2538,24 @@ mod tests {
             "str::slice_error_fail",
         );
         fail_item.crate_name = "core".to_owned();
-        fail_item.jir.origins = Some(rcgjs_object::jir::OriginTable {
-            origins: Vec::new(),
-            statements: Vec::new(),
-            terminators: Vec::new(),
-            locals: Vec::new(),
-            item_path: fail_path,
-            root: None,
-        });
+        let fail_body =
+            rcgjs_object::jir::semantic::Body::Function(rcgjs_object::jir::semantic::FnBody {
+                item: item_id_in(CORE_CRATE_ID, 200),
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+                semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+                signature: sig(vec![STR_REF, USIZE_TY, USIZE_TY], NEVER_TY, true),
+            });
+        fail_item.jir = rcgjs_object::item::LinkJir::from_decoded(
+            rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                JsName::from("core$str$slice_error_fail$h123"),
+                Some(fail_body.item()),
+            ),
+            fail_body,
+            rcgjs_object::jir::OriginTable::empty(fail_path),
+            std::sync::Arc::new(interns.clone()),
+            crate::opts::StrRepr::Bytes,
+        );
         table.insert(
             JsName::new("core$str$slice_error_fail$h123".to_owned()),
             fail_item,
@@ -2583,15 +2621,13 @@ mod tests {
         caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id_in(CORE_CRATE_ID, 200),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![lit, idx],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrIndex),
-                host: None,
             },
             STR_REF,
             o,
@@ -2616,14 +2652,24 @@ mod tests {
         let make_fail_item = |name: &str, crate_name: &str, debug_path: &str, path_id| {
             let mut item = link_item(name, Linkage::internal(), debug_path);
             item.crate_name = crate_name.to_owned();
-            item.jir.origins = Some(rcgjs_object::jir::OriginTable {
-                origins: Vec::new(),
-                statements: Vec::new(),
-                terminators: Vec::new(),
-                locals: Vec::new(),
-                item_path: path_id,
-                root: None,
-            });
+            let body =
+                rcgjs_object::jir::semantic::Body::Function(rcgjs_object::jir::semantic::FnBody {
+                    item: item_id_in(CORE_CRATE_ID, 200),
+                    locals: rcgjs_object::index_vec::IndexVec::new(),
+                    blocks: rcgjs_object::index_vec::IndexVec::new(),
+                    semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+                    signature: sig(vec![STR_REF, USIZE_TY, USIZE_TY], NEVER_TY, true),
+                });
+            item.jir = rcgjs_object::item::LinkJir::from_decoded(
+                rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(body.item()),
+                ),
+                body,
+                rcgjs_object::jir::OriginTable::empty(path_id),
+                std::sync::Arc::new(interns.clone()),
+                crate::opts::StrRepr::Bytes,
+            );
             item
         };
 
@@ -2641,7 +2687,7 @@ mod tests {
         let mut table = BTreeMap::new();
         table.insert(
             JsName::new("caller".to_owned()),
-            link_item("caller", Linkage::exported("caller".to_owned()), "caller"),
+            link_item("caller", Linkage::exported("caller".into()), "caller"),
         );
         table.insert(
             lex_spoof_name.clone(),
@@ -2720,12 +2766,14 @@ mod tests {
                     local_hash: 20,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         );
-        ns_desc.meta.candidate = RepresentationCandidate::String;
+        ns_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
         interns.types.insert(ns_desc);
         interns.types.insert(desc(
             ref_native_str_ty,
@@ -2751,34 +2799,32 @@ mod tests {
                     local_hash: 23,
                 },
                 args: vec![native_str_ty, STR_REF],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: ok_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: native_str_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: true,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: err_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: STR_REF,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: native_str_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: STR_REF,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         ));
         interns.types.insert(desc(char_ty, TypeKind::Char));
@@ -2786,11 +2832,10 @@ mod tests {
             u8_ty,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
         );
-        u8_desc.layout.sized = true;
-        u8_desc.layout.size = Some(1);
+        u8_desc.layout = LayoutFacts::sized(1, std::num::NonZeroU64::MIN);
         interns.types.insert(u8_desc);
         interns
             .types
@@ -2810,9 +2855,7 @@ mod tests {
             },
         ));
         let mut unit_desc = desc(unit_ty, TypeKind::Tuple(Vec::new()));
-        unit_desc.layout.zst = true;
-        unit_desc.layout.sized = true;
-        unit_desc.layout.size = Some(0);
+        unit_desc.layout = LayoutFacts::zst();
         interns.types.insert(unit_desc);
 
         let build_link = interns.intern_str("build_ascii");
@@ -2829,15 +2872,13 @@ mod tests {
         let init = b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(200),
                     link_name: helper_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrNew),
-                host: None,
             },
             native_str_ty,
             o,
@@ -2865,15 +2906,13 @@ mod tests {
         b.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(201),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![mref1, ch_dash],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPush),
-                host: None,
             },
             o,
         );
@@ -2938,15 +2977,13 @@ mod tests {
         b.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(201),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![mref2, digit_ch],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPush),
-                host: None,
             },
             o,
         );
@@ -2969,15 +3006,13 @@ mod tests {
         b.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(202),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![mref3, lit_ascii],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
-                host: None,
             },
             o,
         );
@@ -3002,15 +3037,13 @@ mod tests {
         let binit = bb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(200),
                     link_name: helper_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrNew),
-                host: None,
             },
             native_str_ty,
             o,
@@ -3042,15 +3075,13 @@ mod tests {
         bb.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(202),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![bmref, lit_wide],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
-                host: None,
             },
             o,
         );
@@ -3087,15 +3118,13 @@ mod tests {
         cb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id_in(CORE_CRATE_ID, 300),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![clit],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrLen),
-                host: None,
             },
             USIZE_TY,
             o,
@@ -3103,15 +3132,13 @@ mod tests {
         let good_res = cb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(50),
                     link_name: build_link,
                 },
-                function: None,
                 args: vec![cp],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             res_str_ty,
             o,
@@ -3139,15 +3166,13 @@ mod tests {
         let good_as_str = cb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(203),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![good_ref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -3155,15 +3180,13 @@ mod tests {
         let bad_res = cb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(51),
                     link_name: build_bad_link,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             res_str_ty,
             o,
@@ -3191,15 +3214,13 @@ mod tests {
         let bad_as_str = cb.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(203),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![bad_ref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -3241,14 +3262,24 @@ mod tests {
         let mk_core_item = |name: &str, crate_name: &str, dp: &str, path_id| {
             let mut item = link_item(name, Linkage::internal(), dp);
             item.crate_name = crate_name.to_owned();
-            item.jir.origins = Some(rcgjs_object::jir::OriginTable {
-                origins: Vec::new(),
-                statements: Vec::new(),
-                terminators: Vec::new(),
-                locals: Vec::new(),
-                item_path: path_id,
-                root: None,
-            });
+            let body =
+                rcgjs_object::jir::semantic::Body::Function(rcgjs_object::jir::semantic::FnBody {
+                    item: item_id_in(CORE_CRATE_ID, 200),
+                    locals: rcgjs_object::index_vec::IndexVec::new(),
+                    blocks: rcgjs_object::index_vec::IndexVec::new(),
+                    semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+                    signature: sig(vec![], NEVER_TY, false),
+                });
+            item.jir = rcgjs_object::item::LinkJir::from_decoded(
+                rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(body.item()),
+                ),
+                body,
+                rcgjs_object::jir::OriginTable::empty(path_id),
+                std::sync::Arc::new(interns.clone()),
+                crate::opts::StrRepr::Bytes,
+            );
             item
         };
 
@@ -3280,7 +3311,7 @@ mod tests {
         );
         table.insert(
             JsName::new("caller".to_owned()),
-            link_item("caller", Linkage::exported("caller".to_owned()), ""),
+            link_item("caller", Linkage::exported("caller".into()), ""),
         );
         table.insert(
             JsName::new("core$slice$impl_0$reverse$h1".to_owned()),
@@ -3335,12 +3366,14 @@ mod tests {
                     local_hash: 40,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
         );
-        ns_desc.meta.candidate = RepresentationCandidate::String;
+        ns_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
         interns.types.insert(ns_desc);
         interns.types.insert(desc(
             ref_native_str_ty,
@@ -3378,22 +3411,23 @@ mod tests {
             let s0 = b.op(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: item_id(300),
                         link_name: helper_link,
                     },
-                    function: None,
                     args: vec![init_lit],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
-                    host: None,
                 },
                 native_str_ty,
                 o,
             );
             let b1 = b.block();
             let s_param = b.block_param(b1, native_str_ty, o);
-            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(b1, vec![s0]));
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget::new(b1, vec![s0])),
+            );
 
             let mref = b.op(
                 b1,
@@ -3409,15 +3443,13 @@ mod tests {
             b.effect(
                 b1,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: item_id(301),
                         link_name: helper_link,
                     },
-                    function: None,
                     args: vec![mref, suffix],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
-                    host: None,
                 },
                 o,
             );
@@ -3434,15 +3466,13 @@ mod tests {
             let as_str = b.op(
                 b1,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: item_id(302),
                         link_name: helper_link,
                     },
-                    function: None,
                     args: vec![sref],
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
-                    host: None,
                 },
                 STR_REF,
                 o,
@@ -3477,15 +3507,13 @@ mod tests {
         callee_b.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(301),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![p_mref, p_utf8],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
-                host: None,
             },
             o,
         );
@@ -3502,15 +3530,13 @@ mod tests {
         let callee_ret = callee_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(302),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![p_sref],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
-                host: None,
             },
             STR_REF,
             o,
@@ -3528,15 +3554,13 @@ mod tests {
         let owned = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(300),
                     link_name: helper_link,
                 },
-                function: None,
                 args: vec![init_lit],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
-                host: None,
             },
             native_str_ty,
             o,
@@ -3544,15 +3568,13 @@ mod tests {
         let called = caller_b.op(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item_id(72),
                     link_name: callee_link,
                 },
-                function: None,
                 args: vec![owned],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             STR_REF,
             o,
@@ -3569,11 +3591,11 @@ mod tests {
         let mut table = BTreeMap::new();
         table.insert(
             JsName::new("good_bp".to_owned()),
-            link_item("good_bp", Linkage::exported("good_bp".to_owned()), ""),
+            link_item("good_bp", Linkage::exported("good_bp".into()), ""),
         );
         table.insert(
             JsName::new("bad_bp".to_owned()),
-            link_item("bad_bp", Linkage::exported("bad_bp".to_owned()), ""),
+            link_item("bad_bp", Linkage::exported("bad_bp".into()), ""),
         );
         table.insert(
             JsName::new("mutate_param".to_owned()),
@@ -3581,7 +3603,7 @@ mod tests {
         );
         table.insert(
             JsName::new("caller".to_owned()),
-            link_item("caller", Linkage::exported("caller".to_owned()), ""),
+            link_item("caller", Linkage::exported("caller".into()), ""),
         );
 
         let roots = BTreeSet::from([

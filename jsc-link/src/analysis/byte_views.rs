@@ -18,14 +18,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, BodyKind, Callee, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
-    UnaryOp,
+    BinaryOp, Body, CastKind, ConstTree, DefinitionId, DropGlue, UnaryOp,
 };
-use rcgjs_object::jir::types::{NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{
+    AdtKind, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 
 use crate::analysis::reach::{self, ReachPolicy};
 use crate::analysis::std_index::{
@@ -35,14 +39,98 @@ use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
 
-/// Whole-program lowering policy for lazy byte views.
+/// Exhaustive algebraic whole-program lowering policy for lazy byte views (`MIRES-008`).
+///
+/// Makes the illegal `(raw_byte_derefs: true, elide_scale_scalar: true)` combination
+/// unrepresentable by construction.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ByteViewPlan {
-    /// Emit `__rt.read_byte*`/`__rt.write_byte*` on 1-byte dereferences and retain
-    /// `__rt._bv_enable` in the emitted program.
-    pub raw_byte_derefs: bool,
-    /// Replace non-escaping `scale_scalar` casts with Proxy-free `__rt.scale`.
-    pub elide_scale_scalar: bool,
+pub enum ByteViewPlan {
+    /// Neither raw byte dereferences nor escaping scalar byte views: 1-byte derefs stay inline
+    /// and non-escaping `scale_scalar` casts lower to Proxy-free `__rt.scale`.
+    ProxyFreeElideScalar,
+    /// No raw byte dereferences, but scalar byte views are present: 1-byte derefs stay inline
+    /// while `scale_scalar` casts retain typed byte-view proxies.
+    #[default]
+    DirectInline,
+    /// Raw byte dereferences or non-scalar byte views exist: emit
+    /// `__rt.read_byte*`/`__rt.write_byte*` and retain `__rt._bv_enable`.
+    RawByteDerefs,
+}
+
+/// Alias kept for callers that spell [`ByteViewPlan`] as `ByteViewMode`.
+pub type ByteViewMode = ByteViewPlan;
+
+impl ByteViewPlan {
+    /// Neither raw byte dereferences nor escaping scalar byte views.
+    #[allow(
+        dead_code,
+        reason = "ergonomic constructor for ByteViewPlan::ProxyFreeElideScalar used by tests and external callers"
+    )]
+    pub const fn proxy_free_elide_scalar() -> Self {
+        Self::ProxyFreeElideScalar
+    }
+
+    /// Direct inline 1-byte derefs with typed scalar byte-view proxies retained.
+    #[allow(
+        dead_code,
+        reason = "ergonomic constructor for ByteViewPlan::DirectInline used by tests and external callers"
+    )]
+    pub const fn direct_inline() -> Self {
+        Self::DirectInline
+    }
+
+    /// Full raw byte dereference helpers and `__rt._bv_enable` retained.
+    #[allow(
+        dead_code,
+        reason = "ergonomic constructor for ByteViewPlan::RawByteDerefs"
+    )]
+    pub const fn raw_byte_derefs_plan() -> Self {
+        Self::RawByteDerefs
+    }
+
+    /// Returns `true` when 1-byte dereferences must route through `__rt.read_byte*`/`write_byte*`
+    /// and `__rt._bv_enable` must be retained.
+    pub const fn raw_byte_derefs(self) -> bool {
+        matches!(self, Self::RawByteDerefs)
+    }
+
+    /// Returns `true` when non-escaping `scale_scalar` casts can be replaced with Proxy-free
+    /// `__rt.scale` (implies `!self.raw_byte_derefs()`).
+    pub const fn elide_scale_scalar(self) -> bool {
+        matches!(self, Self::ProxyFreeElideScalar)
+    }
+
+    /// Alias for [`Self::elide_scale_scalar`].
+    #[allow(
+        dead_code,
+        reason = "ergonomic alias matching ByteViewPlan's proxy-elision terminology"
+    )]
+    pub const fn elide_scalar_proxies(self) -> bool {
+        self.elide_scale_scalar()
+    }
+
+    /// Returns `true` when neither raw byte dereferences nor scalar byte-view proxies are needed.
+    #[allow(
+        dead_code,
+        reason = "algebraic predicate for proxy-free ByteViewPlan mode"
+    )]
+    pub const fn proxy_free(self) -> bool {
+        matches!(self, Self::ProxyFreeElideScalar)
+    }
+
+    /// Builds a [`ByteViewPlan`] from a [`ByteViewMode`] (identity).
+    #[allow(
+        dead_code,
+        reason = "identity compatibility helper for ByteViewMode callers"
+    )]
+    pub const fn from_mode(mode: ByteViewMode) -> Self {
+        mode
+    }
+
+    /// Projects this plan onto its exhaustive algebraic [`ByteViewMode`] (identity).
+    pub const fn mode(self) -> ByteViewMode {
+        self
+    }
 }
 
 /// Direction of a local-scalar byte reinterpretation via `copy_nonoverlapping` (e.g.
@@ -72,13 +160,100 @@ pub(crate) struct LocalScalarByteCopy {
     pub(crate) copy_count: u64,
 }
 
-/// Scalar element identity for a non-float `scale_scalar` cast.
+/// Bit/byte width of a wide scalar integer (`16 | 32 | 64 | 128`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ScalarOrigin {
-    bits: u32,
-    signed: bool,
-    is_char: bool,
-    size: u64,
+enum WideIntWidth {
+    W16,
+    W32,
+    W64,
+    W128,
+}
+
+impl WideIntWidth {
+    const fn from_bits(bits: u32) -> Option<Self> {
+        match bits {
+            16 => Some(Self::W16),
+            32 => Some(Self::W32),
+            64 => Some(Self::W64),
+            128 => Some(Self::W128),
+            _ => None,
+        }
+    }
+
+    const fn bits(self) -> u32 {
+        match self {
+            Self::W16 => 16,
+            Self::W32 => 32,
+            Self::W64 => 64,
+            Self::W128 => 128,
+        }
+    }
+
+    const fn byte_size(self) -> u64 {
+        (self.bits() / 8) as u64
+    }
+}
+
+/// Scalar element identity for a non-float `scale_scalar` cast.
+///
+/// Makes contradictory `(is_char: true, bits: 16, signed: true)` states and redundant
+/// `(bits, size)` drift unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScalarOrigin {
+    Char,
+    Int { width: WideIntWidth, signed: bool },
+}
+
+impl ScalarOrigin {
+    const fn byte_size(self) -> u64 {
+        match self {
+            Self::Char => 4,
+            Self::Int { width, .. } => width.byte_size(),
+        }
+    }
+}
+
+/// Byte-view hazards discovered in one function (or accumulated across the program).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ByteViewHazard {
+    raw_byte_derefs: bool,
+    scalar_byte_views: bool,
+}
+
+impl ByteViewHazard {
+    fn merge(&mut self, other: Self) {
+        self.raw_byte_derefs |= other.raw_byte_derefs;
+        self.scalar_byte_views |= other.scalar_byte_views;
+    }
+
+    fn record_cast(&mut self, kind: CastHazardKind) {
+        match kind {
+            CastHazardKind::RawByteDeref => self.raw_byte_derefs = true,
+            CastHazardKind::ScalarByteView => self.scalar_byte_views = true,
+        }
+    }
+
+    fn into_plan(self) -> ByteViewPlan {
+        if self.raw_byte_derefs {
+            ByteViewPlan::RawByteDerefs
+        } else if self.scalar_byte_views {
+            ByteViewPlan::DirectInline
+        } else {
+            ByteViewPlan::ProxyFreeElideScalar
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CastHazardKind {
+    RawByteDeref,
+    ScalarByteView,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CastHazard {
+    kind: CastHazardKind,
+    reason: &'static str,
 }
 
 /// Classification of a wide scalar type that lowers to `scale_scalar`.
@@ -112,8 +287,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     let std_crate_ids = collect_std_crate_ids(table);
     let reachable_items = collect_reachable_items(table, funcs, native_bodies, extra_roots);
     let debug = bv_debug_enabled();
-    let mut raw_byte_derefs = false;
-    let mut scalar_byte_views = false;
+    let mut hazards = ByteViewHazard::default();
 
     for name in &reachable_items {
         if native_bodies.contains_key(name) {
@@ -131,55 +305,38 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
         let Ok(func) = entry else {
             if debug {
                 eprintln!("[bv] declined func: {}", name.as_str());
-                raw_byte_derefs = true;
-                scalar_byte_views = true;
+                hazards.raw_byte_derefs = true;
+                hazards.scalar_byte_views = true;
                 continue;
             }
-            return ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: false,
-            };
+            return ByteViewPlan::RawByteDerefs;
         };
         let Some(item) = table.get(name) else {
             if debug {
                 eprintln!("[bv] missing item: {}", name.as_str());
-                raw_byte_derefs = true;
-                scalar_byte_views = true;
+                hazards.raw_byte_derefs = true;
+                hazards.scalar_byte_views = true;
                 continue;
             }
-            return ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: false,
-            };
+            return ByteViewPlan::RawByteDerefs;
         };
         let Some(interns) = item.jir.interns() else {
             if debug {
                 eprintln!("[bv] missing interns: {}", name.as_str());
-                raw_byte_derefs = true;
-                scalar_byte_views = true;
+                hazards.raw_byte_derefs = true;
+                hazards.scalar_byte_views = true;
                 continue;
             }
-            return ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: false,
-            };
+            return ByteViewPlan::RawByteDerefs;
         };
-        let (fn_raw, fn_scalar) =
-            analyze_func(item, func.borrow(), interns, table, &std_crate_ids, debug);
-        raw_byte_derefs |= fn_raw;
-        scalar_byte_views |= fn_scalar;
-        if raw_byte_derefs && !debug {
-            return ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: false,
-            };
+        let fn_hazards = analyze_func(item, func.borrow(), interns, table, &std_crate_ids, debug);
+        hazards.merge(fn_hazards);
+        if hazards.raw_byte_derefs && !debug {
+            return ByteViewPlan::RawByteDerefs;
         }
     }
 
-    ByteViewPlan {
-        raw_byte_derefs,
-        elide_scale_scalar: !raw_byte_derefs && !scalar_byte_views,
-    }
+    hazards.into_plan()
 }
 
 /// Collects the unforgeable `DefinitionId::crate_id` values belonging to `core` and `alloc`.
@@ -190,16 +347,9 @@ pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTree
 fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSet<&'a str>) {
     let _ = visit_const_tree_refs(c, &mut |r| {
         let str_id = match r {
-            ConstTreeRef::Global(
-                GlobalReference::Function { link_name, .. }
-                | GlobalReference::Static { link_name, .. },
-            )
-            | ConstTreeRef::StaticAccess(
-                GlobalReference::Function { link_name, .. }
-                | GlobalReference::Static { link_name, .. },
-            ) => Some(*link_name),
+            ConstTreeRef::Global(target) => target.link_name(),
+            ConstTreeRef::StaticAccess(stat) => Some(stat.link_name),
             ConstTreeRef::Vtable(vtable) => Some(vtable),
-            _ => None,
         };
         if let Some(s) = str_id.and_then(|id| interns.str(id)) {
             out.insert(s);
@@ -208,19 +358,14 @@ fn collect_const_refs<'a>(c: &ConstTree, interns: &'a Interns, out: &mut BTreeSe
     });
 }
 
-/// Builds `(concrete, principal) -> &JsName` for every `BodyKind::Vtable` item in `table`.
+/// Builds `(concrete, principal) -> &JsName` for every [`Body::Vtable`] item in `table`.
 pub(crate) fn build_vtable_ref_map(
     table: &BTreeMap<JsName, LinkItem>,
 ) -> BTreeMap<(TypeId, Option<DefinitionId>), &JsName> {
     let mut map = BTreeMap::new();
     for (name, item) in table {
-        if let Some(BodyKind::Vtable {
-            concrete,
-            trait_ref,
-            ..
-        }) = item.jir.body.as_ref().map(|b| &b.kind)
-        {
-            map.insert((*concrete, *trait_ref), name);
+        if let Some(vtable) = item.jir.body().and_then(Body::as_vtable) {
+            map.insert((vtable.concrete, vtable.trait_ref), name);
         }
     }
     map
@@ -269,21 +414,15 @@ pub(crate) fn collect_unsize_vtables_with<'a, F>(
                     (
                         TypeKind::Adt {
                             def: def_a,
-                            variants: va,
-                            form: NominalForm::Struct,
+                            kind: AdtKind::Struct { fields: fa, .. },
                             ..
                         },
                         TypeKind::Adt {
                             def: def_b,
-                            variants: vb,
-                            form: NominalForm::Struct,
+                            kind: AdtKind::Struct { fields: fb, .. },
                             ..
                         },
-                    ) if def_a == def_b => {
-                        let fa = va.first()?.fields.last()?;
-                        let fb = vb.first()?.fields.last()?;
-                        Some((fa.ty, fb.ty))
-                    }
+                    ) if def_a == def_b => Some((fa.last()?.ty, fb.last()?.ty)),
                     (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
                         Some((*ta.last()?, *tb.last()?))
                     }
@@ -312,12 +451,15 @@ pub(crate) fn collect_unsize_vtables_with<'a, F>(
     // `CoerceUnsized` wrapper structs (e.g. `Rc<T> -> Rc<dyn Trait>`, `Pin<P>`).
     let s_peeled = ty_table.peeled(src_ty);
     let d_peeled = ty_table.peeled(dst_ty);
-    let s_vars = ty_table.variants(s_peeled);
-    let d_vars = ty_table.variants(d_peeled);
-    if s_vars.len() == 1 && d_vars.len() == 1 && s_vars[0].fields.len() == d_vars[0].fields.len() {
-        for (sf, df) in s_vars[0].fields.iter().zip(d_vars[0].fields.iter()) {
-            if sf.ty != df.ty {
-                collect_unsize_vtables_with(ty_table, sf.ty, df.ty, lookup, out, depth + 1);
+    if let (Some(s_fields), Some(d_fields)) = (
+        ty_table.struct_fields(s_peeled),
+        ty_table.struct_fields(d_peeled),
+    ) {
+        if s_fields.len() == d_fields.len() {
+            for (sf, df) in s_fields.iter().zip(d_fields.iter()) {
+                if sf.ty != df.ty {
+                    collect_unsize_vtables_with(ty_table, sf.ty, df.ty, lookup, out, depth + 1);
+                }
             }
         }
     }
@@ -353,39 +495,27 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
             let mut has_closure_coercion = false;
             let mut has_host = false;
 
-            for block in &func.blocks {
-                if !reached.contains(&block.id) {
+            for (block_id, block) in func.blocks.iter_enumerated() {
+                if !reached.contains(&block_id) {
                     continue;
                 }
                 for op in block.all_ops() {
                     match &op.kind {
-                        OpKind::Call { callee, host, .. } => {
-                            if host.is_some() {
+                        OpKind::Call {
+                            callee, semantic, ..
+                        } => {
+                            if semantic.is_host() {
                                 has_host = true;
                             }
                             match callee {
-                                Callee::Direct { link_name, .. } => {
+                                RCallee::Direct { link_name, .. } => {
                                     if let Some(s) = interns.str(*link_name) {
                                         reachable_refs.insert(s);
                                     }
                                 }
-                                Callee::Foreign { symbol, .. } => {
+                                RCallee::Foreign { symbol, .. } => {
                                     if let Some(s) = interns.str(*symbol) {
                                         reachable_refs.insert(s);
-                                    }
-                                }
-                                Callee::Intrinsic {
-                                    name: intr_name,
-                                    fallback: Some(d),
-                                    ..
-                                } if !interns
-                                    .str(*intr_name)
-                                    .is_some_and(intrinsic_never_uses_fallback) =>
-                                {
-                                    if let Some(s) = interns.str(d.link_name) {
-                                        if item.refs.contains(s) {
-                                            reachable_refs.insert(s);
-                                        }
                                     }
                                 }
                                 _ => {}
@@ -422,10 +552,10 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                             }
                         }
                         OpKind::Drop {
-                            glue: DropGlue::Direct { link_name, .. },
+                            glue: DropGlue::Direct(target),
                             ..
                         } => {
-                            if let Some(s) = interns.str(*link_name) {
+                            if let Some(s) = interns.str(target.link_name) {
                                 reachable_refs.insert(s);
                             }
                         }
@@ -554,17 +684,17 @@ pub(crate) fn collect_reachable_items<F: std::borrow::Borrow<Func>>(
 /// integer bitwise `!`, signed integer comparisons, and floating-point comparisons are never
 /// mis-folded.
 pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RBlockId> {
-    let mut consts: Vec<Option<u128>> = vec![None; func.values.len()];
+    let mut consts: IndexVec<ValueId, Option<u128>> = IndexVec::from_elem(None, func.values.len());
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Const(ConstTree::Scalar { bits, .. }) => {
-                    consts[res.0 as usize] = Some(*bits);
+                    consts[res] = Some(*bits);
                 }
                 OpKind::Copy(v) | OpKind::Move(v) => {
-                    if let Some(c) = consts[v.0 as usize] {
-                        consts[res.0 as usize] = Some(c);
+                    if let Some(c) = consts[*v] {
+                        consts[res] = Some(c);
                     }
                 }
                 OpKind::Unary {
@@ -576,9 +706,9 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                         value::kind(ty_table, ty_table.peeled(*ty)),
                         Some(TypeKind::Bool)
                     ) {
-                        if let Some(c) = consts[v.0 as usize] {
+                        if let Some(c) = consts[*v] {
                             if c <= 1 {
-                                consts[res.0 as usize] = Some(1 - c);
+                                consts[res] = Some(1 - c);
                             }
                         }
                     }
@@ -588,7 +718,7 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                         value::kind(ty_table, ty_table.peeled(*ty)),
                         Some(TypeKind::Bool | TypeKind::Integer { signed: false, .. })
                     ) {
-                        if let (Some(lv), Some(rv)) = (consts[l.0 as usize], consts[r.0 as usize]) {
+                        if let (Some(lv), Some(rv)) = (consts[*l], consts[*r]) {
                             let folded = match bop {
                                 BinaryOp::Eq => Some(u128::from(lv == rv)),
                                 BinaryOp::Ne => Some(u128::from(lv != rv)),
@@ -599,7 +729,7 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                                 _ => None,
                             };
                             if let Some(c) = folded {
-                                consts[res.0 as usize] = Some(c);
+                                consts[res] = Some(c);
                             }
                         }
                     }
@@ -610,28 +740,22 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
     }
 
     let mut reached = BTreeSet::new();
-    let Some(entry_block) = func.blocks.first() else {
+    if func.blocks.is_empty() {
         return reached;
-    };
-    let entry = entry_block.id;
-    let block_map: BTreeMap<RBlockId, RBlockId> = func
-        .blocks
-        .iter_enumerated()
-        .map(|(i, b)| (b.id, i))
-        .collect();
+    }
+    let entry = RBlockId(0);
     let mut queue = VecDeque::new();
     reached.insert(entry);
     queue.push_back(entry);
 
     while let Some(bid) = queue.pop_front() {
-        let Some(&idx) = block_map.get(&bid) else {
+        let Some(block) = func.blocks.get(bid) else {
             continue;
         };
-        let block = &func.blocks[idx];
         match &block.term {
-            RTerm::Goto(target, _) => {
-                if reached.insert(*target) {
-                    queue.push_back(*target);
+            RTerm::Goto(target) => {
+                if reached.insert(target.block) {
+                    queue.push_back(target.block);
                 }
             }
             RTerm::Switch {
@@ -646,32 +770,32 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                     Some(TypeKind::Bool | TypeKind::Integer { .. } | TypeKind::Char)
                 );
                 if can_fold_switch {
-                    if let Some(c) = consts[scrut.0 as usize] {
+                    if let Some(c) = consts[*scrut] {
                         let target = cases
                             .iter()
-                            .find(|(val, _, _)| *val == c)
-                            .map_or(default.0, |(_, t, _)| *t);
+                            .find(|case| case.value == c)
+                            .map_or(default.block, |case| case.target.block);
                         if reached.insert(target) {
                             queue.push_back(target);
                         }
                         continue;
                     }
                 }
-                for (_, target, _) in cases {
-                    if reached.insert(*target) {
-                        queue.push_back(*target);
+                for case in cases {
+                    if reached.insert(case.target.block) {
+                        queue.push_back(case.target.block);
                     }
                 }
-                if reached.insert(default.0) {
-                    queue.push_back(default.0);
+                if reached.insert(default.block) {
+                    queue.push_back(default.block);
                 }
             }
             RTerm::Invoke { normal, unwind, .. } => {
-                if reached.insert(normal.0) {
-                    queue.push_back(normal.0);
+                if reached.insert(normal.block) {
+                    queue.push_back(normal.block);
                 }
-                if reached.insert(unwind.0) {
-                    queue.push_back(unwind.0);
+                if reached.insert(unwind.block) {
+                    queue.push_back(unwind.block);
                 }
             }
             RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
@@ -698,16 +822,16 @@ struct ByteViewFuncCx<'a> {
     std_crate_ids: &'a BTreeSet<u64>,
     in_stdlib_alloc: bool,
     reached: BTreeSet<RBlockId>,
-    def_map: Vec<Option<&'a Op>>,
-    uses: Vec<Vec<UseSite<'a>>>,
-    cell_reads: Vec<Vec<ValueId>>,
-    zero_consts: Vec<bool>,
-    u_consts: Vec<Option<u128>>,
-    scalar_origins: Vec<Option<ScalarOrigin>>,
+    def_map: IndexVec<ValueId, Option<&'a Op>>,
+    uses: IndexVec<ValueId, Vec<UseSite<'a>>>,
+    cell_reads: IndexVec<CellId, Vec<ValueId>>,
+    zero_consts: IndexVec<ValueId, bool>,
+    u_consts: IndexVec<ValueId, Option<u128>>,
+    scalar_origins: IndexVec<ValueId, Option<ScalarOrigin>>,
     debug: bool,
 }
 
-/// Returns `(raw_byte_derefs, scalar_byte_views)` for a single function.
+/// Computes the [`ByteViewHazard`] flags for a single function.
 fn analyze_func(
     item: &LinkItem,
     func: &Func,
@@ -715,7 +839,7 @@ fn analyze_func(
     items: &BTreeMap<JsName, LinkItem>,
     std_crate_ids: &BTreeSet<u64>,
     debug: bool,
-) -> (bool, bool) {
+) -> ByteViewHazard {
     let ty_table = &interns.types;
     let in_stdlib_alloc = is_stdlib_alloc_wrapper(item, std_crate_ids);
     let reached = reachable_blocks(func, ty_table);
@@ -724,19 +848,18 @@ fn analyze_func(
     let zero_consts = collect_zero_consts(func, &reached);
     let u_consts = collect_unsigned_consts(func, ty_table, &reached);
 
-    let mut raw_bv = false;
-    let mut scalar_bv = false;
+    let mut hazards = ByteViewHazard::default();
     let mut cast_hits = CastHits::default();
     let mut wide_rawvec_byte_ptrs: Vec<(ValueId, u64)> = Vec::new();
 
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { .. } => {
-                    if let Some((is_raw, reason)) =
+                    if let Some(CastHazard { kind, reason }) =
                         classify_cast(ty_table, interns, in_stdlib_alloc, op, &mut cast_hits)
                     {
                         if debug {
@@ -746,11 +869,7 @@ fn analyze_func(
                                 item.debug_path
                             );
                         }
-                        if is_raw {
-                            raw_bv = true;
-                        } else {
-                            scalar_bv = true;
-                        }
+                        hazards.record_cast(kind);
                     }
                 }
                 OpKind::SliceView { ptr, .. } => {
@@ -766,7 +885,7 @@ fn analyze_func(
                                         item.debug_path
                                     );
                                 }
-                                raw_bv = true;
+                                hazards.raw_byte_derefs = true;
                             }
                         }
                     }
@@ -786,7 +905,7 @@ fn analyze_func(
                                             item.debug_path
                                         );
                                     }
-                                    raw_bv = true;
+                                    hazards.raw_byte_derefs = true;
                                 }
                             }
                         }
@@ -801,7 +920,7 @@ fn analyze_func(
                                 item.debug_path
                             );
                         }
-                        raw_bv = true;
+                        hazards.raw_byte_derefs = true;
                     }
                 }
                 OpKind::Field { base, .. } => {
@@ -885,7 +1004,7 @@ fn analyze_func(
                     cx.item.debug_path
                 );
             }
-            raw_bv = true;
+            hazards.raw_byte_derefs = true;
         }
     }
 
@@ -898,7 +1017,7 @@ fn analyze_func(
                     cx.item.debug_path
                 );
             }
-            raw_bv = true;
+            hazards.raw_byte_derefs = true;
         }
     }
 
@@ -917,7 +1036,7 @@ fn analyze_func(
                     cx.item.debug_path
                 );
             }
-            scalar_bv = true;
+            hazards.scalar_byte_views = true;
         }
     }
 
@@ -930,11 +1049,11 @@ fn analyze_func(
                     cx.item.debug_path
                 );
             }
-            raw_bv = true;
+            hazards.raw_byte_derefs = true;
         }
     }
 
-    (raw_bv, scalar_bv)
+    hazards
 }
 
 impl<'a> ByteViewFuncCx<'a> {
@@ -948,12 +1067,12 @@ impl<'a> ByteViewFuncCx<'a> {
         // Ensure `cell` is never written to via `CellStore` with a foreign value or read/borrowed
         // for anything other than feeding an `unscale_uninit` cast (or `Drop` of `MaybeUninit`).
         let mut visited = BTreeSet::new();
-        let mut queue: Vec<ValueId> = self.cell_reads[cell.0 as usize].clone();
+        let mut queue: Vec<ValueId> = self.cell_reads[cell].clone();
         while let Some(v) = queue.pop() {
             if !visited.insert(v) {
                 continue;
             }
-            for site in &self.uses[v.0 as usize] {
+            for site in &self.uses[v] {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return | UseSite::OtherTerm => return false,
@@ -997,7 +1116,7 @@ impl<'a> ByteViewFuncCx<'a> {
         let mut cur = start;
         let mut seen = BTreeSet::new();
         while seen.insert(cur) {
-            let op = self.def_map[cur.0 as usize]?;
+            let op = self.def_map[cur]?;
             match &op.kind {
                 OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => cur = *v,
                 OpKind::BorrowView {
@@ -1011,8 +1130,8 @@ impl<'a> ByteViewFuncCx<'a> {
                     ..
                 } if !path.iter().any(|p| matches!(p, Proj::Deref)) => {
                     // Verify `cell` is locally allocated via `CellAlloc` (not a parameter cell).
-                    let is_local_alloc = self.func.blocks.iter().any(|b| {
-                        self.reached.contains(&b.id)
+                    let is_local_alloc = self.func.blocks.iter_enumerated().any(|(bid, b)| {
+                        self.reached.contains(&bid)
                             && b.all_ops()
                                 .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
                     });
@@ -1061,14 +1180,14 @@ fn trace_to_whole_local_scalar_cell_in(
     func: &Func,
     table: &TypeTable,
     reached: &BTreeSet<RBlockId>,
-    def_map: &[Option<&Op>],
+    def_map: &IndexVec<ValueId, Option<&Op>>,
     start: ValueId,
     origin: ScalarOrigin,
 ) -> Option<CellId> {
     let mut cur = start;
     let mut seen = BTreeSet::new();
     while seen.insert(cur) {
-        let op = def_map[cur.0 as usize]?;
+        let op = def_map[cur]?;
         match &op.kind {
             OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => cur = *v,
             OpKind::BorrowView {
@@ -1085,8 +1204,8 @@ fn trace_to_whole_local_scalar_cell_in(
                 if scalar_view_origin(table, cell_ty) != Some(ScalarView::IntOrChar(origin)) {
                     return None;
                 }
-                let is_local_alloc = func.blocks.iter().any(|b| {
-                    reached.contains(&b.id)
+                let is_local_alloc = func.blocks.iter_enumerated().any(|(bid, b)| {
+                    reached.contains(&bid)
                         && b.all_ops()
                             .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
                 });
@@ -1107,17 +1226,22 @@ fn classify_local_scalar_byte_copy_in(
     table: &TypeTable,
     interns: &Interns,
     reached: &BTreeSet<RBlockId>,
-    def_map: &[Option<&Op>],
-    uses: &[Vec<UseSite<'_>>],
-    u_consts: &[Option<u128>],
-    scalar_origins: &[Option<ScalarOrigin>],
+    def_map: &IndexVec<ValueId, Option<&Op>>,
+    uses: &IndexVec<ValueId, Vec<UseSite<'_>>>,
+    u_consts: &IndexVec<ValueId, Option<u128>>,
+    scalar_origins: &IndexVec<ValueId, Option<ScalarOrigin>>,
     cast_val: ValueId,
     origin: ScalarOrigin,
 ) -> Option<LocalScalarByteCopy> {
-    if origin.is_char || !matches!(origin.bits, 16 | 32 | 64) {
+    let ScalarOrigin::Int {
+        width: width @ (WideIntWidth::W16 | WideIntWidth::W32 | WideIntWidth::W64),
+        signed,
+    } = origin
+    else {
         return None;
-    }
-    let cast_op = def_map[cast_val.0 as usize]?;
+    };
+    let byte_width = width.byte_size();
+    let cast_op = def_map[cast_val]?;
     let OpKind::Cast { v: cast_src, .. } = cast_op.kind else {
         return None;
     };
@@ -1128,8 +1252,8 @@ fn classify_local_scalar_byte_copy_in(
     // verified `LocalScalarByteCopy` sites (plain `CellLoad`/`CellStore`/`Drop(None)` on the
     // scalar are allowed).
     let mut cell_views: Vec<ValueId> = Vec::new();
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
@@ -1160,7 +1284,7 @@ fn classify_local_scalar_byte_copy_in(
         if !view_seen.insert(v) {
             continue;
         }
-        for site in &uses[v.0 as usize] {
+        for site in &uses[v] {
             match site {
                 UseSite::Op(op) if op.result == Some(cast_val) => {
                     sibling_casts.insert(cast_val);
@@ -1210,7 +1334,7 @@ fn classify_local_scalar_byte_copy_in(
             if !visited.insert(v) {
                 continue;
             }
-            for site in &uses[v.0 as usize] {
+            for site in &uses[v] {
                 match site {
                     UseSite::Op(op) => match &op.kind {
                         OpKind::Copy(_) | OpKind::Move(_) => {
@@ -1223,15 +1347,15 @@ fn classify_local_scalar_byte_copy_in(
                             if interns.str(*name) == Some("copy_nonoverlapping")
                                 && args.len() >= 3 =>
                         {
-                            let count = u64::try_from(u_consts[args[2].0 as usize]?).ok()?;
+                            let count = u64::try_from(u_consts[args[2]]?).ok()?;
                             let src = args[0];
                             let dst = args[1];
                             if src == v && dst == v {
                                 return None;
                             }
                             let kind = if dst == v {
-                                if count != origin.size
-                                    || scalar_origins[src.0 as usize].is_some()
+                                if count != byte_width
+                                    || scalar_origins[src].is_some()
                                     || !is_byte_ptr(table, func.values[src].ty)
                                 {
                                     return None;
@@ -1239,8 +1363,8 @@ fn classify_local_scalar_byte_copy_in(
                                 LocalScalarByteCopyKind::LoadFromBytes
                             } else if src == v {
                                 if count == 0
-                                    || count > origin.size
-                                    || scalar_origins[dst.0 as usize].is_some()
+                                    || count > byte_width
+                                    || scalar_origins[dst].is_some()
                                     || !is_byte_ptr(table, func.values[dst].ty)
                                 {
                                     return None;
@@ -1253,11 +1377,12 @@ fn classify_local_scalar_byte_copy_in(
                                 return None;
                             }
                             let target_ptr = std::ptr::from_ref(*op);
-                            let copy_block = func.blocks.iter().find_map(|b| {
-                                (reached.contains(&b.id)
-                                    && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
-                                .then_some(b.id)
-                            })?;
+                            let copy_block =
+                                func.blocks.iter_enumerated().find_map(|(bid, b)| {
+                                    (reached.contains(&bid)
+                                        && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
+                                    .then_some(bid)
+                                })?;
                             found = Some((copy_block, kind, count));
                         }
                         _ => return None,
@@ -1282,9 +1407,9 @@ fn classify_local_scalar_byte_copy_in(
         cell,
         copy_block,
         kind,
-        bits: origin.bits,
-        signed: origin.signed,
-        width: origin.size,
+        bits: width.bits(),
+        signed,
+        width: byte_width,
         copy_count,
     })
 }
@@ -1302,8 +1427,8 @@ pub(crate) fn find_local_scalar_byte_copies(
     let u_consts = collect_unsigned_consts(func, ty_table, &reached);
 
     let mut cast_hits = CastHits::default();
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
@@ -1354,9 +1479,8 @@ fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bo
         || item.crate_name == "alloc"
         || item
             .jir
-            .body
-            .as_ref()
-            .is_some_and(|b| std_crate_ids.contains(&b.item.definition.crate_id));
+            .body()
+            .is_some_and(|b| std_crate_ids.contains(&b.item().definition.crate_id));
     if !is_std_def {
         return false;
     }
@@ -1409,21 +1533,21 @@ fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bo
 }
 
 fn is_direct_alloc_callee(
-    callee: &Callee,
+    callee: &RCallee,
     interns: &Interns,
     items: &BTreeMap<JsName, LinkItem>,
 ) -> bool {
     match callee {
-        Callee::Runtime { member, .. } => matches!(
+        RCallee::Runtime { member, .. } => matches!(
             interns.str(*member).unwrap_or(""),
             "alloc" | "alloc_zeroed" | "realloc"
         ),
-        Callee::Foreign { symbol, .. } => {
+        RCallee::Foreign { symbol, .. } => {
             let sym = interns.str(*symbol).unwrap_or("");
             (sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler"))
                 || sym.contains("__rust_realloc")
         }
-        Callee::Direct { link_name, .. } => {
+        RCallee::Direct { link_name, .. } => {
             let name = interns.str(*link_name).unwrap_or("");
             if (name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler"))
                 || name.contains("__rust_realloc")
@@ -1465,7 +1589,10 @@ fn is_direct_alloc_callee(
 fn is_byte_int(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         value::kind(table, table.peeled(ty)),
-        Some(TypeKind::Integer { bits: 8, .. })
+        Some(TypeKind::Integer {
+            width: IntWidth::W8,
+            ..
+        })
     )
 }
 
@@ -1474,22 +1601,15 @@ fn is_byte_int(table: &TypeTable, ty: TypeId) -> bool {
 fn scalar_view_origin(table: &TypeTable, ty: TypeId) -> Option<ScalarView> {
     let peeled = table.peeled(ty);
     match value::kind(table, peeled) {
-        Some(TypeKind::Integer {
-            signed,
-            bits: bits @ (16 | 32 | 64 | 128),
-        }) => Some(ScalarView::IntOrChar(ScalarOrigin {
-            bits: *bits,
-            signed: *signed,
-            is_char: false,
-            size: u64::from(*bits / 8),
-        })),
-        Some(TypeKind::Char) => Some(ScalarView::IntOrChar(ScalarOrigin {
-            bits: 32,
-            signed: false,
-            is_char: true,
-            size: 4,
-        })),
-        Some(TypeKind::Float { bits: 32 | 64 }) => Some(ScalarView::Float),
+        Some(TypeKind::Integer { signed, width }) => {
+            let width = WideIntWidth::from_bits(width.bits())?;
+            Some(ScalarView::IntOrChar(ScalarOrigin::Int {
+                width,
+                signed: *signed,
+            }))
+        }
+        Some(TypeKind::Char) => Some(ScalarView::IntOrChar(ScalarOrigin::Char)),
+        Some(TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)) => Some(ScalarView::Float),
         _ => None,
     }
 }
@@ -1527,14 +1647,14 @@ fn ptr_pointee_is_wide_or_erased(table: &TypeTable, ty: TypeId) -> bool {
     }
 }
 
-/// Returns `Some((is_raw_bv, reason))` if the cast immediately requires byte-view machinery.
+/// Returns `Some(CastHazard)` if the cast immediately requires byte-view machinery.
 fn classify_cast(
     table: &TypeTable,
     interns: &Interns,
     in_stdlib_alloc: bool,
     op: &Op,
     hits: &mut CastHits,
-) -> Option<(bool, &'static str)> {
+) -> Option<CastHazard> {
     let OpKind::Cast { kind, v, from, to } = op.kind else {
         return None;
     };
@@ -1546,7 +1666,10 @@ fn classify_cast(
             && (ptr_pointee_is_wide_or_erased(table, from)
                 || ptr_pointee_is_wide_or_erased(table, to))
         {
-            return Some((true, "transmute_wide_byte"));
+            return Some(CastHazard {
+                kind: CastHazardKind::RawByteDeref,
+                reason: "transmute_wide_byte",
+            });
         }
         return None;
     };
@@ -1563,23 +1686,29 @@ fn classify_cast(
 
     // Erased `()` -> 1-byte pointer (`thin(_, 1)`).
     if from_size == Some(0) && is_byte_int(table, to_p) {
-        return Some((false, "thin_erased_to_byte"));
+        return Some(CastHazard {
+            kind: CastHazardKind::ScalarByteView,
+            reason: "thin_erased_to_byte",
+        });
     }
 
     // `u8` <-> `i8` (`byte_sign`).
     if let (
         Some(TypeKind::Integer {
             signed: s1,
-            bits: 8,
+            width: IntWidth::W8,
         }),
         Some(TypeKind::Integer {
             signed: s2,
-            bits: 8,
+            width: IntWidth::W8,
         }),
     ) = (value::kind(table, from_p), value::kind(table, to_p))
     {
         if s1 != s2 {
-            return Some((false, "byte_sign"));
+            return Some(CastHazard {
+                kind: CastHazardKind::ScalarByteView,
+                reason: "byte_sign",
+            });
         }
     }
 
@@ -1605,11 +1734,17 @@ fn classify_cast(
                     _
                 ))
             ) {
-                return Some((false, "pod_byte_to_byte_array"));
+                return Some(CastHazard {
+                    kind: CastHazardKind::ScalarByteView,
+                    reason: "pod_byte_to_byte_array",
+                });
             }
             if eff_from_size.is_some_and(|s| s > 1) && scalar_view_origin(table, eff_from).is_some()
             {
-                return Some((false, "scale_scalar_to_byte_array"));
+                return Some(CastHazard {
+                    kind: CastHazardKind::ScalarByteView,
+                    reason: "scale_scalar_to_byte_array",
+                });
             }
         }
     }
@@ -1626,7 +1761,10 @@ fn classify_cast(
             Some((crate::lower::js::pod_codec::PodByteKind::PodScalars, _, _))
         )
     {
-        return Some((false, "byte_to_pod_scalars"));
+        return Some(CastHazard {
+            kind: CastHazardKind::ScalarByteView,
+            reason: "byte_to_pod_scalars",
+        });
     }
 
     if to_size == Some(1) && !table.is_indirect(to_p) {
@@ -1637,13 +1775,19 @@ fn classify_cast(
                         hits.scalar_scales.push((res, es, eff_from, view));
                         return None;
                     }
-                    return Some((false, "scale_scalar_no_result"));
+                    return Some(CastHazard {
+                        kind: CastHazardKind::ScalarByteView,
+                        reason: "scale_scalar_no_result",
+                    });
                 }
             }
             if let Some(res) = result {
                 hits.non_scalar_scales.push((res, es, eff_from));
             } else {
-                return Some((true, "scale_no_result"));
+                return Some(CastHazard {
+                    kind: CastHazardKind::RawByteDeref,
+                    reason: "scale_no_result",
+                });
             }
         }
     }
@@ -1656,7 +1800,7 @@ fn is_std_adt(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<u64>) -> b
         return false;
     };
     if matches!(
-        desc.meta.candidate,
+        desc.candidate(),
         RepresentationCandidate::Vec
             | RepresentationCandidate::Box
             | RepresentationCandidate::String
@@ -1680,7 +1824,7 @@ fn wide_vec_or_rawvec_elem_size(
     let TypeKind::Adt { args, .. } = &desc.kind else {
         return None;
     };
-    let is_vec_or_rawvec = matches!(desc.meta.candidate, RepresentationCandidate::Vec)
+    let is_vec_or_rawvec = matches!(desc.candidate(), RepresentationCandidate::Vec)
         || (is_std_adt(table, cur, std_crate_ids)
             && matches!(adt_short_name(table, interns, cur), "Vec" | "RawVec"));
     if !is_vec_or_rawvec {
@@ -1702,13 +1846,10 @@ fn is_byte_ptr_or_rawvec_inner(
         return true;
     }
     let has_byte_ptr_field = |adt_ty: TypeId| -> bool {
-        let Some(TypeKind::Adt { variants, .. }) = table.get(adt_ty).map(|d| &d.kind) else {
+        let Some(fields) = table.struct_fields(adt_ty) else {
             return false;
         };
-        let Some(variant) = variants.first() else {
-            return false;
-        };
-        variant.fields.iter().any(|f| {
+        fields.iter().any(|f| {
             let fty = table.peeled(f.ty);
             if is_byte_ptr(table, fty) {
                 return true;
@@ -1716,12 +1857,10 @@ fn is_byte_ptr_or_rawvec_inner(
             if is_std_adt(table, fty, std_crate_ids)
                 && adt_short_name(table, interns, fty) == "RawVecInner"
             {
-                if let Some(TypeKind::Adt { variants: ivs, .. }) = table.get(fty).map(|d| &d.kind) {
-                    return ivs.first().is_some_and(|v| {
-                        v.fields
-                            .iter()
-                            .any(|ff| is_byte_ptr(table, table.peeled(ff.ty)))
-                    });
+                if let Some(inner_fields) = table.struct_fields(fty) {
+                    return inner_fields
+                        .iter()
+                        .any(|ff| is_byte_ptr(table, table.peeled(ff.ty)));
                 }
             }
             false
@@ -1774,35 +1913,38 @@ enum UseSite<'a> {
     OtherTerm,
 }
 
-fn collect_def_map<'a>(func: &'a Func, reached: &BTreeSet<RBlockId>) -> Vec<Option<&'a Op>> {
-    let mut map = vec![None; func.values.len()];
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+fn collect_def_map<'a>(
+    func: &'a Func,
+    reached: &BTreeSet<RBlockId>,
+) -> IndexVec<ValueId, Option<&'a Op>> {
+    let mut map = IndexVec::from_elem(None, func.values.len());
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
             if let Some(res) = op.result {
-                map[res.0 as usize] = Some(op);
+                map[res] = Some(op);
             }
         }
     }
     map
 }
 
-fn collect_zero_consts(func: &Func, reached: &BTreeSet<RBlockId>) -> Vec<bool> {
-    let mut zeros = vec![false; func.values.len()];
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+fn collect_zero_consts(func: &Func, reached: &BTreeSet<RBlockId>) -> IndexVec<ValueId, bool> {
+    let mut zeros = IndexVec::from_elem(false, func.values.len());
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => {
-                    zeros[res.0 as usize] = true;
+                    zeros[res] = true;
                 }
-                OpKind::Copy(v) | OpKind::Move(v) if zeros[v.0 as usize] => {
-                    zeros[res.0 as usize] = true;
+                OpKind::Copy(v) | OpKind::Move(v) if zeros[*v] => {
+                    zeros[res] = true;
                 }
                 _ => {}
             }
@@ -1815,10 +1957,10 @@ fn collect_unsigned_consts(
     func: &Func,
     ty_table: &TypeTable,
     reached: &BTreeSet<RBlockId>,
-) -> Vec<Option<u128>> {
-    let mut map = vec![None; func.values.len()];
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+) -> IndexVec<ValueId, Option<u128>> {
+    let mut map = IndexVec::from_elem(None, func.values.len());
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
@@ -1831,11 +1973,11 @@ fn collect_unsigned_consts(
                         Some(TypeKind::Integer { signed: false, .. })
                     ) =>
                 {
-                    map[res.0 as usize] = Some(*bits);
+                    map[res] = Some(*bits);
                 }
                 OpKind::Copy(v) | OpKind::Move(v) => {
-                    if let Some(c) = map[v.0 as usize] {
-                        map[res.0 as usize] = Some(c);
+                    if let Some(c) = map[*v] {
+                        map[res] = Some(c);
                     }
                 }
                 OpKind::Cast {
@@ -1847,19 +1989,19 @@ fn collect_unsigned_consts(
                     if let (
                         Some(TypeKind::Integer {
                             signed: false,
-                            bits: fb,
+                            width: fw,
                         }),
                         Some(TypeKind::Integer {
                             signed: false,
-                            bits: tb,
+                            width: tw,
                         }),
                     ) = (
                         value::kind(ty_table, ty_table.peeled(*from)),
                         value::kind(ty_table, ty_table.peeled(*to)),
                     ) {
-                        if tb >= fb {
-                            if let Some(c) = map[v.0 as usize] {
-                                map[res.0 as usize] = Some(c);
+                        if tw >= fw {
+                            if let Some(c) = map[*v] {
+                                map[res] = Some(c);
                             }
                         }
                     }
@@ -1874,27 +2016,27 @@ fn collect_unsigned_consts(
 fn collect_value_uses<'a>(
     func: &'a Func,
     reached: &BTreeSet<RBlockId>,
-) -> (Vec<Vec<UseSite<'a>>>, Vec<Vec<ValueId>>) {
-    let block_params: BTreeMap<RBlockId, &[ValueId]> = func
-        .blocks
-        .iter()
-        .map(|b| (b.id, b.params.as_slice()))
-        .collect();
-    let mut map: Vec<Vec<UseSite<'a>>> = (0..func.values.len()).map(|_| Vec::new()).collect();
-    let mut cell_reads: Vec<Vec<ValueId>> = vec![Vec::new(); func.cells.len()];
+) -> (
+    IndexVec<ValueId, Vec<UseSite<'a>>>,
+    IndexVec<CellId, Vec<ValueId>>,
+) {
+    let mut map: IndexVec<ValueId, Vec<UseSite<'a>>> =
+        IndexVec::from_fn(func.values.len(), |_| Vec::new());
+    let mut cell_reads: IndexVec<CellId, Vec<ValueId>> =
+        IndexVec::from_elem(Vec::new(), func.cells.len());
 
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
             for used in op.kind.uses() {
-                map[used.0 as usize].push(UseSite::Op(op));
+                map[used].push(UseSite::Op(op));
             }
             if let Some(res) = op.result {
                 match &op.kind {
                     OpKind::CellLoad(cell) => {
-                        cell_reads[cell.0 as usize].push(res);
+                        cell_reads[*cell].push(res);
                     }
                     OpKind::BorrowView {
                         root: Root::Cell(cell),
@@ -1904,7 +2046,7 @@ fn collect_value_uses<'a>(
                         root: Root::Cell(cell),
                         ..
                     } => {
-                        cell_reads[cell.0 as usize].push(res);
+                        cell_reads[*cell].push(res);
                     }
                     _ => {}
                 }
@@ -1912,39 +2054,45 @@ fn collect_value_uses<'a>(
         }
         match &block.term {
             RTerm::Return(Some(v)) => {
-                map[v.0 as usize].push(UseSite::Return);
+                map[*v].push(UseSite::Return);
             }
             RTerm::Throw(Some(v)) => {
-                map[v.0 as usize].push(UseSite::OtherTerm);
+                map[*v].push(UseSite::OtherTerm);
             }
             RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
             RTerm::Switch { scrut, .. } => {
-                map[scrut.0 as usize].push(UseSite::OtherTerm);
+                map[*scrut].push(UseSite::OtherTerm);
                 for (target, args) in block.term.edges() {
                     if !reached.contains(&target) {
                         continue;
                     }
-                    let params = block_params.get(&target).copied().unwrap_or(&[]);
+                    let params = func
+                        .blocks
+                        .get(target)
+                        .map_or(&[][..], |b| b.params.as_slice());
                     for (idx, arg) in args.iter().enumerate() {
                         if let Some(&param) = params.get(idx) {
-                            map[arg.0 as usize].push(UseSite::EdgeArg(param));
+                            map[*arg].push(UseSite::EdgeArg(param));
                         } else {
-                            map[arg.0 as usize].push(UseSite::OtherTerm);
+                            map[*arg].push(UseSite::OtherTerm);
                         }
                     }
                 }
             }
-            RTerm::Goto(_, _) | RTerm::Invoke { .. } => {
+            RTerm::Goto(_) | RTerm::Invoke { .. } => {
                 for (target, args) in block.term.edges() {
                     if !reached.contains(&target) {
                         continue;
                     }
-                    let params = block_params.get(&target).copied().unwrap_or(&[]);
+                    let params = func
+                        .blocks
+                        .get(target)
+                        .map_or(&[][..], |b| b.params.as_slice());
                     for (idx, arg) in args.iter().enumerate() {
                         if let Some(&param) = params.get(idx) {
-                            map[arg.0 as usize].push(UseSite::EdgeArg(param));
+                            map[*arg].push(UseSite::EdgeArg(param));
                         } else {
-                            map[arg.0 as usize].push(UseSite::OtherTerm);
+                            map[*arg].push(UseSite::OtherTerm);
                         }
                     }
                 }
@@ -1984,17 +2132,12 @@ fn propagate_scalar_origins(
     reached: &BTreeSet<RBlockId>,
     table: &TypeTable,
     scalar_scales: &[(ValueId, ScalarView)],
-) -> Vec<Option<ScalarOrigin>> {
-    let Some(entry_block) = func.blocks.first() else {
-        return vec![None; func.values.len()];
-    };
+) -> IndexVec<ValueId, Option<ScalarOrigin>> {
+    if func.blocks.is_empty() {
+        return IndexVec::from_elem(None, func.values.len());
+    }
 
-    let entry_id = entry_block.id;
-    let block_params: BTreeMap<RBlockId, &[ValueId]> = func
-        .blocks
-        .iter()
-        .map(|b| (b.id, b.params.as_slice()))
-        .collect();
+    let entry_id = RBlockId(0);
 
     let mut scale_map: BTreeMap<ValueId, OriginLattice> = BTreeMap::new();
     for &(val, view) in scalar_scales {
@@ -2021,8 +2164,8 @@ fn propagate_scalar_origins(
     }
     let mut derived_ops: Vec<(ValueId, DerivedOp)> = Vec::new();
 
-    for block in &func.blocks {
-        if !reached.contains(&block.id) {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
             continue;
         }
         for op in block.all_ops() {
@@ -2072,7 +2215,10 @@ fn propagate_scalar_origins(
             if !reached.contains(&target) {
                 continue;
             }
-            let params = block_params.get(&target).copied().unwrap_or(&[]);
+            let params = func
+                .blocks
+                .get(target)
+                .map_or(&[][..], |b| b.params.as_slice());
             for (idx, &param) in params.iter().enumerate() {
                 if let Some(&arg) = args.get(idx) {
                     incoming.entry(param).or_default().push(arg);
@@ -2081,27 +2227,28 @@ fn propagate_scalar_origins(
         }
     }
 
-    let mut val_state = vec![OriginLattice::Top; func.values.len()];
+    let mut val_state: IndexVec<ValueId, OriginLattice> =
+        IndexVec::from_elem(OriginLattice::Top, func.values.len());
     for (&v, &lat) in &scale_map {
-        if let Some(slot) = val_state.get_mut(v.0 as usize) {
+        if let Some(slot) = val_state.get_mut(v) {
             *slot = lat;
         }
     }
     for &(res, _) in &derived_ops {
-        if let Some(slot) = val_state.get_mut(res.0 as usize) {
+        if let Some(slot) = val_state.get_mut(res) {
             *slot = OriginLattice::Bottom;
         }
     }
     let mut phi_params: Vec<ValueId> = Vec::new();
-    for block in &func.blocks {
-        if !reached.contains(&block.id) || block.id == entry_id {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) || block_id == entry_id {
             continue;
         }
         for &param in &block.params {
             if !scale_map.contains_key(&param)
                 && incoming.get(&param).is_some_and(|edges| !edges.is_empty())
             {
-                if let Some(slot) = val_state.get_mut(param.0 as usize) {
+                if let Some(slot) = val_state.get_mut(param) {
                     *slot = OriginLattice::Bottom;
                     phi_params.push(param);
                 }
@@ -2109,11 +2256,12 @@ fn propagate_scalar_origins(
         }
     }
 
-    let mut cell_state = vec![OriginLattice::Top; func.cells.len()];
+    let mut cell_state: IndexVec<CellId, OriginLattice> =
+        IndexVec::from_elem(OriginLattice::Top, func.cells.len());
     let mut tracked_cells: Vec<CellId> = Vec::new();
     for &cell in &alloc_cells {
         if !escaped_cells.contains(&cell) && cell_stores.get(&cell).is_some_and(|s| !s.is_empty()) {
-            if let Some(slot) = cell_state.get_mut(cell.0 as usize) {
+            if let Some(slot) = cell_state.get_mut(cell) {
                 *slot = OriginLattice::Bottom;
                 tracked_cells.push(cell);
             }
@@ -2127,16 +2275,13 @@ fn propagate_scalar_origins(
             let mut joined = OriginLattice::Bottom;
             if let Some(edges) = incoming.get(&param) {
                 for &arg in edges {
-                    let arg_lat = val_state
-                        .get(arg.0 as usize)
-                        .copied()
-                        .unwrap_or(OriginLattice::Top);
+                    let arg_lat = val_state.get(arg).copied().unwrap_or(OriginLattice::Top);
                     joined = joined.meet(arg_lat);
                 }
             } else {
                 joined = OriginLattice::Top;
             }
-            let slot = &mut val_state[param.0 as usize];
+            let slot = &mut val_state[param];
             let next = slot.meet(joined);
             if next != *slot {
                 *slot = next;
@@ -2148,16 +2293,13 @@ fn propagate_scalar_origins(
             let mut joined = OriginLattice::Bottom;
             if let Some(stores) = cell_stores.get(&cell) {
                 for &src in stores {
-                    let src_lat = val_state
-                        .get(src.0 as usize)
-                        .copied()
-                        .unwrap_or(OriginLattice::Top);
+                    let src_lat = val_state.get(src).copied().unwrap_or(OriginLattice::Top);
                     joined = joined.meet(src_lat);
                 }
             } else {
                 joined = OriginLattice::Top;
             }
-            let slot = &mut cell_state[cell.0 as usize];
+            let slot = &mut cell_state[cell];
             let next = slot.meet(joined);
             if next != *slot {
                 *slot = next;
@@ -2167,16 +2309,12 @@ fn propagate_scalar_origins(
 
         for &(res, dop) in &derived_ops {
             let src_lat = match dop {
-                DerivedOp::CopyOf(src) => val_state
-                    .get(src.0 as usize)
-                    .copied()
-                    .unwrap_or(OriginLattice::Top),
-                DerivedOp::CellLoad(cell) => cell_state
-                    .get(cell.0 as usize)
-                    .copied()
-                    .unwrap_or(OriginLattice::Top),
+                DerivedOp::CopyOf(src) => val_state.get(src).copied().unwrap_or(OriginLattice::Top),
+                DerivedOp::CellLoad(cell) => {
+                    cell_state.get(cell).copied().unwrap_or(OriginLattice::Top)
+                }
             };
-            let slot = &mut val_state[res.0 as usize];
+            let slot = &mut val_state[res];
             let next = slot.meet(src_lat);
             if next != *slot {
                 *slot = next;
@@ -2218,10 +2356,10 @@ impl<'a> ByteViewFuncCx<'a> {
         if !seen.insert(val) {
             return false;
         }
-        if let Some(c) = self.u_consts[val.0 as usize] {
+        if let Some(c) = self.u_consts[val] {
             return c % u128::from(elem_size) == 0;
         }
-        let Some(op) = self.def_map[val.0 as usize] else {
+        let Some(op) = self.def_map[val] else {
             return false;
         };
         match &op.kind {
@@ -2235,17 +2373,17 @@ impl<'a> ByteViewFuncCx<'a> {
                 if let (
                     Some(TypeKind::Integer {
                         signed: false,
-                        bits: fb,
+                        width: fw,
                     }),
                     Some(TypeKind::Integer {
                         signed: false,
-                        bits: tb,
+                        width: tw,
                     }),
                 ) = (
                     value::kind(self.table, self.table.peeled(*from)),
                     value::kind(self.table, self.table.peeled(*to)),
                 ) {
-                    if tb >= fb {
+                    if tw >= fw {
                         return self.is_multiple_of_rec(*v, elem_size, seen);
                     }
                 }
@@ -2254,7 +2392,7 @@ impl<'a> ByteViewFuncCx<'a> {
             OpKind::Binary { op: bop, l, r, ty } => {
                 let Some(TypeKind::Integer {
                     signed: false,
-                    bits,
+                    width,
                 }) = value::kind(self.table, self.table.peeled(*ty))
                 else {
                     return false;
@@ -2264,10 +2402,9 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.is_multiple_of_rec(*l, elem_size, seen)
                             || self.is_multiple_of_rec(*r, elem_size, seen)
                     }
-                    BinaryOp::Shl | BinaryOp::ShlUnchecked => self.u_consts[r.0 as usize]
-                        .is_some_and(|s| {
-                            s >= u128::from(elem_size.trailing_zeros()) && s < u128::from(*bits)
-                        }),
+                    BinaryOp::Shl | BinaryOp::ShlUnchecked => self.u_consts[*r].is_some_and(|s| {
+                        s >= u128::from(elem_size.trailing_zeros()) && s < u128::from(width.bits())
+                    }),
                     BinaryOp::Add
                     | BinaryOp::AddUnchecked
                     | BinaryOp::Sub
@@ -2279,7 +2416,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 }
             }
             OpKind::Field { base, field: 0, .. } => {
-                if let Some(base_op) = self.def_map[base.0 as usize] {
+                if let Some(base_op) = self.def_map[*base] {
                     if let OpKind::Binary {
                         op: BinaryOp::MulWithOverflow,
                         l,
@@ -2310,7 +2447,7 @@ impl<'a> ByteViewFuncCx<'a> {
             if !visited.insert(v) {
                 continue;
             }
-            for site in &self.uses[v.0 as usize] {
+            for site in &self.uses[v] {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return | UseSite::OtherTerm => return false,
@@ -2325,8 +2462,8 @@ impl<'a> ByteViewFuncCx<'a> {
                             l,
                             r,
                             ..
-                        } if (*l == v && self.zero_consts[r.0 as usize])
-                            || (*r == v && self.zero_consts[l.0 as usize]) => {}
+                        } if (*l == v && self.zero_consts[*r])
+                            || (*r == v && self.zero_consts[*l]) => {}
                         _ => return false,
                     },
                 }
@@ -2375,7 +2512,7 @@ fn is_std_drop_container(
         }
         if let Some(desc) = table.get(candidate) {
             if matches!(
-                desc.meta.candidate,
+                desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
             ) {
                 return true;
@@ -2396,11 +2533,11 @@ fn is_safe_std_drop(
     match glue {
         DropGlue::None => true,
         DropGlue::Dynamic => false,
-        DropGlue::Direct { link_name, .. } => {
+        DropGlue::Direct(target) => {
             if is_std_drop_container(table, interns, dropped_ty, std_crate_ids) {
                 return true;
             }
-            let name = interns.str(*link_name).unwrap_or("");
+            let name = interns.str(target.link_name).unwrap_or("");
             items
                 .get(name)
                 .is_some_and(|t| is_safe_std_drop_path(t.debug_path.as_str()))
@@ -2420,14 +2557,14 @@ fn is_pure_metadata_ret(table: &TypeTable, ty: TypeId) -> bool {
 impl<'a> ByteViewFuncCx<'a> {
     fn classify_stdlib_ptr_call(
         &self,
-        callee: &Callee,
+        callee: &RCallee,
         result: Option<ValueId>,
         elem_size: Option<u64>,
         expected_origin: Option<ScalarOrigin>,
     ) -> CallEffect {
         match callee {
-            Callee::Nop => CallEffect::Sink,
-            Callee::Runtime { member, .. } => match self.interns.str(*member).unwrap_or("") {
+            RCallee::Nop => CallEffect::Sink,
+            RCallee::Runtime { member, .. } => match self.interns.str(*member).unwrap_or("") {
                 "dealloc" | "ptr_is_null" => CallEffect::Sink,
                 "realloc" => CallEffect::PropagateToResult,
                 m => {
@@ -2437,7 +2574,7 @@ impl<'a> ByteViewFuncCx<'a> {
                     CallEffect::Escape
                 }
             },
-            Callee::Foreign { symbol, .. } => {
+            RCallee::Foreign { symbol, .. } => {
                 let sym = self.interns.str(*symbol).unwrap_or("");
                 if sym.contains("__rust_dealloc") {
                     CallEffect::Sink
@@ -2450,7 +2587,7 @@ impl<'a> ByteViewFuncCx<'a> {
                     CallEffect::Escape
                 }
             }
-            Callee::Direct { link_name, .. } => {
+            RCallee::Direct { link_name, .. } => {
                 let name = self.interns.str(*link_name).unwrap_or("");
                 if name.contains("__rust_dealloc") {
                     return CallEffect::Sink;
@@ -2465,12 +2602,11 @@ impl<'a> ByteViewFuncCx<'a> {
                     return CallEffect::Escape;
                 };
                 let dp = target.debug_path.as_str();
-                let target_is_std =
-                    target.crate_name == "core"
-                        || target.crate_name == "alloc"
-                        || target.jir.body.as_ref().is_some_and(|b| {
-                            self.std_crate_ids.contains(&b.item.definition.crate_id)
-                        });
+                let target_is_std = target.crate_name == "core"
+                    || target.crate_name == "alloc"
+                    || target.jir.body().is_some_and(|b| {
+                        self.std_crate_ids.contains(&b.item().definition.crate_id)
+                    });
                 // True sinks (free memory or query nullness/metadata without returning a pointer).
                 if dp.starts_with("alloc::alloc::Global::deallocate")
                     || dp.starts_with("alloc::Global::deallocate")
@@ -2493,7 +2629,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.ends_with("::dealloc_elems")
                             || dp.contains("rcgjs_typed_dealloc")))
                     || matches!(
-                        target.jir.body.as_ref().map(|b| b.semantic),
+                        target.jir.body().and_then(Body::semantic),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(
                             rcgjs_object::jir::semantic::StandardOperation::TypedDealloc
                                 | rcgjs_object::jir::semantic::StandardOperation::TypedDeallocRaw
@@ -2514,7 +2650,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             || dp.starts_with("std::alloc::Global::shrink_impl")
                             || dp.ends_with("::realloc_elems")))
                     || matches!(
-                        target.jir.body.as_ref().map(|b| b.semantic),
+                        target.jir.body().and_then(Body::semantic),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(
                             rcgjs_object::jir::semantic::StandardOperation::TypedRealloc
                         ))
@@ -2686,12 +2822,16 @@ fn is_wrapper_aggregate(
         }
         if let Some(desc) = table.get(candidate) {
             if matches!(
-                desc.meta.candidate,
+                desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
             ) {
                 return true;
             }
-            if let TypeKind::Adt { variants, .. } = &desc.kind {
+            if let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            {
                 if variants.len() == 2
                     && variants.iter().any(|v| interns.str(v.name) == Some("Some"))
                     && variants.iter().any(|v| interns.str(v.name) == Some("None"))
@@ -2727,7 +2867,7 @@ fn is_returnable_container(
             continue;
         };
         let is_container = matches!(
-            desc.meta.candidate,
+            desc.candidate(),
             RepresentationCandidate::Vec | RepresentationCandidate::Box
         ) || matches!(
             adt_short_name(table, interns, candidate),
@@ -2771,7 +2911,7 @@ fn is_sealed_wide_vec_container(
     let TypeKind::Adt { args, .. } = &desc.kind else {
         return false;
     };
-    let is_vec_or_rawvec = matches!(desc.meta.candidate, RepresentationCandidate::Vec)
+    let is_vec_or_rawvec = matches!(desc.candidate(), RepresentationCandidate::Vec)
         || (is_std_adt(table, cur, std_crate_ids)
             && matches!(adt_short_name(table, interns, cur), "Vec" | "RawVec"));
     if !is_vec_or_rawvec {
@@ -2783,10 +2923,10 @@ fn is_sealed_wide_vec_container(
     if let Some(orig) = expected_origin {
         return scalar_view_origin(table, elem) == Some(ScalarView::IntOrChar(orig));
     }
-    if let Some(TypeKind::Float { bits }) = value::kind(table, eff_from) {
+    if let Some(TypeKind::Float(width)) = value::kind(table, eff_from) {
         return matches!(
             value::kind(table, table.peeled(elem)),
-            Some(TypeKind::Float { bits: eb }) if eb == bits
+            Some(TypeKind::Float(eb)) if eb == width
         );
     }
     scalar_view_origin(table, elem).is_none() && value::size_of(table, elem) == Some(elem_size)
@@ -2810,7 +2950,7 @@ impl<'a> ByteViewFuncCx<'a> {
             if !visited.insert(v) {
                 continue;
             }
-            for site in &self.uses[v.0 as usize] {
+            for site in &self.uses[v] {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return => {
@@ -2832,7 +2972,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                         }
                         OpKind::CellStore { cell, .. } => {
-                            queue.extend(self.cell_reads[cell.0 as usize].iter().copied());
+                            queue.extend(self.cell_reads[*cell].iter().copied());
                         }
                         // Mutability cast `*mut u8 -> *const u8` (same signedness byte ptr).
                         OpKind::Cast { from, to, .. }
@@ -2891,7 +3031,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             match self.classify_stdlib_ptr_call(
                                 callee,
                                 op.result,
-                                origin.map(|o| o.size),
+                                origin.map(ScalarOrigin::byte_size),
                                 origin,
                             ) {
                                 CallEffect::Sink => {}
@@ -2913,16 +3053,15 @@ impl<'a> ByteViewFuncCx<'a> {
                             if args.len() < 3 {
                                 return Some("compare_bytes_args");
                             }
-                            let (Some(o0), Some(o1)) = (
-                                self.scalar_origins[args[0].0 as usize],
-                                self.scalar_origins[args[1].0 as usize],
-                            ) else {
+                            let (Some(o0), Some(o1)) =
+                                (self.scalar_origins[args[0]], self.scalar_origins[args[1]])
+                            else {
                                 return Some("compare_bytes_origin");
                             };
                             if o0 != o1 {
                                 return Some("compare_bytes_type_mismatch");
                             }
-                            if !self.is_multiple_of_elem_size(args[2], o0.size) {
+                            if !self.is_multiple_of_elem_size(args[2], o0.byte_size()) {
                                 return Some("compare_bytes_unaligned_count");
                             }
                             if !self.only_used_for_zero_equality(res) {
@@ -2939,16 +3078,15 @@ impl<'a> ByteViewFuncCx<'a> {
                             if args.len() < 3 {
                                 return Some("copy_args");
                             }
-                            let (Some(o0), Some(o1)) = (
-                                self.scalar_origins[args[0].0 as usize],
-                                self.scalar_origins[args[1].0 as usize],
-                            ) else {
+                            let (Some(o0), Some(o1)) =
+                                (self.scalar_origins[args[0]], self.scalar_origins[args[1]])
+                            else {
                                 return Some("copy_origin");
                             };
                             if o0 != o1 {
                                 return Some("copy_type_mismatch");
                             }
-                            if !self.is_multiple_of_elem_size(args[2], o0.size) {
+                            if !self.is_multiple_of_elem_size(args[2], o0.byte_size()) {
                                 return Some("copy_unaligned_count");
                             }
                         }
@@ -3007,7 +3145,7 @@ impl<'a> ByteViewFuncCx<'a> {
             if !visited.insert(v) {
                 continue;
             }
-            for site in &self.uses[v.0 as usize] {
+            for site in &self.uses[v] {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return => {
@@ -3029,7 +3167,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                         }
                         OpKind::CellStore { cell, .. } => {
-                            queue.extend(self.cell_reads[cell.0 as usize].iter().copied());
+                            queue.extend(self.cell_reads[*cell].iter().copied());
                         }
                         OpKind::Field { .. } => {
                             if let Some(res) = op.result {
@@ -3138,13 +3276,13 @@ fn same_byte_ptr_sign(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
         ),
         (
             Some(TypeKind::Integer {
-                bits: 8,
-                signed: s1
+                width: IntWidth::W8,
+                signed: s1,
             }),
             Some(TypeKind::Integer {
-                bits: 8,
-                signed: s2
-            })
+                width: IntWidth::W8,
+                signed: s2,
+            }),
         ) if s1 == s2
     )
 }
@@ -3152,13 +3290,12 @@ fn same_byte_ptr_sign(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mires_jir_ssa::repr::{Carrier, RBlock, ValueDef};
+    use mires_jir_ssa::repr::{BlockTarget, Carrier, RBlock, SwitchCase, ValueDef};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
     use rcgjs_object::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta,
-        VariantDescriptor,
+        IntFacts, JsFacts, LayoutFacts, TypeDescriptor, VariantDescriptor,
     };
 
     fn make_desc(id: u128, kind: TypeKind, size: u64, int: Option<(bool, u32)>) -> TypeDescriptor {
@@ -3167,22 +3304,11 @@ mod tests {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int: int.map(|(signed, bits)| IntFacts {
                     signed,
-                    bits,
-                    repr: if bits > 32 {
-                        IntRepr::BigInt
-                    } else {
-                        IntRepr::Number
-                    },
+                    width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -3190,13 +3316,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element: matches!(int, Some((_, 8))),
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -3223,7 +3347,6 @@ mod tests {
                 })
                 .collect(),
             cells: IndexVec::new(),
-            params: Vec::new(),
             blocks: IndexVec::from(blocks),
         }
     }
@@ -3248,7 +3371,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -3257,19 +3380,23 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((true, 32)),
         ));
-        table.insert(make_desc(3, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(make_desc(
+            3,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            8,
+            None,
+        ));
 
         // Case 1: `!0u8 == 255u8` must NOT fold `!0u8` to `1` and kill the true branch (bb1).
         let f_not = make_func(
             vec![t_u8, t_u8, t_u8, t_bool],
             vec![
                 RBlock {
-                    id: RBlockId(0),
                     params: vec![],
                     plain_ops: vec![
                         op(
@@ -3304,18 +3431,16 @@ mod tests {
                     term: RTerm::Switch {
                         scrut: ValueId(3),
                         scrut_ty: t_bool,
-                        cases: vec![(0, RBlockId(2), vec![])],
-                        default: (RBlockId(1), vec![]),
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
                     },
                 },
                 RBlock {
-                    id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
-                    id: RBlockId(2),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
@@ -3334,7 +3459,6 @@ mod tests {
             vec![t_i32, t_i32, t_bool],
             vec![
                 RBlock {
-                    id: RBlockId(0),
                     params: vec![],
                     plain_ops: vec![
                         op(
@@ -3361,18 +3485,16 @@ mod tests {
                     term: RTerm::Switch {
                         scrut: ValueId(2),
                         scrut_ty: t_bool,
-                        cases: vec![(0, RBlockId(2), vec![])],
-                        default: (RBlockId(1), vec![]),
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
                     },
                 },
                 RBlock {
-                    id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
-                    id: RBlockId(2),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
@@ -3390,7 +3512,6 @@ mod tests {
             vec![t_f64, t_f64, t_bool],
             vec![
                 RBlock {
-                    id: RBlockId(0),
                     params: vec![],
                     plain_ops: vec![
                         op(
@@ -3420,18 +3541,16 @@ mod tests {
                     term: RTerm::Switch {
                         scrut: ValueId(2),
                         scrut_ty: t_bool,
-                        cases: vec![(0, RBlockId(2), vec![])],
-                        default: (RBlockId(1), vec![]),
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
                     },
                 },
                 RBlock {
-                    id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
-                    id: RBlockId(2),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
@@ -3464,26 +3583,24 @@ mod tests {
                         local_hash: 42,
                     },
                     args: vec![],
-                    form: NominalForm::Enum,
-                    variants: vec![
-                        VariantDescriptor {
-                            name: s_none,
-                            fields: vec![],
-                            logical_discr: 0,
-                            physical_tag: None,
-                            result_ok: false,
-                            saved_local_keys: vec![],
-                        },
-                        VariantDescriptor {
-                            name: s_some,
-                            fields: vec![],
-                            logical_discr: 1,
-                            physical_tag: None,
-                            result_ok: false,
-                            saved_local_keys: vec![],
-                        },
-                    ],
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: vec![],
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: vec![],
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 8,
                 None,
@@ -3519,7 +3636,7 @@ mod tests {
             0,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             None,
@@ -3538,12 +3655,17 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             None,
         ));
-        table.insert(make_desc(4, TypeKind::Float { bits: 32 }, 4, None));
+        table.insert(make_desc(
+            4,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F32),
+            4,
+            None,
+        ));
         table.insert(make_desc(
             5,
             TypeKind::RawPointer {
@@ -3554,11 +3676,9 @@ mod tests {
             None,
         ));
 
-        let u32_origin = ScalarOrigin {
-            bits: 32,
+        let u32_origin = ScalarOrigin::Int {
+            width: WideIntWidth::W32,
             signed: false,
-            is_char: false,
-            size: 4,
         };
 
         // bb0 switches to bb1 (passing v1 = scalar_scale(u32)) or bb2 (passing v2 = non-scale ptr)
@@ -3567,30 +3687,26 @@ mod tests {
             vec![t_bool, t_u8_ptr, t_u8_ptr, t_u8_ptr],
             vec![
                 RBlock {
-                    id: RBlockId(0),
                     params: vec![ValueId(0), ValueId(1), ValueId(2)],
                     plain_ops: vec![],
                     term: RTerm::Switch {
                         scrut: ValueId(0),
                         scrut_ty: t_bool,
-                        cases: vec![(0, RBlockId(2), vec![])],
-                        default: (RBlockId(1), vec![]),
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
                     },
                 },
                 RBlock {
-                    id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![],
-                    term: RTerm::Goto(RBlockId(3), vec![ValueId(1)]),
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(3), vec![ValueId(1)])),
                 },
                 RBlock {
-                    id: RBlockId(2),
                     params: vec![],
                     plain_ops: vec![],
-                    term: RTerm::Goto(RBlockId(3), vec![ValueId(2)]),
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(3), vec![ValueId(2)])),
                 },
                 RBlock {
-                    id: RBlockId(3),
                     params: vec![ValueId(3)],
                     plain_ops: vec![],
                     term: RTerm::Return(None),
@@ -3604,9 +3720,9 @@ mod tests {
             &table,
             &[(ValueId(1), ScalarView::IntOrChar(u32_origin))],
         );
-        assert_eq!(origins[ValueId(1).0 as usize], Some(u32_origin));
+        assert_eq!(origins[ValueId(1)], Some(u32_origin));
         assert_eq!(
-            origins[ValueId(3).0 as usize],
+            origins[ValueId(3)],
             None,
             "phi joining u32-scaled ptr with unknown ptr must collapse to Top"
         );
@@ -3656,7 +3772,7 @@ mod tests {
             0,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -3665,7 +3781,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 16,
+                width: rcgjs_object::jir::types::IntWidth::W16,
             },
             2,
             Some((false, 16)),
@@ -3674,7 +3790,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: true,
-                bits: 16,
+                width: rcgjs_object::jir::types::IntWidth::W16,
             },
             2,
             Some((true, 16)),
@@ -3683,13 +3799,23 @@ mod tests {
             3,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
         ));
-        table.insert(make_desc(4, TypeKind::Float { bits: 32 }, 4, None));
-        table.insert(make_desc(5, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(make_desc(
+            4,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F32),
+            4,
+            None,
+        ));
+        table.insert(make_desc(
+            5,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            8,
+            None,
+        ));
         table.insert(make_desc(
             6,
             TypeKind::Adt {
@@ -3698,9 +3824,11 @@ mod tests {
                     local_hash: 77,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: vec![],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             None,
@@ -3715,16 +3843,11 @@ mod tests {
                         local_hash: 10,
                     },
                     args: vec![elem],
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: s_vec,
                         fields: vec![],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 24,
                 None,
@@ -3745,11 +3868,9 @@ mod tests {
         table.insert(make_vec(15, std_crate, t_rc_like));
         table.insert(make_vec(16, user_crate, t_u16));
 
-        let u16_origin = ScalarOrigin {
-            bits: 16,
+        let u16_origin = ScalarOrigin::Int {
+            width: WideIntWidth::W16,
             signed: false,
-            is_char: false,
-            size: 2,
         };
         // Scalar u16 origin only seals into std Vec<u16>.
         assert!(is_sealed_wide_vec_container(
@@ -3880,7 +4001,7 @@ mod tests {
             0,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -3889,7 +4010,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 16,
+                width: rcgjs_object::jir::types::IntWidth::W16,
             },
             2,
             Some((false, 16)),
@@ -3898,7 +4019,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
@@ -3953,7 +4074,6 @@ mod tests {
         let mut f_le = make_func(
             vec![t_u8_ptr, t_u16, t_u16_mut_ptr, t_u8_mut_ptr, t_u32, t_u16],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     op(None, OpKind::CellAlloc(CellId(0))),
@@ -4039,7 +4159,6 @@ mod tests {
                 t_u16_ptr,
             ],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![
                     op(
@@ -4092,11 +4211,9 @@ mod tests {
         let def_map = collect_def_map(&f_same, &reached);
         let zero_consts = collect_zero_consts(&f_same, &reached);
         let u_consts = collect_unsigned_consts(&f_same, &interns.types, &reached);
-        let u16_orig = ScalarOrigin {
-            bits: 16,
+        let u16_orig = ScalarOrigin::Int {
+            width: WideIntWidth::W16,
             signed: false,
-            is_char: false,
-            size: 2,
         };
         let scalar_origins = propagate_scalar_origins(
             &f_same,
@@ -4170,7 +4287,7 @@ mod tests {
         // Phase-2 verified local-scalar byte copy: `f_le` (plain byte ptr -> local u16) is
         // lowered inline to bitwise LE loads/stores by `ptr.rs` + `intrinsics.rs`, so it must be
         // excluded from `scalar_byte_views` and allow `elide_scale_scalar = true`.
-        let (raw_le, scalar_le) = analyze_func(
+        let le_hazards = analyze_func(
             &dummy_link,
             &f_le,
             &interns,
@@ -4178,9 +4295,9 @@ mod tests {
             &empty_std,
             false,
         );
-        assert!(!raw_le);
+        assert!(!le_hazards.raw_byte_derefs);
         assert!(
-            !scalar_le,
+            !le_hazards.scalar_byte_views,
             "verified local_scalar_byte_copy must be excluded from scalar_byte_views in Phase 2"
         );
     }
@@ -4208,7 +4325,7 @@ mod tests {
             0,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             Some((false, 8)),
@@ -4217,7 +4334,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             Some((false, 64)),
@@ -4226,7 +4343,7 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             Some((false, 32)),
@@ -4245,9 +4362,12 @@ mod tests {
                 None,
             ));
         }
-        interns
-            .types
-            .insert(make_desc(7, TypeKind::Float { bits: 64 }, 8, None));
+        interns.types.insert(make_desc(
+            7,
+            TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            8,
+            None,
+        ));
 
         let dummy_link = LinkItem {
             name: JsName::new("zmij_store".to_owned()),
@@ -4270,7 +4390,6 @@ mod tests {
         let mut f_partial = make_func(
             vec![t_u8_mut_ptr, t_u64, t_u64_ptr, t_u8_ptr, t_u32],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![
                     op(None, OpKind::CellAlloc(CellId(0))),
@@ -4327,7 +4446,7 @@ mod tests {
         assert_eq!(hits[0].width, 8);
         assert_eq!(hits[0].copy_count, 5);
         assert_eq!(hits[0].bits, 64);
-        let (raw_p, scalar_p) = analyze_func(
+        let partial_hazards = analyze_func(
             &dummy_link,
             &f_partial,
             &interns,
@@ -4335,7 +4454,7 @@ mod tests {
             &BTreeSet::new(),
             false,
         );
-        assert!(!raw_p && !scalar_p);
+        assert!(!partial_hazards.raw_byte_derefs && !partial_hazards.scalar_byte_views);
 
         // 2. Fail-closed: `copy_count = 0` or `9` (> width) MUST be rejected.
         for bad in [0u128, 9u128] {
@@ -4357,7 +4476,6 @@ mod tests {
         let mut f_partial_load = make_func(
             vec![t_u8_ptr, t_u64_mut_ptr, t_u8_mut_ptr, t_u32],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     op(None, OpKind::CellAlloc(CellId(0))),
@@ -4468,7 +4586,6 @@ mod tests {
         let mut f_float = make_func(
             vec![t_u8_mut_ptr, t_f64, t_f64_ptr, t_u8_ptr, t_u32],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
                 plain_ops: vec![
                     op(None, OpKind::CellAlloc(CellId(0))),
@@ -4529,43 +4646,54 @@ mod tests {
         assert!(intrinsic_never_uses_fallback("read_via_copy"));
         assert!(!intrinsic_never_uses_fallback("unknown_fallback_intrinsic"));
 
-        let make_link = |name: &str, crate_name: &str, debug_path: &str, crate_id: u64| {
-            let mut item = LinkItem {
-                name: JsName::new(name.to_owned()),
-                kind: rcgjs_object::item::ItemKind::Fn,
-                js: String::new(),
-                refs: BTreeSet::new(),
-                zombies: Vec::new(),
-                linkage: rcgjs_object::item::Linkage::internal(),
-                debug_path: debug_path.to_owned(),
-                crate_name: crate_name.to_owned(),
-                order: None,
-                map: rcgjs_object::object::ItemMap::default(),
-                dts: None,
-                optimization: rcgjs_object::item::OptimizationInfo::default(),
-                allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
-                jir: rcgjs_object::item::LinkJir::default(),
-            };
-            item.jir.body = Some(rcgjs_object::jir::semantic::Body {
-                item: rcgjs_object::jir::semantic::ItemId {
-                    definition: DefinitionId {
-                        crate_id,
-                        local_hash: 1,
+        let make_link = |name: &str, crate_name: &str, debug_path: &str, crate_id: u64| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: rcgjs_object::item::ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: rcgjs_object::item::Linkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: crate_name.to_owned(),
+            order: None,
+            map: rcgjs_object::object::ItemMap::default(),
+            dts: None,
+            optimization: rcgjs_object::item::OptimizationInfo::default(),
+            allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
+            jir: {
+                let body = rcgjs_object::jir::semantic::Body::Function(
+                    rcgjs_object::jir::semantic::FnBody {
+                        item: rcgjs_object::jir::semantic::ItemId {
+                            definition: DefinitionId {
+                                crate_id,
+                                local_hash: 1,
+                            },
+                            instantiation: 1,
+                        },
+                        locals: rcgjs_object::index_vec::IndexVec::new(),
+                        blocks: rcgjs_object::index_vec::IndexVec::new(),
+                        semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+                        signature: Signature {
+                            arguments: vec![],
+                            result: TypeId(0),
+                            abi: AbiSignature::default(),
+                        },
                     },
-                    instantiation: 1,
-                },
-                kind: rcgjs_object::jir::semantic::BodyKind::Function {
-                    locals: rcgjs_object::index_vec::IndexVec::new(),
-                    blocks: rcgjs_object::index_vec::IndexVec::new(),
-                },
-                semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
-                signature: Signature {
-                    arguments: vec![],
-                    result: TypeId(0),
-                    abi: AbiSignature::default(),
-                },
-            });
-            item
+                );
+                let summary = rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+                    JsName::from(name),
+                    Some(body.item()),
+                );
+                rcgjs_object::item::LinkJir::from_decoded(
+                    summary,
+                    body,
+                    rcgjs_object::jir::origin::OriginTable::empty(
+                        rcgjs_object::jir::interns::StrId(0),
+                    ),
+                    std::sync::Arc::new(Interns::default()),
+                    crate::opts::StrRepr::Bytes,
+                )
+            },
         };
 
         let std_ids = BTreeSet::from([42u64]);
@@ -4617,7 +4745,6 @@ mod tests {
         let f_native = make_func(
             vec![],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![],
                 plain_ops: vec![op(
                     None,
@@ -4635,7 +4762,6 @@ mod tests {
         let f_unknown = make_func(
             vec![],
             vec![RBlock {
-                id: RBlockId(0),
                 params: vec![],
                 plain_ops: vec![op(
                     None,
@@ -4678,7 +4804,6 @@ mod tests {
             Ok(make_func(
                 vec![],
                 vec![RBlock {
-                    id: RBlockId(0),
                     params: vec![],
                     plain_ops: vec![],
                     term: RTerm::Return(None),

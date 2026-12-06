@@ -46,6 +46,8 @@
 
 mod lexer;
 
+use std::ops::Range;
+
 use mires_marker_abi::block;
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
@@ -131,12 +133,16 @@ impl Js {
 
         let mut builder = SourceBuilder::new();
         builder.write_tokens(input)?;
-        lexer::validate(&builder.out, &builder.slot_ranges)
-            .map_err(|why| syn::Error::new(span, why))?;
+        let slot_ranges: Vec<Range<usize>> = builder
+            .slots
+            .iter()
+            .map(|slot| slot.range.clone())
+            .collect();
+        lexer::validate(&builder.out, &slot_ranges).map_err(|why| syn::Error::new(span, why))?;
 
         Ok(Self {
             source: builder.out,
-            captures: builder.captures,
+            captures: builder.slots.into_iter().map(|slot| slot.expr).collect(),
         })
     }
 
@@ -301,6 +307,12 @@ fn is_hole_at(tokens: &[TokenTree], index: usize) -> bool {
     )
 }
 
+/// One captured `#{expr}` hole paired with the byte range of its emitted `_$jsN` slot in `out`.
+struct CaptureSlot {
+    expr: syn::Expr,
+    range: Range<usize>,
+}
+
 /// Reconstructs JavaScript source text from Rust tokens while substituting every explicit
 /// `#{expr}` hole with its ordered slot name (`_$js0`, `_$js1`, ...).
 ///
@@ -310,8 +322,7 @@ fn is_hole_at(tokens: &[TokenTree], index: usize) -> bool {
 /// space before `#{expr}`, whereas a preceding word does (`return #{x}` -> `return _$js0`).
 struct SourceBuilder {
     out: String,
-    captures: Vec<syn::Expr>,
-    slot_ranges: Vec<(usize, usize)>,
+    slots: Vec<CaptureSlot>,
     word: bool,
 }
 
@@ -319,8 +330,7 @@ impl SourceBuilder {
     fn new() -> Self {
         Self {
             out: String::new(),
-            captures: Vec::new(),
-            slot_ranges: Vec::new(),
+            slots: Vec::new(),
             word: false,
         }
     }
@@ -337,11 +347,13 @@ impl SourceBuilder {
             self.out.push(' ');
         }
         let slot_start = self.out.len();
-        let slot = block::slot_name(self.captures.len());
+        let slot = block::slot_name(self.slots.len());
         self.out.push_str(&slot);
         let slot_end = self.out.len();
-        self.slot_ranges.push((slot_start, slot_end));
-        self.captures.push(expr);
+        self.slots.push(CaptureSlot {
+            expr,
+            range: slot_start..slot_end,
+        });
         self.word = true;
         Ok(())
     }

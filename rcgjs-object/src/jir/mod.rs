@@ -40,7 +40,8 @@ mod tests;
 /// | 28 | Wave 2 boundary unifications: `BodySemantic::{JsMarshalToJs, JsMarshalFromJs}` for compiler-driven `MarshalPool` intrinsics (`mires::marshal_to_js` / `marshal_from_js`) and `TypeMeta::tag_key` for custom enum discriminant tag keys (`#[js_export(tag = "...")]`). |
 /// | 29 | Wave 4 boundary & codec convergence: `BoundaryKind::{JsObject, HostBox, DisposableCallback}`, `BodySemantic::{JsCodecToJs, JsCodecFromJs}` for `#[derive(ToJs, FromJs)]` lowering through `MarshalPool`, and `Interns::export_schemas` carrying per-ADT variant renames, field renames, and `skip`/`default`/`skip_if_none` metadata with resolved `Default::default` references. |
 /// | 30 | Core IR type-level invariants & dead-schema cleanup: private-backed `InternPool<Id, T>` with automatic index rebuild on deserialization, removal of dead third-party `RepresentationCandidate::{LinkedHashMap, IndexMap, IndexSet, MapIter}` and dead `Decline::Cost` / `OpClass::Template`, `SpillSlot(NonZeroU32)`, and removal of dead JIR-R `Carrier` and `OpKind::{Materialize, Convert}` variants. |
-pub const JIR_SCHEMA: u16 = 30;
+/// | 31 | Wave C3 semantic wire tightening & canonical identities: structured `Body::{Function, Static, Vtable}` sum type with `VtableBody` 3-slot header (`drop_in_place`, `size`, `NonZeroU64` `align`, `methods: Vec<VtableMethod>`), dropped redundant `Local::id`/`BasicBlock::id`, folded `CallSemantic::Host(HostPayload)` and `Callee::Indirect { function, signature }`, unified `DirectItemRef` & `StaticRef`, dedicated `ConstTree::ConstSlot`, `StaticPath = NonEmpty<StaticStep>`, and canonical `BodySemantic::{DropGlue { ty, loop_bound }, StdContainerDrop}` + `StandardOperation::{TypeIdEq, TypeIdPartialEq, TypeIdPartialNe}`. |
+pub const JIR_SCHEMA: u16 = 31;
 
 use serde::{Deserialize, Serialize};
 
@@ -61,13 +62,17 @@ pub use origin::{
     CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
 };
 pub use semantic::{
-    Body, BodyKind, Call, Callee, DefinitionId, DirectItemRef, InlineHint, ItemId, TypeId,
+    Body, Call, Callee, DefinitionId, DirectItemRef, DropGlueLoop, FnBody, InlineHint, ItemId,
+    NonEmpty, StaticBody, StaticPath, StaticRef, TypeId, VtableBody, VtableMethod,
 };
 pub use summary::{
-    Availability, ItemClass, ItemSummary, PhysicalSummary, PhysicalSummaryValidation, SemanticKey,
+    ArgOrigin, ItemClass, ItemSummary, MutabilityFacts, PhysicalSummary, PhysicalSummaryValidation,
+    SemanticKey, SequenceShape, SummaryPayload, ValidatedPhysicalSummary,
 };
 pub use types::{
-    BoundaryKind, ExportFieldSchema, ExportSchema, SigDescriptor, SigTable, TypeDescriptor,
-    TypeTable,
+    AdtKind, AdtMeta, BoundaryKind, CoroutineDesc, DropKind, EnumRepr, EnumTagLayout,
+    ExportFieldDefault, ExportFieldPolicy, ExportSchema, FloatWidth, IntWidth, LayoutShape,
+    SavedLocal, SavedLocalId, SigDescriptor, SigTable, SpecializedEnumRepr, TypeDescriptor,
+    TypeTable, WireEnumRepr,
 };
 pub use verify::{VerifyError, VerifyErrorKind};

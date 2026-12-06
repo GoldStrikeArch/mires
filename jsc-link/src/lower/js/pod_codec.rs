@@ -8,13 +8,15 @@
 
 use std::collections::BTreeMap;
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldDescriptor, FieldKey, IntRepr, Niche, NominalForm, TypeId, TypeKind, TypeTable,
-    VariantDescriptor,
+    AdtKind, EnumRepr, EnumTagLayout, FieldDescriptor, FieldKey, FloatWidth, IntWidth, Niche,
+    TypeId, TypeKind, TypeTable, VariantDescriptor,
 };
 
+use super::ast_util::rt_member_expr;
 use super::unsize::POINTER_BITS;
 use super::{value, JsCx};
 
@@ -114,13 +116,27 @@ pub(crate) enum PodNode {
     },
 }
 
-/// Controls which leaf kinds are accepted by [`classify_pod`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PodPolicy {
-    /// Allow thin pointers (`*const T`, `*mut T`, `fn(...)`, `&T` when packing) as 32-bit words.
-    pub allow_thin_ptr: bool,
-    /// Require that every thin pointer can be unpacked from raw bytes (forbids references).
-    pub for_unpack: bool,
+/// Controls which thin-pointer leaf kinds are accepted by [`classify_pod`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ThinPtrPolicy {
+    /// Reject all pointers and references (strict pure-data POD).
+    Forbid,
+    /// Allow thin raw pointers and `fn(...)` pointers (safe to both pack and unpack as 32-bit
+    /// addresses; forbids `&T`/`&mut T` references).
+    RawAndFnOnly,
+    /// Allow thin raw pointers, `fn(...)` pointers, and `&T`/`&mut T` references (valid for
+    /// packing or `raw_eq`, never for unpacking raw bytes into references).
+    AllowRefsForPack,
+}
+
+impl ThinPtrPolicy {
+    const fn allows_raw_or_fn(self) -> bool {
+        matches!(self, Self::RawAndFnOnly | Self::AllowRefsForPack)
+    }
+
+    const fn allows_refs(self) -> bool {
+        matches!(self, Self::AllowRefsForPack)
+    }
 }
 
 impl PodNode {
@@ -208,12 +224,15 @@ fn niche_field_offset_and_width_at(
             TypeKind::Pattern(base) => StepFields::Single(*base),
             TypeKind::Array { element, length } => StepFields::Array(*element, *length),
             TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants: inner_variants,
-                niche: inner_niche,
+                kind:
+                    AdtKind::Enum {
+                        variants: inner_variants,
+                        tag_layout,
+                        ..
+                    },
                 ..
             } => {
-                if let Some(inner_niche) = inner_niche {
+                if let EnumTagLayout::Niche(inner_niche) = tag_layout {
                     StepFields::Fields(
                         inner_variants
                             .get(inner_niche.untagged_variant as usize)
@@ -230,17 +249,24 @@ fn niche_field_offset_and_width_at(
                 }
             }
             TypeKind::Adt {
-                variants: inner_variants,
+                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
                 ..
-            } => StepFields::Fields(inner_variants.first().map_or(&[], |v| v.fields.as_slice())),
+            } => StepFields::Fields(fields.as_slice()),
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            } => StepFields::Fields(&[]),
             _ => StepFields::Fields(&desc.js.fields),
         };
     }
     let leaf = leaf_ty?;
     if let Some(TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants: inner_variants,
-        niche: Some(inner_niche),
+        kind:
+            AdtKind::Enum {
+                variants: inner_variants,
+                tag_layout: EnumTagLayout::Niche(inner_niche),
+                ..
+            },
         ..
     }) = value::kind(table, table.peeled(leaf))
     {
@@ -259,7 +285,7 @@ pub(crate) fn classify_pod(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
-    policy: PodPolicy,
+    policy: ThinPtrPolicy,
 ) -> Option<PodNode> {
     classify_pod_at(table, interns, ty, policy, 0)
 }
@@ -268,7 +294,7 @@ fn classify_pod_at(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
-    policy: PodPolicy,
+    policy: ThinPtrPolicy,
     depth: usize,
 ) -> Option<PodNode> {
     if depth >= MAX_POD_DEPTH {
@@ -276,16 +302,16 @@ fn classify_pod_at(
     }
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if !desc.layout.sized {
+    if !desc.layout.is_sized() {
         return None;
     }
-    if desc.layout.zst {
+    if desc.layout.is_zst() {
         return Some(PodNode::Zst);
     }
-    let total_size = desc.layout.size?;
+    let total_size = desc.layout.size()?;
 
     // Never reinterpret a type whose JS shape may be replaced by a native host/typed carrier.
-    if desc.meta.candidate.is_special_repr() {
+    if desc.candidate().is_special_repr() {
         return None;
     }
 
@@ -297,10 +323,10 @@ fn classify_pod_at(
     match &desc.kind {
         TypeKind::Bool => Some(PodNode::Scalar(PodScalar::Bool)),
         TypeKind::Char => Some(PodNode::Scalar(PodScalar::Char)),
-        TypeKind::Float { bits } if matches!(*bits, 32 | 64) => {
-            Some(PodNode::Scalar(PodScalar::Float { bits: *bits }))
+        TypeKind::Float(width @ (FloatWidth::F32 | FloatWidth::F64)) => {
+            Some(PodNode::Scalar(PodScalar::Float { bits: width.bits() }))
         }
-        TypeKind::FnPtr { .. } if policy.allow_thin_ptr && total_size == 4 => {
+        TypeKind::FnPtr { .. } if policy.allows_raw_or_fn() && total_size == 4 => {
             Some(PodNode::Scalar(PodScalar::ThinPtr {
                 ty: peeled,
                 pointee: None,
@@ -308,9 +334,9 @@ fn classify_pod_at(
             }))
         }
         TypeKind::RawPointer { pointee, .. }
-            if policy.allow_thin_ptr
+            if policy.allows_raw_or_fn()
                 && total_size == 4
-                && table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+                && table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some(PodNode::Scalar(PodScalar::ThinPtr {
                 ty: peeled,
@@ -319,10 +345,9 @@ fn classify_pod_at(
             }))
         }
         TypeKind::Reference { pointee, .. }
-            if policy.allow_thin_ptr
-                && !policy.for_unpack
+            if policy.allows_refs()
                 && total_size == 4
-                && table.get(*pointee).is_some_and(|d| d.layout.sized) =>
+                && table.get(*pointee).is_some_and(|d| d.layout.is_sized()) =>
         {
             Some(PodNode::Scalar(PodScalar::ThinPtr {
                 ty: peeled,
@@ -375,16 +400,14 @@ fn classify_pod_at(
             })
         }
         TypeKind::Adt {
-            form: NominalForm::Struct,
-            variants,
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
             ..
         } => {
-            let [variant] = variants.as_slice() else {
-                return None;
-            };
-            let mut fields = Vec::with_capacity(variant.fields.len());
+            let mut fields = Vec::with_capacity(sfields.len());
             let mut zst_keys = Vec::new();
-            for fdesc in &variant.fields {
+            for fdesc in sfields {
                 let key = value::key_name(interns, fdesc.key)?;
                 if table.is_zst(fdesc.ty) {
                     zst_keys.push(key);
@@ -404,44 +427,51 @@ fn classify_pod_at(
             Some(PodNode::Struct { zst_keys, fields })
         }
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            niche,
+            kind:
+                AdtKind::Enum {
+                    variants,
+                    tag_layout,
+                    ..
+                },
             ..
         } => {
-            if let Some(EnumRepr::Number { bits, signed }) = desc.js.enum_repr {
-                if matches!(bits, 8 | 16 | 32 | 64 | 128) && u64::from(bits / 8) == total_size {
-                    return Some(PodNode::Scalar(PodScalar::NumberEnum { signed, bits }));
+            let enum_repr = table.enum_repr(peeled);
+            if let Some(EnumRepr::Number { width, signed }) = enum_repr {
+                if u64::from(width.bytes()) == total_size {
+                    return Some(PodNode::Scalar(PodScalar::NumberEnum {
+                        signed,
+                        bits: width.bits(),
+                    }));
                 }
             }
             // Fieldless enum with physical direct tags on every variant.
-            if let Some(EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }) =
-                desc.js.enum_repr
+            if let (
+                Some(EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }),
+                EnumTagLayout::Direct(tag_width),
+            ) = (enum_repr, tag_layout)
             {
-                if !variants.is_empty() && variants.iter().all(|v| v.physical_tag.is_some()) {
-                    let tag_bytes = variants[0].physical_tag?.bytes;
-                    if matches!(tag_bytes, 1 | 2 | 4)
-                        && u64::from(tag_bytes) == total_size
-                        && variants
-                            .iter()
-                            .all(|v| v.physical_tag.is_some_and(|t| t.bytes == tag_bytes))
-                    {
-                        let entries = variants
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| (i as u32, v.physical_tag.unwrap().bits))
-                            .collect();
-                        return Some(PodNode::FieldlessEnum {
-                            ty: peeled,
-                            tag_bytes,
-                            variants: entries,
-                        });
-                    }
+                let tag_bytes = tag_width.bytes();
+                if !variants.is_empty()
+                    && matches!(tag_bytes, 1 | 2 | 4)
+                    && u64::from(tag_bytes) == total_size
+                {
+                    let entries = variants
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| (i as u32, tag_width.truncate(v.logical_discr as u128)))
+                        .collect();
+                    return Some(PodNode::FieldlessEnum {
+                        ty: peeled,
+                        tag_bytes,
+                        variants: entries,
+                    });
                 }
             }
             // Niche-encoded enum with ZST niche variants and one or more non-ZST POD payload fields.
-            let niche = niche.as_ref()?;
-            let repr = desc.js.enum_repr?;
+            let EnumTagLayout::Niche(niche) = tag_layout else {
+                return None;
+            };
+            let repr = enum_repr?;
             let (niche_offset, niche_bits) = niche_field_offset_and_width(table, variants, niche)?;
             if niche_offset.checked_add(u64::from(niche_bits / 8))? > total_size {
                 return None;
@@ -628,13 +658,13 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                 let arr = self.bind_if_needed("pa", val, stmts);
                 let idx_name = self.fresh("i");
                 let idx = jsast::id(idx_name.clone());
-                stmts.push(jsast::let_(idx_name, jsast::num(0)));
+                stmts.push(jsast::let_(idx_name.clone(), jsast::num(0)));
                 let mut body = Vec::new();
                 let elem_off = off.add_scaled(idx.clone(), *elem_size);
                 self.emit_pack(&mut body, &elem_off, elem, jsast::index(arr, idx.clone()));
                 body.push(jsast::expr_stmt(jsast::compound_assign(
                     CompoundOp::Add,
-                    idx.clone(),
+                    jsast::AssignTarget::ident(idx_name),
                     jsast::num(1),
                 )));
                 stmts.push(jsast::while_(
@@ -847,17 +877,17 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                     arr_name,
                     jsast::new(jsast::id("Array"), vec![jsast::num(*length as f64)]),
                 ));
-                stmts.push(jsast::let_(idx_name, jsast::num(0)));
+                stmts.push(jsast::let_(idx_name.clone(), jsast::num(0)));
                 let mut body = Vec::new();
                 let elem_off = off.add_scaled(idx.clone(), *elem_size);
                 let val = self.emit_unpack(&mut body, &elem_off, elem);
                 body.push(jsast::assign_stmt(
-                    jsast::index(arr.clone(), idx.clone()),
+                    jsast::AssignTarget::index(arr.clone(), idx.clone()),
                     val,
                 ));
                 body.push(jsast::expr_stmt(jsast::compound_assign(
                     CompoundOp::Add,
-                    idx.clone(),
+                    jsast::AssignTarget::ident(idx_name),
                     jsast::num(1),
                 )));
                 stmts.push(jsast::while_(
@@ -1017,7 +1047,10 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                         obj
                     }
                 };
-                else_stmts.push(jsast::assign_stmt(jsast::id(res_name.clone()), filled));
+                else_stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(res_name.clone()),
+                    filled,
+                ));
 
                 let mut cur = else_stmts;
                 for &(vi, raw_bits) in niche_variants.iter().rev() {
@@ -1034,7 +1067,10 @@ impl<'a, 'b> CodecGen<'a, 'b> {
                     let test = jsast::binary(BinOp::StrictEq, tag_var.clone(), raw_lit);
                     cur = vec![jsast::if_else(
                         test,
-                        vec![jsast::assign_stmt(jsast::id(res_name.clone()), empty)],
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(res_name.clone()),
+                            empty,
+                        )],
                         cur,
                     )];
                 }
@@ -1163,29 +1199,23 @@ pub(crate) fn pod_transmute_arrow(
     if size == 0 || value::size_of(table, to_ty) != Some(size) {
         return None;
     }
-    let from_node = classify_pod(
-        table,
-        cx.interns,
-        from_ty,
-        PodPolicy {
-            allow_thin_ptr,
-            for_unpack: false,
-        },
-    )?;
-    let to_node = classify_pod(
-        table,
-        cx.interns,
-        to_ty,
-        PodPolicy {
-            allow_thin_ptr,
-            for_unpack: true,
-        },
-    )?;
+    let from_policy = if allow_thin_ptr {
+        ThinPtrPolicy::AllowRefsForPack
+    } else {
+        ThinPtrPolicy::Forbid
+    };
+    let to_policy = if allow_thin_ptr {
+        ThinPtrPolicy::RawAndFnOnly
+    } else {
+        ThinPtrPolicy::Forbid
+    };
+    let from_node = classify_pod(table, cx.interns, from_ty, from_policy)?;
+    let to_node = classify_pod(table, cx.interns, to_ty, to_policy)?;
     let mut gen = CodecGen::new(cx);
     let mut body = Vec::new();
     let dv_init =
         if cx.opts.is_optimized() && size <= 64 && pod_node_dense_size(&from_node) == Some(size) {
-            jsast::member(jsast::id("__rt"), "_pod_dv")
+            rt_member_expr(ShimHelper::PodDv)
         } else {
             jsast::new(
                 jsast::id("DataView"),
@@ -1218,15 +1248,7 @@ pub(crate) fn pod_pack_unpack_arrows(cx: &JsCx<'_>, ty: TypeId) -> Option<(Expr,
     if size <= 1 {
         return None;
     }
-    let node = classify_pod(
-        table,
-        cx.interns,
-        peeled,
-        PodPolicy {
-            allow_thin_ptr: false,
-            for_unpack: true,
-        },
-    )?;
+    let node = classify_pod(table, cx.interns, peeled, ThinPtrPolicy::Forbid)?;
     if matches!(node, PodNode::Zst) {
         return None;
     }
@@ -1302,16 +1324,13 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
                     if cx.opts.is_optimized() {
                         jsast::seq(vec![
                             jsast::assign(
-                                jsast::index(
-                                    jsast::member(jsast::id("__rt"), "_bc_f32"),
+                                jsast::AssignTarget::index(
+                                    rt_member_expr(ShimHelper::BcF32),
                                     jsast::num(0),
                                 ),
                                 v,
                             ),
-                            jsast::index(
-                                jsast::member(jsast::id("__rt"), "_bc_u32"),
-                                jsast::num(0),
-                            ),
+                            jsast::index(rt_member_expr(ShimHelper::BcU32), jsast::num(0)),
                         ])
                     } else {
                         let src = jsast::method_call(jsast::id("Float32Array"), "of", vec![v]);
@@ -1331,10 +1350,9 @@ fn emit_raw_eq_node(cx: &JsCx<'_>, node: &PodNode, lhs: Expr, rhs: Expr, depth: 
                 let lo_name = format!("$lo{depth}");
                 let hi_name = format!("$hi{depth}");
                 let f64_slot =
-                    || jsast::index(jsast::member(jsast::id("__rt"), "_bc_f64"), jsast::num(0));
-                let i32_slot = |idx: f64| {
-                    jsast::index(jsast::member(jsast::id("__rt"), "_bc_i32"), jsast::num(idx))
-                };
+                    || jsast::AssignTarget::index(rt_member_expr(ShimHelper::BcF64), jsast::num(0));
+                let i32_slot =
+                    |idx: f64| jsast::index(rt_member_expr(ShimHelper::BcI32), jsast::num(idx));
                 let body = vec![
                     jsast::assign_stmt(f64_slot(), jsast::id(l_param.clone())),
                     jsast::const_(lo_name.clone(), i32_slot(0.0)),
@@ -1537,8 +1555,8 @@ pub(crate) fn niche_scalar_bits(table: &TypeTable, ty: TypeId) -> Option<u32> {
     if let Some((_, bits)) = table.int_info(peeled) {
         return Some(bits);
     }
-    if let Some(EnumRepr::Number { bits, .. }) = table.enum_repr(peeled) {
-        return Some(bits);
+    if let Some(EnumRepr::Number { width, .. }) = table.enum_repr(peeled) {
+        return Some(width.bits());
     }
     match value::kind(table, peeled)? {
         TypeKind::Char => Some(POINTER_BITS),
@@ -1553,15 +1571,10 @@ pub(crate) fn niche_scalar_literal(table: &TypeTable, ty: TypeId, raw_bits: u128
     if let Some(lit) = value::int_literal(table, peeled, raw_bits) {
         return Some(lit);
     }
-    if let Some(EnumRepr::Number { bits, signed }) = table.enum_repr(peeled) {
-        let repr = if bits > 32 {
-            IntRepr::BigInt
-        } else {
-            IntRepr::Number
-        };
+    if let Some(EnumRepr::Number { width, signed }) = table.enum_repr(peeled) {
         return Some(value::signed_literal(
-            repr,
-            value::resign(signed, bits, raw_bits),
+            width.int_repr(),
+            value::resign(signed, width.bits(), raw_bits),
         ));
     }
     match value::kind(table, peeled)? {
@@ -1643,51 +1656,57 @@ impl<'a> PodByteDagBuilder<'a> {
             return Some(id);
         }
         let desc = self.table.get(peeled)?;
-        if !desc.layout.sized || desc.layout.zst {
+        if !desc.layout.is_sized() || desc.layout.is_zst() {
             return None;
         }
-        if desc.meta.candidate.is_special_repr() {
+        if desc.candidate().is_special_repr() {
             return None;
         }
-        let total_size = desc.layout.size?;
+        let total_size = desc.layout.size()?;
         if total_size == 0 {
             return None;
         }
         match &desc.kind {
-            TypeKind::Integer { signed, bits: 8 } => {
+            TypeKind::Integer {
+                signed,
+                width: IntWidth::W8,
+            } => {
                 self.has_byte_leaf = true;
                 self.push_node(peeled, jsast::num(if *signed { 1 } else { 0 }))
             }
-            TypeKind::Integer {
-                signed,
-                bits: bits @ (16 | 32 | 64 | 128),
-            } => {
+            TypeKind::Integer { signed, width } => {
                 self.has_wide_scalar_leaf = true;
-                let tag = match (signed, bits) {
-                    (false, 16) => "u16",
-                    (true, 16) => "i16",
-                    (false, 32) => "u32",
-                    (true, 32) => "i32",
-                    (false, 64) => "u64",
-                    (true, 64) => "i64",
-                    (false, 128) => "u128",
-                    (true, 128) => "i128",
-                    _ => return None,
+                let tag = match (signed, width) {
+                    (false, IntWidth::W16) => "u16",
+                    (true, IntWidth::W16) => "i16",
+                    (false, IntWidth::W32) => "u32",
+                    (true, IntWidth::W32) => "i32",
+                    (false, IntWidth::W64) => "u64",
+                    (true, IntWidth::W64) => "i64",
+                    (false, IntWidth::W128) => "u128",
+                    (true, IntWidth::W128) => "i128",
+                    (_, IntWidth::W8) => return None,
                 };
                 self.push_node(peeled, jsast::string(tag))
             }
-            TypeKind::Float {
-                bits: bits @ (32 | 64),
-            } => {
+            TypeKind::Float(width @ (FloatWidth::F32 | FloatWidth::F64)) => {
                 self.has_wide_scalar_leaf = true;
-                let tag = if *bits == 32 { "f32" } else { "f64" };
+                let tag = if *width == FloatWidth::F32 {
+                    "f32"
+                } else {
+                    "f64"
+                };
                 self.push_node(peeled, jsast::string(tag))
             }
             TypeKind::Adt {
-                form: NominalForm::Enum,
+                kind: AdtKind::Enum { .. },
                 ..
             } if total_size == 1 && !self.table.is_indirect(peeled) => {
-                if let Some(EnumRepr::Number { signed, bits: 8 }) = self.table.enum_repr(peeled) {
+                if let Some(EnumRepr::Number {
+                    signed,
+                    width: IntWidth::W8,
+                }) = self.table.enum_repr(peeled)
+                {
                     self.has_byte_leaf = true;
                     self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }))
                 } else {
@@ -1752,16 +1771,12 @@ impl<'a> PodByteDagBuilder<'a> {
                 self.push_node(peeled, jsast::array(entries))
             }
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
             } => {
-                let [variant] = variants.as_slice() else {
-                    return None;
-                };
                 let mut zst_keys = Vec::new();
                 let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
-                for fdesc in &variant.fields {
+                for fdesc in fields {
                     let key = value::key_name(self.interns, fdesc.key)?;
                     if key == "__proto__" {
                         return None;
@@ -1814,22 +1829,22 @@ pub(crate) fn classify_pod_byte_dag(
 ) -> Option<(PodByteKind, u64, Expr)> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
-    if !desc.layout.sized || desc.layout.zst || !table.is_indirect(peeled) {
+    if !desc.layout.is_sized() || desc.layout.is_zst() || !table.is_indirect(peeled) {
         return None;
     }
-    if desc.meta.candidate.is_special_repr() {
+    if desc.candidate().is_special_repr() {
         return None;
     }
     if !matches!(
         desc.kind,
         TypeKind::Adt {
-            form: NominalForm::Struct,
+            kind: AdtKind::Struct { .. },
             ..
         } | TypeKind::Tuple(_)
     ) {
         return None;
     }
-    let total_size = desc.layout.size?;
+    let total_size = desc.layout.size()?;
     if total_size == 0 {
         return None;
     }
@@ -1884,11 +1899,11 @@ impl<'a> PodElemDagBuilder<'a> {
         require_array_like: bool,
     ) -> Self {
         let leaf_code = match value::kind(table, elem_ty) {
-            Some(TypeKind::Integer { bits, .. }) if *bits > 32 => 3,
-            Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Char) => 0,
+            Some(TypeKind::Integer { width, .. }) if width.bits() > 32 => 3,
+            Some(TypeKind::Integer { .. } | TypeKind::Float(..) | TypeKind::Char) => 0,
             Some(TypeKind::Bool) => 4,
             Some(TypeKind::Adt {
-                form: NominalForm::Enum,
+                kind: AdtKind::Enum { .. },
                 ..
             }) if matches!(table.enum_repr(elem_ty), Some(EnumRepr::Number { .. })) => 0,
             _ => 5,
@@ -1929,13 +1944,13 @@ impl<'a> PodElemDagBuilder<'a> {
             return self.push_node(peeled, jsast::num(f64::from(self.leaf_code)));
         }
         let desc = self.table.get(peeled)?;
-        if !desc.layout.sized || desc.layout.zst {
+        if !desc.layout.is_sized() || desc.layout.is_zst() {
             return None;
         }
-        if desc.meta.candidate.is_special_repr() {
+        if desc.candidate().is_special_repr() {
             return None;
         }
-        let total_size = desc.layout.size?;
+        let total_size = desc.layout.size()?;
         if total_size == 0 || !total_size.is_multiple_of(self.elem_size) {
             return None;
         }
@@ -2012,16 +2027,12 @@ impl<'a> PodElemDagBuilder<'a> {
                 self.push_node(peeled, jsast::array(entries))
             }
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
             } => {
-                let [variant] = variants.as_slice() else {
-                    return None;
-                };
                 let mut zst_keys = Vec::new();
                 let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
-                for fdesc in &variant.fields {
+                for fdesc in fields {
                     let key = value::key_name(self.interns, fdesc.key)?;
                     if key == "__proto__" {
                         return None;
@@ -2095,22 +2106,22 @@ pub(crate) fn classify_pod_elem_dag(
         return None;
     }
     let desc = table.get(agg)?;
-    if !desc.layout.sized || desc.layout.zst || !table.is_indirect(agg) {
+    if !desc.layout.is_sized() || desc.layout.is_zst() || !table.is_indirect(agg) {
         return None;
     }
-    if desc.meta.candidate.is_special_repr() {
+    if desc.candidate().is_special_repr() {
         return None;
     }
     if !matches!(
         desc.kind,
         TypeKind::Adt {
-            form: NominalForm::Struct,
+            kind: AdtKind::Struct { .. },
             ..
         } | TypeKind::Tuple(_)
     ) {
         return None;
     }
-    let total_size = desc.layout.size?;
+    let total_size = desc.layout.size()?;
     let elem_size = value::size_of(table, elem)?;
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
@@ -2138,10 +2149,13 @@ pub(crate) fn classify_nested_array_elem_dag(
         return None;
     }
     let desc = table.get(arr)?;
-    if !desc.layout.sized || desc.layout.zst || !matches!(desc.kind, TypeKind::Array { .. }) {
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || !matches!(desc.kind, TypeKind::Array { .. })
+    {
         return None;
     }
-    let total_size = desc.layout.size?;
+    let total_size = desc.layout.size()?;
     let elem_size = value::size_of(table, elem)?;
     if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
         return None;
@@ -2165,14 +2179,14 @@ pub(crate) fn classify_pod_elem_dag_auto(
     let mut cur = agg;
     for _ in 0..MAX_POD_DEPTH {
         let desc = table.get(cur)?;
-        if !desc.layout.sized || desc.layout.zst {
+        if !desc.layout.is_sized() || desc.layout.is_zst() {
             return None;
         }
-        if desc.meta.candidate.is_special_repr() {
+        if desc.candidate().is_special_repr() {
             return None;
         }
         if !table.is_indirect(cur) {
-            let elem_size = desc.layout.size?;
+            let elem_size = desc.layout.size()?;
             if elem_size <= 1 {
                 return None;
             }
@@ -2193,15 +2207,10 @@ pub(crate) fn classify_pod_elem_dag_auto(
                 cur = table.peeled(first.ty);
             }
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
             } => {
-                let [variant] = variants.as_slice() else {
-                    return None;
-                };
-                let first = variant
-                    .fields
+                let first = fields
                     .iter()
                     .filter(|f| !table.is_zst(f.ty))
                     .min_by_key(|f| f.offset)?;
@@ -2232,12 +2241,12 @@ pub(crate) fn classify_common_pod_elem_dags(
     let mut cur = from;
     for _ in 0..MAX_POD_DEPTH {
         let desc = table.get(cur)?;
-        if !desc.layout.sized || desc.layout.zst || desc.meta.candidate.is_special_repr() {
+        if !desc.layout.is_sized() || desc.layout.is_zst() || desc.candidate().is_special_repr() {
             return None;
         }
         if cur != from && cur != to {
             let skip_byte_scalar =
-                !table.is_indirect(cur) && desc.layout.size.is_some_and(|s| s <= 1);
+                !table.is_indirect(cur) && desc.layout.size().is_some_and(|s| s <= 1);
             if !skip_byte_scalar {
                 if let (Some((from_cnt, from_dag)), Some((to_cnt, to_dag))) = (
                     classify_pod_elem_dag(table, interns, from, cur, false),
@@ -2267,15 +2276,10 @@ pub(crate) fn classify_common_pod_elem_dags(
                 cur = table.peeled(first.ty);
             }
             TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
             } => {
-                let [variant] = variants.as_slice() else {
-                    return None;
-                };
-                let first = variant
-                    .fields
+                let first = fields
                     .iter()
                     .filter(|f| !table.is_zst(f.ty))
                     .min_by_key(|f| f.offset)?;
@@ -2293,8 +2297,8 @@ mod tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::DefinitionId;
     use rcgjs_object::jir::types::{
-        EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, Niche,
-        NominalForm, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, Niche, PointerForm,
+        TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
     };
     use rcgjs_object::opts::EcmaTarget;
 
@@ -2306,17 +2310,7 @@ mod tests {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.clamp(1, 8)),
-                sized: true,
-                zst: size == 0,
-                one_zst: size == 0,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.clamp(1, 8)).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2326,7 +2320,6 @@ mod tests {
                 peeled: tid,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2335,17 +2328,14 @@ mod tests {
     }
 
     fn mk_int(id: u128, signed: bool, bits: u32) -> TypeDescriptor {
-        let mut d = mk_base(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-        d.js.int = Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        });
-        d.js.byte_element = bits == 8;
+        let width = IntWidth::from_bits(bits).unwrap();
+        let mut d = mk_base(
+            id,
+            TypeKind::Integer { signed, width },
+            u64::from(width.bytes()),
+        );
+        d.js.int = Some(IntFacts { signed, width });
+        d.js.byte_element = width == IntWidth::W8;
         d
     }
 
@@ -2415,8 +2405,7 @@ mod tests {
                     local_hash: 1,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_pair,
                     fields: vec![
                         FieldDescriptor {
@@ -2430,12 +2419,8 @@ mod tests {
                             offset: 2,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         ));
@@ -2452,43 +2437,45 @@ mod tests {
                     local_hash: 2,
                 },
                 args: vec![char_ty],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_none,
-                        fields: vec![],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    },
-                    VariantDescriptor {
-                        name: s_some,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(k_0),
-                            ty: char_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    },
-                ],
-                niche: Some(Niche {
-                    untagged_variant: 1,
-                    niche_field: vec![0],
-                    niche_start: 0,
-                    valid_range: (1, 0x10_ffff),
-                }),
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: vec![],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(k_0),
+                                ty: char_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::Niche(Niche {
+                        untagged_variant: 1,
+                        niche_field: vec![0],
+                        niche_start: 0,
+                        valid_range: (1, 0x10_ffff),
+                    }),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
         );
-        opt.js.enum_repr = Some(EnumRepr::NullNiche {
-            none_variant: 0,
-            some_variant: 1,
-        });
+        opt.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         interns.intern_type(opt);
+        interns.types.set_specialized_enum_repr(
+            opt_nz_char,
+            rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            },
+        );
 
         let mut p = mk_base(
             12,
@@ -2519,8 +2506,7 @@ mod tests {
                     local_hash: 9,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_ident,
                     fields: vec![
                         FieldDescriptor {
@@ -2534,20 +2520,13 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
         ));
 
-        let strict = PodPolicy {
-            allow_thin_ptr: false,
-            for_unpack: true,
-        };
+        let strict = ThinPtrPolicy::Forbid;
         assert!(classify_pod(&interns.types, &interns, arr_u8_16, strict).is_some());
         assert!(classify_pod(&interns.types, &interns, arr_u16_8, strict).is_some());
         assert!(classify_pod(&interns.types, &interns, arr_nested, strict).is_some());
@@ -2558,10 +2537,7 @@ mod tests {
             &interns.types,
             &interns,
             ident_ty,
-            PodPolicy {
-                allow_thin_ptr: true,
-                for_unpack: true,
-            }
+            ThinPtrPolicy::RawAndFnOnly
         )
         .is_some());
         assert_eq!(niche_scalar_bits(&interns.types, char_ty), Some(32));
@@ -2632,16 +2608,11 @@ mod tests {
                         local_hash: id as u64,
                     },
                     args: vec![],
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: sname,
                         fields: fds,
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 size,
             );
@@ -2719,7 +2690,7 @@ mod tests {
     ) {
         use mires_jsast::jsast::Style;
         use rcgjs_object::jir::semantic::DefinitionId;
-        use rcgjs_object::jir::types::{FieldDescriptor, VariantDescriptor};
+        use rcgjs_object::jir::types::FieldDescriptor;
 
         let mut interns = Interns::default();
         let i32_ty = TypeId(1);
@@ -2745,14 +2716,18 @@ mod tests {
                     local_hash: 3,
                 },
                 args: vec![],
-                form: NominalForm::Enum,
-                variants: vec![],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             1,
         );
-        e8.js.enum_repr = Some(EnumRepr::Number {
-            bits: 8,
+        e8.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Number {
+            width: rcgjs_object::jir::types::IntWidth::W8,
             signed: false,
         });
         interns.intern_type(e8);
@@ -2765,14 +2740,18 @@ mod tests {
                     local_hash: 4,
                 },
                 args: vec![],
-                form: NominalForm::Enum,
-                variants: vec![],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             2,
         );
-        e16.js.enum_repr = Some(EnumRepr::Number {
-            bits: 16,
+        e16.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Number {
+            width: rcgjs_object::jir::types::IntWidth::W16,
             signed: false,
         });
         interns.intern_type(e16);
@@ -2799,16 +2778,11 @@ mod tests {
                         local_hash: id as u64,
                     },
                     args: vec![],
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: sname,
                         fields: fds,
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: vec![],
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
                 size,
             );
@@ -2915,13 +2889,10 @@ mod tests {
     fn optimized_pod_transmute_and_float_raw_eq_use_shared_scratch_views() {
         use crate::lower::js::ItemSummary;
         use crate::lower::plan::Plan;
-        use mires_jir_ssa::repr::{Func, RBlock, RBlockId, RTerm};
+        use mires_jir_ssa::repr::{Func, RBlock, RTerm};
         use rcgjs_object::index_vec::IndexVec;
-        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
         use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
-        use rcgjs_object::jir::ItemClass;
-        use rcgjs_object::object::BlobRef;
-        use rcgjs_object::opts::{OptimizerMode, Opts};
+        use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts};
 
         let mut interns = Interns::new();
         let u8_ty = TypeId(1);
@@ -2980,8 +2951,7 @@ mod tests {
                     local_hash: 50,
                 },
                 args: vec![],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_pad,
                     fields: vec![
                         FieldDescriptor {
@@ -2995,12 +2965,8 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: vec![],
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
         ));
@@ -3028,44 +2994,18 @@ mod tests {
             },
             values: IndexVec::new(),
             cells: IndexVec::new(),
-            params: Vec::new(),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: Vec::new(),
                 plain_ops: Vec::new(),
                 term: RTerm::Return(None),
             }]),
         };
         let plan = Plan::default();
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "f".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
-        let opt_opts = Opts {
-            optimizer: OptimizerMode::On,
-            ..Opts::default()
-        };
+        let summary = ItemSummary::synthetic_available(rcgjs_object::item::JsName::from("f"), None);
+        let opt_opts = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
+            ..LinkOpts::default()
+        });
         let cx_opt = JsCx::new(
             &func,
             &plan,

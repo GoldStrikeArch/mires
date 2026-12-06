@@ -1,11 +1,48 @@
 //! DOM Event types and removable event listener handles.
 
-use alloc::rc::Rc;
 use alloc::string::{String, ToString};
-use core::cell::Cell;
-use mires::{js_bindings, JsFn, JsValue};
+use mires::{js_bindings, DisposableCallback, JsFn, JsValue};
 
-use crate::dom::Element;
+use crate::canvas::HtmlCanvasElement;
+use crate::dom::{
+    Comment, Document, Element, HtmlFormElement, HtmlInputElement, HtmlSelectElement,
+    HtmlTextAreaElement, Node, Text,
+};
+use crate::window::Window;
+
+/// Browser objects capable of receiving DOM event listeners (`addEventListener` /
+/// `removeEventListener`).
+pub trait EventTarget: Copy {
+    /// Returns this event target erased as a [`JsValue`].
+    fn as_event_target(self) -> JsValue;
+}
+
+macro_rules! impl_event_target {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl EventTarget for $ty {
+                #[inline]
+                fn as_event_target(self) -> JsValue {
+                    self.as_value()
+                }
+            }
+        )*
+    };
+}
+
+impl_event_target!(
+    Window,
+    Document,
+    Node,
+    Text,
+    Comment,
+    Element,
+    HtmlInputElement,
+    HtmlTextAreaElement,
+    HtmlSelectElement,
+    HtmlFormElement,
+    HtmlCanvasElement,
+);
 
 js_bindings! {
     /// An opaque browser DOM `Event` handle.
@@ -220,86 +257,80 @@ fn is_instance_of(value: JsValue, ctor_name: &str) -> bool {
 struct DisposableListenerGuard {
     target: JsValue,
     event_type: String,
-    callback: JsFn<(Event,), ()>,
-    disposed: Cell<bool>,
-}
-
-impl DisposableListenerGuard {
-    fn dispose_now(&self) {
-        if self.disposed.replace(true) {
-            return;
-        }
-        target_remove_event_listener(self.target, &self.event_type, self.callback);
-        self.callback.dispose_handle();
-    }
+    disposable: DisposableCallback<(Event,), ()>,
 }
 
 impl Drop for DisposableListenerGuard {
     fn drop(&mut self) {
-        self.dispose_now();
+        target_remove_event_listener(self.target, &self.event_type, self.disposable.as_fn());
     }
+}
+
+enum ListenerInner {
+    Unmanaged {
+        target: JsValue,
+        event_type: String,
+        callback: JsFn<(Event,), ()>,
+    },
+    Disposable(DisposableListenerGuard),
 }
 
 /// Handle returned when attaching a DOM event listener via `.on(...)`, allowing explicit removal.
 ///
-/// Listeners created with [`EventListener::attach_disposable`] also detach and deterministically
-/// dispose their Rust closure captures when [`remove`](Self::remove) is called or when the last
-/// cloned handle is dropped.
-#[derive(Clone)]
+/// `EventListener` is uniquely owned (non-`Clone`). Listeners created with
+/// [`EventListener::attach_disposable`] automatically detach and deterministically dispose their
+/// Rust closure captures when [`remove`](Self::remove) is called or when the handle is dropped.
+#[must_use = "store the EventListener handle or call `.remove()` (disposable listeners detach immediately on drop)"]
 pub struct EventListener {
-    target: JsValue,
-    event_type: String,
-    callback: JsFn<(Event,), ()>,
-    disposable: Option<Rc<DisposableListenerGuard>>,
+    inner: ListenerInner,
 }
 
 impl EventListener {
-    pub(crate) fn attach(target: JsValue, event_type: &str, callback: JsFn<(Event,), ()>) -> Self {
+    pub(crate) fn attach(
+        target: impl EventTarget,
+        event_type: &str,
+        callback: JsFn<(Event,), ()>,
+    ) -> Self {
+        let target = target.as_event_target();
         target_add_event_listener(target, event_type, callback);
         Self {
-            target,
-            event_type: event_type.to_string(),
-            callback,
-            disposable: None,
+            inner: ListenerInner::Unmanaged {
+                target,
+                event_type: event_type.to_string(),
+                callback,
+            },
         }
     }
 
     /// Attaches a DOM event listener backed by a disposable JavaScript callback whose captured
     /// Rust closure is deterministically released when [`remove`](Self::remove) is called or when
-    /// the last cloned handle is dropped.
-    #[must_use]
+    /// the handle is dropped.
     pub fn attach_disposable(
-        target: JsValue,
+        target: impl EventTarget,
         event_type: &str,
         handler: impl FnMut(Event) + 'static,
     ) -> Self {
+        let target = target.as_event_target();
         let disposable = JsFn::<(Event,), ()>::new_disposable_mut(handler);
-        let callback = disposable.as_fn();
-        target_add_event_listener(target, event_type, callback);
-        let _ = disposable.forget();
-        let event_type = event_type.to_string();
-        let guard = Rc::new(DisposableListenerGuard {
-            target,
-            event_type: event_type.clone(),
-            callback,
-            disposed: Cell::new(false),
-        });
+        target_add_event_listener(target, event_type, disposable.as_fn());
         Self {
-            target,
-            event_type,
-            callback,
-            disposable: Some(guard),
+            inner: ListenerInner::Disposable(DisposableListenerGuard {
+                target,
+                event_type: event_type.to_string(),
+                disposable,
+            }),
         }
     }
 
     /// Attaches a non-`'static` DOM event listener for the synchronous duration of `scope`,
     /// removing it automatically before returning or unwinding.
     pub fn on_scoped<Out>(
-        target: JsValue,
+        target: impl EventTarget,
         event_type: &str,
         handler: impl FnMut(Event),
         scope: impl FnOnce() -> Out,
     ) -> Out {
+        let target = target.as_event_target();
         JsFn::<(Event,), ()>::with_scoped_mut(handler, |callback| {
             struct RemoveOnDrop<'a> {
                 target: JsValue,
@@ -324,16 +355,26 @@ impl EventListener {
     /// Returns the underlying typed JavaScript listener callback.
     #[must_use]
     pub fn callback(&self) -> JsFn<(Event,), ()> {
-        self.callback
+        match &self.inner {
+            ListenerInner::Unmanaged { callback, .. } => *callback,
+            ListenerInner::Disposable(guard) => guard.disposable.as_fn(),
+        }
     }
 
     /// Removes this listener from its target (`target.removeEventListener(type, listener)`),
     /// disposing its closure captures if attached via [`attach_disposable`](Self::attach_disposable).
     pub fn remove(self) {
-        if let Some(guard) = &self.disposable {
-            guard.dispose_now();
-        } else {
-            target_remove_event_listener(self.target, &self.event_type, self.callback);
+        match self.inner {
+            ListenerInner::Unmanaged {
+                target,
+                event_type,
+                callback,
+            } => {
+                target_remove_event_listener(target, &event_type, callback);
+            }
+            ListenerInner::Disposable(guard) => {
+                drop(guard);
+            }
         }
     }
 }
@@ -341,7 +382,7 @@ impl EventListener {
 /// Attaches a non-`'static` DOM event listener for the synchronous duration of `scope`, removing it
 /// automatically before returning or unwinding.
 pub fn on_scoped<Out>(
-    target: JsValue,
+    target: impl EventTarget,
     event_type: &str,
     handler: impl FnMut(Event),
     scope: impl FnOnce() -> Out,
@@ -494,33 +535,40 @@ impl InputEvent {
 #[cfg(test)]
 #[forbid(unsafe_code)]
 mod tests {
-    use super::{on_scoped, Event, EventListener};
-    use mires::JsValue;
+    use super::{on_scoped, Event, EventListener, EventTarget};
+    use crate::dom::{Document, Element, Node};
+    use crate::window::Window;
 
     #[test]
     fn event_listener_disposable_and_scoped_apis_compile_under_forbid_unsafe() {
-        fn check_all(target: JsValue) {
+        fn assert_event_target<T: EventTarget>() {}
+        assert_event_target::<Window>();
+        assert_event_target::<Document>();
+        assert_event_target::<Element>();
+        assert_event_target::<Node>();
+
+        fn check_all(win: Window, doc: Document, el: Element, node: Node) {
             let mut count = 0_usize;
-            let listener = EventListener::attach_disposable(target, "click", move |_ev: Event| {
+            let listener = EventListener::attach_disposable(el, "click", move |_ev: Event| {
                 count += 1;
                 let _ = count;
             });
-            let cloned = listener.clone();
-            let _cb = cloned.callback();
+            let _cb = listener.callback();
             listener.remove();
-            drop(cloned);
 
             let mut local_hits = 0_usize;
             let result = on_scoped(
-                target,
+                doc,
                 "custom",
                 |_ev: Event| {
                     local_hits += 1;
                 },
                 || 42_usize,
             );
+            on_scoped(win, "resize", |_ev: Event| {}, || {});
+            on_scoped(node, "custom", |_ev: Event| {}, || {});
             let _ = (local_hits, result);
         }
-        let _keep: fn(JsValue) = check_all;
+        let _keep: fn(Window, Document, Element, Node) = check_all;
     }
 }

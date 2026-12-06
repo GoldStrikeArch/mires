@@ -14,8 +14,8 @@ use rcgjs_object::jir::semantic::{
     Projection, TypeId,
 };
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, TypeDescriptor, TypeKind,
-    TypeTable,
+    AdtKind, FieldKey, IntWidth, NominalAbi, PinnedBoundary, TypeDescriptor, TypeKind, TypeTable,
+    WireEnumRepr,
 };
 
 use crate::analysis::type_escape::{lookup_desc, peel_global, TypeEscapeAudit, TypeEscapeFlags};
@@ -25,31 +25,33 @@ use crate::analysis::type_escape::{lookup_desc, peel_global, TypeEscapeAudit, Ty
 pub(crate) struct SmiScanState {
     bad_fields: BTreeSet<(TypeId, u32)>,
     high_bit_structs: BTreeSet<TypeId>,
-    /// Pointer+length identity of the currently scanned function's `locals` slice.
-    cur_locals: Option<(usize, usize)>,
-    /// Pointer identity of the currently scanned item's `TypeTable`.
-    cur_local_table: Option<usize>,
+}
+
+/// RAII lifetime-scoped per-function scanner for `smi_u32_fields`.
+///
+/// Owns the function-local `high_bit_locals` set so `LocalId` facts are discarded automatically
+/// when scanning of that function completes and can never leak across functions sharing a
+/// [`TypeTable`].
+pub(crate) struct SmiFuncScanner<'a> {
+    state: &'a mut SmiScanState,
+    table: &'a TypeTable,
+    locals: &'a [Local],
     /// Function-local `u32` locals known to currently hold a high-bit constant (`>= 0x8000_0000`).
     high_bit_locals: BTreeSet<LocalId>,
 }
 
 impl SmiScanState {
-    fn sync_table(&mut self, local: &TypeTable) {
-        let ptr = std::ptr::from_ref(local) as usize;
-        if self.cur_local_table != Some(ptr) {
-            self.cur_local_table = Some(ptr);
-            self.cur_locals = None;
-            self.high_bit_locals.clear();
-        }
-    }
-
-    fn sync_function(&mut self, locals: &[Local], local: &TypeTable) {
-        let locals_key = (locals.as_ptr() as usize, locals.len());
-        let table_ptr = std::ptr::from_ref(local) as usize;
-        if self.cur_locals != Some(locals_key) || self.cur_local_table != Some(table_ptr) {
-            self.cur_locals = Some(locals_key);
-            self.cur_local_table = Some(table_ptr);
-            self.high_bit_locals.clear();
+    /// Opens a fresh per-function scanner scoped to one MIR function's `table` and `locals`.
+    pub(crate) fn for_function<'a>(
+        &'a mut self,
+        table: &'a TypeTable,
+        locals: &'a [Local],
+    ) -> SmiFuncScanner<'a> {
+        SmiFuncScanner {
+            state: self,
+            table,
+            locals,
+            high_bit_locals: BTreeSet::new(),
         }
     }
 
@@ -82,27 +84,27 @@ impl SmiScanState {
         match tree {
             ConstTree::Aggregate(fields) => match &desc.kind {
                 TypeKind::Adt {
-                    form: NominalForm::Struct,
-                    variants,
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
                     ..
                 } => {
-                    if let Some(variant) = variants.first() {
-                        for (field_tree, field_desc) in fields.iter().zip(&variant.fields) {
-                            if matches!(
-                                field_tree,
-                                ConstTree::Scalar { bits, .. } if is_high_bit_u32_bits(*bits)
-                            ) && is_u32_ty(field_desc.ty, local, global_types)
-                            {
-                                self.high_bit_structs.insert(peeled);
-                            }
-                            self.walk_const_tree_high_bit(
-                                field_tree,
-                                field_desc.ty,
-                                local,
-                                global_types,
-                                depth + 1,
-                            );
+                    for (field_tree, field_desc) in fields.iter().zip(sfields) {
+                        if matches!(
+                            field_tree,
+                            ConstTree::Scalar { bits, .. } if is_high_bit_u32_bits(*bits)
+                        ) && is_u32_ty(field_desc.ty, local, global_types)
+                        {
+                            self.high_bit_structs.insert(peeled);
                         }
+                        self.walk_const_tree_high_bit(
+                            field_tree,
+                            field_desc.ty,
+                            local,
+                            global_types,
+                            depth + 1,
+                        );
                     }
                 }
                 TypeKind::Array { element, .. } => {
@@ -141,7 +143,11 @@ impl SmiScanState {
                 _ => {}
             },
             ConstTree::Variant { variant, fields } => {
-                if let TypeKind::Adt { variants, .. } = &desc.kind {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
                     if let Some(v) = variants.get(*variant as usize) {
                         for (field_tree, field_desc) in fields.iter().zip(&v.fields) {
                             self.walk_const_tree_high_bit(
@@ -206,6 +212,60 @@ impl SmiScanState {
         audit.mark_closure(ty, TypeEscapeFlags::STATIC_INIT, interns, global_types);
     }
 
+    /// Selects internal multi-field struct `u32` fields eligible for signed-`Int32` Smi storage.
+    pub(crate) fn select(
+        &self,
+        global_types: &BTreeMap<TypeId, TypeDescriptor>,
+        audit: &TypeEscapeAudit,
+    ) -> BTreeSet<(TypeId, u32)> {
+        let mut out = BTreeSet::new();
+        for (&id, desc) in global_types {
+            if desc.js.peeled != id
+                || !self.high_bit_structs.contains(&id)
+                || audit.is_smi_disqualified(id)
+                || desc.abi() == NominalAbi::C
+                || desc.boundary() != PinnedBoundary::None
+                || desc.candidate().is_special_repr()
+                || desc.js.transparent.is_some()
+                || desc.js.crosses_transparent_union
+                || desc.js.unsized_tail.is_some()
+            {
+                continue;
+            }
+            let TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } = &desc.kind
+            else {
+                continue;
+            };
+            if fields.len() < 2 {
+                continue;
+            }
+            for (fi, field) in fields.iter().enumerate() {
+                if matches!(field.key, FieldKey::Transparent) {
+                    continue;
+                }
+                let Some(fdesc) = global_types.get(&field.ty) else {
+                    continue;
+                };
+                if matches!(
+                    fdesc.kind,
+                    TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }
+                ) && !self.bad_fields.contains(&(id, fi as u32))
+                {
+                    out.insert((id, fi as u32));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl SmiFuncScanner<'_> {
     /// Disqualifies structs participating in non-trivial `Transmute` or `PtrToPtr` casts.
     pub(crate) fn record_cast(
         &mut self,
@@ -216,16 +276,16 @@ impl SmiScanState {
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
         audit: &mut TypeEscapeAudit,
     ) {
-        let local = &interns.types;
-        self.sync_table(local);
-        self.record_const_memory_operand(op, local, global_types);
+        debug_assert!(std::ptr::eq(self.table, &interns.types));
+        self.state
+            .record_const_memory_operand(op, self.table, global_types);
         let bad_cast = match kind {
             CastKind::Transmute => {
                 peel_global(op.ty, global_types) != peel_global(result, global_types)
-                    && !is_harmless_ptr_to_ptr(op.ty, result, local, global_types)
-                    && !is_ptr_addr_transmute(op.ty, result, local, global_types)
+                    && !is_harmless_ptr_to_ptr(op.ty, result, self.table, global_types)
+                    && !is_ptr_addr_transmute(op.ty, result, self.table, global_types)
             }
-            CastKind::PtrToPtr => !is_harmless_ptr_to_ptr(op.ty, result, local, global_types),
+            CastKind::PtrToPtr => !is_harmless_ptr_to_ptr(op.ty, result, self.table, global_types),
             _ => false,
         };
         if bad_cast {
@@ -240,15 +300,13 @@ impl SmiScanState {
         &mut self,
         place: &Place,
         op: &Operand,
-        locals: &[Local],
-        local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
-        self.sync_function(locals, local);
-        self.record_const_memory_operand(op, local, global_types);
-        let is_high = is_high_bit_u32_operand(op, &self.high_bit_locals, local, global_types);
+        self.state
+            .record_const_memory_operand(op, self.table, global_types);
+        let is_high = is_high_bit_u32_operand(op, &self.high_bit_locals, self.table, global_types);
         if place.projection.is_empty() {
-            if is_high && is_u32_ty(place.ty, local, global_types) {
+            if is_high && is_u32_ty(place.ty, self.table, global_types) {
                 self.high_bit_locals.insert(place.local);
             } else {
                 self.high_bit_locals.remove(&place.local);
@@ -256,9 +314,15 @@ impl SmiScanState {
             return;
         }
         if is_high {
-            walk_place_struct_fields(place, locals, local, global_types, |struct_ty, _| {
-                self.high_bit_structs.insert(struct_ty);
-            });
+            walk_place_struct_fields(
+                place,
+                self.locals,
+                self.table,
+                global_types,
+                |struct_ty, _| {
+                    self.state.high_bit_structs.insert(struct_ty);
+                },
+            );
         }
     }
 
@@ -267,13 +331,13 @@ impl SmiScanState {
         &mut self,
         result: TypeId,
         op: &Operand,
-        local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
     ) {
-        self.sync_table(local);
-        self.record_const_memory_operand(op, local, global_types);
-        if is_high_bit_u32_operand(op, &self.high_bit_locals, local, global_types) {
-            self.high_bit_structs
+        self.state
+            .record_const_memory_operand(op, self.table, global_types);
+        if is_high_bit_u32_operand(op, &self.high_bit_locals, self.table, global_types) {
+            self.state
+                .high_bit_structs
                 .insert(peel_global(result, global_types));
         }
     }
@@ -282,16 +346,19 @@ impl SmiScanState {
     pub(crate) fn record_ref_place(
         &mut self,
         place: &Place,
-        locals: &[Local],
-        local: &TypeTable,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
         audit: &mut TypeEscapeAudit,
     ) {
-        self.sync_function(locals, local);
         audit.mark_direct(place.ty, TypeEscapeFlags::RAW_PTR_TAKEN);
-        walk_place_struct_fields(place, locals, local, global_types, |struct_ty, field| {
-            self.bad_fields.insert((struct_ty, field));
-        });
+        walk_place_struct_fields(
+            place,
+            self.locals,
+            self.table,
+            global_types,
+            |struct_ty, field| {
+                self.state.bad_fields.insert((struct_ty, field));
+            },
+        );
     }
 
     /// Disqualifies structs crossing a non-trivial `transmute` / `transmute_unchecked` intrinsic.
@@ -302,13 +369,13 @@ impl SmiScanState {
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
         audit: &mut TypeEscapeAudit,
     ) {
-        let local = &interns.types;
-        self.sync_table(local);
+        debug_assert!(std::ptr::eq(self.table, &interns.types));
         if call.destination.projection.is_empty() {
             self.high_bit_locals.remove(&call.destination.local);
         }
         for arg in &call.arguments {
-            self.record_const_memory_operand(arg, local, global_types);
+            self.state
+                .record_const_memory_operand(arg, self.table, global_types);
         }
         let is_smi_raw_call = matches!(
             &call.callee,
@@ -323,13 +390,13 @@ impl SmiScanState {
                 || is_harmless_ptr_to_ptr(
                     call.arguments[0].ty,
                     call.destination.ty,
-                    local,
+                    self.table,
                     global_types,
                 )
                 || is_ptr_addr_transmute(
                     call.arguments[0].ty,
                     call.destination.ty,
-                    local,
+                    self.table,
                     global_types,
                 )));
         if is_smi_raw_call {
@@ -343,59 +410,6 @@ impl SmiScanState {
                 global_types,
             );
         }
-    }
-
-    /// Selects internal multi-field struct `u32` fields eligible for signed-`Int32` Smi storage.
-    pub(crate) fn select(
-        &self,
-        global_types: &BTreeMap<TypeId, TypeDescriptor>,
-        audit: &TypeEscapeAudit,
-    ) -> BTreeSet<(TypeId, u32)> {
-        let mut out = BTreeSet::new();
-        for (&id, desc) in global_types {
-            if desc.js.peeled != id
-                || !self.high_bit_structs.contains(&id)
-                || audit.is_smi_disqualified(id)
-                || desc.meta.abi == NominalAbi::C
-                || desc.meta.boundary != PinnedBoundary::None
-                || desc.meta.candidate.is_special_repr()
-                || desc.js.transparent.is_some()
-                || desc.js.crosses_transparent_union
-                || desc.js.unsized_tail.is_some()
-            {
-                continue;
-            }
-            let TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
-                ..
-            } = &desc.kind
-            else {
-                continue;
-            };
-            if variants.len() != 1 || variants[0].fields.len() < 2 {
-                continue;
-            }
-            for (fi, field) in variants[0].fields.iter().enumerate() {
-                if matches!(field.key, FieldKey::Transparent) {
-                    continue;
-                }
-                let Some(fdesc) = global_types.get(&field.ty) else {
-                    continue;
-                };
-                if matches!(
-                    fdesc.kind,
-                    TypeKind::Integer {
-                        signed: false,
-                        bits: 32
-                    }
-                ) && !self.bad_fields.contains(&(id, fi as u32))
-                {
-                    out.insert((id, fi as u32));
-                }
-            }
-        }
-        out
     }
 }
 
@@ -416,7 +430,7 @@ fn is_ptr_addr_transmute(
             return false;
         };
         matches!(d.kind, TypeKind::Integer { .. })
-            || matches!(d.js.enum_repr, Some(EnumRepr::Number { .. }))
+            || matches!(d.js.enum_repr, Some(WireEnumRepr::Number { .. }))
     };
     (is_ptr(from_ty) && is_addr_scalar(to_ty)) || (is_addr_scalar(from_ty) && is_ptr(to_ty))
 }
@@ -443,7 +457,7 @@ fn is_harmless_ptr_to_ptr(
         return true;
     }
     let is_zst_elem = |ty: TypeId| -> bool {
-        matches!(lookup_desc(ty, local_table, global), Some(d) if d.layout.zst)
+        matches!(lookup_desc(ty, local_table, global), Some(d) if d.layout.is_zst())
     };
     let elem_of = |ty: TypeId| -> Option<TypeId> {
         match lookup_desc(ty, local_table, global).map(|d| &d.kind)? {
@@ -476,7 +490,7 @@ fn is_u32_ty(
         lookup_desc(peeled, local_table, global).map(|d| &d.kind),
         Some(TypeKind::Integer {
             signed: false,
-            bits: 32
+            width: IntWidth::W32,
         })
     )
 }
@@ -571,9 +585,7 @@ mod tests {
     use super::*;
     use rcgjs_object::jir::interns::StrId;
     use rcgjs_object::jir::semantic::{DefinitionId, LocalRole};
-    use rcgjs_object::jir::types::{
-        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeMeta, VariantDescriptor,
-    };
+    use rcgjs_object::jir::types::{FieldDescriptor, IntFacts, JsFacts, LayoutFacts};
 
     const U32: TypeId = TypeId(1);
     const NODE: TypeId = TypeId(2);
@@ -584,20 +596,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -606,7 +611,6 @@ mod tests {
                 peeled: U32,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -621,8 +625,7 @@ mod tests {
                     local_hash: 42,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: StrId(0),
                     fields: vec![
                         FieldDescriptor {
@@ -636,20 +639,10 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -659,7 +652,6 @@ mod tests {
                 peeled: NODE,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -687,55 +679,50 @@ mod tests {
         let (local, global) = make_types();
         let locals = vec![
             Local {
-                id: LocalId(0),
                 role: LocalRole::Return,
                 ty: NODE,
             },
             Local {
-                id: LocalId(1),
                 role: LocalRole::Temporary,
                 ty: U32,
             },
             Local {
-                id: LocalId(2),
                 role: LocalRole::Temporary,
                 ty: U32,
             },
         ];
         let mut state = SmiScanState::default();
         // `_1 = const u32::MAX; _2 = copy _1; Node { a: move _2, b: 0 }`
-        state.record_use_assign(
-            &local_place(1, U32),
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Constant(Constant::Scalar {
-                    bits: u128::from(u32::MAX),
-                    bytes: 4,
-                }),
-            },
-            &locals,
-            &local,
-            &global,
-        );
-        state.record_use_assign(
-            &local_place(2, U32),
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Copy(local_place(1, U32)),
-            },
-            &locals,
-            &local,
-            &global,
-        );
-        state.record_aggregate_operand(
-            NODE,
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Move(local_place(2, U32)),
-            },
-            &local,
-            &global,
-        );
+        {
+            let mut scanner = state.for_function(&local, &locals);
+            scanner.record_use_assign(
+                &local_place(1, U32),
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Constant(Constant::Scalar {
+                        bits: u128::from(u32::MAX),
+                        bytes: 4,
+                    }),
+                },
+                &global,
+            );
+            scanner.record_use_assign(
+                &local_place(2, U32),
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+            scanner.record_aggregate_operand(
+                NODE,
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Move(local_place(2, U32)),
+                },
+                &global,
+            );
+        }
         let selected = state.select(&global, &TypeEscapeAudit::default());
         assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
 
@@ -745,43 +732,40 @@ mod tests {
 
         // Overwriting `_1 = 0u32` clears its high-bit status; subsequent field assign does not mark.
         let mut overwritten = SmiScanState::default();
-        overwritten.record_use_assign(
-            &local_place(1, U32),
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Constant(Constant::Scalar {
-                    bits: u128::from(u32::MAX),
-                    bytes: 4,
-                }),
-            },
-            &locals,
-            &local,
-            &global,
-        );
-        overwritten.record_use_assign(
-            &local_place(1, U32),
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 4 }),
-            },
-            &locals,
-            &local,
-            &global,
-        );
-        overwritten.record_use_assign(
-            &Place {
-                local: LocalId(0),
-                projection: vec![Projection::Field { field: 0, ty: U32 }],
-                ty: U32,
-            },
-            &Operand {
-                ty: U32,
-                kind: OperandKind::Copy(local_place(1, U32)),
-            },
-            &locals,
-            &local,
-            &global,
-        );
+        {
+            let mut scanner = overwritten.for_function(&local, &locals);
+            scanner.record_use_assign(
+                &local_place(1, U32),
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Constant(Constant::Scalar {
+                        bits: u128::from(u32::MAX),
+                        bytes: 4,
+                    }),
+                },
+                &global,
+            );
+            scanner.record_use_assign(
+                &local_place(1, U32),
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Constant(Constant::Scalar { bits: 0, bytes: 4 }),
+                },
+                &global,
+            );
+            scanner.record_use_assign(
+                &Place {
+                    local: LocalId(0),
+                    projection: vec![Projection::Field { field: 0, ty: U32 }],
+                    ty: U32,
+                },
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+        }
         assert!(overwritten
             .select(&global, &TypeEscapeAudit::default())
             .is_empty());
@@ -791,28 +775,109 @@ mod tests {
     fn recognizes_const_memory_scalar_and_aggregate_sentinels() {
         let (local, global) = make_types();
         let locals = vec![Local {
-            id: LocalId(0),
             role: LocalRole::Return,
             ty: NODE,
         }];
         let mut state = SmiScanState::default();
-        state.record_use_assign(
-            &local_place(0, NODE),
-            &Operand {
-                ty: NODE,
-                kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
-                    ConstTree::Scalar {
-                        bits: u128::from(u32::MAX),
-                        bytes: 4,
-                    },
-                    ConstTree::Scalar { bits: 0, bytes: 4 },
-                ]))),
-            },
-            &locals,
-            &local,
-            &global,
-        );
+        {
+            let mut scanner = state.for_function(&local, &locals);
+            scanner.record_use_assign(
+                &local_place(0, NODE),
+                &Operand {
+                    ty: NODE,
+                    kind: OperandKind::Constant(Constant::Memory(ConstTree::Aggregate(vec![
+                        ConstTree::Scalar {
+                            bits: u128::from(u32::MAX),
+                            bytes: 4,
+                        },
+                        ConstTree::Scalar { bits: 0, bytes: 4 },
+                    ]))),
+                },
+                &global,
+            );
+        }
         let selected = state.select(&global, &TypeEscapeAudit::default());
         assert_eq!(selected, BTreeSet::from([(NODE, 0), (NODE, 1)]));
+    }
+
+    #[test]
+    fn consecutive_functions_sharing_type_table_do_not_leak_high_bit_locals() {
+        let (local, global) = make_types();
+        let locals_fn1 = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: NODE,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ];
+        let locals_fn2 = locals_fn1.clone();
+        let mut state = SmiScanState::default();
+
+        // Function 1 sets `_1 = u32::MAX` without storing it into `NODE`.
+        {
+            let mut fn1 = state.for_function(&local, &locals_fn1);
+            fn1.record_use_assign(
+                &local_place(1, U32),
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Constant(Constant::Scalar {
+                        bits: u128::from(u32::MAX),
+                        bytes: 4,
+                    }),
+                },
+                &global,
+            );
+        }
+
+        // Function 2 shares the same `TypeTable` and constructs `NODE` using its own `_1`
+        // (never assigned a high-bit constant). Neither aggregate construction nor field store
+        // may observe Function 1's `high_bit_locals`.
+        {
+            let mut fn2 = state.for_function(&local, &locals_fn2);
+            fn2.record_aggregate_operand(
+                NODE,
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Move(local_place(1, U32)),
+                },
+                &global,
+            );
+            fn2.record_use_assign(
+                &Place {
+                    local: LocalId(0),
+                    projection: vec![Projection::Field { field: 0, ty: U32 }],
+                    ty: U32,
+                },
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+        }
+
+        // Even reusing the exact same `locals_fn1` slice address in a third function must start
+        // with empty `high_bit_locals`.
+        {
+            let mut fn3 = state.for_function(&local, &locals_fn1);
+            fn3.record_aggregate_operand(
+                NODE,
+                &Operand {
+                    ty: U32,
+                    kind: OperandKind::Copy(local_place(1, U32)),
+                },
+                &global,
+            );
+        }
+
+        assert!(
+            state
+                .select(&global, &TypeEscapeAudit::default())
+                .is_empty(),
+            "high_bit_locals from function 1 must never leak into subsequent functions",
+        );
     }
 }

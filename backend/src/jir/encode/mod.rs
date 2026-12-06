@@ -13,20 +13,20 @@ mod mir;
 mod origins;
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use rustc_abi::Size;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir as rustc_mir;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt, TypeFoldable, VtblEntry};
-use rustc_span::Span;
 
 use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::{OriginId, OriginKind, OriginTable, SourceFactId};
 use rcgjs_object::jir::semantic::{
-    AbiSignature, Body, BodyKind, BodySemantic, ConstTree, DefinitionId, DirectItemRef, ItemId,
-    Signature, TypeId, VtableEntry,
+    Body, BodySemantic, ConstTree, DefinitionId, DirectItemRef, ItemId, StaticBody, TypeId,
+    VtableBody, VtableMethod,
 };
 
 use super::types::{definition_id, type_name, TypeCx};
@@ -35,6 +35,7 @@ use crate::cgu::CguCx;
 use crate::item::JsName;
 use crate::value::typing_env;
 
+use self::call::PendingExternImport;
 use self::constant::MAX_CONST_MEMORY_BYTES;
 use self::origins::{local_names, OriginRecorder};
 
@@ -48,90 +49,119 @@ pub(crate) struct EncodedJir {
 
 type PendingVtable<'tcx> = (Ty<'tcx>, Option<ExistentialTraitRef<'tcx>>);
 
+struct FinishedEncoded<'tcx> {
+    encoded: EncodedJir,
+    pending_defaults: Vec<Instance<'tcx>>,
+    pending_imports: Vec<PendingExternImport>,
+    pending_vtables: Vec<PendingVtable<'tcx>>,
+}
+
 /// Whether the debug-only self checks (postcard round trip of every body) run.
 fn self_check() -> bool {
     cfg!(debug_assertions)
         || std::env::var_os("JSC_JIR_SELFCHECK").is_some_and(|value| value == "1")
 }
 
+fn flush_finished<'tcx>(cgu: &mut CguCx<'tcx>, finished: FinishedEncoded<'tcx>) -> EncodedJir {
+    cgu.queue_pending_defaults(finished.pending_defaults);
+    for import in finished.pending_imports {
+        import.intern_into(cgu);
+    }
+    for (ty, principal) in finished.pending_vtables {
+        crate::vtable::intern_vtable(cgu, ty, principal);
+    }
+    finished.encoded
+}
+
 /// Encodes a monomorphic function body.
 pub(crate) fn function<'tcx>(
-    cgu: &CguCx<'tcx>,
+    cgu: &mut CguCx<'tcx>,
     instance: Instance<'tcx>,
     mir: &rustc_mir::Body<'tcx>,
 ) -> Result<EncodedJir, EncodeDecline> {
-    let (result, pending_vtables) = {
-        let mut interns = cgu.interns_mut();
-        let mut encoder = FnEncoder::new(cgu, &mut interns, instance, mir);
+    let finished = {
+        let mut encoder = FnEncoder::new(cgu.type_cx(), instance, mir);
         let body = encoder.function_body();
         encoder.finish_encoded(body)
-    };
-    for (ty, principal) in pending_vtables {
-        crate::vtable::intern_vtable(cgu, ty, principal);
-    }
-    result
+    }?;
+    Ok(flush_finished(cgu, finished))
 }
 
 /// Encodes a `static`: its identity, type, and decoded initializer.
 pub(crate) fn static_item<'tcx>(
-    cgu: &CguCx<'tcx>,
+    cgu: &mut CguCx<'tcx>,
     def_id: DefId,
 ) -> Result<EncodedJir, EncodeDecline> {
-    let (result, pending_vtables) = {
-        let mut interns = cgu.interns_mut();
-        let mut encoder = EncodeCore::new(cgu, &mut interns);
-        let body = encoder.static_body(def_id);
+    let finished = {
+        let mut types = cgu.type_cx();
+        let tcx = types.tcx;
+        let path_str = with_no_trimmed_paths!(tcx.def_path_str(def_id));
+        let path = types.str(&path_str);
+        let root = origins::source_fact(&mut types, tcx.def_span(def_id), None);
+        let mut encoder = EncodeCore::new(types, path, root);
+        let body = encoder.static_body(def_id, path_str);
         encoder.finish_encoded(body)
-    };
-    for (ty, principal) in pending_vtables {
-        crate::vtable::intern_vtable(cgu, ty, principal);
-    }
-    result
+    }?;
+    Ok(flush_finished(cgu, finished))
 }
 
 /// Encodes the vtable of `ty as dyn trait_ref` (`vtable.rs` builds the JavaScript array).
 pub(crate) fn vtable<'tcx>(
-    cgu: &CguCx<'tcx>,
+    cgu: &mut CguCx<'tcx>,
     ty: Ty<'tcx>,
     trait_ref: Option<ExistentialTraitRef<'tcx>>,
 ) -> Result<JirItem, EncodeDecline> {
-    let mut interns = cgu.interns_mut();
-    let mut encoder = EncodeCore::new(cgu, &mut interns);
-    let result = encoder.vtable_body(ty, trait_ref);
-    encoder.finish(result)
+    let (item, pending_defaults) = {
+        let mut types = cgu.type_cx();
+        let tcx = types.tcx;
+        let path = types.str(&with_no_trimmed_paths!(match trait_ref {
+            Some(trait_ref) => format!("<{ty} as {trait_ref}> vtable"),
+            None => format!("<{ty}> vtable"),
+        }));
+        let root = trait_ref.and_then(|trait_ref| {
+            origins::source_fact(&mut types, tcx.def_span(trait_ref.def_id), None)
+        });
+        let mut encoder = EncodeCore::new(types, path, root);
+        let result = encoder.vtable_body(ty, trait_ref);
+        encoder.finish(result)
+    }?;
+    cgu.queue_pending_defaults(pending_defaults);
+    Ok(item)
 }
 
 /// Encoding state shared by functions, statics, and vtables.
 struct EncodeCore<'a, 'tcx> {
-    cgu: &'a CguCx<'tcx>,
     types: TypeCx<'a, 'tcx>,
     /// Extra item references discovered during encoding (panic lang items, runtime `Unsize`
     /// vtables, `#[js_extern]` imports, reified function items, host closure bodies).
     extra_refs: BTreeSet<JsName>,
-    /// Vtables to intern into `cgu` after releasing `cgu.interns_mut()`.
+    /// `#[js_extern]` module imports discovered during encoding, interned into `CguCx` on commit.
+    pending_imports: Vec<PendingExternImport>,
+    /// Vtables to intern into `CguCx` after releasing the encoder's exclusive borrow on `interns`.
     pending_vtables: Vec<PendingVtable<'tcx>>,
     origins: OriginRecorder,
 }
 
 impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
-    fn new(cgu: &'a CguCx<'tcx>, interns: &'a mut Interns) -> Self {
+    fn new(types: TypeCx<'a, 'tcx>, item_path: StrId, root: Option<SourceFactId>) -> Self {
         Self {
-            cgu,
-            types: TypeCx::new(cgu, interns),
+            types,
             extra_refs: BTreeSet::new(),
+            pending_imports: Vec::new(),
             pending_vtables: Vec::new(),
-            origins: OriginRecorder::new(),
+            origins: OriginRecorder::new(item_path, root),
         }
     }
 
     fn tcx(&self) -> TyCtxt<'tcx> {
-        self.cgu.tcx
+        self.types.tcx
     }
 
     fn direct_item(&mut self, instance: Instance<'tcx>) -> DirectItemRef {
+        let name = self.types.namer.fn_name(instance);
         DirectItemRef {
-            item: item_id(self.cgu, instance),
-            link_name: self.types.str(self.cgu.namer.fn_name(instance).as_str()),
+            item: item_id(self.tcx(), instance),
+            link_name: self.types.str(name.as_str()),
         }
     }
 
@@ -143,17 +173,13 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         self.types.type_id(ty)
     }
 
-    fn source_fact(&mut self, span: Span, mir_span: Option<Span>) -> Option<SourceFactId> {
-        origins::source_fact(&mut self.types, span, mir_span)
-    }
-
     fn finish_encoded(
         mut self,
         result: Result<Body, EncodeDecline>,
-    ) -> (Result<EncodedJir, EncodeDecline>, Vec<PendingVtable<'tcx>>) {
-        if let Ok(body) = &result {
+    ) -> Result<FinishedEncoded<'tcx>, EncodeDecline> {
+        if let Ok(Body::Function(func)) = &result {
             if matches!(
-                body.semantic,
+                func.semantic,
                 BodySemantic::JsExport
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
@@ -161,68 +187,58 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     | BodySemantic::JsCodecToJs
                     | BodySemantic::JsCodecFromJs
             ) {
-                let default_fns = self.types.interns.reachable_export_default_fns(
-                    body.signature
+                let default_fns = self.types.interns().reachable_export_default_fns(
+                    func.signature
                         .arguments
                         .iter()
                         .copied()
-                        .chain([body.signature.result]),
+                        .chain([func.signature.result]),
                 );
                 for name_id in default_fns {
-                    if let Some(name) = self.types.interns.str(name_id) {
+                    if let Some(name) = self.types.interns().str(name_id) {
                         self.extra_refs.insert(JsName::new(name.to_owned()));
                     }
                 }
             }
         }
         let extra_refs = std::mem::take(&mut self.extra_refs);
+        let pending_imports = std::mem::take(&mut self.pending_imports);
         let pending_vtables = std::mem::take(&mut self.pending_vtables);
-        match self.finish(result) {
-            Ok(item) => (Ok(EncodedJir { item, extra_refs }), pending_vtables),
-            Err(decline) => (Err(decline), Vec::new()),
-        }
+        let (item, pending_defaults) = self.finish(result)?;
+        Ok(FinishedEncoded {
+            encoded: EncodedJir { item, extra_refs },
+            pending_defaults,
+            pending_imports,
+            pending_vtables,
+        })
     }
 
-    /// Verifies the body and its origins, rolls the type table back on failure, and runs the
-    /// debug-only postcard round trip.
-    fn finish(mut self, result: Result<Body, EncodeDecline>) -> Result<JirItem, EncodeDecline> {
-        let body = match result {
-            Ok(body) => body,
-            Err(decline) => {
-                self.types.rollback();
-                return Err(decline);
-            }
-        };
-        let origins = self.origins.finish(&mut self.types);
-        let verified = {
-            let interns: &Interns = &*self.types.interns;
+    /// Verifies the body and its origins, runs the debug-only postcard round trip, and commits the
+    /// RAII type transaction. Any `?` early return drops `self.types` without committing, rolling
+    /// back inserted placeholders and export schemas automatically.
+    fn finish(
+        self,
+        result: Result<Body, EncodeDecline>,
+    ) -> Result<(JirItem, Vec<Instance<'tcx>>), EncodeDecline> {
+        let body = result?;
+        let origins = self.origins.finish();
+        {
+            let interns = self.types.interns();
             body.verify(&interns.types, interns)
                 .and_then(|()| body.verify_origins(&origins))
-        };
-        if let Err(error) = verified {
-            self.types.rollback();
-            return Err(EncodeDecline::Invalid {
-                message: error.message,
-            });
+                .map_err(|error| EncodeDecline::Invalid {
+                    message: error.message,
+                })?;
         }
         if self_check() {
-            if let Err(message) = round_trip(&body, &origins) {
-                self.types.rollback();
-                return Err(EncodeDecline::Codec { message });
-            }
+            round_trip(&body, &origins).map_err(|message| EncodeDecline::Codec { message })?;
         }
-        self.cgu
-            .queue_pending_defaults(self.types.take_pending_defaults());
-        Ok(JirItem { body, origins })
+        let pending_defaults = self.types.commit();
+        Ok((JirItem { body, origins }, pending_defaults))
     }
 
-    fn static_body(&mut self, def_id: DefId) -> Result<Body, EncodeDecline> {
+    fn static_body(&mut self, def_id: DefId, path_str: String) -> Result<Body, EncodeDecline> {
         let tcx = self.tcx();
-        let path_str = with_no_trimmed_paths!(tcx.def_path_str(def_id));
-        let path = self.types.str(&path_str);
-        self.origins.set_item_path(path);
-        let root = self.source_fact(tcx.def_span(def_id), None);
-        self.origins.set_root(root);
         // Compiler-synthesized nested statics (`DefKind::Static { nested: true, .. }`, e.g. the
         // backing allocation of `static S: &[T] = &[...]`) have no HIR node, so `tcx.type_of`
         // panics (ICEs). References to immutable nested statics are decoded directly as constant
@@ -238,22 +254,15 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             tcx.normalize_erasing_regions(typing_env(), tcx.type_of(def_id).instantiate_identity());
         let type_id = self.type_id(ty)?;
         let init = self.static_initializer(def_id, ty)?;
-        Ok(Body {
+        Ok(Body::Static(StaticBody {
             item: ItemId {
                 definition: definition_id(tcx, def_id),
                 instantiation: type_id.0,
             },
-            kind: BodyKind::Static {
-                init,
-                mutable: tcx.is_mutable_static(def_id),
-            },
-            semantic: BodySemantic::Ordinary,
-            signature: Signature {
-                arguments: Vec::new(),
-                result: type_id,
-                abi: AbiSignature::default(),
-            },
-        })
+            ty: type_id,
+            init,
+            mutable: tcx.is_mutable_static(def_id),
+        }))
     }
 
     /// The evaluated initializer of a `static`, decoded at the static's type.
@@ -283,14 +292,6 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         trait_ref: Option<ExistentialTraitRef<'tcx>>,
     ) -> Result<Body, EncodeDecline> {
         let tcx = self.tcx();
-        let path = self.types.str(&with_no_trimmed_paths!(match trait_ref {
-            Some(trait_ref) => format!("<{ty} as {trait_ref}> vtable"),
-            None => format!("<{ty}> vtable"),
-        }));
-        self.origins.set_item_path(path);
-        let root =
-            trait_ref.and_then(|trait_ref| self.source_fact(tcx.def_span(trait_ref.def_id), None));
-        self.origins.set_root(root);
         let concrete = self.type_id(ty)?;
         let entries: &[VtblEntry<'tcx>] = match trait_ref {
             Some(trait_ref) => {
@@ -299,38 +300,50 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             }
             None => TyCtxt::COMMON_VTABLE_ENTRIES,
         };
-        let (size, align) = match tcx.layout_of(typing_env().as_query_input(ty)) {
-            Ok(layout) => (layout.size.bytes(), layout.align.abi.bytes()),
-            Err(_) => (0, 1),
+        let [VtblEntry::MetadataDropInPlace, VtblEntry::MetadataSize, VtblEntry::MetadataAlign, trailing @ ..] =
+            entries
+        else {
+            return Err(EncodeDecline::Invalid {
+                message: "vtable does not begin with rustc's 3-slot (drop, size, align) header"
+                    .to_owned(),
+            });
         };
-        let mut encoded = Vec::with_capacity(entries.len());
-        for entry in entries {
-            encoded.push(match *entry {
-                VtblEntry::MetadataDropInPlace => {
-                    if !ty.needs_drop(tcx, typing_env()) {
-                        VtableEntry::Drop(None)
-                    } else {
-                        let glue = Instance::resolve_drop_glue(tcx, ty);
-                        match glue.def {
-                            ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => {
-                                VtableEntry::Drop(None)
-                            }
-                            _ => VtableEntry::Drop(Some(self.direct_item(glue))),
-                        }
-                    }
-                }
-                VtblEntry::MetadataSize => VtableEntry::Size(size),
-                VtblEntry::MetadataAlign => VtableEntry::Align(align),
-                VtblEntry::Vacant => VtableEntry::Vacant,
-                VtblEntry::Method(instance) => VtableEntry::Method(self.direct_item(instance)),
+        let (size, align) = match tcx.layout_of(typing_env().as_query_input(ty)) {
+            Ok(layout) => (
+                layout.size.bytes(),
+                NonZeroU64::new(layout.align.abi.bytes()).unwrap_or(NonZeroU64::MIN),
+            ),
+            Err(_) => (0, NonZeroU64::MIN),
+        };
+        let drop_in_place = if !ty.needs_drop(tcx, typing_env()) {
+            None
+        } else {
+            let glue = Instance::resolve_drop_glue(tcx, ty);
+            match glue.def {
+                ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => None,
+                _ => Some(self.direct_item(glue)),
+            }
+        };
+        let mut methods = Vec::with_capacity(trailing.len());
+        for entry in trailing {
+            methods.push(match *entry {
+                VtblEntry::Vacant => VtableMethod::Vacant,
+                VtblEntry::Method(instance) => VtableMethod::Method(self.direct_item(instance)),
                 VtblEntry::TraitVPtr(super_trait_ref) => {
                     let principal = ty::ExistentialTraitRef::erase_self_ty(tcx, super_trait_ref);
-                    let name = self.cgu.namer.vtable_name(ty, Some(principal));
-                    VtableEntry::TraitVPtr(self.types.str(name.as_str()))
+                    let name = self.types.namer.vtable_name(ty, Some(principal));
+                    VtableMethod::TraitVPtr(self.types.str(name.as_str()))
+                }
+                VtblEntry::MetadataDropInPlace
+                | VtblEntry::MetadataSize
+                | VtblEntry::MetadataAlign => {
+                    return Err(EncodeDecline::Invalid {
+                        message: "unexpected vtable metadata entry after 3-slot header".to_owned(),
+                    });
                 }
             });
         }
-        Ok(Body {
+        Ok(Body::Vtable(VtableBody {
             item: ItemId {
                 definition: trait_ref
                     .map(|trait_ref| definition_id(tcx, trait_ref.def_id))
@@ -340,18 +353,13 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                     }),
                 instantiation: concrete.0,
             },
-            kind: BodyKind::Vtable {
-                concrete,
-                trait_ref: trait_ref.map(|trait_ref| definition_id(tcx, trait_ref.def_id)),
-                entries: encoded,
-            },
-            semantic: BodySemantic::Ordinary,
-            signature: Signature {
-                arguments: Vec::new(),
-                result: concrete,
-                abi: AbiSignature::default(),
-            },
-        })
+            concrete,
+            trait_ref: trait_ref.map(|trait_ref| definition_id(tcx, trait_ref.def_id)),
+            drop_in_place,
+            size,
+            align,
+            methods,
+        }))
     }
 }
 
@@ -364,13 +372,17 @@ struct FnEncoder<'a, 'tcx> {
 
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     fn new(
-        cgu: &'a CguCx<'tcx>,
-        interns: &'a mut Interns,
+        mut types: TypeCx<'a, 'tcx>,
         instance: Instance<'tcx>,
         mir: &'a rustc_mir::Body<'tcx>,
     ) -> Self {
+        let tcx = types.tcx;
+        let path = types.str(&with_no_trimmed_paths!(tcx.def_path_str(instance.def_id())));
+        let root = origins::source_fact(&mut types, mir.span, Some(mir.span)).or_else(|| {
+            origins::source_fact(&mut types, tcx.def_span(instance.def_id()), Some(mir.span))
+        });
         Self {
-            core: EncodeCore::new(cgu, interns),
+            core: EncodeCore::new(types, path, root),
             instance,
             mir,
         }
@@ -397,10 +409,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         self.core.types.type_id(ty)
     }
 
-    fn source_fact(&mut self, span: Span) -> Option<SourceFactId> {
-        self.core.source_fact(span, Some(self.mir.span))
-    }
-
     fn origin(
         &mut self,
         kind: OriginKind,
@@ -415,7 +423,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     fn finish_encoded(
         self,
         result: Result<Body, EncodeDecline>,
-    ) -> (Result<EncodedJir, EncodeDecline>, Vec<PendingVtable<'tcx>>) {
+    ) -> Result<FinishedEncoded<'tcx>, EncodeDecline> {
         self.core.finish_encoded(result)
     }
 }
@@ -435,8 +443,7 @@ fn round_trip(body: &Body, origins: &OriginTable) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn item_id<'tcx>(cgu: &CguCx<'tcx>, instance: Instance<'tcx>) -> ItemId {
-    let tcx = cgu.tcx;
+pub(crate) fn item_id<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> ItemId {
     ItemId {
         definition: definition_id(tcx, instance.def_id()),
         instantiation: tcx.type_id_hash(instance.ty(tcx, typing_env())).as_u128(),
@@ -463,7 +470,7 @@ pub(crate) fn fn_export_section<'tcx>(
 
 /// Whether `instance` is a function tagged with marshaled `#[js_export]`.
 pub(crate) fn is_js_export_fn<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> bool {
-    fn_export_section(tcx, instance).is_some_and(|section| section.marshal)
+    fn_export_section(tcx, instance).is_some_and(|section| section.is_marshaled())
 }
 
 /// Whether `instance` is an internal return-marshaling helper for `#[js_export] async fn`.

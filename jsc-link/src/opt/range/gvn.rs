@@ -1,36 +1,138 @@
 //! Global value numbering and exact `Vec`/slice length unification for [`Analysis`].
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+
+use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::arena::{find_counted_push_loop_len, ReturnVecLen};
 use crate::analysis::heap::{is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field};
-use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, Root, ValueId};
+use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, TypeId,
-    UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
 use super::{is_slice_pointer, is_vec_len_preserving_call, Analysis, RangeInputs, VecRootKey};
 
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+/// Exhaustive discriminant order for [`CastKind`] inside [`GvnKey`].
+const fn cast_kind_rank(kind: CastKind) -> (u8, Option<u32>) {
+    match kind {
+        CastKind::PointerExposeProvenance => (0, None),
+        CastKind::PointerWithExposedProvenance => (1, None),
+        CastKind::PointerCoercion => (2, None),
+        CastKind::IntToInt => (3, None),
+        CastKind::FloatToInt => (4, None),
+        CastKind::FloatToFloat => (5, None),
+        CastKind::IntToFloat => (6, None),
+        CastKind::PtrToPtr => (7, None),
+        CastKind::FnPtrToPtr => (8, None),
+        CastKind::Transmute => (9, None),
+        CastKind::Subtype => (10, None),
+        CastKind::DynUpcast { slot } => (11, slot),
+    }
+}
+
+/// Exhaustive discriminant order for [`BinaryOp`] inside [`GvnKey`].
+const fn binary_op_rank(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 0,
+        BinaryOp::AddUnchecked => 1,
+        BinaryOp::AddWithOverflow => 2,
+        BinaryOp::Sub => 3,
+        BinaryOp::SubUnchecked => 4,
+        BinaryOp::SubWithOverflow => 5,
+        BinaryOp::Mul => 6,
+        BinaryOp::MulUnchecked => 7,
+        BinaryOp::MulWithOverflow => 8,
+        BinaryOp::Div => 9,
+        BinaryOp::Rem => 10,
+        BinaryOp::BitXor => 11,
+        BinaryOp::BitAnd => 12,
+        BinaryOp::BitOr => 13,
+        BinaryOp::Shl => 14,
+        BinaryOp::ShlUnchecked => 15,
+        BinaryOp::Shr => 16,
+        BinaryOp::ShrUnchecked => 17,
+        BinaryOp::Eq => 18,
+        BinaryOp::Lt => 19,
+        BinaryOp::Le => 20,
+        BinaryOp::Ne => 21,
+        BinaryOp::Ge => 22,
+        BinaryOp::Gt => 23,
+        BinaryOp::Cmp => 24,
+        BinaryOp::Offset => 25,
+    }
+}
+
+/// Exhaustive discriminant order for [`UnaryOp`] inside [`GvnKey`].
+const fn unary_op_rank(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Not => 0,
+        UnaryOp::Neg => 1,
+        UnaryOp::PtrMetadata => 2,
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum GvnKey {
     Scalar(u128, u8, TypeId),
-    Binary(u8, ValueId, ValueId, TypeId),
-    Unary(u8, ValueId, TypeId),
-    Cast(u8, ValueId, TypeId, TypeId),
+    Binary(BinaryOp, ValueId, ValueId, TypeId),
+    Unary(UnaryOp, ValueId, TypeId),
+    Cast(CastKind, ValueId, TypeId, TypeId),
+}
+
+impl Ord for GvnKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let variant = |k: &Self| match k {
+            Self::Scalar(..) => 0u8,
+            Self::Binary(..) => 1,
+            Self::Unary(..) => 2,
+            Self::Cast(..) => 3,
+        };
+        variant(self)
+            .cmp(&variant(other))
+            .then_with(|| match (*self, *other) {
+                (Self::Scalar(ab, aw, at), Self::Scalar(bb, bw, bt)) => {
+                    (ab, aw, at).cmp(&(bb, bw, bt))
+                }
+                (Self::Binary(ao, al, ar, at), Self::Binary(bo, bl, br, bt)) => {
+                    (binary_op_rank(ao), al, ar, at).cmp(&(binary_op_rank(bo), bl, br, bt))
+                }
+                (Self::Unary(ao, av, at), Self::Unary(bo, bv, bt)) => {
+                    (unary_op_rank(ao), av, at).cmp(&(unary_op_rank(bo), bv, bt))
+                }
+                (Self::Cast(ak, av, af, at), Self::Cast(bk, bv, bf, bt)) => {
+                    (cast_kind_rank(ak), av, af, at).cmp(&(cast_kind_rank(bk), bv, bf, bt))
+                }
+                _ => Ordering::Equal,
+            })
+    }
+}
+
+impl PartialOrd for GvnKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Exact length provenance for a `Vec`, slice, or length SSA value / cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LenOrigin {
+    /// Exact dynamic length SSA value.
+    Dynamic(ValueId),
+    /// Exact compile-time constant length (e.g. `VecNew`, `NativeVecFromArray`, `ReturnVecLen::Const`).
+    Const(u128),
+    /// Exact `1 << shift` length at bit width `bits` (e.g. `ReturnVecLen::OneShlParam`).
+    OneShl { shift: ValueId, bits: u32 },
 }
 
 /// Bundles exact dynamic, constant, and `1 << k` length tracking across `Vec` values, cells, and
 /// storage roots during [`Analysis::number_values`].
 struct VecLenTracker {
-    vec_dyn_len: BTreeMap<ValueId, ValueId>,
-    vec_const_len: BTreeMap<ValueId, u128>,
-    vec_one_shl_len: BTreeMap<ValueId, (ValueId, u32)>,
-    cell_dyn_len: BTreeMap<CellId, ValueId>,
-    cell_const_len: BTreeMap<CellId, u128>,
-    cell_one_shl_len: BTreeMap<CellId, (ValueId, u32)>,
+    vec_len: BTreeMap<ValueId, LenOrigin>,
+    cell_len: BTreeMap<CellId, LenOrigin>,
     cell_borrows: BTreeMap<ValueId, CellId>,
     cell_len_mutated: BTreeSet<CellId>,
     val_vec_root: BTreeMap<ValueId, VecRootKey>,
@@ -64,7 +166,7 @@ impl VecLenTracker {
             if let Some(eqs) = af.param_slice_eq_len.get(&func.item) {
                 for eq in eqs {
                     if let (Some(&va), Some(&vb)) =
-                        (func.params.get(eq.param_a), func.params.get(eq.param_b))
+                        (func.params().get(eq.param_a), func.params().get(eq.param_b))
                     {
                         param_eq_slice_len.insert(vb, va);
                     }
@@ -73,12 +175,8 @@ impl VecLenTracker {
         }
 
         Self {
-            vec_dyn_len: BTreeMap::new(),
-            vec_const_len: BTreeMap::new(),
-            vec_one_shl_len: BTreeMap::new(),
-            cell_dyn_len: BTreeMap::new(),
-            cell_const_len: BTreeMap::new(),
-            cell_one_shl_len: BTreeMap::new(),
+            vec_len: BTreeMap::new(),
+            cell_len: BTreeMap::new(),
             cell_borrows,
             cell_len_mutated,
             val_vec_root,
@@ -172,7 +270,7 @@ impl VecLenTracker {
                     OpKind::Call { semantic, args, .. } => {
                         for &a in args {
                             if let Some(&cid) = cell_borrows.get(&a) {
-                                if !is_vec_len_preserving_call(*semantic)
+                                if !is_vec_len_preserving_call(semantic)
                                     && !is_immut_ref_ty(table, func.values[a].ty)
                                 {
                                     cell_len_mutated.insert(cid);
@@ -212,7 +310,7 @@ impl VecLenTracker {
         cell_borrows: &BTreeMap<ValueId, CellId>,
     ) -> BTreeMap<ValueId, VecRootKey> {
         let mut val_vec_root: BTreeMap<ValueId, VecRootKey> = BTreeMap::new();
-        for (pi, &pv) in func.params.iter().enumerate() {
+        for (pi, &pv) in func.params().iter().enumerate() {
             let pty = func.values[pv].ty;
             if is_global_vec_ty(table, pty)
                 || table
@@ -255,7 +353,7 @@ impl VecLenTracker {
                             Root::Value(v),
                             [Proj::Deref, Proj::Field { field, ty }] | [Proj::Field { field, ty }],
                         ) if is_global_vec_ty(table, *ty) => {
-                            if let Some(pi) = func.params.iter().position(|&p| p == *v) {
+                            if let Some(pi) = func.params().iter().position(|&p| p == *v) {
                                 val_vec_root.insert(res, VecRootKey::ParamField(pi, *field));
                             }
                         }
@@ -289,7 +387,7 @@ impl VecLenTracker {
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Call { semantic, args, .. } => {
-                        if !is_vec_len_preserving_call(*semantic) {
+                        if !is_vec_len_preserving_call(semantic) {
                             for &a in args {
                                 if let Some(&rk) = val_vec_root.get(&a) {
                                     if !is_immut_ref_ty(table, func.values[a].ty) {
@@ -305,7 +403,8 @@ impl VecLenTracker {
                                         table.get(table.peeled(aty)).map(|d| &d.kind),
                                         Some(TypeKind::Reference { mutable: true, .. })
                                     ) {
-                                        if let Some(pi) = func.params.iter().position(|&p| p == a) {
+                                        if let Some(pi) = func.params().iter().position(|&p| p == a)
+                                        {
                                             for rk in val_vec_root.values() {
                                                 if matches!(rk, VecRootKey::ParamField(p, _) if *p == pi)
                                                 {
@@ -345,51 +444,30 @@ impl VecLenTracker {
         root_len_mutated
     }
 
-    fn dyn_len(&self, v: ValueId, cv: ValueId) -> Option<ValueId> {
-        self.vec_dyn_len
+    fn len_origin(&self, v: ValueId, cv: ValueId) -> Option<LenOrigin> {
+        self.vec_len
             .get(&v)
-            .or_else(|| self.vec_dyn_len.get(&cv))
+            .or_else(|| self.vec_len.get(&cv))
             .copied()
     }
 
+    fn dyn_len(&self, v: ValueId, cv: ValueId) -> Option<ValueId> {
+        match self.len_origin(v, cv) {
+            Some(LenOrigin::Dynamic(dl)) => Some(dl),
+            _ => None,
+        }
+    }
+
     fn propagate_val(&mut self, from: ValueId, canon_from: ValueId, to: ValueId) {
-        if let Some(dl) = self.dyn_len(from, canon_from) {
-            self.vec_dyn_len.insert(to, dl);
-        }
-        if let Some(&cl) = self
-            .vec_const_len
-            .get(&from)
-            .or_else(|| self.vec_const_len.get(&canon_from))
-        {
-            self.vec_const_len.insert(to, cl);
-        }
-        if let Some(&sl) = self
-            .vec_one_shl_len
-            .get(&from)
-            .or_else(|| self.vec_one_shl_len.get(&canon_from))
-        {
-            self.vec_one_shl_len.insert(to, sl);
+        if let Some(origin) = self.len_origin(from, canon_from) {
+            self.vec_len.insert(to, origin);
         }
     }
 
     fn store_to_cell(&mut self, cell: CellId, v: ValueId, cv: ValueId) {
         if !self.cell_len_mutated.contains(&cell) {
-            if let Some(dl) = self.dyn_len(v, cv) {
-                self.cell_dyn_len.insert(cell, dl);
-            }
-            if let Some(&cl) = self
-                .vec_const_len
-                .get(&v)
-                .or_else(|| self.vec_const_len.get(&cv))
-            {
-                self.cell_const_len.insert(cell, cl);
-            }
-            if let Some(&sl) = self
-                .vec_one_shl_len
-                .get(&v)
-                .or_else(|| self.vec_one_shl_len.get(&cv))
-            {
-                self.cell_one_shl_len.insert(cell, sl);
+            if let Some(origin) = self.len_origin(v, cv) {
+                self.cell_len.insert(cell, origin);
             }
         } else {
             self.block_root_len.remove(&VecRootKey::Cell(cell));
@@ -397,40 +475,24 @@ impl VecLenTracker {
     }
 
     fn load_from_cell(&mut self, cell: CellId, to: ValueId) {
-        if let Some(&dl) = self.cell_dyn_len.get(&cell) {
-            self.vec_dyn_len.insert(to, dl);
-        }
-        if let Some(&cl) = self.cell_const_len.get(&cell) {
-            self.vec_const_len.insert(to, cl);
-        }
-        if let Some(&sl) = self.cell_one_shl_len.get(&cell) {
-            self.vec_one_shl_len.insert(to, sl);
+        if let Some(&origin) = self.cell_len.get(&cell) {
+            self.vec_len.insert(to, origin);
         }
     }
 
     fn resolve_vec_len_val(
         &mut self,
-        canon: &[ValueId],
+        canon: &IndexVec<ValueId, ValueId>,
         vec_val: ValueId,
         result: ValueId,
     ) -> Option<ValueId> {
-        let cv = canon[vec_val.0 as usize];
-        if let Some(dl) = self.dyn_len(vec_val, cv) {
-            return Some(canon[dl.0 as usize]);
-        }
-        if let Some(&cl) = self
-            .vec_const_len
-            .get(&vec_val)
-            .or_else(|| self.vec_const_len.get(&cv))
-        {
-            self.vec_const_len.insert(result, cl);
-        }
-        if let Some(&sl) = self
-            .vec_one_shl_len
-            .get(&vec_val)
-            .or_else(|| self.vec_one_shl_len.get(&cv))
-        {
-            self.vec_one_shl_len.insert(result, sl);
+        let cv = canon[vec_val];
+        match self.len_origin(vec_val, cv) {
+            Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
+            Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
+                self.vec_len.insert(result, origin);
+            }
+            None => {}
         }
         if let Some(&rk) = self
             .val_vec_root
@@ -444,27 +506,25 @@ impl VecLenTracker {
 
     fn unify_root_len(
         &mut self,
-        canon: &[ValueId],
+        canon: &IndexVec<ValueId, ValueId>,
         rk: VecRootKey,
         result: ValueId,
     ) -> Option<ValueId> {
         if !self.root_len_mutated.contains(&rk) {
             if let VecRootKey::Cell(c) = rk {
-                if let Some(&cl) = self.cell_const_len.get(&c) {
-                    self.vec_const_len.insert(result, cl);
-                }
-                if let Some(&sl) = self.cell_one_shl_len.get(&c) {
-                    self.vec_one_shl_len.insert(result, sl);
-                }
-                if let Some(&dl) = self.cell_dyn_len.get(&c) {
-                    return Some(canon[dl.0 as usize]);
+                match self.cell_len.get(&c).copied() {
+                    Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
+                    Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
+                        self.vec_len.insert(result, origin);
+                    }
+                    None => {}
                 }
             }
             let entry = *self.unmutated_root_len.entry(rk).or_insert(result);
-            return Some(canon[entry.0 as usize]);
+            return Some(canon[entry]);
         }
         let entry = *self.block_root_len.entry(rk).or_insert(result);
-        Some(canon[entry.0 as usize])
+        Some(canon[entry])
     }
 
     fn apply_return_vec_len(
@@ -477,24 +537,30 @@ impl VecLenTracker {
     ) {
         match summary {
             ReturnVecLen::Const(c) => {
-                self.vec_const_len.insert(result, *c);
+                self.vec_len.insert(result, LenOrigin::Const(*c));
             }
             ReturnVecLen::Param(k) => {
                 if let Some(&ak) = args.get(*k) {
-                    self.vec_dyn_len.insert(result, analysis.canon(ak));
+                    self.vec_len
+                        .insert(result, LenOrigin::Dynamic(analysis.canon(ak)));
                 }
             }
             ReturnVecLen::ParamSliceLen(k) => {
                 if let Some(&ak) = args.get(*k) {
-                    if let Some(&dl) = self.vec_dyn_len.get(&ak) {
-                        self.vec_dyn_len.insert(result, dl);
+                    if let Some(LenOrigin::Dynamic(dl)) = self.vec_len.get(&ak).copied() {
+                        self.vec_len.insert(result, LenOrigin::Dynamic(dl));
                     }
                 }
             }
             ReturnVecLen::OneShlParam { shift_param, bits } => {
                 if let Some(&ak) = args.get(*shift_param) {
-                    self.vec_one_shl_len
-                        .insert(result, (analysis.canon(ak), *bits));
+                    self.vec_len.insert(
+                        result,
+                        LenOrigin::OneShl {
+                            shift: analysis.canon(ak),
+                            bits: *bits,
+                        },
+                    );
                 }
             }
             ReturnVecLen::CondBoolParam {
@@ -523,35 +589,35 @@ impl Analysis {
     /// is equality of representatives. Assigned in reverse postorder, which is a dominance
     /// order, so an op's operands are numbered before it.
     pub(super) fn number_values(&mut self, ctx: RangeInputs<'_>) {
-        let mut incoming: Vec<Vec<Vec<ValueId>>> = vec![Vec::new(); ctx.func.blocks.len()];
+        let mut incoming: IndexVec<RBlockId, Vec<Vec<ValueId>>> =
+            IndexVec::from_elem(Vec::new(), ctx.func.blocks.len());
         for block in &ctx.func.blocks {
             for (target, args) in block.term.edges() {
-                incoming[target.0 as usize].push(args.to_vec());
+                incoming[target].push(args.to_vec());
             }
         }
 
         let mut tracker = VecLenTracker::scan_vec_roots(&self.doms, ctx);
         self.number_rpo(ctx, &incoming, &mut tracker);
         self.unify_lockstep_slice_params(ctx.func, ctx.table, &incoming, &mut tracker);
-        self.vec_const_len = tracker.vec_const_len;
-        self.vec_one_shl_len = tracker.vec_one_shl_len;
+        self.len_origins = tracker.vec_len;
     }
 
     fn number_rpo(
         &mut self,
         ctx: RangeInputs<'_>,
-        incoming: &[Vec<Vec<ValueId>>],
+        incoming: &IndexVec<RBlockId, Vec<Vec<ValueId>>>,
         tracker: &mut VecLenTracker,
     ) {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
         let mut classes: BTreeMap<GvnKey, ValueId> = BTreeMap::new();
-        // Precompute `defs` as `RBlockId` pairs for `find_counted_push_loop_len`.
+        // Precompute `defs` as `(RBlockId, usize)` pairs for `find_counted_push_loop_len`.
         let rdefs: Vec<Option<(RBlockId, usize)>> = self
             .defs
             .iter()
-            .map(|d| d.map(|(b, i)| (RBlockId(b), i)))
+            .map(|d| d.map(|site| (site.block, site.index)))
             .collect();
 
         for &block in &self.doms.rpo.clone() {
@@ -564,7 +630,7 @@ impl Analysis {
                 for (position, param) in func.blocks[block].params.iter().enumerate() {
                     let mut representative: Option<ValueId> = None;
                     let mut equal = true;
-                    for args in &incoming[block.0 as usize] {
+                    for args in &incoming[block] {
                         let Some(arg) = args.get(position).copied() else {
                             equal = false;
                             break;
@@ -584,7 +650,7 @@ impl Analysis {
                     }
                     if equal {
                         if let Some(representative) = representative {
-                            self.canon[param.0 as usize] = representative;
+                            self.canon[*param] = representative;
                         }
                     }
                 }
@@ -598,7 +664,7 @@ impl Analysis {
                         let cv = self.canon(*v);
                         tracker.store_to_cell(*cell, *v, cv);
                     }
-                    OpKind::Call { semantic, .. } if !is_vec_len_preserving_call(*semantic) => {
+                    OpKind::Call { semantic, .. } if !is_vec_len_preserving_call(semantic) => {
                         tracker.block_root_len.clear();
                     }
                     OpKind::SetField { .. } | OpKind::StoreThrough { .. }
@@ -626,7 +692,7 @@ impl Analysis {
                 let key = match &op.kind {
                     OpKind::Copy(v) | OpKind::Move(v) => {
                         let cv = self.canon(*v);
-                        self.canon[result.0 as usize] = cv;
+                        self.canon[result] = cv;
                         tracker.propagate_val(*v, cv, result);
                         continue;
                     }
@@ -642,7 +708,7 @@ impl Analysis {
                         (Some((false, fb)), Some((false, tb))) if fb == tb
                     ) =>
                     {
-                        self.canon[result.0 as usize] = self.canon(*v);
+                        self.canon[result] = self.canon(*v);
                         continue;
                     }
                     // A whole-slice reborrow (`&*s`) is the slice it reborrows; a borrow of an
@@ -654,7 +720,7 @@ impl Analysis {
                     } => {
                         let cv = self.canon(*v);
                         if matches!(path.as_slice(), [Proj::Deref]) && is_slice_pointer(table, ty) {
-                            self.canon[result.0 as usize] = cv;
+                            self.canon[result] = cv;
                             tracker.propagate_val(*v, cv, result);
                             continue;
                         }
@@ -681,7 +747,7 @@ impl Analysis {
                     {
                         if let Some(len_v) = tracker.resolve_vec_len_val(&self.canon, *base, result)
                         {
-                            self.canon[result.0 as usize] = len_v;
+                            self.canon[result] = len_v;
                         }
                         continue;
                     }
@@ -719,7 +785,7 @@ impl Analysis {
                                     if let Some(len_v) =
                                         tracker.unify_root_len(&self.canon, rk, result)
                                     {
-                                        self.canon[result.0 as usize] = len_v;
+                                        self.canon[result] = len_v;
                                         continue;
                                     }
                                 }
@@ -740,7 +806,7 @@ impl Analysis {
                         else {
                             continue;
                         };
-                        GvnKey::Unary(UnaryOp::PtrMetadata as u8, base, *operand_ty)
+                        GvnKey::Unary(UnaryOp::PtrMetadata, base, *operand_ty)
                     }
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
                         GvnKey::Scalar(*bits, *bytes, ty)
@@ -751,13 +817,13 @@ impl Analysis {
                         r,
                         ty: operand_ty,
                     } if *binary != BinaryOp::Offset => {
-                        GvnKey::Binary(*binary as u8, self.canon(*l), self.canon(*r), *operand_ty)
+                        GvnKey::Binary(*binary, self.canon(*l), self.canon(*r), *operand_ty)
                     }
                     OpKind::Unary {
                         op: unary,
                         v,
                         ty: operand_ty,
-                    } => GvnKey::Unary(*unary as u8, self.canon(*v), *operand_ty),
+                    } => GvnKey::Unary(*unary, self.canon(*v), *operand_ty),
                     OpKind::Cast {
                         kind:
                             kind @ (CastKind::IntToInt
@@ -767,20 +833,11 @@ impl Analysis {
                         v,
                         from,
                         to,
-                    } => {
-                        let tag = match kind {
-                            CastKind::IntToInt => 0,
-                            CastKind::FloatToFloat => 1,
-                            CastKind::IntToFloat => 2,
-                            CastKind::Subtype => 3,
-                            _ => unreachable!(),
-                        };
-                        GvnKey::Cast(tag, self.canon(*v), *from, *to)
-                    }
+                    } => GvnKey::Cast(*kind, self.canon(*v), *from, *to),
                     _ => continue,
                 };
                 let entry = classes.entry(key).or_insert(result);
-                self.canon[result.0 as usize] = *entry;
+                self.canon[result] = *entry;
             }
         }
     }
@@ -808,10 +865,14 @@ impl Analysis {
             CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed)
                 if !args.is_empty() =>
             {
-                tracker.vec_dyn_len.insert(result, self.canon(args[0]));
+                tracker
+                    .vec_len
+                    .insert(result, LenOrigin::Dynamic(self.canon(args[0])));
             }
             CallSemantic::Standard(StandardOperation::VecFromElem) if args.len() >= 2 => {
-                tracker.vec_dyn_len.insert(result, self.canon(args[1]));
+                tracker
+                    .vec_len
+                    .insert(result, LenOrigin::Dynamic(self.canon(args[1])));
             }
             CallSemantic::Standard(
                 StandardOperation::VecNew
@@ -819,39 +880,36 @@ impl Analysis {
                 | StandardOperation::VecWithCapacity
                 | StandardOperation::NativeVecWithCapacity,
             ) => {
-                tracker.vec_const_len.insert(result, 0);
+                tracker.vec_len.insert(result, LenOrigin::Const(0));
             }
             CallSemantic::Standard(StandardOperation::NativeVecFromArray) if !args.is_empty() => {
                 let aty = table.peeled(func.values[args[0]].ty);
                 if let Some(TypeKind::Array { length, .. }) = table.get(aty).map(|d| &d.kind) {
-                    tracker.vec_const_len.insert(result, u128::from(*length));
+                    tracker
+                        .vec_len
+                        .insert(result, LenOrigin::Const(u128::from(*length)));
                 }
             }
             CallSemantic::Standard(StandardOperation::VecClone) if !args.is_empty() => {
                 let a0 = args[0];
-                if let Some(&dl) = tracker.vec_dyn_len.get(&a0) {
-                    tracker.vec_dyn_len.insert(result, dl);
+                if let Some(&origin) = tracker.vec_len.get(&a0) {
+                    tracker.vec_len.insert(result, origin);
                 } else if let Some(&VecRootKey::Cell(c)) = tracker.val_vec_root.get(&a0) {
                     if !tracker.cell_len_mutated.contains(&c) {
-                        if let Some(&dl) = tracker.cell_dyn_len.get(&c) {
-                            tracker.vec_dyn_len.insert(result, dl);
-                        }
-                        if let Some(&cl) = tracker.cell_const_len.get(&c) {
-                            tracker.vec_const_len.insert(result, cl);
-                        }
+                        tracker.load_from_cell(c, result);
                     } else if let Some(&rl) = tracker.block_root_len.get(&VecRootKey::Cell(c)) {
-                        tracker.vec_dyn_len.insert(result, rl);
+                        tracker.vec_len.insert(result, LenOrigin::Dynamic(rl));
                     }
                 }
             }
             CallSemantic::Standard(StandardOperation::SliceToVec) if !args.is_empty() => {
                 if let Ok(sl) = self.peel_slice_source(func, table, interns, args[0], None) {
-                    tracker.vec_dyn_len.insert(result, sl);
+                    tracker.vec_len.insert(result, LenOrigin::Dynamic(sl));
                 }
             }
             CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
                 if let Some(len_v) = tracker.resolve_vec_len_val(&self.canon, args[0], result) {
-                    self.canon[result.0 as usize] = len_v;
+                    self.canon[result] = len_v;
                 }
             }
             CallSemantic::Standard(
@@ -873,20 +931,20 @@ impl Analysis {
                     // Snapshot the slice's immutable fat-pointer length from the same-block (no
                     // intervening resize) `Vec.len` read if present!
                     if let std::collections::btree_map::Entry::Vacant(e) =
-                        tracker.vec_dyn_len.entry(result)
+                        tracker.vec_len.entry(result)
                     {
                         if let Some(&bl) = tracker.block_root_len.get(&rk) {
-                            e.insert(self.canon(bl));
+                            e.insert(LenOrigin::Dynamic(self.canon(bl)));
                         } else if !tracker.root_len_mutated.contains(&rk) {
                             if let Some(&ul) = tracker.unmutated_root_len.get(&rk) {
-                                e.insert(self.canon(ul));
+                                e.insert(LenOrigin::Dynamic(self.canon(ul)));
                             }
                         }
                     }
                 }
             }
             CallSemantic::Ordinary => {
-                if let Callee::Direct { item, .. } = callee {
+                if let RCallee::Direct { item, .. } = callee {
                     if let Some(ret_len) =
                         ctx.arena_facts.and_then(|af| af.return_vec_len.get(item))
                     {
@@ -908,27 +966,19 @@ impl Analysis {
         result: ValueId,
         v: ValueId,
     ) -> Option<ValueId> {
-        let meta_bits = self.widths[result.0 as usize];
+        let meta_bits = self.widths[result];
         let cv = self.canon(v);
-        if let Some(dl) = tracker.dyn_len(v, cv) {
-            if meta_bits.is_none_or(|b| self.widths[dl.0 as usize] == Some(b)) {
-                self.canon[result.0 as usize] = self.canon(dl);
-                return None;
+        match tracker.len_origin(v, cv) {
+            Some(LenOrigin::Dynamic(dl)) => {
+                if meta_bits.is_none_or(|b| self.widths[dl] == Some(b)) {
+                    self.canon[result] = self.canon(dl);
+                    return None;
+                }
             }
-        }
-        if let Some(&cl) = tracker
-            .vec_const_len
-            .get(&v)
-            .or_else(|| tracker.vec_const_len.get(&cv))
-        {
-            tracker.vec_const_len.insert(result, cl);
-        }
-        if let Some(&sl) = tracker
-            .vec_one_shl_len
-            .get(&v)
-            .or_else(|| tracker.vec_one_shl_len.get(&cv))
-        {
-            tracker.vec_one_shl_len.insert(result, sl);
+            Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
+                tracker.vec_len.insert(result, origin);
+            }
+            None => {}
         }
         // Check counted `0..N` unconditional push loop length on a Vec cell!
         if let Some(&rk) = tracker
@@ -943,21 +993,21 @@ impl Analysis {
                         ctx.table,
                         &self.doms,
                         rdefs,
-                        &self.canon,
+                        self.canon.as_slice(),
                         c,
                         &tracker.cell_borrows,
                     ) {
                         let ln = self.canon(loop_n);
-                        if meta_bits.is_none_or(|b| self.widths[ln.0 as usize] == Some(b)) {
-                            self.canon[result.0 as usize] = ln;
+                        if meta_bits.is_none_or(|b| self.widths[ln] == Some(b)) {
+                            self.canon[result] = ln;
                             return None;
                         }
                     }
                 }
             }
             if let Some(len_v) = tracker.unify_root_len(&self.canon, rk, result) {
-                if meta_bits.is_none_or(|b| self.widths[len_v.0 as usize] == Some(b)) {
-                    self.canon[result.0 as usize] = len_v;
+                if meta_bits.is_none_or(|b| self.widths[len_v] == Some(b)) {
+                    self.canon[result] = len_v;
                     return None;
                 }
             }
@@ -968,7 +1018,7 @@ impl Analysis {
         let mut base = match self.peel_slice_source(ctx.func, ctx.table, ctx.interns, v, meta_bits)
         {
             Ok(len) => {
-                self.canon[result.0 as usize] = len;
+                self.canon[result] = len;
                 return None;
             }
             Err(root) => root,
@@ -989,7 +1039,7 @@ impl Analysis {
         &mut self,
         func: &Func,
         table: &TypeTable,
-        incoming: &[Vec<Vec<ValueId>>],
+        incoming: &IndexVec<RBlockId, Vec<Vec<ValueId>>>,
         tracker: &mut VecLenTracker,
     ) {
         let mut changed_lockstep = true;
@@ -1003,19 +1053,19 @@ impl Analysis {
                     continue;
                 }
                 let params = &func.blocks[block].params;
-                let edges = &incoming[block.0 as usize];
+                let edges = &incoming[block];
                 if params.len() < 2 || edges.is_empty() {
                     continue;
                 }
                 for (sj, &p_slice) in params.iter().enumerate() {
                     if !is_slice_pointer(table, func.values[p_slice].ty)
-                        || tracker.vec_dyn_len.contains_key(&p_slice)
+                        || matches!(tracker.vec_len.get(&p_slice), Some(LenOrigin::Dynamic(_)))
                     {
                         continue;
                     }
                     let ps_c = self.canon(p_slice);
                     for (li, &p_len) in params.iter().enumerate() {
-                        if li == sj || self.widths[p_len.0 as usize].is_none() {
+                        if li == sj || self.widths[p_len].is_none() {
                             continue;
                         }
                         let pl_c = self.canon(p_len);
@@ -1040,8 +1090,8 @@ impl Analysis {
                             }
                         }
                         if all_ok && any_seed {
-                            tracker.vec_dyn_len.insert(p_slice, pl_c);
-                            tracker.vec_dyn_len.insert(ps_c, pl_c);
+                            tracker.vec_len.insert(p_slice, LenOrigin::Dynamic(pl_c));
+                            tracker.vec_len.insert(ps_c, LenOrigin::Dynamic(pl_c));
                             changed_lockstep = true;
                             break;
                         }
@@ -1058,7 +1108,7 @@ impl Analysis {
                             OpKind::Copy(v) | OpKind::Move(v) => {
                                 let cv = self.canon(*v);
                                 if let Some(dl) = tracker.dyn_len(*v, cv) {
-                                    tracker.vec_dyn_len.insert(res, dl);
+                                    tracker.vec_len.insert(res, LenOrigin::Dynamic(dl));
                                 }
                             }
                             OpKind::BorrowView {
@@ -1070,7 +1120,7 @@ impl Analysis {
                             {
                                 let cv = self.canon(*v);
                                 if let Some(dl) = tracker.dyn_len(*v, cv) {
-                                    tracker.vec_dyn_len.insert(res, dl);
+                                    tracker.vec_len.insert(res, LenOrigin::Dynamic(dl));
                                 }
                             }
                             OpKind::Unary {
@@ -1080,11 +1130,9 @@ impl Analysis {
                             } => {
                                 let cv = self.canon(*v);
                                 if let Some(dl) = tracker.dyn_len(*v, cv) {
-                                    let meta_bits = self.widths[res.0 as usize];
-                                    if meta_bits
-                                        .is_none_or(|b| self.widths[dl.0 as usize] == Some(b))
-                                    {
-                                        self.canon[res.0 as usize] = self.canon(dl);
+                                    let meta_bits = self.widths[res];
+                                    if meta_bits.is_none_or(|b| self.widths[dl] == Some(b)) {
+                                        self.canon[res] = self.canon(dl);
                                     }
                                 }
                             }

@@ -98,25 +98,21 @@ js_bindings! {
         #[js(setter)]
         pub fn set_line_width(self, width: f64);
 
-        /// Sets `ctx.lineCap` (`"butt"`, `"round"`, `"square"`).
-        #[js(setter)]
-        pub fn set_line_cap(self, cap: &str);
+        #[js(setter = "lineCap")]
+        fn raw_set_line_cap(self, cap: &str);
 
-        /// Sets `ctx.lineJoin` (`"bevel"`, `"round"`, `"miter"`).
-        #[js(setter)]
-        pub fn set_line_join(self, join: &str);
+        #[js(setter = "lineJoin")]
+        fn raw_set_line_join(self, join: &str);
 
         /// Sets `ctx.font` (CSS font shorthand, e.g. `"14px sans-serif"`).
         #[js(setter)]
         pub fn set_font(self, font: &str);
 
-        /// Sets `ctx.textAlign` (`"left"`, `"right"`, `"center"`, `"start"`, `"end"`).
-        #[js(setter)]
-        pub fn set_text_align(self, align: &str);
+        #[js(setter = "textAlign")]
+        fn raw_set_text_align(self, align: &str);
 
-        /// Sets `ctx.textBaseline` (`"top"`, `"hanging"`, `"middle"`, `"alphabetic"`, `"bottom"`).
-        #[js(setter)]
-        pub fn set_text_baseline(self, baseline: &str);
+        #[js(setter = "textBaseline")]
+        fn raw_set_text_baseline(self, baseline: &str);
 
         /// Draws a filled rectangle (`ctx.fillRect(x, y, w, h)`).
         pub fn fill_rect(self, x: f64, y: f64, w: f64, h: f64);
@@ -261,7 +257,137 @@ impl HtmlCanvasElement {
     }
 }
 
+/// Line cap style for Canvas 2D strokes (`ctx.lineCap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineCap {
+    /// Ends lines squared off at the endpoints (`"butt"`).
+    Butt,
+    /// Rounds the ends of lines (`"round"`).
+    Round,
+    /// Extends lines past endpoints with a square cap (`"square"`).
+    Square,
+}
+
+impl LineCap {
+    /// Returns the Canvas 2D string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Butt => "butt",
+            Self::Round => "round",
+            Self::Square => "square",
+        }
+    }
+}
+
+/// Corner join style for Canvas 2D strokes (`ctx.lineJoin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineJoin {
+    /// Fills an additional triangular bevel at corners (`"bevel"`).
+    Bevel,
+    /// Rounds off corners (`"round"`).
+    Round,
+    /// Extends outer edges to a sharp point (`"miter"`).
+    Miter,
+}
+
+impl LineJoin {
+    /// Returns the Canvas 2D string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bevel => "bevel",
+            Self::Round => "round",
+            Self::Miter => "miter",
+        }
+    }
+}
+
+/// Horizontal text alignment for Canvas 2D text drawing (`ctx.textAlign`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Right,
+    Center,
+    Start,
+    End,
+}
+
+impl TextAlign {
+    /// Returns the Canvas 2D string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Center => "center",
+            Self::Start => "start",
+            Self::End => "end",
+        }
+    }
+}
+
+/// Vertical text baseline for Canvas 2D text drawing (`ctx.textBaseline`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextBaseline {
+    Top,
+    Hanging,
+    Middle,
+    Alphabetic,
+    Ideographic,
+    Bottom,
+}
+
+impl TextBaseline {
+    /// Returns the Canvas 2D string value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Hanging => "hanging",
+            Self::Middle => "middle",
+            Self::Alphabetic => "alphabetic",
+            Self::Ideographic => "ideographic",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 impl CanvasRenderingContext2D {
+    /// Saves the current drawing state (`ctx.save()`), invokes `f(self)`, and guarantees
+    /// `ctx.restore()` runs via an RAII drop guard even on early return or panic unwind.
+    pub fn with_saved<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        struct RestoreGuard(CanvasRenderingContext2D);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                self.0.restore();
+            }
+        }
+        self.save();
+        let _guard = RestoreGuard(self);
+        f(self)
+    }
+
+    /// Sets `ctx.lineCap`.
+    pub fn set_line_cap(self, cap: LineCap) {
+        self.raw_set_line_cap(cap.as_str());
+    }
+
+    /// Sets `ctx.lineJoin`.
+    pub fn set_line_join(self, join: LineJoin) {
+        self.raw_set_line_join(join.as_str());
+    }
+
+    /// Sets `ctx.textAlign`.
+    pub fn set_text_align(self, align: TextAlign) {
+        self.raw_set_text_align(align.as_str());
+    }
+
+    /// Sets `ctx.textBaseline`.
+    pub fn set_text_baseline(self, baseline: TextBaseline) {
+        self.raw_set_text_baseline(baseline.as_str());
+    }
+
     /// Measures the width of `text` in the current font (`ctx.measureText(text).width`).
     #[must_use]
     pub fn measure_text_width(self, text: &str) -> f64 {

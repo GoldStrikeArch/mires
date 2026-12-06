@@ -2,7 +2,9 @@
 
 #![allow(dead_code, reason = "shared integration-test helper module")]
 
-use structurizer::{structure, Block, BlockId, Cfg, Options, Region, Scrut, Term, Test};
+use structurizer::{
+    structure, Block, BlockId, Cfg, DispatchStats, Options, Region, Scrut, Term, Test,
+};
 
 pub type S = &'static str;
 pub type R = Region<S, S>;
@@ -108,16 +110,10 @@ pub fn run_opts(c: Cfg<S, S>, opts: &Options) -> String {
             if out.stats.irreducible {
                 s.push_str("// irreducible\n");
             }
-            if out.stats.dispatch_fallbacks > 0 {
-                s.push_str(&format!(
-                    "// dispatch x{}{}\n",
-                    out.stats.dispatch_fallbacks,
-                    if out.stats.whole_body_dispatch {
-                        " (whole body)"
-                    } else {
-                        ""
-                    }
-                ));
+            match out.stats.dispatch {
+                DispatchStats::None => {}
+                DispatchStats::Scoped(n) => s.push_str(&format!("// dispatch x{n}\n")),
+                DispatchStats::WholeBody => s.push_str("// dispatch x1 (whole body)\n"),
             }
             let used = labels(&out.region);
             if !used.is_empty() {
@@ -174,7 +170,7 @@ fn walk(r: &R, s: &mut Summary) {
                     Test::Eq(_) => "Eq",
                     Test::Lt(_) => "Lt",
                     Test::Le(_) => "Le",
-                    Test::InRange { .. } => "InRange",
+                    Test::InRange(_) => "InRange",
                 }
                 .to_string(),
             );
@@ -184,8 +180,8 @@ fn walk(r: &R, s: &mut Summary) {
         Region::Switch { arms, default, .. } => {
             s.switches += 1;
             s.switch_cases
-                .push(arms.iter().map(|(v, _)| v.len()).sum::<usize>() + 1);
-            arms.iter().for_each(|(_, r)| walk(r, s));
+                .push(arms.iter().map(|arm| arm.values.len().get()).sum::<usize>() + 1);
+            arms.iter().for_each(|arm| walk(&arm.body, s));
             walk(default, s);
         }
         Region::Dispatch { cases, .. } => cases.iter().for_each(|(_, r)| walk(r, s)),
@@ -222,7 +218,7 @@ fn collect_labels(r: &R, out: &mut Vec<u32>) {
             ..
         } => {
             out.extend(label.map(|l| l.0));
-            arms.iter().for_each(|(_, r)| collect_labels(r, out));
+            arms.iter().for_each(|arm| collect_labels(&arm.body, out));
             collect_labels(default, out);
         }
         Region::Dispatch { label, cases, .. } => {
@@ -266,7 +262,10 @@ fn test(s: &Scrut<S>, t: &Test) -> String {
         Test::Eq(n) => format!("{x} == {n}"),
         Test::Lt(n) => format!("{n} < {x}"),
         Test::Le(n) => format!("{n} <= {x}"),
-        Test::InRange { lo, len } => format!("{x} in [{lo}..{})", lo + len),
+        Test::InRange(range) => match range.hi_inclusive().checked_add(1) {
+            Some(hi_excl) => format!("{x} in [{}..{hi_excl})", range.lo()),
+            None => format!("{x} in [{}..=u128::MAX]", range.lo()),
+        },
     }
 }
 
@@ -333,11 +332,11 @@ fn write_region(out: &mut String, r: &R, d: usize) {
                 out.push_str(&format!("L{}: ", l.0));
             }
             out.push_str(&format!("switch ({}) {{\n", scrut(s)));
-            for (values, body) in arms {
+            for arm in arms {
                 pad(out, d + 1);
-                let vs: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+                let vs: Vec<String> = arm.values.iter().map(|v| v.to_string()).collect();
                 out.push_str(&format!("case {}:\n", vs.join(", ")));
-                write_region(out, body, d + 2);
+                write_region(out, &arm.body, d + 2);
             }
             pad(out, d + 1);
             out.push_str("default:\n");
@@ -360,7 +359,7 @@ fn write_region(out: &mut String, r: &R, d: usize) {
             out.push_str(&format!("switch ($t{}) {{\n", sel.0));
             for (c, body) in cases {
                 pad(out, d + 2);
-                out.push_str(&format!("case {c}:\n"));
+                out.push_str(&format!("case {}:\n", c.0));
                 write_region(out, body, d + 3);
             }
             pad(out, d + 1);
@@ -372,9 +371,9 @@ fn write_region(out: &mut String, r: &R, d: usize) {
             pad(out, d);
             out.push_str("}\n");
         }
-        Region::SetSel(t, c) => {
+        Region::SetSel { sel, case } => {
             pad(out, d);
-            out.push_str(&format!("$t{} = {};\n", t.0, c));
+            out.push_str(&format!("$t{} = {};\n", sel.0, case.0));
         }
         Region::Break(l) => {
             pad(out, d);

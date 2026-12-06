@@ -1,6 +1,6 @@
 //! Vtables: the `meta` half of a `&dyn Trait` fat pointer.
 //!
-//! A vtable is lowered by `jsc-link` from its JIR-S [`BodyKind::Vtable`] body into a module-level
+//! A vtable is lowered by `jsc-link` from its JIR-S [`Body::Vtable`] body into a module-level
 //! JavaScript **array**, one element per entry of `tcx.vtable_entries`, in exactly that order:
 //!
 //! ```js
@@ -22,27 +22,30 @@
 
 use std::collections::BTreeSet;
 
-use rcgjs_object::jir::semantic::{BodyKind, VtableEntry};
+use rcgjs_object::jir::semantic::VtableMethod;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Ty, VtblEntry};
 use rustc_span::DUMMY_SP;
 
 use crate::cgu::CguCx;
-use crate::item::{Decline, ItemKind, JsItem, JsItemJir, JsName, Linkage, Zombie, ZombieKind};
+use crate::item::{Decline, ItemKind, JsItem, JsItemPayload, JsName, Linkage, Zombie, ZombieKind};
 
 /// Interns the JIR vtable item for `ty as dyn Trait` into `cgu` on first use.
 pub(crate) fn intern_vtable<'tcx>(
-    cgu: &CguCx<'tcx>,
+    cgu: &mut CguCx<'tcx>,
     ty: Ty<'tcx>,
     trait_ref: Option<ExistentialTraitRef<'tcx>>,
 ) {
     let name = cgu.namer.vtable_name(ty, trait_ref);
-    cgu.intern(name.clone(), || build(cgu, ty, trait_ref, name));
+    if cgu.claim(&name) {
+        let item = build(cgu, ty, trait_ref, name);
+        cgu.push_extra(item);
+    }
 }
 
 /// Builds the JIR-only vtable item and populates its link-level `refs` from the JIR body.
 fn build<'tcx>(
-    cgu: &CguCx<'tcx>,
+    cgu: &mut CguCx<'tcx>,
     ty: Ty<'tcx>,
     trait_ref: Option<ExistentialTraitRef<'tcx>>,
     name: JsName,
@@ -65,13 +68,14 @@ fn build<'tcx>(
             }
             refs.remove(&name);
 
-            // Intern any supertrait vtables referenced by `VtableEntry::TraitVPtr` so their items
+            // Intern any supertrait vtables referenced by `VtableMethod::TraitVPtr` so their items
             // are emitted into the codegen unit alongside this vtable.
-            let has_supertrait = matches!(
-                &item.body.kind,
-                BodyKind::Vtable { entries, .. }
-                    if entries.iter().any(|entry| matches!(entry, VtableEntry::TraitVPtr(_)))
-            );
+            let has_supertrait = item.body.as_vtable().is_some_and(|vtable| {
+                vtable
+                    .methods
+                    .iter()
+                    .any(|method| matches!(method, VtableMethod::TraitVPtr(_)))
+            });
             if has_supertrait {
                 if let Some(trait_ref) = trait_ref {
                     let tcx = cgu.tcx;
@@ -86,7 +90,7 @@ fn build<'tcx>(
                 }
             }
 
-            (JsItemJir::from(item), refs, Vec::new())
+            (JsItemPayload::encoded(item), refs, Vec::new())
         }
         Err(decline) => {
             let span = trait_ref.map_or(DUMMY_SP, |trait_ref| cgu.tcx.def_span(trait_ref.def_id));
@@ -98,10 +102,7 @@ fn build<'tcx>(
                 kind: ZombieKind::Unsupported,
             }];
             (
-                JsItemJir::Declined {
-                    item: None,
-                    decline: Decline::Encode(decline),
-                },
+                JsItemPayload::declined(None, Decline::Encode(decline)),
                 BTreeSet::new(),
                 zombies,
             )

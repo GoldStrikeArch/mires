@@ -11,7 +11,10 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::build;
-use crate::cli::{LinkCliOptions, MinifyMode, OutputFormat, Profile, RuntimeMode};
+use crate::cli::{
+    ChunkArg, LinkCliOptions, MinifyMode, OutputFormat, Profile, ProfileSelection, ResolvedRuntime,
+    RuntimeMode,
+};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot;
 use crate::toolchain::{self, ToolchainSource};
@@ -19,18 +22,45 @@ use crate::util::{
     append_ext, find_artifact_manifest, find_dts_sidecar, print_program_artifact_summary,
 };
 
-/// Fully resolved settings for a `cargo mires link` invocation.
+/// Non-empty set of linker inputs (at least one `.o` object or `.rlib` archive).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkInputs {
+    objects: Vec<PathBuf>,
+    rlibs: Vec<PathBuf>,
+}
+
+impl LinkInputs {
+    /// Construct a validated non-empty [`LinkInputs`] collection.
+    pub fn new(objects: Vec<PathBuf>, rlibs: Vec<PathBuf>) -> Result<Self> {
+        if objects.is_empty() && rlibs.is_empty() {
+            return Err(MiresError::Cli(
+                "`link` requires at least one `--obj <path>` or `--rlib <path>` input".to_owned(),
+            ));
+        }
+        Ok(Self { objects, rlibs })
+    }
+
+    #[must_use]
+    pub fn objects(&self) -> &[PathBuf] {
+        &self.objects
+    }
+
+    #[must_use]
+    pub fn rlibs(&self) -> &[PathBuf] {
+        &self.rlibs
+    }
+}
+
+/// Fully resolved settings for a `cargo mires link` invocation (before on-disk input validation).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedLinkConfig {
     pub out: PathBuf,
     pub out_dir: PathBuf,
-    pub objects: Vec<PathBuf>,
-    pub rlibs: Vec<PathBuf>,
+    pub inputs: LinkInputs,
     pub roots: Vec<String>,
-    pub chunks: Vec<String>,
+    pub chunks: Vec<ChunkArg>,
     pub format: OutputFormat,
-    pub runtime: RuntimeMode,
-    pub shim_module: Option<String>,
+    pub runtime: ResolvedRuntime,
     pub profile: Option<Profile>,
     pub opt: bool,
     pub minify: MinifyMode,
@@ -40,76 +70,113 @@ pub struct ResolvedLinkConfig {
     pub verbose: bool,
 }
 
-/// Execute `cargo mires link`.
-pub fn run_link(opts: &LinkCliOptions) -> Result<()> {
-    let started = Instant::now();
-    let cfg = resolve_link_config(opts)?;
-    validate_link_inputs(&cfg)?;
+/// Move-consumed proof that every `.o` object and `.rlib` archive in a [`ResolvedLinkConfig`]
+/// exists on disk and is ready to pass to `jsc-link --link`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadyLinkPlan {
+    config: ResolvedLinkConfig,
+}
 
-    fs::create_dir_all(&cfg.out_dir).map_err(|err| {
-        io_err(
-            format!(
-                "failed to create output directory `{}`",
-                cfg.out_dir.display()
-            ),
-            err,
-        )
-    })?;
+impl ResolvedLinkConfig {
+    /// Validate that every specified `.o` object and `.rlib` archive exists on disk, advancing
+    /// this resolved config into an executable [`ReadyLinkPlan`].
+    pub fn validate_on_disk(self) -> Result<ReadyLinkPlan> {
+        for obj in self.inputs.objects() {
+            if !obj.is_file() {
+                return Err(MiresError::Build(format!(
+                    "object file `{}` does not exist",
+                    obj.display()
+                )));
+            }
+        }
+        for rlib in self.inputs.rlibs() {
+            if !rlib.is_file() {
+                return Err(MiresError::Build(format!(
+                    "rlib archive `{}` does not exist",
+                    rlib.display()
+                )));
+            }
+        }
+        Ok(ReadyLinkPlan { config: self })
+    }
+}
 
-    let jsc_link = resolve_jsc_link_bin(opts.mires_root.as_deref(), cfg.verbose)?;
-    let args = build_jsc_link_args(&cfg);
-
-    if cfg.verbose {
-        eprintln!(
-            "cargo-mires (link): {} {}",
-            jsc_link.display(),
-            args.join(" ")
-        );
+impl ReadyLinkPlan {
+    /// Borrow the underlying validated link configuration.
+    #[cfg(test)]
+    #[must_use]
+    pub fn config(&self) -> &ResolvedLinkConfig {
+        &self.config
     }
 
-    let status = Command::new(&jsc_link)
-        .args(&args)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
+    /// Execute the validated link plan via `jsc-link --link`.
+    pub fn execute(self, mires_root_override: Option<&Path>) -> Result<()> {
+        let started = Instant::now();
+        let cfg = &self.config;
+
+        fs::create_dir_all(&cfg.out_dir).map_err(|err| {
             io_err(
-                format!("failed to invoke `{}` for `--link`", jsc_link.display()),
+                format!(
+                    "failed to create output directory `{}`",
+                    cfg.out_dir.display()
+                ),
                 err,
             )
         })?;
 
-    if !status.success() {
-        return Err(command_failed(
-            "jsc-link --link",
-            format!("exited with {status}"),
-        ));
-    }
+        let jsc_link = resolve_jsc_link_bin(mires_root_override, cfg.verbose)?;
+        let args = build_jsc_link_args(cfg);
 
-    if !cfg.out.is_file() {
-        return Err(MiresError::Build(format!(
-            "`jsc-link --link` succeeded but expected output `{}` was not created",
-            cfg.out.display()
-        )));
-    }
+        if cfg.verbose {
+            eprintln!(
+                "cargo-mires (link): {} {}",
+                jsc_link.display(),
+                args.join(" ")
+            );
+        }
 
-    let source_map = if cfg.source_map {
-        let candidate = append_ext(&cfg.out, ".map");
-        candidate.is_file().then_some(candidate)
-    } else {
-        None
-    };
+        let status = Command::new(&jsc_link)
+            .args(&args)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|err| {
+                io_err(
+                    format!("failed to invoke `{}` for `--link`", jsc_link.display()),
+                    err,
+                )
+            })?;
 
-    let dts = if cfg.dts {
-        find_dts_sidecar(&cfg.out)
-    } else {
-        None
-    };
+        if !status.success() {
+            return Err(command_failed(
+                "jsc-link --link",
+                format!("exited with {status}"),
+            ));
+        }
 
-    let manifest_path = find_artifact_manifest(&cfg.out);
-    let mut runtime_file: Option<PathBuf> = None;
-    if cfg.runtime == RuntimeMode::External {
-        if let Some(shim_spec) = cfg.shim_module.as_deref() {
+        if !cfg.out.is_file() {
+            return Err(MiresError::Build(format!(
+                "`jsc-link --link` succeeded but expected output `{}` was not created",
+                cfg.out.display()
+            )));
+        }
+
+        let source_map = if cfg.source_map {
+            let candidate = append_ext(&cfg.out, ".map");
+            candidate.is_file().then_some(candidate)
+        } else {
+            None
+        };
+
+        let dts = if cfg.dts {
+            find_dts_sidecar(&cfg.out)
+        } else {
+            None
+        };
+
+        let manifest_path = find_artifact_manifest(&cfg.out);
+        let mut runtime_file: Option<PathBuf> = None;
+        if let Some(shim_spec) = cfg.runtime.shim_module() {
             if let Some(shim_rel) = build::external_shim_relative_path_str(shim_spec) {
                 if let Some(manifest) = manifest_path.as_deref() {
                     let out_shim_path = cfg.out_dir.join(&shim_rel);
@@ -129,52 +196,52 @@ pub fn run_link(opts: &LinkCliOptions) -> Result<()> {
                 }
             }
         }
-    }
 
-    let elapsed_secs = started.elapsed().as_secs_f64();
-    let header = format!(
-        "Linked {} object(s), {} rlib(s) ({}, {} runtime, opt={}, minify={}) in {elapsed_secs:.2}s:",
-        cfg.objects.len(),
-        cfg.rlibs.len(),
-        cfg.format,
-        cfg.runtime,
-        if cfg.opt { "on" } else { "off" },
-        cfg.minify,
-    );
-    print_program_artifact_summary(
-        &header,
-        &cfg.out,
-        source_map.as_deref(),
-        dts.as_deref(),
-        runtime_file.as_deref(),
-    );
-    Ok(())
+        let elapsed_secs = started.elapsed().as_secs_f64();
+        let header = format!(
+            "Linked {} object(s), {} rlib(s) ({}, {} runtime, opt={}, minify={}) in {elapsed_secs:.2}s:",
+            cfg.inputs.objects().len(),
+            cfg.inputs.rlibs().len(),
+            cfg.format,
+            cfg.runtime,
+            if cfg.opt { "on" } else { "off" },
+            cfg.minify,
+        );
+        print_program_artifact_summary(
+            &header,
+            &cfg.out,
+            source_map.as_deref(),
+            dts.as_deref(),
+            runtime_file.as_deref(),
+        );
+        Ok(())
+    }
+}
+
+/// Execute `cargo mires link`.
+pub fn run_link(opts: &LinkCliOptions) -> Result<()> {
+    resolve_link_config(opts)?
+        .validate_on_disk()?
+        .execute(opts.mires_root.as_deref())
 }
 
 /// Resolve defaults and cross-option invariants from raw [`LinkCliOptions`].
 pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> {
-    if opts.objects.is_empty() && opts.rlibs.is_empty() {
-        return Err(MiresError::Cli(
-            "`link` requires at least one `--obj <path>` or `--rlib <path>` input".to_owned(),
-        ));
-    }
+    let inputs = LinkInputs::new(opts.objects.clone(), opts.rlibs.clone())?;
 
     let format = opts.format.unwrap_or(OutputFormat::Esm);
-    let runtime = opts.runtime.unwrap_or(RuntimeMode::Inline);
+    let runtime = ResolvedRuntime::resolve(
+        opts.runtime.unwrap_or(RuntimeMode::Inline),
+        format,
+        opts.shim_module.clone(),
+    );
     if !opts.chunks.is_empty() && format != OutputFormat::Esm {
         return Err(MiresError::Cli(
             "`--chunk` requires `--format esm`".to_owned(),
         ));
     }
 
-    let profile = if let Some(explicit) = opts.profile {
-        Some(explicit)
-    } else if opts.release {
-        Some(Profile::ReleaseSpeed)
-    } else {
-        None
-    };
-
+    let profile = ProfileSelection::resolve_optional(opts.profile);
     let release_default = profile.is_some_and(Profile::is_release);
     let opt = opts.opt.unwrap_or(release_default);
     let minify = opts.minify.unwrap_or(if release_default {
@@ -184,13 +251,6 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     });
     let dts = opts.dts.unwrap_or(false);
     let source_map = opts.source_map.unwrap_or(false);
-
-    let shim_module = opts.shim_module.clone().or_else(|| {
-        (runtime == RuntimeMode::External).then(|| match format {
-            OutputFormat::Esm => "./shim.mjs".to_owned(),
-            OutputFormat::Script => "./shim.js".to_owned(),
-        })
-    });
 
     let out_dir = opts
         .out
@@ -202,13 +262,11 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     Ok(ResolvedLinkConfig {
         out: opts.out.clone(),
         out_dir,
-        objects: opts.objects.clone(),
-        rlibs: opts.rlibs.clone(),
+        inputs,
         roots: opts.roots.clone(),
         chunks: opts.chunks.clone(),
         format,
         runtime,
-        shim_module,
         profile,
         opt,
         minify,
@@ -219,27 +277,6 @@ pub fn resolve_link_config(opts: &LinkCliOptions) -> Result<ResolvedLinkConfig> 
     })
 }
 
-/// Validate that every specified `.o` object and `.rlib` archive exists on disk.
-pub fn validate_link_inputs(cfg: &ResolvedLinkConfig) -> Result<()> {
-    for obj in &cfg.objects {
-        if !obj.is_file() {
-            return Err(MiresError::Build(format!(
-                "object file `{}` does not exist",
-                obj.display()
-            )));
-        }
-    }
-    for rlib in &cfg.rlibs {
-        if !rlib.is_file() {
-            return Err(MiresError::Build(format!(
-                "rlib archive `{}` does not exist",
-                rlib.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Build the exact CLI arguments passed to `jsc-link --link ...`.
 pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     let mut args = vec![
@@ -248,11 +285,11 @@ pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
         cfg.out.display().to_string(),
     ];
 
-    for obj in &cfg.objects {
+    for obj in cfg.inputs.objects() {
         args.push("--obj".to_owned());
         args.push(obj.display().to_string());
     }
-    for rlib in &cfg.rlibs {
+    for rlib in cfg.inputs.rlibs() {
         args.push("--rlib".to_owned());
         args.push(rlib.display().to_string());
     }
@@ -262,7 +299,7 @@ pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     }
     for chunk in &cfg.chunks {
         args.push("--chunk".to_owned());
-        args.push(chunk.clone());
+        args.push(chunk.to_string());
     }
     if let Some(profile) = cfg.profile {
         args.push("--profile".to_owned());
@@ -276,13 +313,13 @@ pub fn build_jsc_link_args(cfg: &ResolvedLinkConfig) -> Vec<String> {
     args.push("--modules".to_owned());
     args.push(cfg.format.as_str().to_owned());
     args.push("--runtime".to_owned());
-    args.push(cfg.runtime.as_str().to_owned());
+    args.push(cfg.runtime.mode().as_str().to_owned());
 
-    if let Some(shim) = &cfg.shim_module {
-        if cfg.format == OutputFormat::Esm && cfg.runtime == RuntimeMode::External {
-            args.push("--shim-module".to_owned());
-            args.push(shim.clone());
-        }
+    if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
+        (cfg.format, &cfg.runtime)
+    {
+        args.push("--shim-module".to_owned());
+        args.push(shim_module.clone());
     }
     if cfg.dts {
         args.push("--dts".to_owned());
@@ -316,7 +353,7 @@ pub fn resolve_jsc_link_bin(mires_root_override: Option<&Path>, verbose: bool) -
 fn resolve_jsc_link_from_source(source: &ToolchainSource, verbose: bool) -> Result<PathBuf> {
     match source {
         ToolchainSource::InstalledBundle { root, manifest } => {
-            let candidate = root.join(&manifest.jsc_link);
+            let candidate = manifest.jsc_link.join_onto(root);
             if !candidate.is_file() {
                 return Err(MiresError::Toolchain(format!(
                     "installed toolchain at `{}` is missing linker `{}`",
@@ -346,6 +383,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use mires_config::{SafeRelPath, Sha256Hex};
+
     use crate::toolchain::{ToolchainManifest, MANIFEST_SCHEMA_VERSION};
 
     use super::*;
@@ -373,8 +412,7 @@ mod tests {
         assert_eq!(cfg.out, PathBuf::from("dist/app.mjs"));
         assert_eq!(cfg.out_dir, PathBuf::from("dist"));
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, RuntimeMode::Inline);
-        assert_eq!(cfg.shim_module, None);
+        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert_eq!(cfg.profile, None);
         assert!(!cfg.opt);
         assert_eq!(cfg.minify, MinifyMode::Off);
@@ -383,7 +421,7 @@ mod tests {
 
         // `--release` turns on opt and minify by default.
         let rel = LinkCliOptions {
-            release: true,
+            profile: Some(ProfileSelection::Release),
             ..base.clone()
         };
         let rel_cfg = resolve_link_config(&rel).unwrap();
@@ -393,7 +431,10 @@ mod tests {
 
         // Explicit `--opt off` and `--minify locals` override `--profile release-size`.
         let overridden = LinkCliOptions {
-            profile: Some(Profile::ReleaseSize),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            }),
             opt: Some(false),
             minify: Some(MinifyMode::Locals),
             runtime: Some(RuntimeMode::External),
@@ -403,7 +444,12 @@ mod tests {
         assert_eq!(ov_cfg.profile, Some(Profile::ReleaseSize));
         assert!(!ov_cfg.opt);
         assert_eq!(ov_cfg.minify, MinifyMode::Locals);
-        assert_eq!(ov_cfg.shim_module.as_deref(), Some("./shim.mjs"));
+        assert_eq!(
+            ov_cfg.runtime,
+            ResolvedRuntime::External {
+                shim_module: "./shim.mjs".to_owned()
+            }
+        );
 
         // Missing inputs and invalid chunk+script combinations are rejected.
         let empty = LinkCliOptions {
@@ -414,7 +460,7 @@ mod tests {
 
         let script_chunk = LinkCliOptions {
             format: Some(OutputFormat::Script),
-            chunks: vec!["app:boot".to_owned()],
+            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
             ..base
         };
         assert!(resolve_link_config(&script_chunk).is_err());
@@ -427,11 +473,14 @@ mod tests {
             objects: vec![PathBuf::from("build/a.o"), PathBuf::from("build/b.o")],
             rlibs: vec![PathBuf::from("sysroot/libcore.rlib")],
             roots: vec!["boot".to_owned()],
-            chunks: vec!["app:boot".to_owned()],
+            chunks: vec![ChunkArg::parse_chunk("app:boot").unwrap()],
             format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::External),
             shim_module: Some("./rt.mjs".to_owned()),
-            profile: Some(Profile::ReleaseSize),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            }),
             opt: Some(true),
             minify: Some(MinifyMode::All),
             dts: Some(true),
@@ -477,7 +526,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(validate_link_inputs(&valid).is_ok());
+        let plan = valid.validate_on_disk().unwrap();
+        assert_eq!(plan.config().out, dir.join("out.mjs"));
 
         let missing_obj = resolve_link_config(&LinkCliOptions {
             out: dir.join("out.mjs"),
@@ -485,7 +535,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(validate_link_inputs(&missing_obj).is_err());
+        assert!(missing_obj.validate_on_disk().is_err());
 
         let missing_rlib = resolve_link_config(&LinkCliOptions {
             out: dir.join("out.mjs"),
@@ -493,7 +543,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(validate_link_inputs(&missing_rlib).is_err());
+        assert!(missing_rlib.validate_on_disk().is_err());
 
         let bin_dir = dir.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -506,10 +556,10 @@ mod tests {
                 version: "0.1.0".to_owned(),
                 channel: "nightly-2026-07-27".to_owned(),
                 host: "aarch64-apple-darwin".to_owned(),
-                dylib: "bin/librustc_codegen_mires.dylib".to_owned(),
-                jsc_link: "bin/jsc-link".to_owned(),
-                dylib_sha256: "0".repeat(64),
-                target_spec: "targets/mires32-unwind.json".to_owned(),
+                dylib: SafeRelPath::parse("bin/librustc_codegen_mires.dylib").unwrap(),
+                jsc_link: SafeRelPath::parse("bin/jsc-link").unwrap(),
+                dylib_sha256: Sha256Hex::parse(&"0".repeat(64)).unwrap(),
+                target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
                 prebuilt_sysroots: BTreeMap::new(),
                 has_sysroot_sources: false,
             },

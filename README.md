@@ -333,7 +333,7 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | --- | --- |
 | [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
-| [`rcgjs-object/`](rcgjs-object/README.md) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 30`), and shared options |
+| [`rcgjs-object/`](rcgjs-object/README.md) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 31`), and shared options |
 | `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.ts`, and bundled `runtime/shim.js` emitter |
 | [`jsc-link/`](jsc-link/README.md) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
@@ -372,7 +372,7 @@ bash scripts/apps-e2e.sh
 ## Documentation
 
 - [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, and FFI contracts
-- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 30`), body normalization, and duplicate/alias merging
+- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 31`), body normalization, and duplicate/alias merging
 - [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
 - [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
 - [`jsc-link/README.md`](jsc-link/README.md) — Linker phases, manifest format, and crate structure

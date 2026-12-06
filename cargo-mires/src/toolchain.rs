@@ -5,18 +5,19 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use mires_config::{PanicTarget, SafeRelPath, Sha256Hex};
 use serde::{Deserialize, Serialize};
 
 use crate::archive;
 use crate::cli::{
-    PanicMode, Profile, SetupCliOptions, ToolchainCleanOptions, ToolchainCliCommand,
-    ToolchainPackageOptions, ToolchainPathOptions,
+    CleanScope, PanicFmt, PanicMode, Profile, SetupCliOptions, SetupSource, ToolchainCleanOptions,
+    ToolchainCliCommand, ToolchainPackageOptions, ToolchainPathOptions,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{read_pinned_channel, scrub_cargo_env, sha256_file};
 use crate::sysroot_build::{self, SysrootBuildRequest};
+use crate::util::TempDirGuard;
 
 /// Default GitHub Releases base URL for downloading prebuilt Mires toolchains.
 pub const DEFAULT_RELEASE_URL: &str = "https://github.com/GoldStrikeArch/mires/releases/download";
@@ -34,12 +35,12 @@ pub struct ToolchainManifest {
     pub version: String,
     pub channel: String,
     pub host: String,
-    pub dylib: String,
-    pub jsc_link: String,
-    pub dylib_sha256: String,
-    pub target_spec: String,
+    pub dylib: SafeRelPath,
+    pub jsc_link: SafeRelPath,
+    pub dylib_sha256: Sha256Hex,
+    pub target_spec: SafeRelPath,
     #[serde(default)]
-    pub prebuilt_sysroots: BTreeMap<String, String>,
+    pub prebuilt_sysroots: BTreeMap<String, SafeRelPath>,
     #[serde(default)]
     pub has_sysroot_sources: bool,
 }
@@ -518,9 +519,9 @@ fn rust_src_is_installed(channel: &str) -> bool {
     sysroot.join("lib/rustlib/src/rust/library/core").is_dir()
 }
 
-/// Parse a `SHA256SUMS` or `.sha256` file and return the lowercase 64-hex digest matching `filename`.
-pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
-    let mut bare_single: Option<String> = None;
+/// Parse a `SHA256SUMS` or `.sha256` file and return the validated [`Sha256Hex`] matching `filename`.
+pub fn parse_sha256sums(content: &str, filename: &str) -> Option<Sha256Hex> {
+    let mut bare_single: Option<Sha256Hex> = None;
     let mut non_empty_lines = 0usize;
 
     for raw_line in content.lines() {
@@ -532,19 +533,19 @@ pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
 
         let mut parts = line.splitn(2, char::is_whitespace);
         let hex = parts.next()?.trim();
-        if !is_valid_sha256_hex(hex) {
+        let Ok(parsed) = Sha256Hex::parse_normalized(hex) else {
             continue;
-        }
+        };
         match parts.next().map(str::trim) {
             Some(rest) if !rest.is_empty() => {
                 let candidate = rest.trim_start_matches('*');
                 let base = candidate.rsplit('/').next().unwrap_or(candidate);
                 if candidate == filename || base == filename {
-                    return Some(hex.to_ascii_lowercase());
+                    return Some(parsed);
                 }
             }
             _ => {
-                bare_single = Some(hex.to_ascii_lowercase());
+                bare_single = Some(parsed);
             }
         }
     }
@@ -555,8 +556,53 @@ pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn is_valid_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+/// Unverified toolchain staging directory owned by an RAII [`TempDirGuard`].
+///
+/// Dropping a [`StagedDir`] before installing automatically removes the staging directory.
+pub struct StagedDir {
+    guard: TempDirGuard,
+}
+
+/// Move-consumed proof that a staged toolchain bundle passed manifest, binary, and SHA-256
+/// verification and is safe to atomically install into its final location.
+pub struct VerifiedBundle {
+    guard: TempDirGuard,
+    manifest: ToolchainManifest,
+}
+
+impl StagedDir {
+    /// Extract `archive_path` into a fresh RAII-guarded staging directory under `parent`.
+    pub fn extract_archive(parent: &Path, prefix: &str, archive_path: &Path) -> Result<Self> {
+        let guard = TempDirGuard::create_unique(parent, prefix)?;
+        archive::extract_tar_gz(archive_path, guard.path())?;
+        Ok(Self { guard })
+    }
+
+    /// Verify the staged bundle's `manifest.json`, binaries, target spec, and backend dylib
+    /// SHA-256 digest, advancing to a [`VerifiedBundle`].
+    pub fn verify(self) -> Result<VerifiedBundle> {
+        let manifest = verify_staged_bundle(self.guard.path())?;
+        Ok(VerifiedBundle {
+            guard: self.guard,
+            manifest,
+        })
+    }
+}
+
+impl VerifiedBundle {
+    /// Borrow the verified bundle manifest.
+    #[must_use]
+    pub fn manifest(&self) -> &ToolchainManifest {
+        &self.manifest
+    }
+
+    /// Atomically install the verified bundle into `final_dir`, disarming RAII staging cleanup
+    /// only after the rename succeeds.
+    pub fn install_into(self, final_dir: &Path) -> Result<PathBuf> {
+        atomic_swap_dir(self.guard.path(), final_dir)?;
+        let _ = self.guard.defuse();
+        Ok(final_dir.to_path_buf())
+    }
 }
 
 /// Execute `cargo mires setup`.
@@ -594,7 +640,7 @@ pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result
     let toolchains_dir = mires_home.join("toolchains");
     let default_target_dir = toolchains_dir.join(version_dir_name(&requested_version));
 
-    if opts.from_archive.is_none()
+    if matches!(opts.source, SetupSource::Download { .. })
         && !opts.force
         && default_target_dir.join("manifest.json").is_file()
     {
@@ -612,43 +658,48 @@ pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result
         return Ok(default_target_dir);
     }
 
-    let tmp_dir = unique_work_dir(&mires_home.join("tmp"), "setup")?;
-    let _tmp_cleanup = DirGuard(tmp_dir.clone());
+    let tmp_guard = TempDirGuard::create_unique(&mires_home.join("tmp"), "setup")?;
 
-    let archive_path = match &opts.from_archive {
-        Some(local_archive) => prepare_local_archive(local_archive, opts.sha256.as_deref())?,
-        None => download_verified_archive(opts, &requested_version, &tmp_dir)?,
+    let archive_path = match &opts.source {
+        SetupSource::LocalArchive(local_archive) => {
+            prepare_local_archive(local_archive, opts.sha256.as_ref())?
+        }
+        SetupSource::Download { url } => download_verified_archive(
+            url.as_deref(),
+            opts.sha256.as_ref(),
+            opts.verbose,
+            &requested_version,
+            tmp_guard.path(),
+        )?,
     };
 
-    fs::create_dir_all(&toolchains_dir).map_err(|err| {
-        io_err(
-            format!("failed to create `{}`", toolchains_dir.display()),
-            err,
-        )
-    })?;
-    let staging_dir = unique_work_dir(&toolchains_dir, &format!(".staging-v{requested_version}"))?;
-    let _staging_cleanup = DirGuard(staging_dir.clone());
-
-    archive::extract_tar_gz(&archive_path, &staging_dir)?;
-    let manifest = verify_staged_bundle(&staging_dir)?;
+    let staged = StagedDir::extract_archive(
+        &toolchains_dir,
+        &format!(".staging-v{requested_version}"),
+        &archive_path,
+    )?;
+    let verified = staged.verify()?;
 
     let final_version = if opts.version.is_some() {
         requested_version
     } else {
-        normalize_version(&manifest.version)
+        normalize_version(&verified.manifest().version)
     };
+    let channel = verified.manifest().channel.clone();
     let final_dir = toolchains_dir.join(version_dir_name(&final_version));
-
-    atomic_swap_dir(&staging_dir, &final_dir)?;
+    let installed_dir = verified.install_into(&final_dir)?;
 
     if !opts.no_rustup {
-        ensure_rustup_channel(&manifest.channel, false, opts.verbose)?;
+        ensure_rustup_channel(&channel, false, opts.verbose)?;
     }
 
-    Ok(final_dir)
+    Ok(installed_dir)
 }
 
-fn prepare_local_archive(archive_path: &Path, explicit_sha256: Option<&str>) -> Result<PathBuf> {
+fn prepare_local_archive(
+    archive_path: &Path,
+    explicit_sha256: Option<&Sha256Hex>,
+) -> Result<PathBuf> {
     if !archive_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "archive `{}` does not exist",
@@ -657,13 +708,7 @@ fn prepare_local_archive(archive_path: &Path, explicit_sha256: Option<&str>) -> 
     }
 
     let expected = if let Some(sha) = explicit_sha256 {
-        let trimmed = sha.trim();
-        if !is_valid_sha256_hex(trimmed) {
-            return Err(MiresError::Cli(format!(
-                "invalid `--sha256` value `{trimmed}` (expected 64 hex characters)"
-            )));
-        }
-        Some(trimmed.to_ascii_lowercase())
+        Some(sha.clone())
     } else {
         let sibling_sha = append_suffix(archive_path, ".sha256");
         if sibling_sha.is_file() {
@@ -688,15 +733,16 @@ fn prepare_local_archive(archive_path: &Path, explicit_sha256: Option<&str>) -> 
 }
 
 fn download_verified_archive(
-    opts: &SetupCliOptions,
+    url_override: Option<&str>,
+    explicit_sha256: Option<&Sha256Hex>,
+    verbose: bool,
     version: &str,
     tmp_dir: &Path,
 ) -> Result<PathBuf> {
     let host = current_host_triple();
     let archive_name = format!("mires-toolchain-v{version}-{host}.tar.gz");
-    let base_url = opts
-        .url
-        .clone()
+    let base_url = url_override
+        .map(str::to_owned)
         .or_else(|| env::var("MIRES_RELEASE_URL").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| DEFAULT_RELEASE_URL.to_owned());
     let base_trimmed = base_url.trim_end_matches('/');
@@ -708,24 +754,18 @@ fn download_verified_archive(
     };
     let archive_url = format!("{tag_url}/{archive_name}");
 
-    let expected_sha = if let Some(explicit) = &opts.sha256 {
-        let trimmed = explicit.trim();
-        if !is_valid_sha256_hex(trimmed) {
-            return Err(MiresError::Cli(format!(
-                "invalid `--sha256` value `{trimmed}` (expected 64 hex characters)"
-            )));
-        }
-        trimmed.to_ascii_lowercase()
+    let expected_sha = if let Some(explicit) = explicit_sha256 {
+        explicit.clone()
     } else {
         let sums_path = tmp_dir.join("SHA256SUMS");
         let sums_url = format!("{tag_url}/SHA256SUMS");
-        let sums_downloaded = run_curl_download(&sums_url, &sums_path, opts.verbose);
+        let sums_downloaded = run_curl_download(&sums_url, &sums_path, verbose);
         let sums_text = match sums_downloaded {
             Ok(()) => fs::read_to_string(&sums_path)
                 .map_err(|err| io_err("failed to read downloaded `SHA256SUMS`", err))?,
             Err(primary_err) => {
                 let single_url = format!("{archive_url}.sha256");
-                run_curl_download(&single_url, &sums_path, opts.verbose).map_err(|_| {
+                run_curl_download(&single_url, &sums_path, verbose).map_err(|_| {
                     MiresError::Toolchain(format!(
                         "failed to download checksums from `{sums_url}` ({primary_err}); \
                          pass `--sha256 <hex>` or `--from-archive <path>`"
@@ -744,7 +784,7 @@ fn download_verified_archive(
 
     let archive_path = tmp_dir.join(&archive_name);
     eprintln!("cargo-mires: downloading {archive_url}...");
-    run_curl_download(&archive_url, &archive_path, opts.verbose)?;
+    run_curl_download(&archive_url, &archive_path, verbose)?;
     verify_archive_sha256(&archive_path, &expected_sha)?;
     Ok(archive_path)
 }
@@ -777,11 +817,11 @@ fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<()> {
+fn verify_archive_sha256(archive_path: &Path, expected: &Sha256Hex) -> Result<()> {
     let actual = sha256_file(archive_path)?;
-    if !actual.eq_ignore_ascii_case(expected_hex) {
+    if actual != *expected {
         return Err(MiresError::Toolchain(format!(
-            "SHA-256 mismatch for `{}`: expected `{expected_hex}`, got `{actual}`",
+            "SHA-256 mismatch for `{}`: expected `{expected}`, got `{actual}`",
             archive_path.display()
         )));
     }
@@ -790,7 +830,7 @@ fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<()> 
 
 fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
     let manifest = load_bundle_manifest(staging_dir)?;
-    let dylib_path = staging_dir.join(&manifest.dylib);
+    let dylib_path = manifest.dylib.join_onto(staging_dir);
     if !dylib_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing backend dylib `{}`",
@@ -798,14 +838,14 @@ fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
         )));
     }
     let actual_dylib_sha = sha256_file(&dylib_path)?;
-    if !actual_dylib_sha.eq_ignore_ascii_case(&manifest.dylib_sha256) {
+    if actual_dylib_sha != manifest.dylib_sha256 {
         return Err(MiresError::Toolchain(format!(
             "backend dylib SHA-256 mismatch in bundle: manifest says `{}`, actual `{actual_dylib_sha}`",
             manifest.dylib_sha256
         )));
     }
 
-    let jsc_link_path = staging_dir.join(&manifest.jsc_link);
+    let jsc_link_path = manifest.jsc_link.join_onto(staging_dir);
     if !jsc_link_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing linker `{}`",
@@ -813,7 +853,7 @@ fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
         )));
     }
 
-    let target_spec_path = staging_dir.join(&manifest.target_spec);
+    let target_spec_path = manifest.target_spec.join_onto(staging_dir);
     if !target_spec_path.is_file() {
         return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing target spec `{}`",
@@ -901,7 +941,7 @@ pub fn run_toolchain_cmd(cmd: &ToolchainCliCommand) -> Result<()> {
             let home = mires_home_dir()?;
             let removed = clean_toolchains_in(&home, opts)?;
             if removed.is_empty() {
-                if !opts.all && opts.version.is_none() {
+                if matches!(opts.scope, CleanScope::TempOnly) {
                     println!(
                         "No temporary files to clean. Pass `--all` or `--version <v>` to remove installed toolchains."
                     );
@@ -1016,71 +1056,73 @@ pub fn clean_toolchains_in(
     let mut removed = Vec::new();
     let toolchains_dir = mires_home.join("toolchains");
 
-    if let Some(version) = &opts.version {
-        let target = toolchains_dir.join(version_dir_name(version));
-        if !target.exists() {
-            return Err(MiresError::Toolchain(format!(
-                "toolchain `{}` is not installed under `{}`",
-                version_dir_name(version),
-                toolchains_dir.display()
-            )));
+    match &opts.scope {
+        CleanScope::Version(version) => {
+            let target = toolchains_dir.join(version_dir_name(version));
+            if !target.exists() {
+                return Err(MiresError::Toolchain(format!(
+                    "toolchain `{}` is not installed under `{}`",
+                    version_dir_name(version),
+                    toolchains_dir.display()
+                )));
+            }
+            fs::remove_dir_all(&target)
+                .map_err(|err| io_err(format!("failed to remove `{}`", target.display()), err))?;
+            removed.push(target);
         }
-        fs::remove_dir_all(&target)
-            .map_err(|err| io_err(format!("failed to remove `{}`", target.display()), err))?;
-        removed.push(target);
-        return Ok(removed);
-    }
-
-    if opts.all {
-        if toolchains_dir.is_dir() {
-            for entry in fs::read_dir(&toolchains_dir)
-                .map_err(|err| {
-                    io_err(
-                        format!("failed to read `{}`", toolchains_dir.display()),
-                        err,
-                    )
-                })?
-                .flatten()
-            {
-                let path = entry.path();
-                remove_path_recursive(&path)?;
-                removed.push(path);
+        CleanScope::All => {
+            if toolchains_dir.is_dir() {
+                for entry in fs::read_dir(&toolchains_dir)
+                    .map_err(|err| {
+                        io_err(
+                            format!("failed to read `{}`", toolchains_dir.display()),
+                            err,
+                        )
+                    })?
+                    .flatten()
+                {
+                    let path = entry.path();
+                    remove_path_recursive(&path)?;
+                    removed.push(path);
+                }
+            }
+            let tmp_dir = mires_home.join("tmp");
+            if tmp_dir.is_dir() {
+                fs::remove_dir_all(&tmp_dir).map_err(|err| {
+                    io_err(format!("failed to remove `{}`", tmp_dir.display()), err)
+                })?;
+                removed.push(tmp_dir);
             }
         }
-        let tmp_dir = mires_home.join("tmp");
-        if tmp_dir.is_dir() {
-            fs::remove_dir_all(&tmp_dir)
-                .map_err(|err| io_err(format!("failed to remove `{}`", tmp_dir.display()), err))?;
-            removed.push(tmp_dir);
-        }
-        return Ok(removed);
-    }
-
-    // Default safe cleanup: remove temporary download/staging dirs only.
-    let tmp_dir = mires_home.join("tmp");
-    if tmp_dir.is_dir() {
-        fs::remove_dir_all(&tmp_dir)
-            .map_err(|err| io_err(format!("failed to remove `{}`", tmp_dir.display()), err))?;
-        removed.push(tmp_dir);
-    }
-    if toolchains_dir.is_dir() {
-        for entry in fs::read_dir(&toolchains_dir)
-            .map_err(|err| {
-                io_err(
-                    format!("failed to read `{}`", toolchains_dir.display()),
-                    err,
-                )
-            })?
-            .flatten()
-        {
-            let name = entry.file_name();
-            if name
-                .to_str()
-                .is_some_and(|n| n.starts_with(".staging-") || n.starts_with(".old-"))
-            {
-                let path = entry.path();
-                remove_path_recursive(&path)?;
-                removed.push(path);
+        CleanScope::TempOnly => {
+            // Default safe cleanup: remove temporary download/staging dirs only.
+            let tmp_dir = mires_home.join("tmp");
+            if tmp_dir.is_dir() {
+                fs::remove_dir_all(&tmp_dir).map_err(|err| {
+                    io_err(format!("failed to remove `{}`", tmp_dir.display()), err)
+                })?;
+                removed.push(tmp_dir);
+            }
+            if toolchains_dir.is_dir() {
+                for entry in fs::read_dir(&toolchains_dir)
+                    .map_err(|err| {
+                        io_err(
+                            format!("failed to read `{}`", toolchains_dir.display()),
+                            err,
+                        )
+                    })?
+                    .flatten()
+                {
+                    let name = entry.file_name();
+                    if name
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(".staging-") || n.starts_with(".old-"))
+                    {
+                        let path = entry.path();
+                        remove_path_recursive(&path)?;
+                        removed.push(path);
+                    }
+                }
             }
         }
     }
@@ -1127,8 +1169,8 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(env::temp_dir);
-    let stage_dir = unique_work_dir(&stage_parent, ".mires-package-stage")?;
-    let _stage_guard = DirGuard(stage_dir.clone());
+    let stage_guard = TempDirGuard::create_unique(&stage_parent, ".mires-package-stage")?;
+    let stage_dir = stage_guard.path();
 
     let bin_dir = stage_dir.join("bin");
     let targets_dir = stage_dir.join("targets");
@@ -1195,6 +1237,12 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
             (Profile::ReleaseSpeed, PanicMode::Abort),
             (Profile::Dev, PanicMode::Unwind),
         ] {
+            let panic_target = match panic {
+                PanicMode::Abort => PanicTarget::Abort,
+                PanicMode::Unwind => PanicTarget::Unwind {
+                    target_spec: Some(target_spec_src.as_path()),
+                },
+            };
             let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
                 sources_root: &checkout_root,
                 cache_root: &checkout_root.join("build"),
@@ -1202,8 +1250,8 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 dylib_path: &dylib_src,
                 dylib_sha256: &checkout_dylib_sha,
                 channel: &channel,
-                target_spec: (panic == PanicMode::Unwind).then_some(target_spec_src.as_path()),
-                panic,
+                panic_target,
+                panic_fmt: PanicFmt::default_for_profile(profile),
                 emit_args_raw: &format!("js-profile={}", profile.as_str()),
                 rust_opt_level: None,
                 clean: false,
@@ -1222,23 +1270,38 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
             if !dst_sysroot.exists() {
                 copy_dir_filtered(&sysroot_dir, &dst_sysroot)?;
             }
+            let rel = SafeRelPath::parse(&format!("sysroots/{key}")).map_err(|err| {
+                MiresError::Toolchain(format!(
+                    "invalid staged sysroot path `sysroots/{key}`: {err}"
+                ))
+            })?;
             prebuilt_sysroots.insert(
                 mires_config::legacy_prebuilt_sysroot_key(profile, panic),
-                format!("sysroots/{key}"),
+                rel,
             );
         }
     }
 
     let final_dylib_sha = sha256_file(&staged_dylib)?;
+    let dylib_rel = SafeRelPath::parse(&format!("bin/{dylib_name}")).map_err(|err| {
+        MiresError::Toolchain(format!(
+            "invalid backend dylib path `bin/{dylib_name}`: {err}"
+        ))
+    })?;
+    let jsc_link_rel = SafeRelPath::parse(&format!("bin/{jsc_link_name}")).map_err(|err| {
+        MiresError::Toolchain(format!("invalid linker path `bin/{jsc_link_name}`: {err}"))
+    })?;
+    let target_spec_rel = SafeRelPath::parse("targets/mires32-unwind.json")
+        .map_err(|err| MiresError::Toolchain(format!("invalid target spec path: {err}")))?;
     let manifest = ToolchainManifest {
         schema: MANIFEST_SCHEMA_VERSION,
         version,
         channel,
         host,
-        dylib: format!("bin/{dylib_name}"),
-        jsc_link: format!("bin/{jsc_link_name}"),
+        dylib: dylib_rel,
+        jsc_link: jsc_link_rel,
         dylib_sha256: final_dylib_sha,
-        target_spec: "targets/mires32-unwind.json".to_owned(),
+        target_spec: target_spec_rel,
         prebuilt_sysroots,
         has_sysroot_sources: true,
     };
@@ -1250,7 +1313,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
     fs::write(stage_dir.join("manifest.json"), manifest_json.as_bytes())
         .map_err(|err| io_err("failed to write staged `manifest.json`", err))?;
 
-    archive::create_tar_gz(&stage_dir, &opts.out)?;
+    archive::create_tar_gz(stage_dir, &opts.out)?;
 
     let archive_sha = sha256_file(&opts.out)?;
     let archive_name = opts
@@ -1405,19 +1468,6 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn unique_work_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
-    fs::create_dir_all(parent)
-        .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = parent.join(format!("{prefix}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)
-        .map_err(|err| io_err(format!("failed to create `{}`", dir.display()), err))?;
-    Ok(dir)
-}
-
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
@@ -1438,42 +1488,27 @@ fn remove_path_recursive(path: &Path) -> Result<()> {
     }
 }
 
-struct DirGuard(PathBuf);
-
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "cargo-mires-toolchain-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn unique_temp_dir(label: &str) -> TempDirGuard {
+        TempDirGuard::create_unique(&env::temp_dir(), &format!("cargo-mires-toolchain-{label}"))
+            .unwrap()
     }
 
-    fn create_sample_bundle_archive(work_dir: &Path, version: &str) -> (PathBuf, String) {
+    fn create_sample_bundle_archive(work_dir: &Path, version: &str) -> (PathBuf, Sha256Hex) {
         let stage = work_dir.join("bundle-src");
         fs::create_dir_all(stage.join("bin")).unwrap();
         fs::create_dir_all(stage.join("targets")).unwrap();
         let sysroot_lib = stage.join("sysroots/deadbeef/lib/rustlib/mires32-unwind/lib");
         fs::create_dir_all(&sysroot_lib).unwrap();
 
-        let dylib_rel = format!("bin/{}", current_dylib_filename());
-        let linker_rel = format!("bin/{}", current_jsc_link_filename());
-        fs::write(stage.join(&dylib_rel), b"fake-backend-dylib").unwrap();
-        fs::write(stage.join(&linker_rel), b"fake-jsc-link").unwrap();
+        let dylib_rel = SafeRelPath::parse(&format!("bin/{}", current_dylib_filename())).unwrap();
+        let linker_rel =
+            SafeRelPath::parse(&format!("bin/{}", current_jsc_link_filename())).unwrap();
+        fs::write(dylib_rel.join_onto(&stage), b"fake-backend-dylib").unwrap();
+        fs::write(linker_rel.join_onto(&stage), b"fake-jsc-link").unwrap();
         fs::write(stage.join("targets/mires32-unwind.json"), b"{}").unwrap();
         fs::write(sysroot_lib.join("libcore-1.rlib"), b"core").unwrap();
         fs::write(sysroot_lib.join("libcompiler_builtins-1.rlib"), b"cb").unwrap();
@@ -1481,9 +1516,12 @@ mod tests {
         fs::write(sysroot_lib.join("libstd-1.rlib"), b"std").unwrap();
         fs::write(sysroot_lib.join("libtest-1.rlib"), b"test").unwrap();
 
-        let dylib_sha256 = sha256_file(&stage.join(&dylib_rel)).unwrap();
+        let dylib_sha256 = sha256_file(&dylib_rel.join_onto(&stage)).unwrap();
         let mut prebuilt = BTreeMap::new();
-        prebuilt.insert("dev:unwind".to_owned(), "sysroots/deadbeef".to_owned());
+        prebuilt.insert(
+            "dev:unwind".to_owned(),
+            SafeRelPath::parse("sysroots/deadbeef").unwrap(),
+        );
 
         let manifest = ToolchainManifest {
             schema: MANIFEST_SCHEMA_VERSION,
@@ -1493,7 +1531,7 @@ mod tests {
             dylib: dylib_rel,
             jsc_link: linker_rel,
             dylib_sha256,
-            target_spec: "targets/mires32-unwind.json".to_owned(),
+            target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
             has_sysroot_sources: false,
         };
@@ -1576,16 +1614,19 @@ mod tests {
     #[test]
     fn round_trips_toolchain_manifest_and_parses_sha256sums() {
         let mut prebuilt = BTreeMap::new();
-        prebuilt.insert("dev:unwind".to_owned(), "sysroots/abc".to_owned());
+        prebuilt.insert(
+            "dev:unwind".to_owned(),
+            SafeRelPath::parse("sysroots/abc").unwrap(),
+        );
         let manifest = ToolchainManifest {
             schema: MANIFEST_SCHEMA_VERSION,
             version: "0.1.0".to_owned(),
             channel: DEFAULT_PINNED_CHANNEL.to_owned(),
             host: "aarch64-apple-darwin".to_owned(),
-            dylib: "bin/librustc_codegen_mires.dylib".to_owned(),
-            jsc_link: "bin/jsc-link".to_owned(),
-            dylib_sha256: "a".repeat(64),
-            target_spec: "targets/mires32-unwind.json".to_owned(),
+            dylib: SafeRelPath::parse("bin/librustc_codegen_mires.dylib").unwrap(),
+            jsc_link: SafeRelPath::parse("bin/jsc-link").unwrap(),
+            dylib_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+            target_spec: SafeRelPath::parse("targets/mires32-unwind.json").unwrap(),
             prebuilt_sysroots: prebuilt,
             has_sysroot_sources: true,
         };
@@ -1593,8 +1634,12 @@ mod tests {
         let parsed: ToolchainManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, manifest);
 
-        let sha_a = "0123456789abcdef".repeat(4);
-        let sha_b = "fedcba9876543210".repeat(4);
+        // Path traversal in manifest fields is rejected at deserialization.
+        let evil_json = json.replace("bin/jsc-link", "../escape/jsc-link");
+        assert!(serde_json::from_str::<ToolchainManifest>(&evil_json).is_err());
+
+        let sha_a = Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap();
+        let sha_b = Sha256Hex::parse(&"fedcba9876543210".repeat(4)).unwrap();
         let sums = format!(
             "# checksums\n{sha_a}  mires-toolchain-v0.1.0-aarch64-apple-darwin.tar.gz\n\
              {sha_b} *dist/mires-toolchain-v0.1.0-x86_64-unknown-linux-gnu.tar.gz\n"
@@ -1615,15 +1660,16 @@ mod tests {
 
     #[test]
     fn setup_from_archive_installs_lists_resolves_and_cleans_toolchain() {
-        let root = unique_temp_dir("lifecycle");
+        let root_guard = unique_temp_dir("lifecycle");
+        let root = root_guard.path();
         let mires_home = root.join("mires-home");
-        let (archive_path, archive_sha) = create_sample_bundle_archive(&root, "0.1.0");
+        let (archive_path, archive_sha) = create_sample_bundle_archive(root, "0.1.0");
 
         // Bad checksum is strictly rejected before extraction.
         let bad_res = setup_toolchain_into(
             &SetupCliOptions {
-                from_archive: Some(archive_path.clone()),
-                sha256: Some("0".repeat(64)),
+                source: SetupSource::LocalArchive(archive_path.clone()),
+                sha256: Some(Sha256Hex::parse(&"0".repeat(64)).unwrap()),
                 no_rustup: true,
                 ..Default::default()
             },
@@ -1635,7 +1681,7 @@ mod tests {
         // Valid checksum installs cleanly.
         let installed = setup_toolchain_into(
             &SetupCliOptions {
-                from_archive: Some(archive_path),
+                source: SetupSource::LocalArchive(archive_path),
                 sha256: Some(archive_sha),
                 no_rustup: true,
                 ..Default::default()
@@ -1670,15 +1716,12 @@ mod tests {
         let removed = clean_toolchains_in(
             &mires_home,
             &ToolchainCleanOptions {
-                all: false,
-                version: Some("0.1.0".to_owned()),
+                scope: CleanScope::Version("0.1.0".to_owned()),
             },
         )
         .unwrap();
         assert_eq!(removed, vec![mires_home.join("toolchains/v0.1.0")]);
         assert!(!mires_home.join("toolchains/v0.1.0").exists());
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

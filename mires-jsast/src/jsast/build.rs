@@ -4,9 +4,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use super::ast::{
-    ArrowBody, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Stmt, SwitchCase, UnOp,
+    ArgOrElem, ArrowBody, AssignTarget, BinOp, CompoundOp, Expr, ImportSpecifiers, Loc, Stmt,
+    SwitchCase, UnOp,
 };
-use super::visit::expression_names;
+use super::visit::target_and_expr_names;
 
 pub use rcgjs_object::ident::{is_plain_ident, is_reserved, sanitize_ident};
 
@@ -96,8 +97,8 @@ pub fn raw_expr(text: impl Into<String>) -> Expr {
 }
 
 /// Spread element (`...expr`) for call, `new`, or array argument lists.
-pub fn spread(expr: Expr) -> Expr {
-    Expr::Spread(Box::new(expr))
+pub fn spread(expr: Expr) -> ArgOrElem {
+    ArgOrElem::Spread(expr)
 }
 
 /// `obj.name`, with a property read out of an object literal folded away.
@@ -163,13 +164,15 @@ pub fn is_droppable(expr: &Expr) -> bool {
         Expr::Cond(test, consequent, alternate) => {
             is_droppable(test) && is_droppable(consequent) && is_droppable(alternate)
         }
-        Expr::Array(items) | Expr::Seq(items) => items.iter().all(is_droppable),
+        Expr::Array(items) => items
+            .iter()
+            .all(|item| item.as_value().is_some_and(is_droppable)),
+        Expr::Seq(items) => items.iter().all(is_droppable),
         Expr::Object(entries) => entries.iter().all(|(_, value)| is_droppable(value)),
         Expr::Call(..)
         | Expr::New(..)
         | Expr::Assign(..)
         | Expr::CompoundAssign(..)
-        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }
@@ -190,6 +193,11 @@ pub fn index(obj: Expr, index: Expr) -> Expr {
 
 /// `callee(args...)`.
 pub fn call(callee: Expr, args: Vec<Expr>) -> Expr {
+    call_with_args(callee, args.into_iter().map(ArgOrElem::Value).collect())
+}
+
+/// `callee(args...)`, accepting [`ArgOrElem::Spread`] arguments.
+pub fn call_with_args(callee: Expr, args: Vec<ArgOrElem>) -> Expr {
     Expr::Call(Box::new(callee), args)
 }
 
@@ -198,8 +206,18 @@ pub fn method_call(obj: Expr, name: impl Into<String>, args: Vec<Expr>) -> Expr 
     call(member(obj, name), args)
 }
 
+/// `obj.name(args...)`, accepting [`ArgOrElem::Spread`] arguments.
+pub fn method_call_with_args(obj: Expr, name: impl Into<String>, args: Vec<ArgOrElem>) -> Expr {
+    call_with_args(member(obj, name), args)
+}
+
 /// `new callee(args...)`.
 pub fn new(callee: Expr, args: Vec<Expr>) -> Expr {
+    new_with_args(callee, args.into_iter().map(ArgOrElem::Value).collect())
+}
+
+/// `new callee(args...)`, accepting [`ArgOrElem::Spread`] arguments.
+pub fn new_with_args(callee: Expr, args: Vec<ArgOrElem>) -> Expr {
     Expr::New(Box::new(callee), args)
 }
 
@@ -234,76 +252,68 @@ pub fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
 }
 
 /// `target = value`.
-pub fn assign(target: Expr, value: Expr) -> Expr {
-    Expr::Assign(Box::new(target), Box::new(value))
+pub fn assign(target: AssignTarget, value: Expr) -> Expr {
+    Expr::Assign(target, Box::new(value))
 }
 
 /// `target op= value`.
-pub fn compound_assign(op: CompoundOp, target: Expr, value: Expr) -> Expr {
-    Expr::CompoundAssign(op, Box::new(target), Box::new(value))
+pub fn compound_assign(op: CompoundOp, target: AssignTarget, value: Expr) -> Expr {
+    Expr::CompoundAssign(op, target, Box::new(value))
 }
 
 /// Nullish assignment with ES2018 syntax and one evaluation of the target reference and value.
 ///
 /// This AST deliberately has no `??=` node. Lowering at construction time keeps a later-syntax
 /// capability out of every target while preserving the distinction between nullish and falsy.
-pub fn nullish_assign(target: Expr, value: Expr) -> Expr {
-    let mut used = expression_names([&target, &value]);
+pub fn nullish_assign(target: AssignTarget, value: Expr) -> Expr {
+    let mut used = target_and_expr_names(&target, &value);
     match target {
-        Expr::Ident(name) => {
+        AssignTarget::Ident(name) => {
             let current = fresh_identifier(&mut used, "value");
             call(
                 arrow(
                     vec![current.clone()],
-                    nullish_choice(&current, id(name.clone()), value),
+                    nullish_choice(&current, AssignTarget::ident(name.clone()), value),
                 ),
                 vec![id(name)],
             )
         }
-        Expr::Member(object, property) => {
+        AssignTarget::Member(object, property) => {
             let receiver = fresh_identifier(&mut used, "object");
             let current = fresh_identifier(&mut used, "value");
-            let slot = || member(id(receiver.clone()), property.clone());
+            let read_slot = member(id(receiver.clone()), property.clone());
+            let write_slot = AssignTarget::member(id(receiver.clone()), property);
             let read_once = call(
                 arrow(
                     vec![current.clone()],
-                    nullish_choice(&current, slot(), value),
+                    nullish_choice(&current, write_slot, value),
                 ),
-                vec![slot()],
+                vec![read_slot],
             );
             call(arrow(vec![receiver], read_once), vec![*object])
         }
-        Expr::Index(object, key) => {
+        AssignTarget::Index(object, key) => {
             let receiver = fresh_identifier(&mut used, "object");
             let index_name = fresh_identifier(&mut used, "key");
             let current = fresh_identifier(&mut used, "value");
-            let slot = || index(id(receiver.clone()), id(index_name.clone()));
+            let read_slot = index(id(receiver.clone()), id(index_name.clone()));
+            let write_slot = AssignTarget::index(id(receiver.clone()), id(index_name.clone()));
             let read_once = call(
                 arrow(
                     vec![current.clone()],
-                    nullish_choice(&current, slot(), value),
+                    nullish_choice(&current, write_slot, value),
                 ),
-                vec![slot()],
+                vec![read_slot],
             );
             call(
                 arrow(vec![receiver, index_name], read_once),
                 vec![*object, *key],
             )
         }
-        other => {
-            let current = fresh_identifier(&mut used, "value");
-            call(
-                arrow(
-                    vec![current.clone()],
-                    nullish_choice(&current, other.clone(), value),
-                ),
-                vec![other],
-            )
-        }
     }
 }
 
-fn nullish_choice(current: &str, target: Expr, value: Expr) -> Expr {
+fn nullish_choice(current: &str, target: AssignTarget, value: Expr) -> Expr {
     let current_value = || id(current);
     let is_nullish = binary(
         BinOp::Or,
@@ -313,33 +323,32 @@ fn nullish_choice(current: &str, target: Expr, value: Expr) -> Expr {
     cond(is_nullish, assign(target, value), current_value())
 }
 
-pub(super) fn lower_logical_assignment(op: BinOp, target: &Expr, value: &Expr) -> Expr {
-    let mut used = expression_names([target, value]);
+pub(super) fn lower_logical_assignment(op: BinOp, target: &AssignTarget, value: &Expr) -> Expr {
+    let mut used = target_and_expr_names(target, value);
     match target {
-        Expr::Ident(name) => binary(
+        AssignTarget::Ident(name) => binary(
             op,
             id(name.clone()),
-            assign(id(name.clone()), value.clone()),
+            assign(AssignTarget::ident(name.clone()), value.clone()),
         ),
-        Expr::Member(object, property) => {
+        AssignTarget::Member(object, property) => {
             let receiver = fresh_identifier(&mut used, "object");
-            let slot = || member(id(receiver.clone()), property.clone());
-            let body = binary(op, slot(), assign(slot(), value.clone()));
+            let read_slot = member(id(receiver.clone()), property.clone());
+            let write_slot = AssignTarget::member(id(receiver.clone()), property.clone());
+            let body = binary(op, read_slot, assign(write_slot, value.clone()));
             call(arrow(vec![receiver], body), vec![(**object).clone()])
         }
-        Expr::Index(object, key) => {
+        AssignTarget::Index(object, key) => {
             let receiver = fresh_identifier(&mut used, "object");
             let index_name = fresh_identifier(&mut used, "key");
-            let slot = || index(id(receiver.clone()), id(index_name.clone()));
-            let body = binary(op, slot(), assign(slot(), value.clone()));
+            let read_slot = index(id(receiver.clone()), id(index_name.clone()));
+            let write_slot = AssignTarget::index(id(receiver.clone()), id(index_name.clone()));
+            let body = binary(op, read_slot, assign(write_slot, value.clone()));
             call(
                 arrow(vec![receiver, index_name], body),
                 vec![(**object).clone(), (**key).clone()],
             )
         }
-        // Every valid assignment target expressible by this AST is handled above. Preserve an
-        // ES2018 spelling for malformed hand-built nodes so the printer never leaks later syntax.
-        other => binary(op, other.clone(), assign(other.clone(), value.clone())),
     }
 }
 
@@ -375,6 +384,11 @@ pub fn object_of(entries: Vec<(&str, Expr)>) -> Expr {
 
 /// An array literal, which is also how tuples and arrays are represented.
 pub fn array(items: Vec<Expr>) -> Expr {
+    array_with_elems(items.into_iter().map(ArgOrElem::Value).collect())
+}
+
+/// An array literal accepting [`ArgOrElem::Spread`] elements.
+pub fn array_with_elems(items: Vec<ArgOrElem>) -> Expr {
     Expr::Array(items)
 }
 
@@ -459,7 +473,7 @@ pub fn expr_stmt(expr: Expr) -> Stmt {
 }
 
 /// `target = value;`.
-pub fn assign_stmt(target: Expr, value: Expr) -> Stmt {
+pub fn assign_stmt(target: AssignTarget, value: Expr) -> Stmt {
     Stmt::ExprStmt(assign(target, value))
 }
 
@@ -508,22 +522,25 @@ pub fn switch(disc: Expr, cases: Vec<SwitchCase>) -> Stmt {
     Stmt::Switch(disc, cases)
 }
 
-/// One `case` group. Several tests share one body, which is how fallthrough labels are built.
-pub fn case(tests: Vec<Expr>, body: Vec<Stmt>) -> SwitchCase {
-    SwitchCase { tests, body }
+/// One single-label `case test: body` clause.
+pub fn case(test: Expr, body: Vec<Stmt>) -> SwitchCase {
+    SwitchCase::single(test, body)
+}
+
+/// One multi-label `case` clause. Several tests share one body, which is how fallthrough labels
+/// are built.
+pub fn cases(first: Expr, rest: Vec<Expr>, body: Vec<Stmt>) -> SwitchCase {
+    SwitchCase::cases(first, rest, body)
 }
 
 /// The `default` group.
 pub fn default_case(body: Vec<Stmt>) -> SwitchCase {
-    SwitchCase {
-        tests: Vec::new(),
-        body,
-    }
+    SwitchCase::default(body)
 }
 
 /// `label: for (;;) { .. }`.
 pub fn loop_forever(label: impl Into<String>, body: Vec<Stmt>) -> Stmt {
-    Stmt::LoopForever(Some(label.into()), body)
+    labeled(label, Stmt::LoopForever(body))
 }
 
 /// `while (test) { .. }`.
@@ -579,8 +596,7 @@ pub fn wrap_panic_impl_body(body: Vec<Stmt>) -> Vec<Stmt> {
                     Expr::Member(object, field)
                         if matches!(object.as_ref(), Expr::Ident(ns) if ns == "__rt")
                             && field == "js_abort"
-                ) && args.len() == 1
-                    && matches!(args[0], Expr::Str(_))
+                ) && matches!(args.as_slice(), [ArgOrElem::Value(Expr::Str(_))])
             }
             Stmt::Throw(Expr::Call(callee, args)) => {
                 matches!(
@@ -588,16 +604,15 @@ pub fn wrap_panic_impl_body(body: Vec<Stmt>) -> Vec<Stmt> {
                     Expr::Member(object, field)
                         if matches!(object.as_ref(), Expr::Ident(ns) if ns == "__rt")
                             && field == "abort_error"
-                ) && args.len() == 1
-                    && matches!(
-                        &args[0],
-                        Expr::New(callee, args)
-                            if matches!(callee.as_ref(), Expr::Ident(name) if name == "Error")
-                                && args.len() == 1
-                                && matches!(args[0], Expr::Str(_))
-                    )
+                ) && matches!(
+                    args.as_slice(),
+                    [ArgOrElem::Value(Expr::New(callee, args))]
+                        if matches!(callee.as_ref(), Expr::Ident(name) if name == "Error")
+                            && matches!(args.as_slice(), [ArgOrElem::Value(Expr::Str(_))])
+                )
             }
-            Stmt::LoopForever(_, body) if body.is_empty() => true,
+            Stmt::LoopForever(body) if body.is_empty() => true,
+            Stmt::Labeled(_, inner) => is_unconditional_abort(inner),
             _ => false,
         }
     }

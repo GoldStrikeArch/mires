@@ -12,6 +12,8 @@
 //! at the end and never reordered, renamed in place, or removed. A change to a variant's payload is
 //! a schema bump ([`super::JIR_SCHEMA`]).
 
+use std::num::NonZeroU64;
+
 use serde::{Deserialize, Serialize};
 
 use crate::index_vec::IndexVec;
@@ -44,16 +46,141 @@ pub struct DirectItemRef {
     pub link_name: StrId,
 }
 
-/// An executable function CFG, a typed static with its initializer, or a vtable.
-///
-/// Semantic content only. `Statement` indices, source facts, and names live in the origin table.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Body {
-    pub item: ItemId,
-    pub kind: BodyKind,
-    pub semantic: BodySemantic,
-    pub signature: Signature,
+/// An exact Rust `static` item together with the JavaScript identifier emitted for it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct StaticRef {
+    pub definition: DefinitionId,
+    pub link_name: StrId,
 }
+
+/// A sequence statically guaranteed to hold at least one element (`first`, followed by `rest`).
+///
+/// Replaces `Vec<T>` wherever an empty path or list would be an illegal state (such as
+/// [`ConstTree::StaticField::path`]).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct NonEmpty<T> {
+    pub first: T,
+    pub rest: Vec<T>,
+}
+
+impl<T> NonEmpty<T> {
+    /// Creates a single-element non-empty sequence.
+    #[inline]
+    pub const fn single(first: T) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    /// Creates a non-empty sequence from its first element and trailing elements.
+    #[inline]
+    pub const fn new(first: T, rest: Vec<T>) -> Self {
+        Self { first, rest }
+    }
+
+    /// Converts a `Vec<T>` into `Some(NonEmpty<T>)` when non-empty, or `None` when empty.
+    #[inline]
+    pub fn from_vec(vec: Vec<T>) -> Option<Self> {
+        let mut iter = vec.into_iter();
+        let first = iter.next()?;
+        Some(Self {
+            first,
+            rest: iter.collect(),
+        })
+    }
+
+    /// Total number of elements (always `>= 1`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    /// Always `false`; provided for symmetry with slice/vector APIs.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Returns the last element together with an iterator over all preceding elements.
+    #[inline]
+    pub fn split_last(&self) -> (&T, impl Iterator<Item = &T> + '_) {
+        let last = self.rest.last().unwrap_or(&self.first);
+        let has_rest = !self.rest.is_empty();
+        let prefix = std::iter::once(&self.first)
+            .take(usize::from(has_rest))
+            .chain(self.rest[..self.rest.len().saturating_sub(1)].iter());
+        (last, prefix)
+    }
+
+    /// Iterates over every element in order (`first`, then `rest`).
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    /// Mutably iterates over every element in order (`first`, then `rest`).
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> + '_ {
+        std::iter::once(&mut self.first).chain(self.rest.iter_mut())
+    }
+
+    /// Maps every element through `f`, preserving non-emptiness.
+    #[inline]
+    pub fn map_ref<U>(&self, mut f: impl FnMut(&T) -> U) -> NonEmpty<U> {
+        NonEmpty {
+            first: f(&self.first),
+            rest: self.rest.iter().map(f).collect(),
+        }
+    }
+
+    /// Tries to map every element through `f`, preserving non-emptiness.
+    #[inline]
+    pub fn try_map_ref<U, E>(
+        &self,
+        mut f: impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<NonEmpty<U>, E> {
+        let first = f(&self.first)?;
+        let mut rest = Vec::with_capacity(self.rest.len());
+        for item in &self.rest {
+            rest.push(f(item)?);
+        }
+        Ok(NonEmpty { first, rest })
+    }
+}
+
+impl<T> IntoIterator for NonEmpty<T> {
+    type Item = T;
+    type IntoIter = std::iter::Chain<std::iter::Once<T>, std::vec::IntoIter<T>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::once(self.first).chain(self.rest)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a NonEmpty<T> {
+    type Item = &'a T;
+    type IntoIter = std::iter::Chain<std::iter::Once<&'a T>, std::slice::Iter<'a, T>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut NonEmpty<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::iter::Chain<std::iter::Once<&'a mut T>, std::slice::IterMut<'a, T>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        std::iter::once(&mut self.first).chain(self.rest.iter_mut())
+    }
+}
+
+/// Non-empty projection path from a `static` binding down to a nested field or element.
+pub type StaticPath = NonEmpty<StaticStep>;
 
 /// Dense table of JIR-S locals indexed by [`LocalId`].
 pub type LocalTable = IndexVec<LocalId, Local>;
@@ -61,55 +188,109 @@ pub type LocalTable = IndexVec<LocalId, Local>;
 /// Dense table of JIR-S basic blocks indexed by [`BlockId`].
 pub type BlockTable = IndexVec<BlockId, BasicBlock>;
 
+/// An executable function CFG, a typed `static` with its initializer, or a vtable.
+///
+/// Semantic content only. `Statement` indices, source facts, and names live in the origin table.
+/// Separating [`FnBody`], [`StaticBody`], and [`VtableBody`] into distinct variants makes
+/// function-only metadata (`signature`, `semantic`, `locals`, `blocks`) unrepresentable on
+/// statics and vtables:
+///
+/// ```compile_fail,E0560
+/// use rcgjs_object::jir::semantic::{
+///     BodySemantic, ConstTree, DefinitionId, ItemId, StaticBody, TypeId,
+/// };
+///
+/// let _ = StaticBody {
+///     item: ItemId {
+///         definition: DefinitionId { crate_id: 0, local_hash: 0 },
+///         instantiation: 0,
+///     },
+///     ty: TypeId(1),
+///     init: ConstTree::Unit,
+///     mutable: false,
+///     semantic: BodySemantic::Ordinary,
+/// };
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum BodyKind {
+pub enum Body {
     /// Append-only: postcard serializes this enum by index.
-    Function {
-        /// Indexed by [`LocalId`].
-        locals: LocalTable,
-        /// Indexed by [`BlockId`].
-        blocks: BlockTable,
-    },
-    /// A `static` with its evaluated initializer decoded into a constant tree (v1 kept the
-    /// initializer in the printed JavaScript only). `signature.result` is the static's type.
-    Static { init: ConstTree, mutable: bool },
-    /// The vtable of `concrete as dyn trait_ref`: one entry per `tcx.vtable_entries` slot in
-    /// rustc's own order (drop, size, align, then methods), so `Callee::Virtual { slot }` indexes
-    /// it directly. `trait_ref` is `None` for a `dyn Send`-shaped object, whose vtable is the
-    /// three header entries only.
-    Vtable {
-        concrete: TypeId,
-        trait_ref: Option<DefinitionId>,
-        entries: Vec<VtableEntry>,
-    },
+    Function(FnBody),
+    Static(StaticBody),
+    Vtable(VtableBody),
 }
 
-impl BodyKind {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Function { .. } => "function",
-            Self::Static { .. } => "static",
-            Self::Vtable { .. } => "vtable",
-        }
-    }
-
-    pub fn is_function(&self) -> bool {
-        matches!(self, Self::Function { .. })
-    }
+/// An executable function body: identity, semantic classification, signature, locals, and CFG.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FnBody {
+    pub item: ItemId,
+    pub semantic: BodySemantic,
+    pub signature: Signature,
+    /// Indexed by [`LocalId`].
+    pub locals: LocalTable,
+    /// Indexed by [`BlockId`].
+    pub blocks: BlockTable,
 }
 
-/// One slot of a vtable array.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum VtableEntry {
-    /// Append-only: postcard serializes this enum by index.
-    ///
+/// A `static` with its evaluated initializer decoded into a constant tree (v1 kept the
+/// initializer in the printed JavaScript only).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StaticBody {
+    pub item: ItemId,
+    /// The static's monomorphic Rust type.
+    pub ty: TypeId,
+    pub init: ConstTree,
+    pub mutable: bool,
+}
+
+/// The vtable of `concrete as dyn trait_ref`: a structured 3-slot header (`drop_in_place`,
+/// `size`, `align`) followed by trailing method / vacant / supertrait-vptr slots in rustc's
+/// `tcx.vtable_entries` order (slots `3..`).
+///
+/// `trait_ref` is `None` for a `dyn Send`-shaped object, whose vtable has only the three header
+/// slots (`methods` is empty). Keeping the 3-slot header in typed fields makes omitting/reordering
+/// the header or encoding a zero alignment unrepresentable at compile time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VtableBody {
+    pub item: ItemId,
+    pub concrete: TypeId,
+    pub trait_ref: Option<DefinitionId>,
     /// Slot 0: the drop glue of the concrete type, or `None` (`null`) when it needs none or its
     /// glue is empty (empty glue is not emitted as an item, so naming it would dangle).
-    Drop(Option<DirectItemRef>),
-    /// Slot 1: the size in bytes.
-    Size(u64),
-    /// Slot 2: the alignment in bytes.
-    Align(u64),
+    pub drop_in_place: Option<DirectItemRef>,
+    /// Slot 1: the concrete type's size in bytes.
+    pub size: u64,
+    /// Slot 2: the concrete type's ABI alignment in bytes (always non-zero).
+    pub align: NonZeroU64,
+    /// Slots `3..`: method pointers, vacant slots, and supertrait vtable pointers in rustc's own
+    /// order after the 3-slot header.
+    pub methods: Vec<VtableMethod>,
+}
+
+impl VtableBody {
+    /// Number of fixed header slots preceding [`Self::methods`] (`drop_in_place`, `size`, `align`).
+    pub const HEADER_SLOTS: u32 = 3;
+
+    /// Returns the trailing slot entry at absolute vtable slot `slot` (`slot >= 3`).
+    #[must_use]
+    pub fn method_at_slot(&self, slot: u32) -> Option<&VtableMethod> {
+        let index = slot.checked_sub(Self::HEADER_SLOTS)?;
+        self.methods.get(index as usize)
+    }
+
+    /// Iterates over `(absolute_slot, &VtableMethod)` for slots `3..`.
+    pub fn enumerated_methods(&self) -> impl Iterator<Item = (u32, &VtableMethod)> + '_ {
+        self.methods
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (Self::HEADER_SLOTS + index as u32, entry))
+    }
+}
+
+/// One trailing slot of a vtable array after the 3-slot header (slots `3..`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum VtableMethod {
+    /// Append-only: postcard serializes this enum by index.
+    ///
     /// An already resolved method instance (a default method reached through `dyn` is the
     /// trait's own body with `Self = dyn Trait`; never re-resolve it).
     Method(DirectItemRef),
@@ -179,13 +360,27 @@ pub struct SpreadArgument {
     pub arity: u16,
 }
 
+/// Whether a compiler-generated `DropGlue` targets a standard bounded container iterator/guard
+/// whose drop loop is statically known to terminate (`alloc::vec::into_iter::{IntoIter, DropGuard}`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DropGlueLoop {
+    /// Append-only: postcard serializes this enum by index.
+    #[default]
+    General,
+    /// Bounded standard-library iterator/guard drop glue (`alloc::vec::into_iter::{IntoIter, DropGuard}`).
+    BoundedStd,
+}
+
 /// A body identity established from rustc definitions rather than paths or JavaScript names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BodySemantic {
     /// Append-only: postcard serializes this enum by index.
     Ordinary,
     Standard(StandardOperation),
-    DropGlue(TypeId),
+    DropGlue {
+        ty: TypeId,
+        loop_bound: DropGlueLoop,
+    },
     /// The crate graph's `#[panic_handler]` (`LangItem::PanicImpl`).
     PanicImpl,
     /// A function exported with `#[js_export]` (`link_section = "rcgjs.export.v1"`), eligible for
@@ -207,6 +402,45 @@ pub enum BodySemantic {
     /// Compiler-driven `#[derive(FromJs)]` codec intrinsic (`link_section = "rcgjs.codec.fromjs.v1"`),
     /// lowered through `MarshalPool` using JSON/serde-compatible wire conventions.
     JsCodecFromJs,
+    /// A standard-library `Drop::drop` implementation inside `alloc::vec` or `alloc::raw_vec`
+    /// (`RawVec::drop`, `vec::into_iter::{IntoIter, DropGuard}::drop`, etc.), established from
+    /// rustc's `LangItem::Drop` + `alloc` crate/module identity rather than symbol substrings.
+    StdContainerDrop,
+}
+
+impl BodySemantic {
+    /// Constructs an ordinary [`Self::DropGlue`] for `ty`.
+    #[inline]
+    #[must_use]
+    pub const fn drop_glue(ty: TypeId) -> Self {
+        Self::DropGlue {
+            ty,
+            loop_bound: DropGlueLoop::General,
+        }
+    }
+
+    /// Returns the dropped [`TypeId`] if this body is a compiler-generated `DropGlue`.
+    #[inline]
+    #[must_use]
+    pub const fn drop_glue_ty(self) -> Option<TypeId> {
+        match self {
+            Self::DropGlue { ty, .. } => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// Whether this body is a bounded standard-library iterator/guard `DropGlue`.
+    #[inline]
+    #[must_use]
+    pub const fn is_bounded_drop_glue(self) -> bool {
+        matches!(
+            self,
+            Self::DropGlue {
+                loop_bound: DropGlueLoop::BoundedStd,
+                ..
+            }
+        )
+    }
 }
 
 /// Standard-library operation families eligible for native representation analysis.
@@ -550,9 +784,24 @@ pub enum StandardOperation {
     BTreeMapIntoIterDefault,
     /// `<BTreeMap<K, V, A> as Clone>::clone(&self) -> BTreeMap<K, V, A>`.
     BTreeMapClone,
+    /// `core::intrinsics::type_id_eq(a: TypeId, b: TypeId) -> bool`.
+    TypeIdEq,
+    /// `<core::any::TypeId as core::cmp::PartialEq>::eq(&self, &other) -> bool`.
+    TypeIdPartialEq,
+    /// `<core::any::TypeId as core::cmp::PartialEq>::ne(&self, &other) -> bool`.
+    TypeIdPartialNe,
 }
 
 impl StandardOperation {
+    /// Returns every registered [`StandardOperation`] variant in canonical wire-tag order.
+    pub fn iter_all() -> impl Iterator<Item = Self> {
+        (0u32..).map_while(|tag| {
+            let mut buf = [0u8; 5];
+            let encoded = postcard::to_slice(&tag, &mut buf).ok()?;
+            postcard::from_bytes::<Self>(encoded).ok()
+        })
+    }
+
     /// Whether this is one of the Phase 3 typed-heap `Global` allocation/deallocation hooks.
     pub fn is_typed_heap(self) -> bool {
         matches!(
@@ -732,46 +981,160 @@ impl StandardOperation {
     pub fn is_btree_map_op(self) -> bool {
         self.is_btree_map_direct_op() || self.is_btree_map_iter_method()
     }
+
+    /// Whether this operation is one of `core`'s `TypeId` equality helpers (`type_id_eq`,
+    /// `<TypeId as PartialEq>::eq`, or `<TypeId as PartialEq>::ne`).
+    #[must_use]
+    pub const fn is_type_id_cmp(self) -> bool {
+        matches!(
+            self,
+            Self::TypeIdEq | Self::TypeIdPartialEq | Self::TypeIdPartialNe
+        )
+    }
 }
 
 impl Body {
-    /// Returns `(&locals, &blocks)` if this body is a function, or `None` for statics/vtables.
-    pub fn as_function(&self) -> Option<(&LocalTable, &BlockTable)> {
-        match &self.kind {
-            BodyKind::Function { locals, blocks } => Some((locals, blocks)),
-            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+    /// Stable monomorphic [`ItemId`] of this function, static, or vtable body.
+    #[inline]
+    #[must_use]
+    pub const fn item(&self) -> ItemId {
+        match self {
+            Self::Function(body) => body.item,
+            Self::Static(body) => body.item,
+            Self::Vtable(body) => body.item,
         }
     }
 
-    /// Returns `(&mut locals, &mut blocks)` if this body is a function.
-    pub fn as_function_mut(&mut self) -> Option<(&mut LocalTable, &mut BlockTable)> {
-        match &mut self.kind {
-            BodyKind::Function { locals, blocks } => Some((locals, blocks)),
-            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+    /// Mutable access to this body's [`ItemId`].
+    #[inline]
+    pub fn item_mut(&mut self) -> &mut ItemId {
+        match self {
+            Self::Function(body) => &mut body.item,
+            Self::Static(body) => &mut body.item,
+            Self::Vtable(body) => &mut body.item,
+        }
+    }
+
+    /// Human-readable kind tag (`"function"`, `"static"`, or `"vtable"`).
+    #[inline]
+    #[must_use]
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Function(_) => "function",
+            Self::Static(_) => "static",
+            Self::Vtable(_) => "vtable",
+        }
+    }
+
+    /// Whether this body is an executable function.
+    #[inline]
+    #[must_use]
+    pub const fn is_function(&self) -> bool {
+        matches!(self, Self::Function(_))
+    }
+
+    /// Whether this body is a `static`.
+    #[inline]
+    #[must_use]
+    pub const fn is_static(&self) -> bool {
+        matches!(self, Self::Static(_))
+    }
+
+    /// Whether this body is a vtable.
+    #[inline]
+    #[must_use]
+    pub const fn is_vtable(&self) -> bool {
+        matches!(self, Self::Vtable(_))
+    }
+
+    /// Borrows the [`FnBody`] when this body is a function.
+    #[inline]
+    #[must_use]
+    pub const fn as_fn(&self) -> Option<&FnBody> {
+        match self {
+            Self::Function(body) => Some(body),
+            Self::Static(_) | Self::Vtable(_) => None,
+        }
+    }
+
+    /// Mutably borrows the [`FnBody`] when this body is a function.
+    #[inline]
+    pub fn as_fn_mut(&mut self) -> Option<&mut FnBody> {
+        match self {
+            Self::Function(body) => Some(body),
+            Self::Static(_) | Self::Vtable(_) => None,
+        }
+    }
+
+    /// Borrows the [`StaticBody`] when this body is a `static`.
+    #[inline]
+    #[must_use]
+    pub const fn as_static(&self) -> Option<&StaticBody> {
+        match self {
+            Self::Static(body) => Some(body),
+            Self::Function(_) | Self::Vtable(_) => None,
+        }
+    }
+
+    /// Mutably borrows the [`StaticBody`] when this body is a `static`.
+    #[inline]
+    pub fn as_static_mut(&mut self) -> Option<&mut StaticBody> {
+        match self {
+            Self::Static(body) => Some(body),
+            Self::Function(_) | Self::Vtable(_) => None,
+        }
+    }
+
+    /// Borrows the [`VtableBody`] when this body is a vtable.
+    #[inline]
+    #[must_use]
+    pub const fn as_vtable(&self) -> Option<&VtableBody> {
+        match self {
+            Self::Vtable(body) => Some(body),
+            Self::Function(_) | Self::Static(_) => None,
+        }
+    }
+
+    /// Mutably borrows the [`VtableBody`] when this body is a vtable.
+    #[inline]
+    pub fn as_vtable_mut(&mut self) -> Option<&mut VtableBody> {
+        match self {
+            Self::Vtable(body) => Some(body),
+            Self::Function(_) | Self::Static(_) => None,
+        }
+    }
+
+    /// Returns the function's semantic classification, or `None` for statics and vtables.
+    #[inline]
+    #[must_use]
+    pub const fn semantic(&self) -> Option<BodySemantic> {
+        match self {
+            Self::Function(body) => Some(body.semantic),
+            Self::Static(_) | Self::Vtable(_) => None,
         }
     }
 
     /// Returns the function's locals slice, or an empty slice for statics/vtables.
     pub fn function_locals(&self) -> &[Local] {
-        match &self.kind {
-            BodyKind::Function { locals, .. } => locals.as_slice(),
-            BodyKind::Static { .. } | BodyKind::Vtable { .. } => &[],
+        match self {
+            Self::Function(body) => body.locals.as_slice(),
+            Self::Static(_) | Self::Vtable(_) => &[],
         }
     }
 
     /// Returns the function's basic blocks slice, or an empty slice for statics/vtables.
     pub fn function_blocks(&self) -> &[BasicBlock] {
-        match &self.kind {
-            BodyKind::Function { blocks, .. } => blocks.as_slice(),
-            BodyKind::Static { .. } | BodyKind::Vtable { .. } => &[],
+        match self {
+            Self::Function(body) => body.blocks.as_slice(),
+            Self::Static(_) | Self::Vtable(_) => &[],
         }
     }
 
     /// Returns a mutable reference to the function's basic blocks, if this body is a function.
     pub fn function_blocks_mut(&mut self) -> Option<&mut BlockTable> {
-        match &mut self.kind {
-            BodyKind::Function { blocks, .. } => Some(blocks),
-            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+        match self {
+            Self::Function(body) => Some(&mut body.blocks),
+            Self::Static(_) | Self::Vtable(_) => None,
         }
     }
 
@@ -804,9 +1167,9 @@ impl crate::index_vec::Idx for LocalId {
     }
 }
 
+/// One MIR local stored at its [`LocalId`] position inside [`FnBody::locals`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Local {
-    pub id: LocalId,
     pub role: LocalRole,
     pub ty: TypeId,
 }
@@ -832,9 +1195,9 @@ impl crate::index_vec::Idx for BlockId {
     }
 }
 
+/// One MIR basic block stored at its [`BlockId`] position inside [`FnBody::blocks`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BasicBlock {
-    pub id: BlockId,
     pub cleanup: bool,
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
@@ -1086,21 +1449,28 @@ pub enum ConstTree {
         address: u64,
         length: u64,
     },
-    /// A pointer into a field or element of a `static` binding (`target`, always
-    /// `GlobalReference::Static`), walked step-by-step from the static root.
+    /// A pointer into a field or element of a `static` binding (`target`), walked step-by-step
+    /// from the static root along a statically non-empty [`StaticPath`].
     ///
-    /// Non-empty `path`: whole-static pointers keep [`ConstTree::Global`] unchanged.
+    /// Whole-static pointers keep [`ConstTree::Global`] unchanged.
     StaticField {
-        target: GlobalReference,
-        path: Vec<StaticStep>,
+        target: StaticRef,
+        path: StaticPath,
     },
     /// A wide slice pointer (`&[T]` / `*const [T]`) into a `static` array (or a nested array
     /// field/element along `path`), starting at element `start` with `length` elements.
     StaticSlice {
-        target: GlobalReference,
+        target: StaticRef,
         path: Vec<StaticStep>,
         start: u32,
         length: u64,
+    },
+    /// A thin pointer (`&T` / `*const T` / `*mut T`) into a multi-element anonymous immutable
+    /// constant array, preserving the full backing element array and zero-based element `index`
+    /// (including interior and one-past-the-end pointers).
+    ConstSlot {
+        index: u32,
+        elements: Vec<ConstTree>,
     },
 }
 
@@ -1119,17 +1489,25 @@ pub enum StaticStep {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GlobalReference {
     /// Append-only: postcard serializes this enum by index.
-    Function {
-        item: ItemId,
-        link_name: StrId,
-    },
+    Function(DirectItemRef),
     /// A `static`, by its definition and the JavaScript name it is emitted under (v1 asked
     /// `namer.static_name(def_id)`; a link-time consumer has no namer).
-    Static {
-        definition: DefinitionId,
-        link_name: StrId,
-    },
+    Static(StaticRef),
     Type(TypeId),
+}
+
+impl GlobalReference {
+    /// Returns the interned JavaScript link name of a function or static reference, or `None`
+    /// for [`Self::Type`].
+    #[inline]
+    #[must_use]
+    pub const fn link_name(self) -> Option<StrId> {
+        match self {
+            Self::Function(target) => Some(target.link_name),
+            Self::Static(target) => Some(target.link_name),
+            Self::Type(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1209,9 +1587,31 @@ pub enum Terminator {
     },
 }
 
+/// A call terminator in JIR-S.
+///
+/// The callee function-pointer operand lives strictly inside [`Callee::Indirect`], and any
+/// host-side payload lives strictly inside [`CallSemantic::Host`], making non-indirect calls with
+/// function operands and payload-less/mismatched host calls unrepresentable at compile time:
+///
+/// ```compile_fail,E0560
+/// use rcgjs_object::jir::origin::CallerLocation;
+/// use rcgjs_object::jir::semantic::{
+///     Call, CallSemantic, Callee, LocalId, Place, TypeId, Unwind,
+/// };
+///
+/// let _ = Call {
+///     callee: Callee::Nop,
+///     semantic: CallSemantic::Ordinary,
+///     arguments: Vec::new(),
+///     destination: Place { local: LocalId(0), projection: Vec::new(), ty: TypeId(1) },
+///     target: None,
+///     unwind: Unwind::Continue,
+///     track_caller: CallerLocation::None,
+///     host: None,
+/// };
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Call {
-    pub function: Operand,
     pub callee: Callee,
     pub semantic: CallSemantic,
     pub arguments: Vec<Operand>,
@@ -1228,22 +1628,68 @@ pub struct Call {
     /// `panic_location` lang item's reference type in the type table whenever it records a
     /// [`CallerLocation::Site`], so the consumer can spell the value's field keys.
     pub track_caller: CallerLocation,
-    /// The host-side payload of a call the JavaScript lowering intercepts instead of emitting a
-    /// call to the callee's body (`CallSemantic::{Host, RawJavaScript, ViewAbi}` and the
-    /// `rcgjs.map.*`/`rcgjs.host.*` markers). `None` for an ordinary Rust call.
-    pub host: Option<HostPayload>,
 }
 
 /// A compiler-recognized call boundary or operation family.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+///
+/// Folding [`HostPayload`] directly into [`Self::Host`] eliminates the separate
+/// `host: Option<HostPayload>` field on [`Call`] and JIR-R `OpKind::Call`, making payload-less
+/// host calls and non-host calls carrying a host payload unrepresentable at compile time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CallSemantic {
     /// Append-only: postcard serializes this enum by index.
     Ordinary,
     GlobalAllocator,
     RawParts,
-    Host,
-    RawJavaScript,
+    /// A host-intercepted call carrying its decoded marker/extern/block payload (`#[js_extern]`,
+    /// `js!{}`, `rcgjs.host.*`, `rcgjs.map.*`).
+    Host(HostPayload),
     Standard(StandardOperation),
+}
+
+impl CallSemantic {
+    /// Whether this call is a host-intercepted call carrying a [`HostPayload`].
+    #[inline]
+    #[must_use]
+    pub const fn is_host(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
+
+    /// Borrows the [`HostPayload`] if this is [`Self::Host`].
+    #[inline]
+    #[must_use]
+    pub const fn host_payload(&self) -> Option<&HostPayload> {
+        match self {
+            Self::Host(payload) => Some(payload),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the [`HostPayload`] if this is [`Self::Host`].
+    #[inline]
+    pub fn host_payload_mut(&mut self) -> Option<&mut HostPayload> {
+        match self {
+            Self::Host(payload) => Some(payload),
+            _ => None,
+        }
+    }
+
+    /// Whether this call is an inline `js!{}` raw JavaScript block (`HostPayload::Block`).
+    #[inline]
+    #[must_use]
+    pub const fn is_raw_js(&self) -> bool {
+        matches!(self, Self::Host(HostPayload::Block(_)))
+    }
+
+    /// Returns the [`StandardOperation`] if this is [`Self::Standard`].
+    #[inline]
+    #[must_use]
+    pub const fn standard(&self) -> Option<StandardOperation> {
+        match self {
+            Self::Standard(op) => Some(*op),
+            _ => None,
+        }
+    }
 }
 
 /// What a call the lowering intercepts carries, decoded from the marker's `link_section` at
@@ -1348,7 +1794,7 @@ pub enum Callee {
     /// Append-only: postcard serializes this enum by index.
     ///
     /// A resolved monomorphic instance with a body of its own.
-    Direct { item: ItemId, link_name: StrId },
+    Direct(DirectItemRef),
     /// A foreign (`extern` block) item with the **Rust** ABI and a plain-identifier symbol: a
     /// Rust symbol some other crate in the program defines (`core`'s `panic_impl`), called
     /// directly by that symbol. Every other foreign item is [`Callee::Runtime`], the `__rt`
@@ -1357,9 +1803,12 @@ pub enum Callee {
         definition: DefinitionId,
         symbol: StrId,
     },
-    /// A call through a function pointer or an unresolvable `FnDef`; `signature` is the type of
-    /// the `function` operand.
-    Indirect { signature: TypeId },
+    /// A call through a function pointer or an unresolvable `FnDef`; `function` is the callee
+    /// operand and `signature` is its callable Rust type.
+    Indirect {
+        function: Box<Operand>,
+        signature: TypeId,
+    },
     /// A compiler intrinsic by name, with the generic type arguments the intrinsic is
     /// instantiated with (in order) and, when the intrinsic has a MIR body the mono collector
     /// emitted, that body as the fallback the lowering calls when it has no native form.
@@ -1381,14 +1830,32 @@ pub enum Callee {
     Nop,
 }
 
+impl Callee {
+    /// Borrows the indirect callee operand when this is [`Self::Indirect`].
+    #[inline]
+    #[must_use]
+    pub fn indirect_function(&self) -> Option<&Operand> {
+        match self {
+            Self::Indirect { function, .. } => Some(function),
+            _ => None,
+        }
+    }
+
+    /// Mutably borrows the indirect callee operand when this is [`Self::Indirect`].
+    #[inline]
+    pub fn indirect_function_mut(&mut self) -> Option<&mut Operand> {
+        match self {
+            Self::Indirect { function, .. } => Some(function),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DropGlue {
     /// Append-only: postcard serializes this enum by index.
     None,
-    Direct {
-        item: ItemId,
-        link_name: StrId,
-    },
+    Direct(DirectItemRef),
     Dynamic,
 }
 
@@ -1562,12 +2029,14 @@ pub enum CoroutineSource {
 impl Body {
     /// Every statement in block-major order, the order `OriginTable::statements` uses.
     pub fn statements(&self) -> impl Iterator<Item = (BlockId, usize, &Statement)> + '_ {
-        self.function_blocks().iter().flat_map(|block| {
-            block
-                .statements
-                .iter()
-                .enumerate()
-                .map(move |(index, statement)| (block.id, index, statement))
+        self.as_fn().into_iter().flat_map(|func| {
+            func.blocks.iter_enumerated().flat_map(|(block_id, block)| {
+                block
+                    .statements
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, statement)| (block_id, index, statement))
+            })
         })
     }
 

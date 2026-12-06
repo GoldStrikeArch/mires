@@ -8,12 +8,15 @@ mod fold_slice;
 
 use std::collections::BTreeSet;
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::jsast::{self, walk_expr_mut, walk_stmt_mut, BinOp, Expr, Stmt, VisitMut};
 
 use super::super::js::ast_util::{
     collect_closure_captured_btree, is_zero_num, rt_call, rt_member, visit_local_writes_stmts_with,
     LocalWrite, WriteScanMode,
 };
+use super::rt_member_expr;
 
 #[cfg(test)]
 pub(super) use elide_ascii::{
@@ -26,30 +29,38 @@ pub(super) use elide_sub::elide_proven_bstr_sub;
 
 /// The byte-string twin of a hybrid helper, or `None` when `member` is not one.
 fn twin(member: &str) -> Option<&'static str> {
+    if let Some(shim) = ShimHelper::from_name(member) {
+        return Some(
+            match shim {
+                ShimHelper::StrBytes => ShimHelper::BstrBytes,
+                ShimHelper::StrBytesMut => ShimHelper::BstrBytesMut,
+                ShimHelper::BytesStr => ShimHelper::BstrOf,
+                ShimHelper::StrToLowercase => ShimHelper::BstrToLowercase,
+                ShimHelper::StrToUppercase => ShimHelper::BstrToUppercase,
+                _ => return None,
+            }
+            .name(),
+        );
+    }
     Some(match member {
-        "str_bytes" => "bstr_bytes",
-        "str_bytes_mut" => "bstr_bytes_mut",
-        "bytes_str" => "bstr_of",
-        "native_str_is_char_boundary" => "bstr_boundary",
+        "native_str_is_char_boundary" => ShimHelper::BstrBoundary.name(),
         "native_str_utf16_index" | "native_str_byte_index" => "bstr_index",
-        "str_to_lowercase" => "bstr_to_lowercase",
-        "str_to_uppercase" => "bstr_to_uppercase",
         _ => return None,
     })
 }
 
 /// The hybrid helpers no byte-string program may call once [`rewrite`] has run.
 const HYBRID_HELPERS: &[&str] = &[
-    "str_bytes",
-    "str_bytes_mut",
-    "bytes_str",
-    "str_len",
+    ShimHelper::StrBytes.name(),
+    ShimHelper::StrBytesMut.name(),
+    ShimHelper::BytesStr.name(),
+    ShimHelper::StrLen.name(),
     "native_str_wf",
     "native_str_is_char_boundary",
     "native_str_utf16_index",
     "native_str_byte_index",
-    "str_to_lowercase",
-    "str_to_uppercase",
+    ShimHelper::StrToLowercase.name(),
+    ShimHelper::StrToUppercase.name(),
 ];
 
 /// The first hybrid helper `js` still names, if any.
@@ -137,26 +148,33 @@ fn rewrite_hybrid_rt_call(expr: &mut Expr) -> bool {
     let Some(member) = rt_member(callee) else {
         return false;
     };
-    match (member, args.len()) {
-        ("str_len", 1) => {
-            let string = args.pop().expect("one argument");
-            *expr = match string {
-                Expr::Str(text) => jsast::num(text.chars().count() as f64),
-                string => jsast::member(string, "length"),
-            };
-            true
-        }
-        ("native_str_wf", 1) => {
-            *expr = args.pop().expect("one argument");
-            true
-        }
-        (member, _) => {
-            if let Some(twin) = twin(member) {
-                **callee = jsast::member(jsast::id("__rt"), twin);
-            }
-            false
-        }
+    if ShimHelper::from_name(member) == Some(ShimHelper::StrLen)
+        && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
+    {
+        let string = args
+            .pop()
+            .and_then(jsast::ArgOrElem::into_value)
+            .expect("one value argument");
+        *expr = match string {
+            Expr::Str(text) => jsast::num(text.chars().count() as f64),
+            string => jsast::member(string, "length"),
+        };
+        return true;
     }
+    if member == "native_str_wf" && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)]) {
+        *expr = args
+            .pop()
+            .and_then(jsast::ArgOrElem::into_value)
+            .expect("one value argument");
+        return true;
+    }
+    if let Some(twin_name) = twin(member) {
+        **callee = match ShimHelper::from_name(twin_name) {
+            Some(helper) => rt_member_expr(helper),
+            None => jsast::member(jsast::id("__rt"), twin_name),
+        };
+    }
+    false
 }
 
 /// Unwraps `__rt.bstr_in(x)` directly inside ASCII-invariant expressions:
@@ -170,7 +188,7 @@ fn unwrap_inline_bstr_in(
     shadowed: &BTreeSet<String>,
 ) {
     let unwrap_slot = |slot: &mut Expr| -> bool {
-        if let Some(arg) = unwrap_rt_unary(slot, "bstr_in").cloned() {
+        if let Some(arg) = unwrap_rt_unary(slot, ShimHelper::BstrIn).cloned() {
             *slot = arg;
             true
         } else {
@@ -207,9 +225,7 @@ fn unwrap_inline_bstr_in(
                 }
             }
         }
-        Expr::Call(callee, args)
-            if args.len() == 1 && is_const_ascii_expr(&args[0], ascii_statics, shadowed) =>
-        {
+        Expr::Call(callee, args) if matches!(args.as_slice(), [jsast::ArgOrElem::Value(arg)] if is_const_ascii_expr(arg, ascii_statics, shadowed)) => {
             if let Expr::Member(obj, method) = callee.as_mut() {
                 if matches!(method.as_str(), "startsWith" | "endsWith" | "includes") {
                     unwrap_slot(obj);
@@ -304,7 +320,9 @@ pub(super) fn is_const_ascii_expr(
     if let Expr::Index(arr, idx) = expr {
         if is_zero_num(idx) {
             return match arr.as_ref() {
-                Expr::Array(items) => items.len() == 1 && is_ascii_str_lit(&items[0]),
+                Expr::Array(items) => {
+                    matches!(items.as_slice(), [jsast::ArgOrElem::Value(item)] if is_ascii_str_lit(item))
+                }
                 Expr::Ident(name) => ascii_statics.contains(name) && !shadowed.contains(name),
                 _ => false,
             };
@@ -313,17 +331,31 @@ pub(super) fn is_const_ascii_expr(
     false
 }
 
-/// If `expr` is `__rt.<helper>(arg)` (single argument), returns `Some(arg)`.
-pub(super) fn unwrap_rt_unary<'a>(expr: &'a Expr, helper: &str) -> Option<&'a Expr> {
+/// If `expr` is `__rt.<member>` for a canonical [`ShimHelper`], returns that helper.
+pub(super) fn rt_shim_member(expr: &Expr) -> Option<ShimHelper> {
+    rt_member(expr).and_then(ShimHelper::from_name)
+}
+
+/// If `expr` is `__rt.<helper>(args...)` for a canonical [`ShimHelper`], returns `(helper, args)`.
+pub(super) fn rt_shim_call(expr: &Expr) -> Option<(ShimHelper, &[jsast::ArgOrElem])> {
     let (member, args) = rt_call(expr)?;
-    (member == helper && args.len() == 1).then(|| &args[0])
+    Some((ShimHelper::from_name(member)?, args))
+}
+
+/// If `expr` is `__rt.<helper>(arg)` (single non-spread argument), returns `Some(arg)`.
+pub(super) fn unwrap_rt_unary(expr: &Expr, helper: ShimHelper) -> Option<&Expr> {
+    let (actual, args) = rt_shim_call(expr)?;
+    match args {
+        [jsast::ArgOrElem::Value(arg)] if actual == helper => Some(arg),
+        _ => None,
+    }
 }
 
 /// If `expr` is `<recv>.<method>(args...)`, returns `Some((recv, args))`.
 pub(super) fn match_method_call<'a>(
     expr: &'a Expr,
     method: &str,
-) -> Option<(&'a Expr, &'a [Expr])> {
+) -> Option<(&'a Expr, &'a [jsast::ArgOrElem])> {
     let Expr::Call(callee, args) = expr else {
         return None;
     };
@@ -369,7 +401,10 @@ pub(super) fn is_ascii_charcode_bound(op: BinOp, k: f64) -> bool {
 
 fn match_charcode0_recv(expr: &Expr) -> Option<&Expr> {
     let (recv, args) = match_method_call(expr, "charCodeAt")?;
-    (args.len() == 1 && is_zero_num(&args[0])).then_some(recv)
+    match args {
+        [jsast::ArgOrElem::Value(arg)] if is_zero_num(arg) => Some(recv),
+        _ => None,
+    }
 }
 
 fn match_length_recv(expr: &Expr) -> Option<&Expr> {
@@ -424,10 +459,9 @@ pub(super) fn match_ascii_charcode0_or_emptiness_recv<'a>(
 pub(super) fn match_simple_binding(stmt: &Stmt) -> Option<(&str, bool, &Expr)> {
     match stmt {
         Stmt::Const(name, rhs) | Stmt::Let(name, Some(rhs)) => Some((name.as_str(), true, rhs)),
-        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
-            Expr::Ident(name) => Some((name.as_str(), false, rhs.as_ref())),
-            _ => None,
-        },
+        Stmt::ExprStmt(Expr::Assign(jsast::AssignTarget::Ident(name), rhs)) => {
+            Some((name.as_str(), false, rhs.as_ref()))
+        }
         _ => None,
     }
 }

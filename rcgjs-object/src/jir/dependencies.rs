@@ -9,9 +9,9 @@ impl Body {
     /// Named items a lowering of this body may need. Final emitted references decide retention.
     pub fn link_dependencies(&self) -> BTreeSet<StrId> {
         let mut scan = Dependencies::default();
-        match &self.kind {
-            BodyKind::Function { blocks, .. } => {
-                for block in blocks {
+        match self {
+            Body::Function(func) => {
+                for block in &func.blocks {
                     for statement in &block.statements {
                         match &statement.kind {
                             StatementKind::Assign { value, .. } => scan.rvalue(value),
@@ -33,28 +33,27 @@ impl Body {
                     }
                     match &block.terminator {
                         Terminator::Call(call) => {
-                            scan.operand(&call.function);
                             for arg in &call.arguments {
                                 scan.operand(arg);
                             }
                             match &call.callee {
-                                Callee::Direct { link_name, .. } => {
-                                    scan.names.insert(*link_name);
-                                }
+                                Callee::Direct(item) => scan.item(*item),
                                 Callee::Foreign { symbol, .. } => {
                                     scan.names.insert(*symbol);
+                                }
+                                Callee::Indirect { function, .. } => {
+                                    scan.operand(function);
                                 }
                                 Callee::Intrinsic {
                                     fallback: Some(item),
                                     ..
                                 } => scan.item(*item),
                                 Callee::Intrinsic { fallback: None, .. }
-                                | Callee::Indirect { .. }
                                 | Callee::Virtual { .. }
                                 | Callee::Runtime { .. }
                                 | Callee::Nop => {}
                             }
-                            if let Some(host) = &call.host {
+                            if let CallSemantic::Host(host) = &call.semantic {
                                 scan.host(host);
                             }
                         }
@@ -76,20 +75,18 @@ impl Body {
                     }
                 }
             }
-            BodyKind::Static { init, .. } => scan.tree(init),
-            BodyKind::Vtable { entries, .. } => {
-                for entry in entries {
-                    match entry {
-                        VtableEntry::Drop(Some(item)) | VtableEntry::Method(item) => {
-                            scan.item(*item)
-                        }
-                        VtableEntry::TraitVPtr(name) => {
+            Body::Static(static_body) => scan.tree(&static_body.init),
+            Body::Vtable(vtable) => {
+                if let Some(drop_fn) = vtable.drop_in_place {
+                    scan.item(drop_fn);
+                }
+                for method in &vtable.methods {
+                    match method {
+                        VtableMethod::Method(item) => scan.item(*item),
+                        VtableMethod::TraitVPtr(name) => {
                             scan.names.insert(*name);
                         }
-                        VtableEntry::Drop(None)
-                        | VtableEntry::Size(_)
-                        | VtableEntry::Align(_)
-                        | VtableEntry::Vacant => {}
+                        VtableMethod::Vacant => {}
                     }
                 }
             }
@@ -109,17 +106,15 @@ impl Dependencies {
     }
     fn drop(&mut self, glue: DropGlue) {
         match glue {
-            DropGlue::Direct { link_name, .. } => {
-                self.names.insert(link_name);
-            }
+            DropGlue::Direct(item) => self.item(item),
             DropGlue::None | DropGlue::Dynamic => {}
         }
     }
     fn global(&mut self, global: GlobalReference) {
         match global {
-            GlobalReference::Function { link_name, .. }
-            | GlobalReference::Static { link_name, .. } => {
-                self.names.insert(link_name);
+            GlobalReference::Function(item) => self.item(item),
+            GlobalReference::Static(target) => {
+                self.names.insert(target.link_name);
             }
             GlobalReference::Type(_) => {}
         }
@@ -128,12 +123,16 @@ impl Dependencies {
         let mut work = vec![tree];
         while let Some(tree) = work.pop() {
             match tree {
-                ConstTree::Global { target, .. }
-                | ConstTree::StaticField { target, .. }
-                | ConstTree::StaticSlice { target, .. } => self.global(*target),
+                ConstTree::Global { target, .. } => self.global(*target),
+                ConstTree::StaticField { target, .. } | ConstTree::StaticSlice { target, .. } => {
+                    self.names.insert(target.link_name);
+                }
                 ConstTree::Aggregate(fields)
                 | ConstTree::Variant { fields, .. }
-                | ConstTree::Slice(fields) => work.extend(fields),
+                | ConstTree::Slice(fields)
+                | ConstTree::ConstSlot {
+                    elements: fields, ..
+                } => work.extend(fields),
                 ConstTree::Reference(value) => work.push(value),
                 ConstTree::Dyn { data, vtable, .. } => {
                     self.names.insert(*vtable);
@@ -196,20 +195,31 @@ impl Dependencies {
 mod tests {
     use super::*;
 
+    use std::num::NonZeroU64;
+
     use crate::index_vec::IndexVec;
     use crate::jir::origin::CallerLocation;
 
-    fn body(kind: BodyKind) -> Body {
-        Body {
+    fn fn_body(blocks: Vec<BasicBlock>) -> Body {
+        Body::Function(FnBody {
             item: item(0).item,
-            kind,
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![],
                 result: TypeId(1),
                 abi: Default::default(),
             },
-        }
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(blocks),
+        })
+    }
+    fn static_body(init: ConstTree) -> Body {
+        Body::Static(StaticBody {
+            item: item(0).item,
+            ty: TypeId(1),
+            init,
+            mutable: false,
+        })
     }
     fn item(id: u32) -> DirectItemRef {
         DirectItemRef {
@@ -225,10 +235,7 @@ mod tests {
     }
     fn global(id: u32) -> ConstTree {
         ConstTree::Global {
-            target: GlobalReference::Function {
-                item: item(id).item,
-                link_name: StrId(id),
-            },
+            target: GlobalReference::Function(item(id)),
             offset: 0,
         }
     }
@@ -246,40 +253,38 @@ mod tests {
     fn constant_item_references_do_not_confuse_strings_with_link_names() {
         let init = ConstTree::Aggregate(vec![
             ConstTree::Str(StrId(90)),
-            ConstTree::Reference(Box::new(ConstTree::Slice(vec![
-                global(1),
-                global(1),
-                ConstTree::Variant {
-                    variant: 0,
-                    fields: vec![ConstTree::Global {
-                        target: GlobalReference::Static {
-                            definition: item(2).item.definition,
-                            link_name: StrId(2),
-                        },
-                        offset: 4,
-                    }],
-                },
-            ]))),
+            ConstTree::Reference(Box::new(ConstTree::ConstSlot {
+                index: 1,
+                elements: vec![
+                    global(1),
+                    global(1),
+                    ConstTree::Variant {
+                        variant: 0,
+                        fields: vec![ConstTree::Global {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: item(2).item.definition,
+                                link_name: StrId(2),
+                            }),
+                            offset: 4,
+                        }],
+                    },
+                ],
+            })),
         ]);
+        assert_eq!(static_body(init).link_dependencies(), names(&[1, 2]));
         assert_eq!(
-            body(BodyKind::Static {
-                init,
-                mutable: false
-            })
-            .link_dependencies(),
-            names(&[1, 2])
-        );
-        assert_eq!(
-            body(BodyKind::Vtable {
+            Body::Vtable(VtableBody {
+                item: item(0).item,
                 concrete: TypeId(1),
                 trait_ref: None,
-                entries: vec![
-                    VtableEntry::Drop(Some(item(3))),
-                    VtableEntry::Method(item(4)),
-                    VtableEntry::TraitVPtr(StrId(5)),
-                    VtableEntry::Drop(None),
-                    VtableEntry::Size(6)
-                ]
+                drop_in_place: Some(item(3)),
+                size: 6,
+                align: NonZeroU64::new(4).unwrap(),
+                methods: vec![
+                    VtableMethod::Method(item(4)),
+                    VtableMethod::TraitVPtr(StrId(5)),
+                    VtableMethod::Vacant,
+                ],
             })
             .link_dependencies(),
             names(&[3, 4, 5])
@@ -293,60 +298,66 @@ mod tests {
             projection: vec![],
             ty: TypeId(1),
         };
-        let body = body(BodyKind::Function {
-            locals: IndexVec::new(),
-            blocks: IndexVec::from(vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: vec![Statement {
-                        kind: StatementKind::Assign {
-                            destination: place.clone(),
-                            value: Rvalue::Aggregate {
-                                kind: AggregateKind::Tuple,
-                                result: TypeId(1),
-                                operands: vec![operand(6)],
-                            },
-                        },
-                    }],
-                    terminator: Terminator::Call(Call {
-                        function: operand(7),
-                        callee: Callee::Intrinsic {
-                            name: StrId(90),
-                            types: vec![],
-                            fallback: Some(item(8)),
-                        },
-                        semantic: CallSemantic::Host,
-                        arguments: vec![operand(9)],
+        let body = fn_body(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
                         destination: place.clone(),
-                        target: Some(BlockId(1)),
-                        unwind: Unwind::Cleanup(BlockId(1)),
-                        track_caller: CallerLocation::None,
-                        host: Some(HostPayload::Marker {
-                            section: StrId(91),
-                            def: item(0).item.definition,
-                            helpers: vec![(StrId(92), item(11))],
-                        }),
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: true,
-                    statements: vec![],
-                    terminator: Terminator::Drop {
-                        place,
-                        target: BlockId(2),
-                        unwind: Unwind::Continue,
-                        replace: false,
-                        async_drop: None,
-                        glue: DropGlue::Direct {
-                            item: item(12).item,
-                            link_name: StrId(12),
+                        value: Rvalue::Aggregate {
+                            kind: AggregateKind::Tuple,
+                            result: TypeId(1),
+                            operands: vec![operand(6)],
                         },
                     },
+                }],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: StrId(90),
+                        types: vec![],
+                        fallback: Some(item(8)),
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: StrId(91),
+                        def: item(0).item.definition,
+                        helpers: vec![(StrId(92), item(11))],
+                    }),
+                    arguments: vec![operand(9)],
+                    destination: place.clone(),
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Cleanup(BlockId(1)),
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Indirect {
+                        function: Box::new(operand(7)),
+                        signature: TypeId(1),
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: vec![],
+                    destination: place.clone(),
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: CallerLocation::None,
+                }),
+            },
+            BasicBlock {
+                cleanup: true,
+                statements: vec![],
+                terminator: Terminator::Drop {
+                    place,
+                    target: BlockId(2),
+                    unwind: Unwind::Continue,
+                    replace: false,
+                    async_drop: None,
+                    glue: DropGlue::Direct(item(12)),
                 },
-            ]),
-        });
+            },
+        ]);
         assert_eq!(body.link_dependencies(), names(&[6, 7, 8, 9, 11, 12]));
     }
 
@@ -357,14 +368,7 @@ mod tests {
             concrete: TypeId(1),
             vtable: StrId(42),
         };
-        assert_eq!(
-            body(BodyKind::Static {
-                init,
-                mutable: false,
-            })
-            .link_dependencies(),
-            names(&[41, 42])
-        );
+        assert_eq!(static_body(init).link_dependencies(), names(&[41, 42]));
     }
 
     #[test]
@@ -372,22 +376,15 @@ mod tests {
         use super::super::semantic::StaticStep;
         let init = ConstTree::Dyn {
             data: Box::new(ConstTree::StaticField {
-                target: GlobalReference::Static {
+                target: StaticRef {
                     definition: item(0).item.definition,
                     link_name: StrId(51),
                 },
-                path: vec![StaticStep::Field(StrId(52)), StaticStep::Index(1)],
+                path: NonEmpty::new(StaticStep::Field(StrId(52)), vec![StaticStep::Index(1)]),
             }),
             concrete: TypeId(1),
             vtable: StrId(53),
         };
-        assert_eq!(
-            body(BodyKind::Static {
-                init,
-                mutable: false,
-            })
-            .link_dependencies(),
-            names(&[51, 53])
-        );
+        assert_eq!(static_body(init).link_dependencies(), names(&[51, 53]));
     }
 }

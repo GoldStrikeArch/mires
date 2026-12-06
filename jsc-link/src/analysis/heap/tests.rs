@@ -1,46 +1,35 @@
 use super::boxes::{scan_func_for_boxes, BoxScanAcc};
 use super::*;
-use mires_jir_ssa::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId};
+use mires_jir_ssa::repr::{
+    BlockTarget, Carrier, Func, Op, RBlock, RBlockId, RCallee, RTerm, Root, ValueDef, ValueId,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::semantic::{
-    AbiSignature, BinaryOp, Body, BodyKind, BodySemantic, ConstTree, DefinitionId, ItemId,
-    Signature, StandardOperation,
+    AbiSignature, BinaryOp, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
+    StandardOperation,
 };
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
-    NominalForm, PointerForm, RepresentationCandidate, TypeDescriptor, TypeMeta, VariantDescriptor,
+    AdtKind, AdtMeta, AllocatorIdentity, DropKind, EnumTagLayout, FieldDescriptor, FieldKey,
+    IntFacts, IntWidth, JsFacts, LayoutFacts, PointerForm, RepresentationCandidate,
+    SpecializedEnumRepr, TypeDescriptor, VariantDescriptor, WireEnumRepr,
 };
 use rcgjs_object::object::Linkage;
 
 use crate::item::LinkJir;
-use crate::opts::{OptimizerMode, Profile};
+use crate::opts::Profile;
 
 fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let id = TypeId(id);
     let int = match kind {
-        TypeKind::Integer { signed, bits } => Some(IntFacts {
-            signed,
-            bits,
-            repr: if bits > 32 {
-                IntRepr::BigInt
-            } else {
-                IntRepr::Number
-            },
-        }),
+        TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
         _ => None,
     };
     TypeDescriptor {
         id,
         name: None,
         kind,
-        layout: LayoutFacts {
-            size: Some(size),
-            align: Some(size.max(1)),
-            sized: true,
-            zst: size == 0,
-            ..LayoutFacts::default()
-        },
+        layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
         js: JsFacts {
             int,
             is_indirect,
@@ -49,13 +38,11 @@ fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDesc
             transparent: None,
             crosses_transparent_union: false,
             enum_repr: None,
-            is_primitive_enum: false,
             unsized_tail: None,
             byte_element: false,
             pointer_form: None,
             fields: Vec::new(),
         },
-        meta: TypeMeta::default(),
     }
 }
 
@@ -68,10 +55,13 @@ fn make_item(
     interns: Option<Interns>,
     semantic: BodySemantic,
 ) -> LinkItem {
-    let mut jir = LinkJir::default();
-    if let Some(interns) = interns {
-        jir.use_interns(interns);
-        jir.body = Some(Body {
+    let linkage = if root {
+        Linkage::rooted(name.into())
+    } else {
+        Linkage::internal()
+    };
+    let jir = if let Some(interns) = interns {
+        let body = Body::Function(FnBody {
             item: ItemId {
                 definition: DefinitionId {
                     crate_id: 1,
@@ -79,10 +69,8 @@ fn make_item(
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Function {
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
             semantic,
             signature: Signature {
                 arguments: Vec::new(),
@@ -90,9 +78,22 @@ fn make_item(
                 abi: AbiSignature::default(),
             },
         });
-    }
-    let mut linkage = Linkage::internal();
-    linkage.root = root;
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::from(name),
+            Some(body.item()),
+        )
+        .with_kind(kind)
+        .with_linkage(linkage.clone());
+        LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+            std::sync::Arc::new(interns),
+            crate::opts::StrRepr::Bytes,
+        )
+    } else {
+        LinkJir::default()
+    };
     LinkItem {
         name: JsName::new(name.to_owned()),
         kind,
@@ -125,11 +126,9 @@ fn empty_func(item_id: u64, ops: Vec<Op>, values: Vec<ValueDef>) -> Func {
             result: TypeId(1),
             abi: AbiSignature::default(),
         },
-        params: Vec::new(),
         cells: IndexVec::new(),
         values: IndexVec::from(values),
         blocks: IndexVec::from(vec![RBlock {
-            id: RBlockId(0),
             params: Vec::new(),
             plain_ops: ops,
             term: RTerm::Return(None),
@@ -158,7 +157,7 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 2,
@@ -168,18 +167,16 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
                         },
                         link_name: hook_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
             },
             Op {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 2,
@@ -189,11 +186,9 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
                         },
                         link_name: rc_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             },
         ],
@@ -209,18 +204,16 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
             result: None,
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 3,
                         local_hash: 1,
                     },
                     symbol: raw_alloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         }],
         Vec::new(),
@@ -231,18 +224,16 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
             result: None,
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 3,
                         local_hash: 1,
                     },
                     symbol: raw_alloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         }],
         Vec::new(),
@@ -309,15 +300,12 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
     funcs.insert(hook_name, Ok(hook_func));
 
     let native = BTreeMap::new();
-    let bv_clean = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: true,
-    };
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let plan = analyze_reachable(&table, &funcs, &native, &speed_opts, bv_clean);
     assert!(plan.typed_heap_enabled);
     assert!(plan.raw_alloc_reachable);
@@ -329,39 +317,36 @@ fn typed_heap_plan_gates_profile_allocator_and_two_colour_rc_reachability() {
 
     // ReleaseSize also uses Gen-2 universal Tier A when optimized; OptimizerMode::Off disables
     // Tier A even if a release profile is set (`js-profile=release-speed js-opt=off`).
-    let size_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let size_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSize),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let size_plan = analyze_reachable(&table, &funcs, &native, &size_opts, bv_clean);
     assert!(size_plan.typed_heap_enabled);
     assert!(!size_plan.non_rc_raw_alloc_reachable);
 
-    let dev_opts = Opts {
-        optimizer: OptimizerMode::Off,
+    let dev_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::default(),
         profile: Some(Profile::Dev),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let dev_plan = analyze_reachable(&table, &funcs, &native, &dev_opts, bv_clean);
     assert!(!dev_plan.typed_heap_enabled);
     assert!(dev_plan.non_rc_raw_alloc_reachable);
 
-    let opt_off_speed_opts = Opts {
-        optimizer: OptimizerMode::Off,
+    let opt_off_speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::default(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let opt_off_plan = analyze_reachable(&table, &funcs, &native, &opt_off_speed_opts, bv_clean);
     assert!(!opt_off_plan.typed_heap_enabled);
     assert!(opt_off_plan.non_rc_raw_alloc_reachable);
 
     // Scalar byte views / raw_byte_derefs WITHOUT Tier-A-incompatible byte-to-non-scalar
     // retypes keep Tier A enabled when optimized.
-    let bv_dirty = ByteViewPlan {
-        raw_byte_derefs: true,
-        elide_scale_scalar: false,
-    };
+    let bv_dirty = ByteViewPlan::RawByteDerefs;
     let dirty_plan = analyze_reachable(&table, &funcs, &native, &speed_opts, bv_dirty);
     assert!(dirty_plan.typed_heap_enabled);
     assert!(dirty_plan.native_vec_enabled);
@@ -376,7 +361,7 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         10,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -401,22 +386,16 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         ty: u32_ty,
         offset: 0,
     };
-    let variant = VariantDescriptor {
-        name: x_key,
-        fields: vec![field],
-        logical_discr: 0,
-        physical_tag: None,
-        result_ok: false,
-        saved_local_keys: Vec::new(),
-    };
     interns.types.insert(make_desc(
         20,
         TypeKind::Adt {
             def: def_boxed,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![variant.clone()],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: x_key,
+                fields: vec![field.clone()],
+            },
+            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -425,10 +404,12 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
         21,
         TypeKind::Adt {
             def: def_plain,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![variant],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: x_key,
+                fields: vec![field],
+            },
+            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -550,7 +531,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         10,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -559,7 +540,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         11,
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         },
         8,
         false,
@@ -570,26 +551,20 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
         local_hash: 77,
     };
     let adt_ty = TypeId(20);
-    let variant = VariantDescriptor {
-        name: x_key,
-        fields: vec![FieldDescriptor {
-            key: FieldKey::Name(x_key),
-            ty: u32_ty,
-            offset: 0,
-        }],
-        logical_discr: 0,
-        physical_tag: None,
-        result_ok: false,
-        saved_local_keys: Vec::new(),
-    };
     interns.types.insert(make_desc(
         20,
         TypeKind::Adt {
             def: adt_def,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![variant],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: x_key,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(x_key),
+                    ty: u32_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
         },
         4,
         true,
@@ -746,7 +721,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -755,7 +730,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         3,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -763,18 +738,6 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
     interns.types.insert(make_desc(4, TypeKind::Bool, 1, false));
 
     let mk_obj = |interns: &mut Interns, id: u128, hash: u64| {
-        let v = VariantDescriptor {
-            name: x_key,
-            fields: vec![FieldDescriptor {
-                key: FieldKey::Name(x_key),
-                ty: u32_ty,
-                offset: 0,
-            }],
-            logical_discr: 0,
-            physical_tag: None,
-            result_ok: false,
-            saved_local_keys: Vec::new(),
-        };
         interns.types.insert(make_desc(
             id,
             TypeKind::Adt {
@@ -782,10 +745,16 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
                     crate_id: 7,
                     local_hash: hash,
                 },
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![v],
-                niche: None,
+                kind: AdtKind::Struct {
+                    name: x_key,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(x_key),
+                        ty: u32_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
             },
             8,
             true,
@@ -806,27 +775,22 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
                     crate_id: 2,
                     local_hash: 100,
                 },
-                form: NominalForm::Struct,
                 args: vec![elem],
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: len_key,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Name(len_key),
                         ty: usize_ty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
         );
-        desc.meta.candidate = RepresentationCandidate::Vec;
-        desc.meta.allocator = AllocatorIdentity::Global;
+        desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         interns.types.insert(desc);
         let mut rdesc = make_desc(
             ref_id,
@@ -854,7 +818,7 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         result: res,
         origin: OriginId(0),
         kind: OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: ItemId {
                     definition: DefinitionId {
                         crate_id: 2,
@@ -864,11 +828,9 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
                 },
                 link_name: hook_sym,
             },
-            function: None,
             args,
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(op),
-            host: None,
         },
     };
 
@@ -1018,15 +980,12 @@ fn packed_arr_vec_analysis_admits_clean_obj_vec_and_disqualifies_raw_cap_len_con
         &table,
         &funcs,
         &BTreeMap::new(),
-        &Opts {
-            optimizer: OptimizerMode::On,
+        &Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        },
-        ByteViewPlan {
-            raw_byte_derefs: false,
-            elide_scale_scalar: true,
-        },
+            ..crate::opts::LinkOpts::default()
+        }),
+        ByteViewPlan::proxy_free_elide_scalar(),
     );
     assert!(plan.native_vec_enabled);
     assert!(plan.is_packed_arr_vec(&interns.types, vec_clean));
@@ -1057,7 +1016,7 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 2,
@@ -1067,18 +1026,16 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
                         },
                         link_name: hook_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
-                    host: None,
                 },
             },
             Op {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 1,
@@ -1088,11 +1045,9 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
                         },
                         link_name: user_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             },
         ],
@@ -1108,18 +1063,16 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
             result: None,
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 3,
                         local_hash: 2,
                     },
                     symbol: raw_dealloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         }],
         Vec::new(),
@@ -1185,15 +1138,12 @@ fn non_rc_raw_dealloc_disables_typed_heap_for_unified_box_contract() {
     funcs.insert(user_name, Ok(user_func));
     funcs.insert(hook_name, Ok(hook_func));
 
-    let bv_clean = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: true,
-    };
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
     assert!(plan.non_rc_raw_alloc_reachable);
     assert!(
@@ -1240,7 +1190,7 @@ fn scan_func_for_boxes_marks_raw_view_containers_and_raw_zst_erasure() {
         u32_ty.0,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -1250,21 +1200,16 @@ fn scan_func_for_boxes_marks_raw_view_containers_and_raw_zst_erasure() {
             id.0,
             TypeKind::Adt {
                 def,
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: name_key,
                     fields: vec![FieldDescriptor {
                         key: field_key,
                         ty: fty,
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             4,
             true,
@@ -1463,7 +1408,7 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
         1,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
         false,
@@ -1472,7 +1417,7 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -1481,9 +1426,8 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
         3,
         TypeKind::Adt {
             def: pair_def,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: a_key,
                 fields: vec![
                     FieldDescriptor {
@@ -1497,12 +1441,8 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
                         offset: 4,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1582,7 +1522,7 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
             },
         ],
     );
-    func.params = vec![ValueId(0), ValueId(1)];
+    *func.params_mut() = vec![ValueId(0), ValueId(1)];
     let _ = unit_ty;
 
     let root_name = JsName::new("entry".to_owned());
@@ -1602,15 +1542,12 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
     let mut funcs = BTreeMap::new();
     funcs.insert(root_name, Ok(func));
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let bv_clean = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: true,
-    };
+        ..crate::opts::LinkOpts::default()
+    });
+    let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
     let clean_plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_clean);
     assert!(clean_plan.typed_heap_enabled);
     assert!(clean_plan.native_vec_enabled);
@@ -1620,10 +1557,7 @@ fn byte_views_without_byte_retype_keep_tier_a_and_merge_copy_one_boxed() {
         "clean byte views elide copy_one_boxed"
     );
 
-    let bv_scalar = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: false,
-    };
+    let bv_scalar = ByteViewPlan::direct_inline();
     let scalar_plan = analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv_scalar);
     assert!(
         scalar_plan.typed_heap_enabled
@@ -1655,7 +1589,7 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
         1,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
         false,
@@ -1664,7 +1598,7 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -1676,9 +1610,8 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                 crate_id: 9,
                 local_hash: 20,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: a_key,
                 fields: vec![
                     FieldDescriptor {
@@ -1692,12 +1625,8 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                         offset: 4,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1709,21 +1638,16 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                 crate_id: 9,
                 local_hash: 21,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: a_key,
                 fields: vec![FieldDescriptor {
                     key: FieldKey::Name(a_key),
                     ty: u8_ty,
                     offset: 0,
                 }],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         1,
         true,
@@ -1736,15 +1660,12 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
         .insert(make_ptr_desc(8, byte_struct_ty, true, true));
     interns.types.insert(make_ptr_desc(9, bool_ty, true, true));
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let bv_raw = ByteViewPlan {
-        raw_byte_derefs: true,
-        elide_scale_scalar: false,
-    };
+        ..crate::opts::LinkOpts::default()
+    });
+    let bv_raw = ByteViewPlan::RawByteDerefs;
 
     for (label, target_ptr_ty) in [
         ("*mut u8 -> *mut Pair (unscale)", ptr_pair_ty),
@@ -1779,7 +1700,7 @@ fn unverified_byte_to_non_scalar_retype_disables_tier_a_fail_closed() {
                 },
             ],
         );
-        func.params = vec![ValueId(0)];
+        *func.params_mut() = vec![ValueId(0)];
         let root_name = JsName::new("entry".to_owned());
         let mut table = BTreeMap::new();
         table.insert(
@@ -1848,7 +1769,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         1,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
         false,
@@ -1857,7 +1778,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
         false,
@@ -1868,9 +1789,8 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
             id,
             TypeKind::Adt {
                 def,
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: mask_key,
                     fields: vec![
                         FieldDescriptor {
@@ -1884,12 +1804,8 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -1901,9 +1817,8 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         6,
         TypeKind::Adt {
             def: entry_def,
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![VariantDescriptor {
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
                 name: k_key,
                 fields: vec![
                     FieldDescriptor {
@@ -1917,12 +1832,8 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                         offset: 4,
                     },
                 ],
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }],
-            niche: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
         },
         8,
         true,
@@ -1939,18 +1850,16 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
             result: Some(ValueId(0)),
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 3,
                         local_hash: 1,
                     },
                     symbol: alloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         }],
         vec![ValueDef {
@@ -1973,7 +1882,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
             result: Some(ValueId(2)),
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 9,
@@ -1983,11 +1892,9 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                     },
                     link_name: do_alloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         },
     ];
@@ -2028,18 +1935,16 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         result: None,
         origin: OriginId(0),
         kind: OpKind::Call {
-            callee: Callee::Foreign {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 3,
                     local_hash: 2,
                 },
                 symbol: dealloc_sym,
             },
-            function: None,
             args: vec![ValueId(4)],
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
     });
 
@@ -2080,7 +1985,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
             result: Some(ValueId(6)),
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: ItemId {
                         definition: DefinitionId {
                             crate_id: 2,
@@ -2090,11 +1995,9 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
                     },
                     link_name: from_raw_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecFromRawParts),
-                host: None,
             },
         });
         values.push(ValueDef {
@@ -2135,7 +2038,7 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
         });
     }
     let mut entry_fn = empty_func(1, ops, values);
-    entry_fn.params = vec![ValueId(0)];
+    *entry_fn.params_mut() = vec![ValueId(0)];
 
     let entry_name = JsName::new("entry".to_owned());
     let do_alloc_name = JsName::new("app$do_alloc$h2".to_owned());
@@ -2194,24 +2097,18 @@ fn run_raw_table_scenario(scenario: RawTableScenario, bv: ByteViewPlan) -> HeapP
     funcs.insert(entry_name, Ok(entry_fn));
     funcs.insert(do_alloc_name, Ok(do_alloc_fn));
 
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     analyze_reachable(&table, &funcs, &BTreeMap::new(), &speed_opts, bv)
 }
 
 #[test]
 fn isolated_raw_alloc_adt_unlocks_tier_a_and_fails_closed_on_violations() {
-    let bv_raw = ByteViewPlan {
-        raw_byte_derefs: true,
-        elide_scale_scalar: false,
-    };
-    let bv_clean = ByteViewPlan {
-        raw_byte_derefs: false,
-        elide_scale_scalar: true,
-    };
+    let bv_raw = ByteViewPlan::RawByteDerefs;
+    let bv_clean = ByteViewPlan::proxy_free_elide_scalar();
 
     // Self-contained raw-alloc ADT (like `hashbrown::RawTableInner`): isolated!
     let iso = run_raw_table_scenario(RawTableScenario::Isolated, bv_raw);
@@ -2264,18 +2161,16 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
             result: None,
             origin: OriginId(0),
             kind: OpKind::Call {
-                callee: Callee::Foreign {
+                callee: RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 3,
                         local_hash: 2,
                     },
                     symbol: dealloc_sym,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
         }];
         let mut values = Vec::new();
@@ -2284,7 +2179,7 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
                 result: Some(ValueId(0)),
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: ItemId {
                             definition: DefinitionId {
                                 crate_id: 2,
@@ -2294,11 +2189,9 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
                         },
                         link_name: hook_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(std_op),
-                    host: None,
                 },
             });
             values.push(ValueDef {
@@ -2337,20 +2230,17 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(entry_fn));
-        let speed_opts = Opts {
-            optimizer: OptimizerMode::On,
+        let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         analyze_reachable(
             &table,
             &funcs,
             &BTreeMap::new(),
             &speed_opts,
-            ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            ByteViewPlan::proxy_free_elide_scalar(),
         )
     };
 
@@ -2394,20 +2284,11 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
     let manually_drop_box_ty = TypeId(11);
     let vec_manually_drop_ty = TypeId(12);
 
-    let mk_variant = |fields: Vec<FieldDescriptor>| VariantDescriptor {
-        name: v_name,
-        fields,
-        logical_discr: 0,
-        physical_tag: None,
-        result_ok: false,
-        saved_local_keys: Vec::new(),
-    };
-
     table.insert(make_desc(
         1,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: IntWidth::W32,
         },
         4,
         false,
@@ -2421,16 +2302,18 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 10,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: Vec::new(),
-            niche: None,
+            kind: AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    str_desc.layout.needs_drop = true;
-    str_desc.meta.candidate = RepresentationCandidate::String;
+    str_desc.layout.drop = DropKind::Structural;
+    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
     table.insert(str_desc);
 
     // Newtype-erased `Box<dyn Trait>`: outer `needs_drop`/`has_own_drop` are true, while
@@ -2442,20 +2325,21 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 11,
             },
-            form: NominalForm::Struct,
             args: vec![u32_ty],
-            variants: vec![mk_variant(vec![FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: raw_ptr_ty,
-                offset: 0,
-            }])],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: v_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: raw_ptr_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
         },
         8,
         false,
     );
-    box_desc.layout.needs_drop = true;
-    box_desc.layout.has_own_drop = true;
+    box_desc.layout.drop = DropKind::Own;
     box_desc.js.peeled = raw_ptr_ty;
     box_desc.js.transparent = Some(TransparentField {
         field: 0,
@@ -2471,16 +2355,17 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 12,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![mk_variant(Vec::new())],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: v_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
         },
         0,
         false,
     );
-    zst_desc.layout.needs_drop = true;
-    zst_desc.layout.has_own_drop = true;
+    zst_desc.layout.drop = DropKind::Own;
     table.insert(zst_desc);
 
     // Transparent wrapper `{ x: u32, _z: ZstDrop }` with no own `Drop` impl.
@@ -2491,27 +2376,28 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 13,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![mk_variant(vec![
-                FieldDescriptor {
-                    key: FieldKey::Index(0),
-                    ty: u32_ty,
-                    offset: 0,
-                },
-                FieldDescriptor {
-                    key: FieldKey::Index(1),
-                    ty: zst_drop_ty,
-                    offset: 0,
-                },
-            ])],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: v_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: zst_drop_ty,
+                        offset: 0,
+                    },
+                ],
+            },
+            meta: AdtMeta::default(),
         },
         4,
         false,
     );
-    wrap_zst.layout.needs_drop = true;
-    wrap_zst.layout.has_own_drop = false;
+    wrap_zst.layout.drop = DropKind::Structural;
     wrap_zst.js.peeled = u32_ty;
     wrap_zst.js.transparent = Some(TransparentField {
         field: 0,
@@ -2527,20 +2413,21 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 14,
             },
-            form: NominalForm::Struct,
             args: Vec::new(),
-            variants: vec![mk_variant(vec![FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: str_ty,
-                offset: 0,
-            }])],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: v_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: str_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
         },
         12,
         true,
     );
-    wrap_str.layout.needs_drop = true;
-    wrap_str.layout.has_own_drop = false;
+    wrap_str.layout.drop = DropKind::Structural;
     wrap_str.js.peeled = str_ty;
     wrap_str.js.transparent = Some(TransparentField {
         field: 0,
@@ -2556,19 +2443,21 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                 crate_id: 1,
                 local_hash: 15,
             },
-            form: NominalForm::Struct,
             args: vec![box_dyn_ty],
-            variants: vec![mk_variant(vec![FieldDescriptor {
-                key: FieldKey::Index(0),
-                ty: box_dyn_ty,
-                offset: 0,
-            }])],
-            niche: None,
+            kind: AdtKind::Struct {
+                name: v_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: box_dyn_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
         },
         8,
         false,
     );
-    md_desc.layout.needs_drop = false;
+    md_desc.layout.drop = DropKind::None;
     md_desc.js.peeled = raw_ptr_ty;
     md_desc.js.transparent = Some(TransparentField {
         field: 0,
@@ -2589,18 +2478,19 @@ fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
                     crate_id: 1,
                     local_hash: 20,
                 },
-                form: NominalForm::Struct,
                 args: vec![elem_ty],
-                variants: Vec::new(),
-                niche: None,
+                kind: AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
             },
             12,
             true,
         );
-        v.layout.needs_drop = true;
-        v.layout.has_own_drop = true;
-        v.meta.candidate = RepresentationCandidate::Vec;
-        v.meta.allocator = AllocatorIdentity::Global;
+        v.layout.drop = DropKind::Own;
+        v.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        v.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
         table.insert(v);
     }
 
@@ -2647,12 +2537,12 @@ fn decoupled_fat_str_preserves_native_string_only_when_string_prov_unobserved() 
     table.insert(JsName::new("root".into()), root_item);
     funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-    let opts = Opts {
-        optimizer: OptimizerMode::On,
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
         profile: Some(Profile::ReleaseSpeed),
         str_repr: crate::opts::StrRepr::Bytes,
-        ..Opts::default()
-    };
+        ..crate::opts::LinkOpts::default()
+    });
     let bv = ByteViewPlan::default();
 
     let decoupled =
@@ -2704,7 +2594,7 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -2714,17 +2604,12 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             10,
             TypeKind::Adt {
                 def: s_def,
-                form: NominalForm::Struct,
                 args: Vec::new(),
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: s_vname,
                     fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             12,
             true,
@@ -2735,47 +2620,37 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             .types
             .insert(make_ptr_desc(13, unit_ty, true, false));
 
-        let map_variants = if mode == "enum_boxed" {
-            vec![
-                VariantDescriptor {
-                    name: interns.intern_str("A"),
-                    fields: Vec::new(),
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-                VariantDescriptor {
-                    name: interns.intern_str("B"),
-                    fields: Vec::new(),
-                    logical_discr: 1,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                },
-            ]
+        let map_kind = if mode == "enum_boxed" {
+            AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: interns.intern_str("A"),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: interns.intern_str("B"),
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            }
         } else {
-            vec![VariantDescriptor {
+            AdtKind::Struct {
                 name: interns.intern_str("Map"),
                 fields: Vec::new(),
-                logical_discr: 0,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
-            }]
+            }
         };
         interns.types.insert(make_desc(
             20,
             TypeKind::Adt {
                 def: map_def,
-                form: if mode == "enum_boxed" {
-                    NominalForm::Enum
-                } else {
-                    NominalForm::Struct
-                },
                 args: Vec::new(),
-                variants: map_variants,
-                niche: None,
+                kind: map_kind,
+                meta: AdtMeta::default(),
             },
             16,
             true,
@@ -2792,8 +2667,7 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             0,
             false,
         );
-        dyn_desc.layout.sized = false;
-        dyn_desc.layout.zst = false;
+        dyn_desc.layout = LayoutFacts::unknown(false);
         interns.types.insert(dyn_desc);
         let mut ref_dyn = make_ptr_desc(31, dyn_ty, false, false);
         ref_dyn.js.pointer_form = Some(PointerForm::FatDyn);
@@ -2914,7 +2788,7 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
             _ => unreachable!(),
         }
         let mut root_func = empty_func(1, ops, values);
-        root_func.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+        *root_func.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
         root_func.sig.arguments = vec![ref_s_ty, ref_map_ty, ptr_unit_ty];
         root_func.sig.result = ptr_map_ty;
         root_func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(5)));
@@ -2933,21 +2807,18 @@ fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
             str_repr: crate::opts::StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
             &BTreeMap::new(),
             &opts,
-            ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            ByteViewPlan::proxy_free_elide_scalar(),
             false,
             false,
         )
@@ -3016,7 +2887,7 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
             1,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -3025,13 +2896,13 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
         ));
         let mut str_desc = make_desc(3, TypeKind::Str, 0, false);
-        str_desc.layout.sized = false;
+        str_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
         interns.types.insert(str_desc);
         interns.types.insert(make_ptr_desc(4, str_ty, false, false));
 
@@ -3041,42 +2912,42 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
             10,
             TypeKind::Adt {
                 def: entry_def,
-                form: NominalForm::Enum,
                 args: vec![payload_ty],
-                variants: vec![
-                    VariantDescriptor {
-                        name: v_vacant,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: usize_ty,
-                            offset: 4,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: v_occupied,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: payload_ty,
-                            offset: 4,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_vacant,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: usize_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_occupied,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload_ty,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
             },
             8,
             true,
         );
-        entry_desc.js.enum_repr =
-            Some(rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: false });
+        entry_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(entry_desc);
+        interns
+            .types
+            .set_specialized_enum_repr(entry_ty, SpecializedEnumRepr::IntTag { fieldless: false });
         interns
             .types
             .insert(make_ptr_desc(11, entry_ty, false, false));
@@ -3144,7 +3015,7 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
             values.pop();
         }
         let mut root_func = empty_func(1, ops, values);
-        root_func.params = vec![ValueId(0)];
+        *root_func.params_mut() = vec![ValueId(0)];
         root_func.sig.arguments = vec![ref_entry_ty];
         root_func.sig.result = if expose_addr {
             usize_ty
@@ -3168,21 +3039,18 @@ fn field_slot_borrow_of_indirect_enum_marks_container_boxed_when_addr_observed()
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
             str_repr: crate::opts::StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
             &BTreeMap::new(),
             &opts,
-            ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            ByteViewPlan::proxy_free_elide_scalar(),
             false,
             false,
         )
@@ -3232,32 +3100,26 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 64,
+                width: rcgjs_object::jir::types::IntWidth::W64,
             },
             8,
             false,
         ));
         let z_name = interns.intern_str("ZstMarker");
-        let mut zst_desc = make_desc(
+        let zst_desc = make_desc(
             2,
             TypeKind::Adt {
                 def: zst_def,
-                form: NominalForm::Struct,
                 args: vec![],
-                variants: vec![VariantDescriptor {
+                kind: AdtKind::Struct {
                     name: z_name,
                     fields: vec![],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: AdtMeta::default(),
             },
             0,
             false,
         );
-        zst_desc.layout.zst = true;
         interns.types.insert(zst_desc);
 
         let v_vacant = interns.intern_str("Vacant");
@@ -3266,42 +3128,42 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
             10,
             TypeKind::Adt {
                 def: entry_def,
-                form: NominalForm::Enum,
                 args: vec![],
-                variants: vec![
-                    VariantDescriptor {
-                        name: v_vacant,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: usize_ty,
-                            offset: 8,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: v_tag,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Index(0),
-                            ty: zst_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: v_vacant,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: usize_ty,
+                                offset: 8,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_tag,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: zst_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
             },
             16,
             true,
         );
-        entry_desc.js.enum_repr =
-            Some(rcgjs_object::jir::types::EnumRepr::IntTag { fieldless: false });
+        entry_desc.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(entry_desc);
+        interns
+            .types
+            .set_specialized_enum_repr(entry_ty, SpecializedEnumRepr::IntTag { fieldless: false });
         interns
             .types
             .insert(make_ptr_desc(11, entry_ty, false, false));
@@ -3364,7 +3226,7 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
             values.truncate(2);
         }
         let mut root_func = empty_func(1, ops, values);
-        root_func.params = vec![ValueId(0)];
+        *root_func.params_mut() = vec![ValueId(0)];
         root_func.sig.arguments = vec![ref_entry_ty];
         root_func.sig.result = if observe_via_raw_deref {
             usize_ty
@@ -3392,21 +3254,18 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
 
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
             str_repr: crate::opts::StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         let analysis = analyze_reachable_with_str_prov_ex(
             &table,
             &funcs,
             &BTreeMap::new(),
             &opts,
-            ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            ByteViewPlan::proxy_free_elide_scalar(),
             false,
             false,
         );
@@ -3438,9 +3297,8 @@ fn zst_field_borrow_only_boxes_container_when_raw_zst_addr_observed() {
 fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
     use rcgjs_object::jir::interns::StrId;
     use rcgjs_object::jir::types::{
-        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
-        NominalDiscriminant, NominalForm, PinnedBoundary, RepresentationCandidate,
-        TransparentField, TypeMeta, VariantDescriptor,
+        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
+        PinnedBoundary, RepresentationCandidate, TransparentField, VariantDescriptor,
     };
 
     let base_js = |peeled: TypeId| JsFacts {
@@ -3455,7 +3313,6 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         enum_repr: None,
         unsized_tail: None,
         fields: Vec::new(),
-        is_primitive_enum: false,
     };
 
     let mut interns = Interns::new();
@@ -3468,28 +3325,14 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
 
     let mk_prim = |id: u32, kind: TypeKind, size: u64| {
         let mut js = base_js(TypeId(id as u128));
-        if let TypeKind::Integer { signed, bits } = kind {
-            js.int = Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            });
+        if let TypeKind::Integer { signed, width } = kind {
+            js.int = Some(IntFacts { signed, width });
         }
         TypeDescriptor {
             id: TypeId(id as u128),
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size),
-                sized: true,
-                ..Default::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
             js,
         }
     };
@@ -3529,7 +3372,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         1,
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
         1,
     ));
@@ -3537,7 +3380,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         2,
         TypeKind::Integer {
             signed: false,
-            bits: 16,
+            width: rcgjs_object::jir::types::IntWidth::W16,
         },
         2,
     ));
@@ -3545,7 +3388,7 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         3,
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
     ));
@@ -3553,21 +3396,25 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         4,
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         4,
     ));
-    interns
-        .types
-        .insert(mk_prim(5, TypeKind::Float { bits: 32 }, 4));
-    interns
-        .types
-        .insert(mk_prim(6, TypeKind::Float { bits: 64 }, 8));
+    interns.types.insert(mk_prim(
+        5,
+        TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F32),
+        4,
+    ));
+    interns.types.insert(mk_prim(
+        6,
+        TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+        8,
+    ));
     interns.types.insert(mk_prim(
         7,
         TypeKind::Integer {
             signed: false,
-            bits: 64,
+            width: rcgjs_object::jir::types::IntWidth::W64,
         },
         8,
     ));
@@ -3587,28 +3434,17 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                         local_hash: id.0 as u64,
                     },
                     args: Vec::new(),
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: vname,
                         fields: vec![FieldDescriptor {
                             key: FieldKey::Transparent,
                             ty: inner,
                             offset: 0,
                         }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
-                layout: LayoutFacts {
-                    size: Some(size),
-                    align: Some(align),
-                    sized: true,
-                    ..Default::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(align).unwrap()),
                 js: {
                     let mut js = base_js(peeled);
                     js.transparent = Some(TransparentField {
@@ -3630,11 +3466,16 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         .types
         .insert(mk_wrap(t_nonmax, t_pattern, t_u32, s_a, 4, 4));
 
-    let mk_enum = |id: TypeId, size: u64, repr: EnumRepr, tags: &[(i128, u128)], payload: bool| {
+    let insert_enum = |interns: &mut Interns,
+                       id: TypeId,
+                       size: u64,
+                       repr: EnumRepr,
+                       tags: &[i128],
+                       payload: bool| {
         let variants = tags
             .iter()
             .enumerate()
-            .map(|(i, &(logical, phys))| VariantDescriptor {
+            .map(|(i, &logical)| VariantDescriptor {
                 name: if i == 0 { s_a } else { s_b },
                 fields: if payload && i == 1 {
                     vec![FieldDescriptor {
@@ -3646,15 +3487,41 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                     Vec::new()
                 },
                 logical_discr: logical,
-                physical_tag: Some(NominalDiscriminant {
-                    bits: phys,
-                    bytes: size as u8,
-                }),
-                result_ok: false,
-                saved_local_keys: Vec::new(),
             })
             .collect();
-        TypeDescriptor {
+        let (wire_repr, spec_repr) = match repr {
+            EnumRepr::Number { width, signed } => (WireEnumRepr::Number { width, signed }, None),
+            EnumRepr::Tag { fieldless } => (WireEnumRepr::Tag { fieldless }, None),
+            EnumRepr::State => (WireEnumRepr::State, None),
+            EnumRepr::IntTag { fieldless } => (
+                WireEnumRepr::Tag { fieldless },
+                Some(SpecializedEnumRepr::IntTag { fieldless }),
+            ),
+            EnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::NullNiche {
+                    none_variant,
+                    some_variant,
+                }),
+            ),
+            EnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => (
+                WireEnumRepr::Tag { fieldless: false },
+                Some(SpecializedEnumRepr::SentinelNiche {
+                    none_variant,
+                    some_variant,
+                    some_field,
+                }),
+            ),
+        };
+        let tag_width = IntWidth::from_bytes(size as u8).unwrap_or(IntWidth::W8);
+        interns.types.insert(TypeDescriptor {
             id,
             name: Some(s_a),
             kind: TypeKind::Adt {
@@ -3663,88 +3530,95 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
                     local_hash: id.0 as u64,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants,
-                niche: None,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(tag_width),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size),
-                sized: true,
-                ..Default::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
             js: {
                 let mut js = base_js(id);
-                js.enum_repr = Some(repr);
+                js.enum_repr = Some(wire_repr);
                 js
             },
+        });
+        if let Some(spec) = spec_repr {
+            interns.types.set_specialized_enum_repr(id, spec);
         }
     };
 
-    interns.types.insert(mk_enum(
+    insert_enum(
+        &mut interns,
         t_num_i16,
         2,
         EnumRepr::Number {
-            bits: 16,
+            width: IntWidth::W16,
             signed: true,
         },
-        &[(0, 0), (1, 1)],
+        &[0, 1],
         false,
-    ));
-    interns.types.insert(mk_enum(
+    );
+    insert_enum(
+        &mut interns,
         t_num_u64,
         8,
         EnumRepr::Number {
-            bits: 64,
+            width: IntWidth::W64,
             signed: false,
         },
-        &[(0, 0), (1, 1)],
+        &[0, 1],
         false,
-    ));
-    interns.types.insert(mk_enum(
+    );
+    insert_enum(
+        &mut interns,
         t_inttag_u8,
         1,
         EnumRepr::IntTag { fieldless: true },
-        &[(0, 0), (1, 1)],
+        &[0, 1],
         false,
-    ));
-    // Variant 0 has physical tag 1, variant 1 has physical tag 0 -> zeroed bytes map to variant 1!
-    interns.types.insert(mk_enum(
+    );
+    // Variant 0 has logical/physical tag 1, variant 1 has 0 -> zeroed bytes map to variant 1!
+    insert_enum(
+        &mut interns,
         t_inttag_nonzero,
         1,
         EnumRepr::IntTag { fieldless: true },
-        &[(1, 1), (0, 0)],
+        &[1, 0],
         false,
-    ));
-    interns.types.insert(mk_enum(
+    );
+    insert_enum(
+        &mut interns,
         t_inttag_payload,
         8,
         EnumRepr::IntTag { fieldless: false },
-        &[(0, 0), (1, 1)],
+        &[0, 1],
         true,
-    ));
-    interns.types.insert(mk_enum(
+    );
+    insert_enum(
+        &mut interns,
         t_null_niche,
         4,
         EnumRepr::NullNiche {
             none_variant: 0,
             some_variant: 1,
         },
-        &[(0, 0), (1, 1)],
+        &[0, 1],
         true,
-    ));
+    );
 
     let mut d_host = mk_wrap(t_host, t_u32, t_u32, s_a, 4, 4);
-    d_host.meta.boundary = PinnedBoundary::Host;
+    d_host.adt_meta_mut().unwrap().boundary = PinnedBoundary::Host;
     interns.types.insert(d_host);
 
     let mut d_bk = mk_wrap(t_boundary_kind, t_u32, t_u32, s_a, 4, 4);
-    d_bk.meta.boundary_kind = BoundaryKind::Option;
+    d_bk.adt_meta_mut().unwrap().boundary_kind = BoundaryKind::Option;
     interns.types.insert(d_bk);
 
     let mut d_cand = mk_wrap(t_candidate, t_u32, t_u32, s_a, 4, 4);
-    d_cand.meta.candidate = RepresentationCandidate::Vec;
+    d_cand.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
     interns.types.insert(d_cand);
 
     let mut d_mu = mk_wrap(t_maybe_uninit, t_u32, t_u32, s_a, 4, 4);
@@ -3763,8 +3637,8 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         4,
     ));
     let mut d_empty_cell = mk_wrap(t_empty_variants_cell, t_u32, t_u32, s_opaque_cell, 4, 4);
-    if let TypeKind::Adt { variants, .. } = &mut d_empty_cell.kind {
-        variants.clear();
+    if let TypeKind::Adt { kind, .. } = &mut d_empty_cell.kind {
+        *kind = AdtKind::Opaque;
     }
     interns.types.insert(d_empty_cell);
     interns
@@ -3772,11 +3646,11 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
         .insert(mk_wrap(t_wrap_unsafe_cell, t_unsafe_cell, t_u32, s_a, 4, 4));
 
     let mut d_nd = mk_wrap(t_needs_drop, t_u32, t_u32, s_a, 4, 4);
-    d_nd.layout.needs_drop = true;
+    d_nd.layout.drop = DropKind::Structural;
     interns.types.insert(d_nd);
 
     let mut d_od = mk_wrap(t_own_drop, t_u32, t_u32, s_a, 4, 4);
-    d_od.layout.has_own_drop = true;
+    d_od.layout.drop = DropKind::Own;
     interns.types.insert(d_od);
 
     // Over-aligned `#[repr(align(16))] struct Aligned(u32)` -> size=16, align=16 != 4.
@@ -3907,13 +3781,13 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
         ));
         let mut slice_desc = make_desc(2, TypeKind::Slice(u8_ty), 0, true);
-        slice_desc.layout.size = None;
+        slice_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
         interns.types.insert(slice_desc);
         interns
             .types
@@ -3924,7 +3798,7 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             6,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -3940,9 +3814,8 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             7,
             TypeKind::Adt {
                 def: change_def,
-                form: NominalForm::Struct,
                 args: vec![],
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: c_name,
                     fields: vec![
                         FieldDescriptor {
@@ -3956,12 +3829,8 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             8,
             true,
@@ -4040,7 +3909,7 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             },
         ));
         let mut root_func = empty_func(1, ops, values);
-        root_func.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+        *root_func.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
         root_func.sig.arguments = vec![ref_change_ty, ref_slice_u8_ty, ref_u8_ty];
         root_func.sig.result = usize_ty;
         root_func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(5)));
@@ -4058,22 +3927,19 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         let mut funcs = BTreeMap::new();
         table.insert(JsName::new("root".into()), root_item);
         funcs.insert(JsName::new("root".into()), Ok(root_func));
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
             str_repr: crate::opts::StrRepr::Bytes,
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         (
             analyze_reachable_with_str_prov_ex(
                 &table,
                 &funcs,
                 &BTreeMap::new(),
                 &opts,
-                ByteViewPlan {
-                    raw_byte_derefs: false,
-                    elide_scale_scalar: true,
-                },
+                ByteViewPlan::proxy_free_elide_scalar(),
                 false,
                 false,
             ),
@@ -4104,7 +3970,7 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
@@ -4131,28 +3997,29 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
                 result: Some(ValueId(0)),
                 origin: OriginId(0),
                 kind: OpKind::Call {
-                    callee: Callee::Foreign {
+                    callee: RCallee::Foreign {
                         definition: DefinitionId {
                             crate_id: 3,
                             local_hash: 1,
                         },
                         symbol: alloc_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
             }]
         } else {
             Vec::new()
         };
         blocks.push(RBlock {
-            id: RBlockId(0),
-            params: Vec::new(),
+            params: if from_raw_alloc {
+                Vec::new()
+            } else {
+                vec![ValueId(0)]
+            },
             plain_ops: entry_ops,
-            term: RTerm::Goto(RBlockId(HOPS as u32), vec![ValueId(0)]),
+            term: RTerm::Goto(BlockTarget::new(RBlockId(HOPS as u32), vec![ValueId(0)])),
         });
 
         // bb1..=bb(HOPS): chain `bb(HOPS) -> bb(HOPS-1) -> ... -> bb1` via block params & Copy.
@@ -4171,26 +4038,23 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
                     result: None,
                     origin: OriginId(0),
                     kind: OpKind::Call {
-                        callee: Callee::Foreign {
+                        callee: RCallee::Foreign {
                             definition: DefinitionId {
                                 crate_id: 3,
                                 local_hash: 2,
                             },
                             symbol: dealloc_sym,
                         },
-                        function: None,
                         args: vec![copy_v],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 });
                 RTerm::Return(None)
             } else {
-                RTerm::Goto(RBlockId((b - 1) as u32), vec![copy_v])
+                RTerm::Goto(BlockTarget::new(RBlockId((b - 1) as u32), vec![copy_v]))
             };
             blocks.push(RBlock {
-                id: RBlockId(b as u32),
                 params: vec![param_v],
                 plain_ops: ops,
                 term,
@@ -4213,11 +4077,6 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
                     vec![ptr_u8_ty]
                 },
                 result: unit_ty,
-            },
-            params: if from_raw_alloc {
-                Vec::new()
-            } else {
-                vec![ValueId(0)]
             },
             cells: IndexVec::new(),
             values: values.into_iter().collect(),
@@ -4266,20 +4125,17 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
         );
         let mut funcs = BTreeMap::new();
         funcs.insert(entry_name, Ok(func));
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..crate::opts::LinkOpts::default()
+        });
         analyze_reachable(
             &table,
             &funcs,
             &BTreeMap::new(),
             &opts,
-            ByteViewPlan {
-                raw_byte_derefs: true,
-                elide_scale_scalar: false,
-            },
+            ByteViewPlan::RawByteDerefs,
         )
     };
 

@@ -13,7 +13,7 @@ use crate::jsast;
 use crate::lower::bstr::{self, Crossing, StrHostMode};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
 use crate::lower::js::export_boundary::{
-    build_js_export_wrapper_with_pool, needs_js_export_wrapper_with_checks, BoundaryCx, MarshalPool,
+    needs_js_export_wrapper_with_checks, BoundaryCx, MarshalRecorder,
 };
 use crate::lower::js::value;
 use crate::opts::Opts;
@@ -73,7 +73,7 @@ pub(crate) fn collect_panic_location_context(
 ) -> (BTreeSet<DefinitionId>, BTreeSet<u64>) {
     let mut global_loc_defs = BTreeSet::new();
     for item in table.values() {
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
         if let Some(def) = item_caller_location_def(body, interns) {
@@ -94,7 +94,7 @@ fn panic_location_field_keys(
     let mut exact_tys = BTreeSet::new();
     let mut own_crate = None;
     if let Some(body) = body {
-        own_crate = Some(body.item.definition.crate_id);
+        own_crate = Some(body.item().definition.crate_id);
         for block in body.function_blocks() {
             if let Terminator::Call(call) = &block.terminator {
                 if let Callee::Intrinsic { name, .. } = &call.callee {
@@ -223,34 +223,34 @@ pub(super) fn js_export_facades(
     opts: &Opts,
     fat_str: bool,
 ) -> Vec<(JsName, JsName)> {
-    let bstr_enabled = !fat_str && bstr::enabled_for(opts);
-    let loc_mode = if fat_str {
-        LocationFilenameMode::FatSlice
-    } else if bstr_enabled {
-        LocationFilenameMode::Bytes
-    } else {
-        LocationFilenameMode::Utf16
+    let str_repr = crate::lower::StrWireRepr::from_opts_and_fat(opts, fat_str);
+    let loc_mode = match str_repr {
+        crate::lower::StrWireRepr::FatSlice => LocationFilenameMode::FatSlice,
+        crate::lower::StrWireRepr::Bytes => LocationFilenameMode::Bytes,
+        crate::lower::StrWireRepr::Utf16 => LocationFilenameMode::Utf16,
     };
-    let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
-        .with_boundary_checks(opts.boundary_checks);
+    let mut recorder = MarshalRecorder::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
+        .with_boundary_checks(opts.link.boundary_checks);
     let mut eligible = Vec::new();
 
-    // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling pool so
+    // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling recorder so
     // cyclic ADTs and types shared across multiple exports hoist once into `$m_in_N` / `$m_out_N`.
     for name in reachable.iter() {
         let Some(item) = table.get(name) else {
             continue;
         };
-        if !item.linkage.exported {
+        if !item.linkage.is_exported() {
             continue;
         }
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        else {
             continue;
         };
-        if body.semantic != BodySemantic::JsExport {
+        if fn_body.semantic != BodySemantic::JsExport {
             continue;
         }
-        let signature = &body.signature;
+        let signature = &fn_body.signature;
         if signature.abi.spread.is_some()
             || usize::from(signature.abi.parameters)
                 != signature.arguments.len() + usize::from(signature.abi.caller_location)
@@ -261,13 +261,12 @@ pub(super) fn js_export_facades(
             table: &interns.types,
             interns,
             heap,
-            bstr: bstr_enabled,
-            fat_str,
+            str_repr,
         };
-        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.boundary_checks) {
+        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.link.boundary_checks) {
             continue;
         }
-        pool.record_signature(&boundary, signature);
+        recorder.record_signature(&boundary, signature);
         eligible.push(name.clone());
     }
 
@@ -275,7 +274,8 @@ pub(super) fn js_export_facades(
         return Vec::new();
     }
 
-    // Pass 2: build export facades against the shared pool.
+    // Pass 2: freeze the recorded reuse/cycle graph and build export facades against the pool.
+    let mut pool = recorder.finalize();
     let mut loc_ctx: Option<(BTreeSet<DefinitionId>, BTreeSet<u64>)> = None;
     let mut facades = Vec::new();
     let mut reserved_inners: BTreeSet<JsName> = BTreeSet::new();
@@ -284,16 +284,18 @@ pub(super) fn js_export_facades(
         let Some(item) = table.get(name) else {
             continue;
         };
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
-        let signature = &body.signature;
+        let Some(fn_body) = body.as_fn() else {
+            continue;
+        };
+        let signature = &fn_body.signature;
         let boundary = BoundaryCx {
             table: &interns.types,
             interns,
             heap,
-            bstr: bstr_enabled,
-            fat_str,
+            str_repr,
         };
         let mut inner = JsName::new(format!("{}$rs", name.as_str()));
         if table.contains_key(&inner) || reserved_inners.contains(&inner) {
@@ -321,23 +323,18 @@ pub(super) fn js_export_facades(
         } else {
             None
         };
-        if let Some(decl) = build_js_export_wrapper_with_pool(
-            &boundary,
-            name.as_str(),
-            inner.as_str(),
-            signature,
-            loc_arg,
-            &mut pool,
-        ) {
+        if let Some(decl) =
+            pool.build_export_wrapper(&boundary, name.as_str(), inner.as_str(), signature, loc_arg)
+        {
             reserved_inners.insert(inner.clone());
             facades.push((name.clone(), inner, decl));
         }
     }
     let moved = install_export_facades(table, reachable, facades, "js_export wrapper", opts);
 
-    let helpers = pool.take_helpers();
+    let helpers = pool.finish();
     if !helpers.is_empty() {
-        let minify_enabled = opts.minify.is_enabled();
+        let minify_enabled = opts.link.minify.is_enabled();
         let print_opts = jsast::PrintOptions::from_opts(opts);
         for (helper_name, mut decl) in helpers {
             if minify_enabled {
@@ -404,18 +401,21 @@ pub(super) fn byte_string_facades(
         let Some(item) = table.get(name) else {
             continue;
         };
-        if !item.linkage.exported {
+        if !item.linkage.is_exported() {
             continue;
         }
         let s = name.as_str();
         if s == "rust_begin_unwind" || s.ends_with("17rust_begin_unwind") {
             continue;
         }
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+            continue;
+        };
+        let Some(fn_body) = body.as_fn() else {
             continue;
         };
         let types = &interns.types;
-        let signature = &body.signature;
+        let signature = &fn_body.signature;
         let reaches = |ty: &TypeId| bstr::reaches_str(types, *ty);
         if !signature.arguments.iter().any(reaches)
             && !reaches(&signature.result)
@@ -529,17 +529,20 @@ pub(super) fn track_caller_location_facades(
         let Some(item) = table.get(name) else {
             continue;
         };
-        if !item.linkage.exported {
+        if !item.linkage.is_exported() {
             continue;
         }
         let s = name.as_str();
         if s == "rust_begin_unwind" || s.ends_with("17rust_begin_unwind") {
             continue;
         }
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+        let (Some(body), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
             continue;
         };
-        let signature = &body.signature;
+        let Some(fn_body) = body.as_fn() else {
+            continue;
+        };
+        let signature = &fn_body.signature;
         if !signature.abi.caller_location
             || signature.abi.spread.is_some()
             || usize::from(signature.abi.parameters) != signature.arguments.len() + 1
@@ -609,7 +612,7 @@ fn install_export_facades(
             })
             .collect();
     }
-    let minify_enabled = opts.minify.is_enabled();
+    let minify_enabled = opts.link.minify.is_enabled();
     let print_opts = jsast::PrintOptions::from_opts(opts);
     for (name, inner, mut decl) in facades {
         let Some(mut body) = table.remove(&name) else {

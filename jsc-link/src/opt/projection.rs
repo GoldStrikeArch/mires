@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, ValueId, VerifiedFunc};
-use crate::jir::semantic::{CallSemantic, Callee, TypeId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlockId, RCallee, ValueId, VerifiedFunc};
+use crate::jir::semantic::{CallSemantic, TypeId};
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::candidates;
@@ -71,7 +71,7 @@ pub fn run<S>(
             // `check_witnesses` is a no-op (`|_, _| true`), so `RolledBack` reflects carrier
             // verification rejection rather than a proof witness failure, and `Committed` records
             // no proof witnesses.
-            TxOutcome::Unchanged | TxOutcome::RolledBack => {}
+            TxOutcome::Unchanged | TxOutcome::RolledBack(_) => {}
             TxOutcome::Committed {
                 func: rewritten, ..
             } => {
@@ -85,7 +85,7 @@ pub fn run<S>(
 
 /// Fields every normal return forwards from the same ABI parameter.
 fn forwarded_fields(func: &Func, table: &crate::jir::TypeTable) -> Option<Contract> {
-    let shape = candidates::shape(table, func.sig.result, 0)?;
+    let shape = candidates::scalar_shape(table, func.sig.result)?.fields;
     let def_use = DefUse::of(func);
     let resolve = |mut value: ValueId| {
         for _ in 0..8 {
@@ -124,7 +124,7 @@ fn forwarded_fields(func: &Func, table: &crate::jir::TypeTable) -> Option<Contra
             .iter()
             .map(|field| {
                 let field = resolve(*field);
-                func.params.iter().position(|param| *param == field)
+                func.params().iter().position(|param| *param == field)
             })
             .collect();
         match &mut combined {
@@ -157,10 +157,9 @@ fn expand_copies(
             let (
                 Some(result),
                 OpKind::Call {
-                    callee: Callee::Direct { link_name, .. },
+                    callee: RCallee::Direct { link_name, .. },
                     args,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                     ..
                 },
             ) = (op.result, &op.kind)
@@ -223,8 +222,8 @@ fn expand_copies(
                 let source_block = &func.blocks[*call_block];
                 *call_index + 1 == source_block.op_count()
                     && matches!(
-                        source_block.term,
-                        crate::jir::repr::RTerm::Goto(target, _) if target == block.id
+                        &source_block.term,
+                        crate::jir::repr::RTerm::Goto(target) if target.block == block_id
                     )
                     && cfg.preds[block_id].as_slice() == [*call_block]
                     && prefix_is_safe(&block.plain_ops[..op_index])
@@ -257,7 +256,9 @@ fn expand_copies(
                 rewritten.push(op);
                 continue;
             }
-            let Some(shape) = candidates::shape(&interns.types, result_def.ty, 0) else {
+            let Some(shape) =
+                candidates::scalar_shape(&interns.types, result_def.ty).map(|s| s.fields)
+            else {
                 rewritten.push(op);
                 continue;
             };
@@ -324,8 +325,7 @@ mod tests {
     use crate::jir::repr::{CarrierPolicy, FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
-        TypeKind, TypeMeta,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind,
     };
     use crate::jir::OriginId;
 
@@ -348,8 +348,7 @@ mod tests {
         let scalar = JsFacts {
             int: Some(IntFacts {
                 signed: true,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -358,7 +357,6 @@ mod tests {
             peeled: I32,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -368,13 +366,9 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: scalar,
         });
         let fields: Vec<FieldDescriptor> = (0..2)
@@ -388,11 +382,7 @@ mod tests {
             id: PAIR,
             name: None,
             kind: TypeKind::Tuple(vec![I32, I32]),
-            layout: LayoutFacts {
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::unknown(true),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -402,7 +392,6 @@ mod tests {
                 peeled: PAIR,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields,
@@ -461,20 +450,21 @@ mod tests {
         let called = caller.op(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(1),
                     link_name,
                 },
-                function: None,
                 args: vec![first_arg, second_arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             PAIR,
             O,
         );
-        caller.terminate(entry, RTerm::Goto(copy_block, Vec::new()));
+        caller.terminate(
+            entry,
+            RTerm::Goto(crate::jir::repr::BlockTarget::bare(copy_block)),
+        );
         // The SSA builder may split the MIR copy into the call's unique successor, with producer
         // bookkeeping before it. Neither should hide the forwarding contract.
         let _gap = caller.op(
@@ -536,15 +526,13 @@ mod tests {
         let called = caller.op(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(1),
                     link_name,
                 },
-                function: None,
                 args: vec![first_arg, second_arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             PAIR,
             O,
@@ -599,15 +587,13 @@ mod tests {
         let called = caller.op(
             entry,
             OpKind::Call {
-                callee: Callee::Direct {
+                callee: RCallee::Direct {
                     item: item(1),
                     link_name,
                 },
-                function: None,
                 args: vec![first_arg, second_arg],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             PAIR,
             O,
@@ -650,26 +636,32 @@ mod tests {
         let cases: Vec<rcgjs_interp::InputCase> = vec![
             Box::new(|_| {
                 vec![
-                    rcgjs_interp::Value::int(11, 32, true),
-                    rcgjs_interp::Value::int(22, 32, true),
+                    rcgjs_interp::Value::from_int(11, rcgjs_interp::IntWidth::W32, true),
+                    rcgjs_interp::Value::from_int(22, rcgjs_interp::IntWidth::W32, true),
                 ]
             }),
             Box::new(|_| {
                 vec![
-                    rcgjs_interp::Value::int((-5_i32) as u32 as u128, 32, true),
-                    rcgjs_interp::Value::int(0, 32, true),
+                    rcgjs_interp::Value::from_int(
+                        (-5_i32) as u32 as u128,
+                        rcgjs_interp::IntWidth::W32,
+                        true,
+                    ),
+                    rcgjs_interp::Value::from_int(0, rcgjs_interp::IntWidth::W32, true),
                 ]
             }),
         ];
-        rcgjs_interp::compare_funcs_with_callees(
+        rcgjs_interp::compare_funcs_resolved(
             &before_caller,
             &after_caller,
             &interns.types,
             &interns,
             &hooks,
-            Some(&callees),
-            Some(&callees),
-            false,
+            rcgjs_interp::CalleeResolution::WithMaps {
+                before: Some(&callees),
+                after: Some(&callees),
+                trace: rcgjs_interp::ResolvedCallTrace::Keep,
+            },
             &cases,
         )
         .expect("projection forwarding must preserve observable JIR-R semantics");

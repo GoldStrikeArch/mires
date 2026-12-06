@@ -133,7 +133,7 @@ impl Window {
 
     /// Attaches a typed [`JsFn`] event listener on `window`.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
-        EventListener::attach(self.as_value(), event_type, listener)
+        EventListener::attach(self, event_type, listener)
     }
 }
 

@@ -71,6 +71,25 @@ pub fn shim() -> &'static ShimIndex {
     SHIM_INDEX.get_or_init(|| ShimIndex::of(SHIM))
 }
 
+/// Typed index identifying a single canonical member defined in a [`ShimIndex`], ordered by its
+/// declaration position in `runtime/shim.js`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ShimMemberId(u32);
+
+impl ShimMemberId {
+    /// Zero-based declaration-order index into [`ShimIndex::order`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Raw `u32` representation of this declaration-order index.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
 /// One shim source's member statements, and each member's direct dependencies under
 /// `minimal-shim.mjs`'s closure rule. Neither depends on which members a program reaches, so a
 /// closure is a walk over this index rather than a re-parse.
@@ -79,16 +98,32 @@ pub struct ShimIndex {
     pub order: Vec<String>,
     /// Every member's statement, by name (parsed by `shim_members_ordered`).
     pub members: BTreeMap<String, String>,
+    /// Member name -> declaration-order [`ShimMemberId`].
+    name_to_id: BTreeMap<String, ShimMemberId>,
     /// Top-level lexical helper bindings (`const`/`let`/`var`/`function`) -> owning runtime member.
     bindings: BTreeMap<String, String>,
     /// The members each member's statement reaches directly: the runtime members it references,
     /// and the owner of every lexical helper binding it mentions.
     dependencies: BTreeMap<String, BTreeSet<String>>,
+    /// Pre-resolved known dependency [`ShimMemberId`]s indexed by [`ShimMemberId::index`].
+    dep_ids: Vec<Vec<ShimMemberId>>,
+    /// Any undefined `__rt.<name>` dependencies referenced directly by each member, indexed by
+    /// [`ShimMemberId::index`].
+    unknown_deps: Vec<Vec<String>>,
 }
 
 impl ShimIndex {
+    /// Parses `source` into an indexed member and dependency table.
     pub fn of(source: &str) -> ShimIndex {
         let (order, members) = shim_members_ordered(source);
+        let name_to_id: BTreeMap<String, ShimMemberId> = order
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let id = u32::try_from(idx).expect("shim member count exceeds u32::MAX");
+                (name.clone(), ShimMemberId(id))
+            })
+            .collect();
         // Match minimal-shim's source groups: lexical helper declarations travel
         // with the runtime member preceding them, even when another member calls them.
         let mut bindings = BTreeMap::new();
@@ -112,15 +147,60 @@ impl ShimIndex {
         let mut index = ShimIndex {
             order,
             members,
+            name_to_id,
             bindings,
             dependencies: BTreeMap::new(),
+            dep_ids: Vec::new(),
+            unknown_deps: Vec::new(),
         };
         index.dependencies = index
             .members
             .iter()
             .map(|(name, statement)| (name.clone(), index.statement_dependencies(statement)))
             .collect();
+        let mut dep_ids = Vec::with_capacity(index.order.len());
+        let mut unknown_deps = Vec::with_capacity(index.order.len());
+        for name in &index.order {
+            let mut known = Vec::new();
+            let mut unknown = Vec::new();
+            if let Some(deps) = index.dependencies.get(name) {
+                for dep in deps {
+                    if let Some(&id) = index.name_to_id.get(dep) {
+                        known.push(id);
+                    } else {
+                        unknown.push(dep.clone());
+                    }
+                }
+            }
+            dep_ids.push(known);
+            unknown_deps.push(unknown);
+        }
+        index.dep_ids = dep_ids;
+        index.unknown_deps = unknown_deps;
         index
+    }
+
+    /// Looks up the typed [`ShimMemberId`] for a member name defined in this shim.
+    #[must_use]
+    pub fn member_id(&self, name: &str) -> Option<ShimMemberId> {
+        self.name_to_id.get(name).copied()
+    }
+
+    /// Returns the member name for a valid [`ShimMemberId`] from this index.
+    #[must_use]
+    pub fn member_name(&self, id: ShimMemberId) -> &str {
+        self.order[id.index()].as_str()
+    }
+
+    /// Returns the source statement for a valid [`ShimMemberId`] from this index.
+    #[must_use]
+    pub fn member_source(&self, id: ShimMemberId) -> &str {
+        self.members[self.member_name(id)].as_str()
+    }
+
+    /// Iterates every [`ShimMemberId`] in original `runtime/shim.js` declaration order.
+    pub fn member_ids(&self) -> impl ExactSizeIterator<Item = ShimMemberId> {
+        (0..self.order.len()).map(|idx| ShimMemberId(idx as u32))
     }
 
     /// Direct runtime member dependencies of any JS statement (both `(globalThis.)?__rt.<member>`
@@ -142,6 +222,9 @@ impl ShimIndex {
 
     /// `direct` and every member it transitively depends on. A name that is not a member is
     /// kept and has no dependencies.
+    ///
+    /// Prefer [`Self::try_closure`] or [`Self::try_closure_ids`] when unknown member references
+    /// must be rejected instead of silently retained.
     pub fn closure(&self, direct: &BTreeSet<String>) -> BTreeSet<String> {
         SHIM_CLOSURE_CALLS.fetch_add(1, Ordering::Relaxed);
         let mut needed = direct.clone();
@@ -157,6 +240,64 @@ impl ShimIndex {
             }
         }
         needed
+    }
+
+    /// Validated transitive closure over typed [`ShimMemberId`]s.
+    ///
+    /// Returns every reachable [`ShimMemberId`] in declaration order, or `Err(missing)` listing
+    /// every sorted, deduplicated unknown member reached directly or transitively.
+    pub fn try_closure_ids(
+        &self,
+        direct: &BTreeSet<String>,
+    ) -> Result<BTreeSet<ShimMemberId>, Vec<String>> {
+        SHIM_CLOSURE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut visited = vec![false; self.order.len()];
+        let mut queue: Vec<ShimMemberId> = Vec::with_capacity(direct.len());
+        let mut missing: BTreeSet<String> = BTreeSet::new();
+
+        for name in direct {
+            if let Some(id) = self.member_id(name) {
+                if !visited[id.index()] {
+                    visited[id.index()] = true;
+                    queue.push(id);
+                }
+            } else {
+                missing.insert(name.clone());
+            }
+        }
+
+        while let Some(id) = queue.pop() {
+            for unknown in &self.unknown_deps[id.index()] {
+                missing.insert(unknown.clone());
+            }
+            for &dep in &self.dep_ids[id.index()] {
+                if !visited[dep.index()] {
+                    visited[dep.index()] = true;
+                    queue.push(dep);
+                }
+            }
+        }
+
+        if !missing.is_empty() {
+            return Err(missing.into_iter().collect());
+        }
+
+        let ids = visited
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, seen)| seen.then_some(ShimMemberId(idx as u32)))
+            .collect();
+        Ok(ids)
+    }
+
+    /// Validated transitive closure of `direct`, rejecting any unknown direct or transitive
+    /// member instead of silently retaining it as [`Self::closure`] does.
+    pub fn try_closure(&self, direct: &BTreeSet<String>) -> Result<BTreeSet<String>, Vec<String>> {
+        let ids = self.try_closure_ids(direct)?;
+        Ok(ids
+            .into_iter()
+            .map(|id| self.member_name(id).to_owned())
+            .collect())
     }
 }
 
@@ -1127,5 +1268,96 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
                 }
             }
         }
+    }
+
+    #[test]
+    fn shim_member_id_and_try_closure_validate_direct_and_transitive_members() {
+        let shim = shim();
+        assert_eq!(shim.member_ids().len(), shim.order.len());
+        for (idx, id) in shim.member_ids().enumerate() {
+            assert_eq!(id.index(), idx);
+            let name = shim.member_name(id);
+            assert_eq!(name, shim.order[idx]);
+            assert_eq!(shim.member_id(name), Some(id));
+            assert_eq!(shim.member_source(id), shim.members[name]);
+        }
+        assert_eq!(shim.member_id("definitely_not_a_member"), None);
+
+        // Valid closure matches `closure` identically and preserves declaration order on IDs.
+        let valid_direct = BTreeSet::from(["js_catch_unwind".to_owned(), "bstr_in".to_owned()]);
+        let expected = shim.closure(&valid_direct);
+        assert_eq!(shim.try_closure(&valid_direct), Ok(expected.clone()));
+        let ids = shim
+            .try_closure_ids(&valid_direct)
+            .expect("valid closure IDs");
+        let id_names: Vec<&str> = ids.iter().map(|&id| shim.member_name(id)).collect();
+        let expected_order: Vec<&str> = shim
+            .order
+            .iter()
+            .filter(|name| expected.contains(*name))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(id_names, expected_order);
+
+        // Direct unknown member is rejected (sorted, deduplicated) instead of silently retained.
+        let bad_direct = BTreeSet::from([
+            "bstr_in".to_owned(),
+            "missing_z".to_owned(),
+            "missing_a".to_owned(),
+        ]);
+        assert_eq!(
+            shim.try_closure(&bad_direct),
+            Err(vec!["missing_a".to_owned(), "missing_z".to_owned()])
+        );
+
+        // Transitive unknown member is also rejected.
+        let synthetic = ShimIndex::of(
+            "globalThis.__rt = {\n};\n\
+             globalThis.__rt.ok = () => __rt.dangling_dep();\n",
+        );
+        assert_eq!(
+            synthetic.try_closure(&BTreeSet::from(["ok".to_owned()])),
+            Err(vec!["dangling_dep".to_owned()])
+        );
+    }
+
+    #[test]
+    fn ptr_prop_tags_match_runtime_shim_bidirectionally() {
+        use mires_jsast::ptr::PtrProp;
+
+        // Scan every `$`-prefixed property accessed via `.` / `?.` or defined as an object literal
+        // property key (`{ $x:` / `, $x:`) outside comments/strings/regexes in `runtime/shim.js`.
+        let mut tokens: Vec<(TokenKind, &str)> = Vec::new();
+        jslex::for_each_non_trivia_token(SHIM, |tok, text| {
+            tokens.push((tok.kind, text));
+        });
+
+        let mut shim_props: BTreeSet<&str> = BTreeSet::new();
+        for (i, &(kind, text)) in tokens.iter().enumerate() {
+            if kind != TokenKind::Ident || !text.starts_with('$') || text.len() < 2 {
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|p| tokens[p]);
+            let next = tokens.get(i + 1).copied();
+            let is_member_access = matches!(prev, Some((TokenKind::Punct, "." | "?.")));
+            let is_object_key = matches!(prev, Some((TokenKind::Punct, "{" | ",")))
+                && matches!(next, Some((TokenKind::Punct, ":")));
+            if is_member_access || is_object_key {
+                shim_props.insert(text);
+            }
+        }
+
+        let declared_props: BTreeSet<&str> = PtrProp::ALL.iter().map(|p| p.as_str()).collect();
+        for &prop in PtrProp::ALL {
+            assert!(
+                shim_props.contains(prop.as_str()),
+                "PtrProp::{prop:?} (`{}`) does not appear as a property tag in runtime/shim.js",
+                prop.as_str()
+            );
+        }
+        assert_eq!(
+            shim_props, declared_props,
+            "PtrProp::ALL must stay in 1:1 lockstep with `$`-prefixed property tags in runtime/shim.js"
+        );
     }
 }

@@ -206,16 +206,17 @@ fn is_small<S: Payload, C>(
 /// flow; it moves the block's immediate dominator out of the loop, so the next
 /// dominator tree puts it after the loop instead of inside it.
 ///
-/// Returns `true` if any edge was added, in which case the caller must rebuild
-/// the dominator tree.
+/// Consumes `(order, dom)` by value and returns the synchronized `(Order, Dom)`
+/// pair (rebuilding the dominator tree whenever any edge was added) so callers
+/// cannot retain a stale [`Dom`].
 pub(crate) fn shrink_loops<S: Payload, C>(
     cfg: &Cfg<S, C>,
-    order: &mut Order,
-    dom: &Dom,
+    mut order: Order,
+    dom: Dom,
     opts: &Options,
-) -> Result<bool, StructureError> {
-    let in_loop = mark_loops(order);
-    let root = *order.rpo.first().ok_or(StructureError::EmptyCfg)?;
+) -> Result<(Order, Dom), StructureError> {
+    let in_loop = mark_loops(&order);
+    let root = order.entry;
 
     let mut changed = false;
     let mut stack = vec![root];
@@ -228,7 +229,7 @@ pub(crate) fn shrink_loops<S: Payload, C>(
                     if inner.contains(&header) {
                         continue;
                     }
-                    if is_small(cfg, order, dom, header, child, opts.small_limit) {
+                    if is_small(cfg, &order, &dom, header, child, opts.small_limit) {
                         continue;
                     }
                     let entries: Vec<BlockId> = order.preds[header.index()]
@@ -244,7 +245,8 @@ pub(crate) fn shrink_loops<S: Payload, C>(
             stack.push(child);
         }
     }
-    Ok(changed)
+    let dom = if changed { Dom::build(&order)? } else { dom };
+    Ok((order, dom))
 }
 
 #[cfg(test)]
@@ -281,19 +283,23 @@ mod tests {
     }
 
     #[test]
-    fn shrink_loops_reports_whether_cfg_changed() {
+    fn shrink_loops_returns_synchronized_order_and_dom() {
         let opts = Options::default();
 
-        // Small continuation: no edge added, caller can keep existing Dom.
+        // Small continuation: no edge added, continuation stays dominated by loop header.
         let mut small = loop_cfg(";");
-        let mut order = Order::build(&mut small).unwrap();
+        let order = Order::build(&mut small).unwrap();
         let dom = Dom::build(&order).unwrap();
-        assert!(!shrink_loops(&small, &mut order, &dom, &opts).unwrap());
+        let (order, dom) = shrink_loops(&small, order, dom, &opts).unwrap();
+        assert!(!order.succs[0].contains(&BlockId(3)));
+        assert_eq!(dom.idom[3], Some(BlockId(1)));
 
-        // Large continuation: edge added, caller must rebuild Dom.
+        // Large continuation: edge added and returned Dom is freshly rebuilt out of the loop.
         let mut big = loop_cfg(";;;;;;;;;;;;;;;;;;;;;");
-        let mut order = Order::build(&mut big).unwrap();
+        let order = Order::build(&mut big).unwrap();
         let dom = Dom::build(&order).unwrap();
-        assert!(shrink_loops(&big, &mut order, &dom, &opts).unwrap());
+        let (order, dom) = shrink_loops(&big, order, dom, &opts).unwrap();
+        assert!(order.succs[0].contains(&BlockId(3)));
+        assert_eq!(dom.idom[3], Some(BlockId(0)));
     }
 }

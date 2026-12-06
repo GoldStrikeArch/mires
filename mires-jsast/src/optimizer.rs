@@ -163,12 +163,12 @@ fn any_stmt_shallow(stmt: &Stmt, pred: fn(&Stmt) -> bool, recurse_try: bool) -> 
                 }
                 Stmt::Switch(_, cases) => {
                     for case in cases {
-                        self.visit_stmts(&case.body)?;
+                        self.visit_stmts(case.body())?;
                     }
                     ControlFlow::Continue(())
                 }
                 Stmt::Labeled(_, inner) => self.visit_stmt(inner),
-                Stmt::LoopForever(_, body) | Stmt::Block(body) | Stmt::While(_, body) => {
+                Stmt::LoopForever(body) | Stmt::Block(body) | Stmt::While(_, body) => {
                     self.visit_stmts(body)
                 }
                 _ => ControlFlow::Continue(()),
@@ -251,13 +251,18 @@ fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<
             let disc = simplify_expr(disc, ctx);
             let cases: Vec<SwitchCase> = cases
                 .into_iter()
-                .map(|case| SwitchCase {
-                    tests: case
-                        .tests
-                        .into_iter()
-                        .map(|test| simplify_expr(test, ctx))
-                        .collect(),
-                    body: simplify_stmts(case.body, true, ctx),
+                .map(|case| match case {
+                    SwitchCase::Cases { first, rest, body } => SwitchCase::Cases {
+                        first: simplify_expr(first, ctx),
+                        rest: rest
+                            .into_iter()
+                            .map(|test| simplify_expr(test, ctx))
+                            .collect(),
+                        body: simplify_stmts(body, true, ctx),
+                    },
+                    SwitchCase::Default { body } => SwitchCase::Default {
+                        body: simplify_stmts(body, true, ctx),
+                    },
                 })
                 .collect();
             match select_switch(&disc, &cases) {
@@ -284,7 +289,7 @@ fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<
             };
             Stmt::Labeled(label, Box::new(inner))
         }
-        Stmt::LoopForever(label, body) => Stmt::LoopForever(label, simplify_stmts(body, true, ctx)),
+        Stmt::LoopForever(body) => Stmt::LoopForever(simplify_stmts(body, true, ctx)),
         Stmt::While(test, body) => {
             let test = simplify_expr(test, ctx);
             if literal_truthiness(&test) == Some(false)
@@ -471,7 +476,7 @@ fn select_switch(disc: &Expr, cases: &[SwitchCase]) -> Option<Stmt> {
     // All case clauses share one lexical environment. Removing the unselected clauses could
     // remove a TDZ or shadowing effect even though their bodies never run.
     if cases.iter().any(|case| {
-        case.body
+        case.body()
             .iter()
             .any(|stmt| is_case_scope_declaration(stmt) || contains_annex_b_binding(stmt))
     }) {
@@ -479,16 +484,15 @@ fn select_switch(disc: &Expr, cases: &[SwitchCase]) -> Option<Stmt> {
     }
     let mut default = None;
     for case in cases {
-        if case.tests.is_empty() {
+        if case.is_default() {
             default = Some(case);
             continue;
         }
-        if case.tests.iter().any(|test| literal_value(test).is_none()) {
+        if case.tests().any(|test| literal_value(test).is_none()) {
             return None;
         }
         if case
-            .tests
-            .iter()
+            .tests()
             .any(|test| literal_value(test).as_ref() == Some(&disc))
         {
             return switch_body(case);
@@ -544,11 +548,11 @@ fn has_unlabeled_switch_break(stmts: &[Stmt]) -> bool {
 }
 
 fn switch_body(case: &SwitchCase) -> Option<Stmt> {
-    let last = case.body.last()?;
+    let last = case.body().last()?;
     if !matches!(last, Stmt::Break(None) | Stmt::Return(_) | Stmt::Throw(_)) {
         return None;
     }
-    let mut body = case.body.clone();
+    let mut body = case.body().to_vec();
     if matches!(body.last(), Some(Stmt::Break(None))) {
         body.pop();
     }
@@ -684,7 +688,9 @@ fn strictly_droppable(expr: &Expr) -> bool {
         | Expr::Bool(_)
         | Expr::Undefined
         | Expr::Null => true,
-        Expr::Array(items) => items.iter().all(strictly_droppable),
+        Expr::Array(items) => items
+            .iter()
+            .all(|item| item.as_value().is_some_and(strictly_droppable)),
         Expr::Object(fields) => fields.iter().all(|(_, value)| strictly_droppable(value)),
         _ => false,
     }
@@ -864,13 +870,10 @@ mod tests {
             jsast::num(1),
             vec![
                 jsast::case(
-                    vec![jsast::num(1)],
+                    jsast::num(1),
                     vec![jsast::expr_stmt(jsast::num(1)), Stmt::Break(None)],
                 ),
-                jsast::case(
-                    vec![jsast::num(2)],
-                    vec![nested_function(), Stmt::Break(None)],
-                ),
+                jsast::case(jsast::num(2), vec![nested_function(), Stmt::Break(None)]),
             ],
         )]);
         let switched = jsast::stmt_to_string(&analyze(switched, OptimizerMode::On).decl);
@@ -915,14 +918,14 @@ mod tests {
             jsast::num(2),
             vec![
                 jsast::case(
-                    vec![jsast::num(1)],
+                    jsast::num(1),
                     vec![
                         jsast::expr_stmt(jsast::call(jsast::id("one"), vec![])),
                         Stmt::Break(None),
                     ],
                 ),
                 jsast::case(
-                    vec![jsast::num(2)],
+                    jsast::num(2),
                     vec![
                         jsast::expr_stmt(jsast::call(jsast::id("two"), vec![])),
                         Stmt::Break(None),
@@ -938,7 +941,7 @@ mod tests {
         let fallthrough = function(vec![jsast::switch(
             jsast::num(1),
             vec![jsast::case(
-                vec![jsast::num(1)],
+                jsast::num(1),
                 vec![jsast::expr_stmt(jsast::call(jsast::id("one"), vec![]))],
             )],
         )]);
@@ -949,7 +952,7 @@ mod tests {
         let interior_break = function(vec![jsast::switch(
             jsast::num(1),
             vec![jsast::case(
-                vec![jsast::num(1)],
+                jsast::num(1),
                 vec![
                     jsast::if_(
                         jsast::id("ok"),
@@ -972,25 +975,22 @@ mod tests {
             jsast::num(9),
             vec![
                 jsast::case(
-                    vec![jsast::num(1)],
+                    jsast::num(1),
                     vec![
                         jsast::expr_stmt(jsast::call(jsast::id("one"), vec![])),
                         Stmt::Break(None),
                     ],
                 ),
-                jsast::case(
-                    vec![],
-                    vec![
-                        jsast::if_(
-                            jsast::id("ok"),
-                            vec![
-                                jsast::expr_stmt(jsast::call(jsast::id("fallback"), vec![])),
-                                Stmt::Break(None),
-                            ],
-                        ),
-                        Stmt::Throw(jsast::call(jsast::id("fail"), vec![])),
-                    ],
-                ),
+                jsast::default_case(vec![
+                    jsast::if_(
+                        jsast::id("ok"),
+                        vec![
+                            jsast::expr_stmt(jsast::call(jsast::id("fallback"), vec![])),
+                            Stmt::Break(None),
+                        ],
+                    ),
+                    Stmt::Throw(jsast::call(jsast::id("fail"), vec![])),
+                ]),
             ],
         )]);
         let default_text =
@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn dead_pure_array_and_object_literals_are_dropped_while_impure_ones_stay() {
         let decl = function(vec![
-            jsast::expr_stmt(Expr::Array(vec![
+            jsast::expr_stmt(jsast::array(vec![
                 jsast::num(1),
                 jsast::string("a"),
                 jsast::boolean(true),
@@ -1090,17 +1090,17 @@ mod tests {
             ])),
             jsast::expr_stmt(Expr::Object(vec![
                 ("x".to_owned(), jsast::num(2)),
-                ("y".to_owned(), Expr::Array(vec![Expr::Undefined])),
+                ("y".to_owned(), jsast::array(vec![Expr::Undefined])),
             ])),
             jsast::let_(
                 "unused_arr",
-                Expr::Array(vec![jsast::num(10), jsast::num(20)]),
+                jsast::array(vec![jsast::num(10), jsast::num(20)]),
             ),
             jsast::let_(
                 "unused_obj",
                 Expr::Object(vec![("a".to_owned(), jsast::string("ok"))]),
             ),
-            jsast::expr_stmt(Expr::Array(vec![jsast::call(jsast::id("effect"), vec![])])),
+            jsast::expr_stmt(jsast::array(vec![jsast::call(jsast::id("effect"), vec![])])),
             jsast::expr_stmt(Expr::Object(vec![(
                 "v".to_owned(),
                 jsast::id("possibly_unbound"),

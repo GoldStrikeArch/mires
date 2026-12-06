@@ -81,11 +81,199 @@ pub type CallRetargets = BTreeMap<ItemId, JsName>;
 /// The ordinary lowering contract: direct calls use their encoded link names.
 pub static EMPTY_CALL_RETARGETS: &CallRetargets = &BTreeMap::new();
 
+/// Whole-program flat direct-call ABI coupled with its allocated spill register names and
+/// optional per-body physical signature.
+///
+/// Deriving spill names directly from [`crate::plan::abi_flat::AbiPlan::spill_names`] makes
+/// mismatched `(abi, spills)` pairs and orphaned `target_abi` values without an `AbiPlan`
+/// unrepresentable by construction.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveAbi<'a> {
+    plan: &'a crate::plan::abi_flat::AbiPlan,
+    target: Option<&'a crate::plan::abi_flat::FlatSig>,
+}
+
+impl<'a> ActiveAbi<'a> {
+    /// Wraps a finalized [`crate::plan::abi_flat::AbiPlan`] without a resolved per-body target
+    /// signature.
+    #[must_use]
+    pub const fn new(plan: &'a crate::plan::abi_flat::AbiPlan) -> Self {
+        Self { plan, target: None }
+    }
+
+    /// Resolves this declaration's physical target signature for `(name, item)` from `plan`.
+    #[must_use]
+    pub(crate) fn for_target(self, name: &JsName, item: ItemId) -> Self {
+        Self {
+            plan: self.plan,
+            target: self.plan.target_signature(name, item),
+        }
+    }
+
+    /// Attaches an explicit target signature for single-body unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_target(
+        self,
+        target: Option<&'a crate::plan::abi_flat::FlatSig>,
+    ) -> Self {
+        Self {
+            plan: self.plan,
+            target,
+        }
+    }
+
+    /// Returns the underlying whole-program [`crate::plan::abi_flat::AbiPlan`].
+    #[must_use]
+    pub const fn plan(self) -> &'a crate::plan::abi_flat::AbiPlan {
+        self.plan
+    }
+
+    /// Returns the allocated spill register names, register 1 first.
+    #[must_use]
+    pub fn spills(self) -> &'a [JsName] {
+        self.plan.spill_names()
+    }
+
+    /// Returns this body's selected physical signature, when resolved.
+    #[must_use]
+    pub(crate) const fn target(self) -> Option<&'a crate::plan::abi_flat::FlatSig> {
+        self.target
+    }
+
+    /// Returns the shared sentinel-error global name, if allocated.
+    #[must_use]
+    pub fn sentinel_err_name(self) -> Option<&'a JsName> {
+        self.plan.sentinel_err_name()
+    }
+}
+
+/// Explicit lowering pipeline phase carried on [`LowerInput`].
+///
+/// Replaces the disconnected `(final_lowering, bigints, abi, spills)` knobs and the deleted
+/// `INLINE_SIZING_PROBE` thread-local so invalid combinations (such as an inline-sizing probe
+/// carrying hoisted BigInt bindings or mismatched ABI spills) are unrepresentable.
+#[derive(Clone, Copy, Debug)]
+pub enum LoweringPhase<'a> {
+    /// Throwaway inliner byte-sizing probe (`plan::cost::measure_inline_item`): skips post-AST
+    /// cleanups that do not affect inlining decisions.
+    InlineSizingProbe,
+    /// Pre-final probe / ABI-screening cost trial (`plan::cost::lower_item`) and direct unit-test
+    /// lowering: runs probe-tier SROA/post-opt and prices inline BigInt spellings.
+    CostTrial { abi: Option<ActiveAbi<'a>> },
+    /// Final Phase-C emission: enables speed/size post-opts, switch outlining, lane telemetry
+    /// alloc-origin tracking, and optional ES2018 BigInt constant hoisting.
+    Final {
+        abi: Option<ActiveAbi<'a>>,
+        bigints: Option<&'a bigint::BigIntNames>,
+    },
+}
+
+impl<'a> LoweringPhase<'a> {
+    /// Returns `true` during final Phase-C lowering.
+    #[must_use]
+    pub const fn is_final(self) -> bool {
+        matches!(self, Self::Final { .. })
+    }
+
+    /// Returns `true` during throwaway inliner byte-sizing probes.
+    #[must_use]
+    pub const fn is_inline_sizing_probe(self) -> bool {
+        matches!(self, Self::InlineSizingProbe)
+    }
+
+    /// Returns the active whole-program flat ABI, if this phase applies one.
+    #[must_use]
+    pub const fn abi(self) -> Option<ActiveAbi<'a>> {
+        match self {
+            Self::InlineSizingProbe => None,
+            Self::CostTrial { abi } | Self::Final { abi, .. } => abi,
+        }
+    }
+
+    /// Returns the allocated spill register names from the active ABI (empty when absent).
+    #[must_use]
+    pub fn spills(self) -> &'a [JsName] {
+        self.abi().map_or(&[], ActiveAbi::spills)
+    }
+
+    /// Returns the module-level BigInt hoisting names, available only during [`Self::Final`].
+    #[must_use]
+    pub const fn bigints(self) -> Option<&'a bigint::BigIntNames> {
+        match self {
+            Self::Final { bigints, .. } => bigints,
+            Self::InlineSizingProbe | Self::CostTrial { .. } => None,
+        }
+    }
+}
+
+/// Effective runtime wire representation of shared `&str` values for one lowered item.
+///
+/// Collapses the `(opts.str_repr, fat_str)` matrix into three mutually exclusive states so
+/// impossible combinations (`bstr && fat_str` or `Utf16` with `fat_str = true`) are
+/// unrepresentable by construction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StrWireRepr {
+    /// `&str` is a plain UTF-16 JavaScript `string`.
+    Utf16,
+    /// `&str` is a byte-string JavaScript `string` (`js-str=bytes`, one UTF-8 byte per code
+    /// unit). Matches [`crate::opts::StrRepr::default`].
+    #[default]
+    Bytes,
+    /// `&str` is a `{ $b, $o, $l }` fat UTF-8 slice (`analysis::str_provenance`).
+    FatSlice,
+}
+
+impl StrWireRepr {
+    /// Derives the effective [`StrWireRepr`] from link options when `fat_str` is inactive.
+    #[must_use]
+    pub const fn from_opts(opts: &Opts) -> Self {
+        match opts.link.str_repr {
+            crate::opts::StrRepr::Utf16 => Self::Utf16,
+            crate::opts::StrRepr::Bytes => Self::Bytes,
+        }
+    }
+
+    /// Derives the effective [`StrWireRepr`] from link options and the `fat_str` provenance flag.
+    #[must_use]
+    pub const fn from_opts_and_fat(opts: &Opts, fat_str: bool) -> Self {
+        if fat_str {
+            Self::FatSlice
+        } else {
+            Self::from_opts(opts)
+        }
+    }
+
+    /// Returns `true` when `&str` is lowered as a `js-str=bytes` primitive byte string.
+    #[must_use]
+    pub const fn is_bytes(self) -> bool {
+        matches!(self, Self::Bytes)
+    }
+
+    /// Returns `true` when `&str` is promoted to a `{ $b, $o, $l }` fat UTF-8 slice.
+    #[must_use]
+    pub const fn is_fat(self) -> bool {
+        matches!(self, Self::FatSlice)
+    }
+
+    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript,
+    /// or `None` when `&str` is already a plain UTF-16 JavaScript string.
+    #[must_use]
+    pub const fn host_mode(self) -> Option<bstr::StrHostMode> {
+        match self {
+            Self::Utf16 => None,
+            Self::Bytes => Some(bstr::StrHostMode::Bytes),
+            Self::FatSlice => Some(bstr::StrHostMode::FatSlice),
+        }
+    }
+}
+
 /// Everything the lowerer is given about one item.
 ///
 /// Borrowed rather than owned: the driver holds the decoded body in the link item it is about to
 /// replace, and the interns and the type table belong to the object the item was read from and
 /// are shared by every item of that object.
+#[derive(Clone, Copy)]
 pub struct LowerInput<'a> {
     /// The item's emitted JavaScript identifier — the name the declaration must bind.
     pub name: &'a JsName,
@@ -113,36 +301,21 @@ pub struct LowerInput<'a> {
     /// what an unsizing coercion to `dyn` names (`js/unsize.rs`). v1 asked its namer for the
     /// name; a link-time lowering reads it off the vtable items the program already contains.
     pub vtables: &'a js::unsize::VtableIndex,
-    /// The name the flat direct-call ABI gave each spill register, register 1 first
-    /// (`plan::abi_flat::AbiPlan::spill_names`). A register is named around whatever the program
-    /// already calls `$rN`, so the printer is told the name rather than deriving it. Empty when
-    /// no plan was made, which is every mode but `js-lane=jir js-opt=on`.
-    pub spills: &'a [JsName],
-    /// The whole-program physical call ABI selected for this phase-C lowering. `None` while JIR
-    /// is being built and while representation costing runs before ABI planning.
-    pub abi: Option<&'a crate::plan::abi_flat::AbiPlan>,
-    /// True during final Phase-C lowering (enables code-duplicating speed post-opts such as loop
-    /// unrolling and loop-versioned BCE); false during inline/ABI/representation cost trials.
-    pub final_lowering: bool,
+    /// Explicit lowering phase carrying any active flat direct-call ABI (with its spill register
+    /// names) and final-only ES2018 BigInt hoisting names.
+    pub phase: LoweringPhase<'a>,
     /// A private native version's direct callees, keyed by their semantic item identity. The
     /// encoded `StrId` remains untouched; version names are a linker decision and never mutate an
     /// object file's shared intern table.
     pub call_retargets: &'a CallRetargets,
-    /// The names of the program's module-level BigInt constants (`bigint.rs`). `Some` only for
-    /// the lowering phase C installs on the ES2018 target, which then spells every BigInt constant
-    /// of a function as its binding's name and widens an integer literal at compile time
-    /// (`JsCx::to_bigint`); a `static` or vtable keeps its inline constants. `None` everywhere
-    /// else, the whole-program cost trials included: they price the inline spelling.
-    pub bigints: Option<&'a bigint::BigIntNames>,
     /// Whole-program lazy byte-view lowering policy (`analysis::byte_views`).
     pub byte_views: crate::analysis::byte_views::ByteViewPlan,
     /// Whole-program Tier A typed-heap and `_boxes` tracking plan (`analysis::heap`).
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// Per-function nested native carrier clone guard (`value::clone_expr_with`).
     pub nested_clone: NestedClone,
-    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
-    /// slices (`analysis::str_provenance`).
-    pub fat_str: bool,
+    /// Effective `&str` wire representation (`Utf16`, `Bytes`, or `FatSlice`).
+    pub str_repr: StrWireRepr,
     /// Whether this program links an unwinding panic runtime (`__rt.js_panic_error`), requiring
     /// emitted cleanup landing pads to bracket `Drop` execution with `__rt.unwind_enter` /
     /// `__rt.unwind_exit`.
@@ -169,7 +342,7 @@ pub struct LoweredItem {
     /// JIR provenance for allocation-bearing expressions in [`Self::decl`].
     pub js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
     /// The digits of every BigInt constant [`Self::decl`] names by its module-level binding
-    /// ([`LowerInput::bigints`]): the bindings the driver adds to the program. Empty unless the
+    /// ([`LoweringPhase::Final`]): the bindings the driver adds to the program. Empty unless the
     /// constants were hoisted.
     pub bigints: BTreeSet<String>,
     /// Pure immutable promoted constant references (`ConstTree::Reference`) hoisted to shared
@@ -182,11 +355,10 @@ pub struct LoweredItem {
 /// A `static` and a vtable are lowered from the body's own tree; a function runs the pipeline
 /// `ssa::build → fuse::plan → structure::structure → js::function::lower`.
 pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    use crate::jir::BodyKind;
-    match &input.body.kind {
-        BodyKind::Static { .. } => js::function::lower_static(input, &plan::Plan::default()),
-        BodyKind::Vtable { .. } => js::function::lower_vtable(input),
-        BodyKind::Function { .. } => lower_function(input),
+    match input.body {
+        crate::jir::Body::Static(_) => js::function::lower_static(input, &plan::Plan::default()),
+        crate::jir::Body::Vtable(_) => js::function::lower_vtable(input),
+        crate::jir::Body::Function(_) => lower_function(input),
     }
 }
 
@@ -253,10 +425,10 @@ pub fn lower_func_with_plans<S>(
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
 ) -> Result<LoweredItem, Decline> {
-    if let crate::jir::semantic::BodySemantic::Standard(
+    if let Some(crate::jir::semantic::BodySemantic::Standard(
         op @ (crate::jir::semantic::StandardOperation::F64FromStr
         | crate::jir::semantic::StandardOperation::F32FromStr),
-    ) = input.body.semantic
+    )) = input.body.semantic()
     {
         if let Some(lowered) = semantic_ops::num::lower_float_from_str(
             input,
@@ -268,7 +440,10 @@ pub fn lower_func_with_plans<S>(
     let plan = crate::profile::time("lower.fuse", || {
         fuse::plan(func, input.origins, input.table, input.interns, input.opts)
     });
-    let force_dispatch = matches!(input.opts.structure, crate::opts::Structure::Trampoline);
+    let force_dispatch = matches!(
+        input.opts.link.structure,
+        crate::opts::Structure::Trampoline
+    );
     let structured = crate::profile::time("lower.structure", || {
         structure::structure(func, &plan, input.table, force_dispatch)
     })?;
@@ -290,5 +465,69 @@ mod tests {
         });
         assert_eq!(decline.code(), "lower.other");
         assert_eq!(decline.category(), "lower");
+    }
+
+    #[test]
+    fn lowering_phase_active_abi_and_str_wire_repr_enforce_invariants() {
+        use crate::lower::bstr::StrHostMode;
+        use crate::opts::StrRepr;
+        use crate::plan::abi_flat::AbiPlan;
+
+        let probe = LoweringPhase::InlineSizingProbe;
+        assert!(probe.is_inline_sizing_probe());
+        assert!(!probe.is_final());
+        assert!(probe.abi().is_none());
+        assert!(probe.spills().is_empty());
+        assert!(probe.bigints().is_none());
+
+        let abi_plan = AbiPlan::default();
+        let active = ActiveAbi::new(&abi_plan);
+        assert!(active.target().is_none());
+        assert_eq!(active.spills(), abi_plan.spill_names());
+
+        let trial = LoweringPhase::CostTrial { abi: Some(active) };
+        assert!(!trial.is_inline_sizing_probe());
+        assert!(!trial.is_final());
+        assert!(trial.abi().is_some());
+        assert!(trial.bigints().is_none());
+
+        let names = bigint::BigIntNames::allocate(&BTreeMap::new(), &[]).expect("prefix");
+        let final_phase = LoweringPhase::Final {
+            abi: Some(active),
+            bigints: Some(&names),
+        };
+        assert!(final_phase.is_final());
+        assert!(!final_phase.is_inline_sizing_probe());
+        assert!(final_phase.abi().is_some());
+        assert!(final_phase.bigints().is_some());
+
+        let opts_utf16 = Opts::from_link(crate::opts::LinkOpts {
+            str_repr: StrRepr::Utf16,
+            ..crate::opts::LinkOpts::default()
+        });
+        let opts_bytes = Opts::from_link(crate::opts::LinkOpts {
+            str_repr: StrRepr::Bytes,
+            ..crate::opts::LinkOpts::default()
+        });
+
+        assert_eq!(StrWireRepr::from_opts(&opts_utf16), StrWireRepr::Utf16);
+        assert_eq!(StrWireRepr::from_opts(&opts_bytes), StrWireRepr::Bytes);
+        assert_eq!(
+            StrWireRepr::from_opts_and_fat(&opts_utf16, true),
+            StrWireRepr::FatSlice
+        );
+        assert_eq!(
+            StrWireRepr::from_opts_and_fat(&opts_bytes, true),
+            StrWireRepr::FatSlice
+        );
+        assert!(!StrWireRepr::Utf16.is_bytes() && !StrWireRepr::Utf16.is_fat());
+        assert!(StrWireRepr::Bytes.is_bytes() && !StrWireRepr::Bytes.is_fat());
+        assert!(!StrWireRepr::FatSlice.is_bytes() && StrWireRepr::FatSlice.is_fat());
+        assert_eq!(StrWireRepr::Utf16.host_mode(), None);
+        assert_eq!(StrWireRepr::Bytes.host_mode(), Some(StrHostMode::Bytes));
+        assert_eq!(
+            StrWireRepr::FatSlice.host_mode(),
+            Some(StrHostMode::FatSlice)
+        );
     }
 }

@@ -17,7 +17,11 @@ use std::path::{Component, Path, PathBuf};
 use crate::lexer::LexError;
 use crate::parser::ParseError;
 
-pub use crate::resolve::{resolve_entry_point, resolve_entry_point_from, ResolvedEntry};
+pub use crate::emit::IndexedProgram;
+pub use crate::parser::ParsedDtsFile;
+pub use crate::resolve::{
+    resolve_entry_point, resolve_entry_point_from, ResolvedDtsProgram, ResolvedEntry,
+};
 
 /// Configuration for `.d.ts` binding generation.
 #[derive(Clone, Debug)]
@@ -147,10 +151,10 @@ pub fn generate_from_dts(
     dts_source: &str,
     options: &BindgenOptions,
 ) -> Result<BindgenOutput, BindgenError> {
-    let (tokens, references) = lexer::lex_with_directives(dts_source)?;
-    let mut parsed = parser::parse_with_directives(tokens, references)?;
-    resolve::apply_single_file_export_directives(&mut parsed);
-    Ok(emit::emit_file(&parsed, options))
+    Ok(ParsedDtsFile::parse_str(dts_source)?
+        .resolve_single()
+        .index(options)
+        .emit())
 }
 
 /// Reads a `.d.ts` file from disk (following relative imports/re-exports when
@@ -159,13 +163,13 @@ pub fn generate_from_file(
     path: &Path,
     options: &BindgenOptions,
 ) -> Result<BindgenOutput, BindgenError> {
-    let parsed = resolve::load_and_merge_file(path, options.follow_imports)?;
+    let resolved = ResolvedDtsProgram::load_file(path, options.follow_imports)?;
     if options.source_name.is_some() {
-        Ok(emit::emit_file(&parsed, options))
+        Ok(resolved.index(options).emit())
     } else {
         let mut with_source = options.clone();
         with_source.source_name = Some(path.display().to_string());
-        Ok(emit::emit_file(&parsed, &with_source))
+        Ok(resolved.index(&with_source).emit())
     }
 }
 
@@ -2067,5 +2071,35 @@ mod tests {
                 "expected non-empty output for `{spec}`"
             );
         }
+    }
+
+    #[test]
+    fn move_consumed_pipeline_stages_match_generate_from_dts() {
+        let dts = r#"
+            export interface Opts {
+                retries?: number;
+            }
+            export function run(opts?: Opts, ...args: string[]): boolean;
+            export default run;
+        "#;
+        let options = BindgenOptions {
+            module: Some("demo-pkg".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        };
+
+        let parsed = ParsedDtsFile::parse_str(dts).expect("parse_str");
+        assert!(parsed.warnings().is_empty());
+        let resolved = parsed.resolve_single();
+        assert!(resolved.warnings().is_empty());
+        let indexed = resolved.index(&options);
+        assert!(indexed.warnings().is_empty());
+        let staged_out = indexed.emit();
+
+        let direct_out = generate_from_dts(dts, &options).expect("generate_from_dts");
+        assert_eq!(staged_out.code, direct_out.code);
+        assert_eq!(staged_out.stats, direct_out.stats);
+        assert_valid_generated_rust(&staged_out.code);
+        assert!(staged_out.code.contains("call = \"default\""));
     }
 }

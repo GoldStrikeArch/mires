@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rcgjs_object::index_vec::{Idx, IndexVec};
+
 use crate::jir::repr::{Dominators, RBlockId};
 
 /// Iterative Tarjan strongly connected components over dense node indices `0..node_count`.
@@ -115,15 +117,15 @@ pub struct LoopInfo {
         reason = "shared natural-loop body table for loop analyses and tests"
     )]
     pub loops: BTreeMap<RBlockId, Vec<RBlockId>>,
-    /// Per-block natural-loop nesting depth, indexed by `RBlockId::0`. Unreachable blocks and
+    /// Per-block natural-loop nesting depth, indexed by [`RBlockId`]. Unreachable blocks and
     /// blocks outside every natural loop have depth `0`.
-    pub depths: Vec<u32>,
+    pub depths: IndexVec<RBlockId, u32>,
 }
 
 impl LoopInfo {
     /// Whether `block` lies inside at least one natural loop.
     pub fn is_in_loop(&self, block: RBlockId) -> bool {
-        self.depths.get(block.0 as usize).copied().unwrap_or(0) > 0
+        self.depths.get(block).copied().unwrap_or(0) > 0
     }
 
     /// Natural-loop nesting depth of `block` (`0` if outside every natural loop).
@@ -132,7 +134,7 @@ impl LoopInfo {
         reason = "shared natural-loop depth query for loop analyses and tests"
     )]
     pub fn depth(&self, block: RBlockId) -> u32 {
-        self.depths.get(block.0 as usize).copied().unwrap_or(0)
+        self.depths.get(block).copied().unwrap_or(0)
     }
 }
 
@@ -174,11 +176,11 @@ pub fn natural_loops(block_count: usize, doms: &Dominators) -> LoopInfo {
         }
     }
 
-    let mut depths = vec![0u32; block_count];
+    let mut depths: IndexVec<RBlockId, u32> = IndexVec::from_elem(0u32, block_count);
     let mut loops = BTreeMap::new();
     for (header, body) in loops_by_header {
         for &block in &body {
-            depths[block.0 as usize] += 1;
+            depths[block] += 1;
         }
         loops.insert(header, body.into_iter().collect());
     }
@@ -237,20 +239,20 @@ impl Lattice for bool {
     }
 }
 
-/// A deduplicated FIFO/LIFO worklist over dense node indices `0..len`, backed by a dense
-/// `Vec<bool>` membership mask so every push/pop is O(1) and no node is queued twice at once.
+/// A deduplicated FIFO/LIFO worklist over dense typed node indices `I: Idx`, backed by a dense
+/// [`IndexVec`] membership mask so every push/pop is O(1) and no node is queued twice at once.
 #[derive(Clone, Debug)]
-pub struct Worklist {
-    queue: VecDeque<usize>,
-    in_queue: Vec<bool>,
+pub struct Worklist<I: Idx> {
+    queue: VecDeque<I>,
+    in_queue: IndexVec<I, bool>,
 }
 
-impl Worklist {
+impl<I: Idx> Worklist<I> {
     /// Creates an empty worklist for node indices in `0..len`.
     pub fn new(len: usize) -> Self {
         Self {
             queue: VecDeque::new(),
-            in_queue: vec![false; len],
+            in_queue: IndexVec::from_elem(false, len),
         }
     }
 
@@ -261,25 +263,28 @@ impl Worklist {
     )]
     pub fn all(len: usize) -> Self {
         let mut queue = VecDeque::with_capacity(len);
-        queue.extend(0..len);
+        queue.extend((0..len).map(I::new));
         Self {
             queue,
-            in_queue: vec![true; len],
+            in_queue: IndexVec::from_elem(true, len),
         }
     }
 
     /// Enqueues `node` at the back if in range and not already queued. Returns `true` if inserted.
-    pub fn push(&mut self, node: usize) -> bool {
-        if node >= self.in_queue.len() || self.in_queue[node] {
+    pub fn push(&mut self, node: I) -> bool {
+        let Some(slot) = self.in_queue.get_mut(node) else {
+            return false;
+        };
+        if *slot {
             return false;
         }
-        self.in_queue[node] = true;
+        *slot = true;
         self.queue.push_back(node);
         true
     }
 
     /// Pops the next node in FIFO order, clearing its membership bit.
-    pub fn pop_front(&mut self) -> Option<usize> {
+    pub fn pop_front(&mut self) -> Option<I> {
         let node = self.queue.pop_front()?;
         self.in_queue[node] = false;
         Some(node)
@@ -290,7 +295,7 @@ impl Worklist {
         dead_code,
         reason = "LIFO pop order for DFS-oriented worklist callers and tests"
     )]
-    pub fn pop_back(&mut self) -> Option<usize> {
+    pub fn pop_back(&mut self) -> Option<I> {
         let node = self.queue.pop_back()?;
         self.in_queue[node] = false;
         Some(node)
@@ -306,14 +311,14 @@ impl Worklist {
     }
 }
 
-/// Generic worklist-driven monotone fixpoint solver over dense nodes `0..node_count`.
+/// Generic worklist-driven monotone fixpoint solver over dense typed nodes `I: Idx`.
 #[derive(Clone, Debug)]
-pub struct WorklistSolver<L: Lattice> {
-    states: Vec<L>,
-    worklist: Worklist,
+pub struct WorklistSolver<I: Idx, L: Lattice> {
+    states: IndexVec<I, L>,
+    worklist: Worklist<I>,
 }
 
-impl<L: Lattice> WorklistSolver<L> {
+impl<I: Idx, L: Lattice> WorklistSolver<I, L> {
     /// Creates a solver with `node_count` nodes initialized to [`Lattice::bottom`] and all queued.
     #[allow(
         dead_code,
@@ -321,14 +326,14 @@ impl<L: Lattice> WorklistSolver<L> {
     )]
     pub fn new(node_count: usize) -> Self {
         Self {
-            states: vec![L::bottom(); node_count],
+            states: IndexVec::from_elem(L::bottom(), node_count),
             worklist: Worklist::all(node_count),
         }
     }
 
     /// Creates a solver with explicit initial `states` and an empty worklist. Call
     /// [`Self::enqueue`] or [`Self::enqueue_all`] before [`Self::solve`].
-    pub fn with_states(states: Vec<L>) -> Self {
+    pub fn with_states(states: IndexVec<I, L>) -> Self {
         let len = states.len();
         Self {
             states,
@@ -337,7 +342,7 @@ impl<L: Lattice> WorklistSolver<L> {
     }
 
     /// Enqueues `node` for evaluation if not already queued.
-    pub fn enqueue(&mut self, node: usize) -> bool {
+    pub fn enqueue(&mut self, node: I) -> bool {
         self.worklist.push(node)
     }
 
@@ -347,7 +352,7 @@ impl<L: Lattice> WorklistSolver<L> {
         reason = "shared bulk-enqueue helper for fixpoint callers and tests"
     )]
     pub fn enqueue_all(&mut self) {
-        for node in 0..self.states.len() {
+        for node in self.states.indices() {
             self.worklist.push(node);
         }
     }
@@ -359,8 +364,8 @@ impl<L: Lattice> WorklistSolver<L> {
     /// schedules every affected node onto the worklist.
     pub fn solve(
         &mut self,
-        mut transfer: impl FnMut(usize, &[L]) -> L,
-        mut for_each_dependent: impl FnMut(usize, &mut dyn FnMut(usize)),
+        mut transfer: impl FnMut(I, &IndexVec<I, L>) -> L,
+        mut for_each_dependent: impl FnMut(I, &mut dyn FnMut(I)),
     ) {
         while let Some(node) = self.worklist.pop_front() {
             let next = transfer(node, &self.states);
@@ -378,12 +383,12 @@ impl<L: Lattice> WorklistSolver<L> {
         dead_code,
         reason = "shared state inspection accessor for fixpoint callers and tests"
     )]
-    pub fn states(&self) -> &[L] {
+    pub fn states(&self) -> &IndexVec<I, L> {
         &self.states
     }
 
     /// Consumes the solver and returns the converged per-node states.
-    pub fn into_states(self) -> Vec<L> {
+    pub fn into_states(self) -> IndexVec<I, L> {
         self.states
     }
 }
@@ -392,7 +397,7 @@ impl<L: Lattice> WorklistSolver<L> {
 mod tests {
     use super::*;
     use crate::jir::origin::OriginId;
-    use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
+    use crate::jir::repr::{BlockTarget, FuncBuilder, OpKind, RTerm, SwitchCase};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId};
 
     const U32: TypeId = TypeId(1);
@@ -480,14 +485,14 @@ mod tests {
             U32,
             O,
         );
-        b.terminate(entry, RTerm::Goto(outer, Vec::new()));
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(outer)));
         b.terminate(
             outer,
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, exit, Vec::new())],
-                default: (inner, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(inner),
             },
         );
         b.terminate(
@@ -495,19 +500,19 @@ mod tests {
             RTerm::Switch {
                 scrut: zero,
                 scrut_ty: U32,
-                cases: vec![(0, inner, Vec::new()), (1, latch, Vec::new())],
-                default: (outer, Vec::new()),
+                cases: vec![SwitchCase::bare(0, inner), SwitchCase::bare(1, latch)],
+                default: BlockTarget::bare(outer),
             },
         );
-        b.terminate(latch, RTerm::Goto(inner, Vec::new()));
+        b.terminate(latch, RTerm::Goto(BlockTarget::bare(inner)));
         b.terminate(exit, RTerm::Return(Some(zero)));
-        b.terminate(dead, RTerm::Goto(inner, Vec::new()));
+        b.terminate(dead, RTerm::Goto(BlockTarget::bare(inner)));
 
         let func = b.finish();
         let doms = Dominators::of(&func);
         let info = natural_loops(func.blocks.len(), &doms);
 
-        assert_eq!(info.depths, vec![0, 1, 2, 2, 0, 0]);
+        assert_eq!(info.depths.as_slice(), &[0, 1, 2, 2, 0, 0]);
         assert!(!info.is_in_loop(entry));
         assert!(info.is_in_loop(outer));
         assert_eq!(info.depth(inner), 2);
@@ -520,21 +525,34 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct TestNode(u32);
+
+    impl Idx for TestNode {
+        fn new(idx: usize) -> Self {
+            Self(idx as u32)
+        }
+
+        fn index(self) -> usize {
+            self.0 as usize
+        }
+    }
+
     #[test]
     fn worklist_deduplicates_and_supports_fifo_and_lifo() {
-        let mut wl = Worklist::new(4);
+        let mut wl: Worklist<TestNode> = Worklist::new(4);
         assert!(wl.is_empty());
-        assert!(wl.push(1));
-        assert!(!wl.push(1), "duplicate push is ignored");
-        assert!(wl.push(2));
-        assert!(wl.push(3));
-        assert!(!wl.push(4), "out-of-range push is ignored");
+        assert!(wl.push(TestNode(1)));
+        assert!(!wl.push(TestNode(1)), "duplicate push is ignored");
+        assert!(wl.push(TestNode(2)));
+        assert!(wl.push(TestNode(3)));
+        assert!(!wl.push(TestNode(4)), "out-of-range push is ignored");
 
-        assert_eq!(wl.pop_front(), Some(1));
-        assert_eq!(wl.pop_back(), Some(3));
-        assert!(wl.push(1), "re-enqueue succeeds once popped");
-        assert_eq!(wl.pop_front(), Some(2));
-        assert_eq!(wl.pop_front(), Some(1));
+        assert_eq!(wl.pop_front(), Some(TestNode(1)));
+        assert_eq!(wl.pop_back(), Some(TestNode(3)));
+        assert!(wl.push(TestNode(1)), "re-enqueue succeeds once popped");
+        assert_eq!(wl.pop_front(), Some(TestNode(2)));
+        assert_eq!(wl.pop_front(), Some(TestNode(1)));
         assert!(wl.is_empty());
         assert_eq!(wl.pop_front(), None);
     }
@@ -565,14 +583,26 @@ mod tests {
         }
 
         // Graph: 0 -> 1 <-> 2 -> 3, with seeds: 0 starts Mid, 2 starts High; node 4 is isolated.
-        let deps: &[&[usize]] = &[&[], &[0, 2], &[1], &[2], &[]];
-        let rev_deps: &[&[usize]] = &[&[1], &[2], &[1, 3], &[], &[]];
-        let mut solver = WorklistSolver::new(5);
+        let deps: IndexVec<TestNode, &[TestNode]> = IndexVec::from(vec![
+            &[][..],
+            &[TestNode(0), TestNode(2)],
+            &[TestNode(1)],
+            &[TestNode(2)],
+            &[],
+        ]);
+        let rev_deps: IndexVec<TestNode, &[TestNode]> = IndexVec::from(vec![
+            &[TestNode(1)][..],
+            &[TestNode(2)],
+            &[TestNode(1), TestNode(3)],
+            &[],
+            &[],
+        ]);
+        let mut solver: WorklistSolver<TestNode, Level> = WorklistSolver::new(5);
         solver.solve(
             |node, states| {
                 let seed = match node {
-                    0 => Level::Mid,
-                    2 => Level::High,
+                    TestNode(0) => Level::Mid,
+                    TestNode(2) => Level::High,
                     _ => Level::Low,
                 };
                 deps[node]
@@ -587,7 +617,7 @@ mod tests {
         );
 
         assert_eq!(
-            solver.states(),
+            solver.states().as_slice(),
             &[
                 Level::Mid,
                 Level::High,

@@ -10,6 +10,7 @@ use rustc_middle::ty::{self, Instance, ScalarInt, Ty};
 use rustc_span::{Span, Symbol};
 
 use mires_marker_abi::block::PREFIX as BLOCK_PREFIX;
+use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX, MAP_PREFIX};
 use rcgjs_object::ident::{is_plain_ident, sanitize_ident, write_js_string};
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::StrId;
@@ -23,21 +24,62 @@ use rcgjs_object::opts::StrRepr;
 use super::mir::{block_id, unwind_action};
 use super::origins::resolve_caller_location_span;
 use super::FnEncoder;
+use crate::cgu::CguCx;
 use crate::descriptor::{Descriptor, Root, PREFIX as EXTERN_PREFIX};
 use crate::item::{ItemKind, JsItem, JsName, Linkage};
 use crate::jir::types::{definition_id, type_name};
 use crate::unwind_check::{is_sysroot_build, is_sysroot_crate};
 use crate::value::typing_env;
 
-const HOST_PREFIX: &str = "rcgjs.host.";
-const MAP_PREFIX: &str = "rcgjs.map.";
+/// Result of resolving a MIR call target's function type into a JIR-S [`Callee`].
+struct ResolvedCallee<'tcx> {
+    callee: Callee,
+    tracks_caller: bool,
+    instance: Option<Instance<'tcx>>,
+}
+
+/// A `#[js_extern(module = "...")]` import discovered while encoding a body, flushed into
+/// [`CguCx`] once the enclosing item commits cleanly.
+pub(super) struct PendingExternImport {
+    name: JsName,
+    head: String,
+    source: String,
+}
+
+impl PendingExternImport {
+    pub(super) fn intern_into(self, cgu: &mut CguCx<'_>) {
+        let Self { name, head, source } = self;
+        cgu.intern(name.clone(), || {
+            let local = name.as_str();
+            let mut js = if head == local {
+                format!("import {{ {head} }} from ")
+            } else {
+                format!("import {{ {head} as {local} }} from ")
+            };
+            write_js_string(&mut js, &source, StrRepr::Bytes);
+            js.push_str(";\n");
+            JsItem::new_raw(
+                name.clone(),
+                ItemKind::Import,
+                js,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::fixed(name.clone()),
+                source,
+            )
+        });
+    }
+}
 
 /// Classification of a marker function's `#[link_section]` attribute, queried once per call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MarkerSection<'a> {
     Extern(&'a str),
     Block(&'a str),
-    Host(&'a str),
+    Host {
+        section: &'a str,
+        intrinsic: Option<HostIntrinsic>,
+    },
     Map(&'a str),
     Other,
 }
@@ -52,7 +94,10 @@ impl<'a> MarkerSection<'a> {
         } else if let Some(rest) = section.strip_prefix(BLOCK_PREFIX) {
             Self::Block(rest)
         } else if let Some(rest) = section.strip_prefix(HOST_PREFIX) {
-            Self::Host(rest)
+            Self::Host {
+                section,
+                intrinsic: HostIntrinsic::from_host_marker(rest),
+            }
         } else if let Some(rest) = section.strip_prefix(MAP_PREFIX) {
             Self::Map(rest)
         } else {
@@ -75,11 +120,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             instance.def_id(),
             ty::Binder::dummy(instance.args),
         );
-        let function = Operand {
-            ty: self.type_id(function_ty)?,
-            kind: OperandKind::Constant(Constant::ZeroSized),
-        };
-        let (callee, _, _) = self.callee(function_ty)?;
+        let callee = self.callee(None, function_ty)?.callee;
         let arguments = self
             .mir
             .args_iter()
@@ -94,27 +135,26 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         );
         self.core.origins.extend_terminators([origin, origin]);
         let call = Call {
-            function,
             callee,
-            semantic: CallSemantic::Host,
+            semantic: CallSemantic::Host(HostPayload::Extern(
+                self.core
+                    .types
+                    .interns_mut()
+                    .intern_bytes(descriptor.as_bytes()),
+            )),
             arguments,
             destination: self.place(mir::RETURN_PLACE.into())?,
             target: Some(BlockId(1)),
             unwind: Unwind::Unreachable,
             track_caller: CallerLocation::None,
-            host: Some(HostPayload::Extern(
-                self.core.types.interns.intern_bytes(descriptor.as_bytes()),
-            )),
         };
         Ok(vec![
             BasicBlock {
-                id: BlockId(0),
                 cleanup: false,
                 statements: Vec::new(),
                 terminator: Terminator::Call(call),
             },
             BasicBlock {
-                id: BlockId(1),
                 cleanup: false,
                 statements: Vec::new(),
                 terminator: Terminator::Return,
@@ -133,10 +173,13 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     ) -> Result<Call, EncodeDecline> {
         let tcx = self.tcx();
         let function_ty = self.monomorphize(func.ty(&self.mir.local_decls, tcx));
-        let function = self.operand(func)?;
-        let (callee, tracks_caller, resolved) = self.callee(function_ty)?;
+        let ResolvedCallee {
+            callee,
+            tracks_caller,
+            instance: resolved,
+        } = self.callee(Some(func), function_ty)?;
         if let Callee::Intrinsic { name, .. } = &callee {
-            if self.core.types.interns.str(*name) == Some("const_eval_select") {
+            if self.core.types.interns().str(*name) == Some("const_eval_select") {
                 if let Some(arg) = args.get(2) {
                     let runtime_ty = crate::value::peel_transparent(
                         tcx,
@@ -149,7 +192,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         {
                             self.core
                                 .extra_refs
-                                .insert(self.core.cgu.namer.fn_name(inst));
+                                .insert(self.core.types.namer.fn_name(inst));
                         }
                     }
                 }
@@ -160,8 +203,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             _ => None,
         };
         let marker = MarkerSection::classify(link_section.as_ref().map(Symbol::as_str));
-        let semantic = self.call_semantic(function_ty, resolved, marker);
-        let host = self.host_payload(function_ty, marker, args)?;
+        let semantic = if let Some(payload) = self.host_payload(function_ty, marker, args)? {
+            CallSemantic::Host(payload)
+        } else {
+            self.call_semantic(function_ty, resolved)
+        };
         let arguments = self.call_arguments(function_ty, args)?;
         // Resolve the caller location across any MIR-inlined `#[track_caller]` frames:
         // - `CallerLocation::Site(fact)` materializes that concrete call site (including when a
@@ -177,7 +223,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         let is_caller_location_intrinsic = matches!(
             &callee,
             Callee::Intrinsic { name, .. }
-                if self.core.types.interns.str(*name) == Some("caller_location")
+                if self.core.types.interns().str(*name) == Some("caller_location")
         );
         let track_caller = if tracks_caller {
             match resolve_caller_location_span(tcx, self.mir, self.instance, source_info) {
@@ -191,7 +237,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             CallerLocation::None
         };
         Ok(Call {
-            function,
             callee,
             semantic,
             arguments,
@@ -199,7 +244,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             target: target.map(block_id),
             unwind: unwind_action(unwind),
             track_caller,
-            host,
         })
     }
 
@@ -310,21 +354,40 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         Ok(out)
     }
 
-    /// The callee, whether it takes a caller location, and the resolved `Instance` (when
-    /// non-foreign and resolvable).
+    /// Encodes the indirect callee operand for [`Callee::Indirect`].
+    fn indirect_callee(
+        &mut self,
+        func: Option<&mir::Operand<'tcx>>,
+        function_ty: Ty<'tcx>,
+    ) -> Result<ResolvedCallee<'tcx>, EncodeDecline> {
+        let signature = self.type_id(function_ty)?;
+        let function = match func {
+            Some(func) => self.operand(func)?,
+            None => Operand {
+                ty: signature,
+                kind: OperandKind::Constant(Constant::ZeroSized),
+            },
+        };
+        Ok(ResolvedCallee {
+            callee: Callee::Indirect {
+                function: Box::new(function),
+                signature,
+            },
+            tracks_caller: false,
+            instance: None,
+        })
+    }
+
+    /// Resolves `function_ty` to its [`Callee`], caller-location tracking requirement, and
+    /// concrete [`Instance`] when non-foreign and resolvable.
     fn callee(
         &mut self,
+        func: Option<&mir::Operand<'tcx>>,
         function_ty: Ty<'tcx>,
-    ) -> Result<(Callee, bool, Option<Instance<'tcx>>), EncodeDecline> {
+    ) -> Result<ResolvedCallee<'tcx>, EncodeDecline> {
         let tcx = self.tcx();
         let ty::FnDef(definition, arguments) = *function_ty.kind() else {
-            return Ok((
-                Callee::Indirect {
-                    signature: self.type_id(function_ty)?,
-                },
-                false,
-                None,
-            ));
+            return self.indirect_callee(func, function_ty);
         };
         if tcx.is_foreign_item(definition) {
             let symbol = tcx.symbol_name(Instance::mono(tcx, definition)).name;
@@ -343,28 +406,18 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     sysroot,
                 }
             };
-            return Ok((callee, false, None));
+            return Ok(ResolvedCallee {
+                callee,
+                tracks_caller: false,
+                instance: None,
+            });
         }
         let Some(arguments) = arguments.no_bound_vars() else {
-            return Ok((
-                Callee::Indirect {
-                    signature: self.type_id(function_ty)?,
-                },
-                false,
-                None,
-            ));
+            return self.indirect_callee(func, function_ty);
         };
         let instance = match Instance::try_resolve(tcx, typing_env(), definition, arguments) {
             Ok(Some(instance)) => instance,
-            Ok(None) | Err(_) => {
-                return Ok((
-                    Callee::Indirect {
-                        signature: self.type_id(function_ty)?,
-                    },
-                    false,
-                    None,
-                ));
-            }
+            Ok(None) | Err(_) => return self.indirect_callee(func, function_ty),
         };
         let mut tracks_caller = instance.def.requires_caller_location(tcx);
         let callee = match instance.def {
@@ -416,24 +469,22 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 receiver: self.type_id(instance.args.type_at(0))?,
             },
             ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None)) => Callee::Nop,
-            _ => {
-                let item = self.core.direct_item(instance);
-                Callee::Direct {
-                    item: item.item,
-                    link_name: item.link_name,
-                }
-            }
+            _ => Callee::Direct(self.core.direct_item(instance)),
         };
-        Ok((callee, tracks_caller, Some(instance)))
+        Ok(ResolvedCallee {
+            callee,
+            tracks_caller,
+            instance: Some(instance),
+        })
     }
 
-    /// Classifies the call site's semantic category (`StandardOperation`, host, raw JS, global
-    /// allocator, raw parts, or ordinary).
+    /// Classifies a non-host call site's semantic category (`StandardOperation`, global
+    /// allocator, raw parts, or ordinary). Host calls are encoded as `CallSemantic::Host(payload)`
+    /// by the caller before reaching this helper.
     fn call_semantic(
         &self,
         function_ty: Ty<'tcx>,
         resolved: Option<Instance<'tcx>>,
-        marker: MarkerSection<'_>,
     ) -> CallSemantic {
         let tcx = self.tcx();
         let ty::FnDef(definition, arguments) = *function_ty.kind() else {
@@ -462,11 +513,6 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             {
                 return call_semantic_for_operation(operation);
             }
-        }
-        match marker {
-            MarkerSection::Extern(_) => return CallSemantic::Host,
-            MarkerSection::Block(_) => return CallSemantic::RawJavaScript,
-            MarkerSection::Host(_) | MarkerSection::Map(_) | MarkerSection::Other => {}
         }
         if tcx.is_foreign_item(definition) {
             let symbol = tcx.symbol_name(Instance::mono(tcx, definition));
@@ -508,20 +554,25 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             MarkerSection::Extern(descriptor) => {
                 self.intern_extern_import(descriptor);
                 Some(HostPayload::Extern(
-                    self.core.types.interns.intern_bytes(descriptor.as_bytes()),
+                    self.core
+                        .types
+                        .interns_mut()
+                        .intern_bytes(descriptor.as_bytes()),
                 ))
             }
             MarkerSection::Block(block) => Some(HostPayload::Block(
-                self.core.types.interns.intern_bytes(block.as_bytes()),
+                self.core.types.interns_mut().intern_bytes(block.as_bytes()),
             )),
             MarkerSection::Map(marker_name) => Some(HostPayload::Map {
                 marker: self.core.types.str(marker_name),
             }),
-            MarkerSection::Host(marker_name) => {
+            MarkerSection::Host { section, intrinsic } => {
                 self.record_host_marker_refs(args);
-                let helpers = self.marker_helpers(definition, marker_name, args);
+                let helpers = intrinsic
+                    .map(|intrinsic| self.marker_helpers(definition, intrinsic, args))
+                    .unwrap_or_default();
                 Some(HostPayload::Marker {
-                    section: self.core.types.str(&format!("{HOST_PREFIX}{marker_name}")),
+                    section: self.core.types.str(section),
                     def: definition_id(tcx, definition),
                     helpers,
                 })
@@ -535,12 +586,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     fn marker_helpers(
         &mut self,
         marker: DefId,
-        marker_name: &str,
+        intrinsic: HostIntrinsic,
         args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
     ) -> Vec<(StrId, DirectItemRef)> {
-        let (helper, argument) = match marker_name {
-            "spawn" | "spawnscoped" => ("poll_once", 0),
-            "futurepromise" | "futurenativepromise" => ("poll_result", 0),
+        let (helper, argument) = match intrinsic {
+            HostIntrinsic::Spawn | HostIntrinsic::SpawnScoped => ("poll_once", 0),
+            HostIntrinsic::FuturePromise | HostIntrinsic::FutureNativePromise => ("poll_result", 0),
             _ => return Vec::new(),
         };
         let Some(argument) = args.get(argument) else {
@@ -593,11 +644,15 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             .to_string();
         let file = self.core.types.str(&file);
         self.describe_caller_location_type()?;
-        Ok(self.core.types.interns.intern_source_fact(SourceFact {
-            file,
-            line: caller.line as u32,
-            col: caller.col_display as u32,
-        }))
+        Ok(self
+            .core
+            .types
+            .interns_mut()
+            .intern_source_fact(SourceFact {
+                file,
+                line: caller.line as u32,
+                col: caller.col_display as u32,
+            }))
     }
 
     /// Preserve the type Phase C needs to materialize a caller location. It is hidden from MIR's
@@ -628,15 +683,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         } else if matches!(ty.kind(), ty::Dynamic(..)) {
             DropGlue::Dynamic
         } else {
-            let item = self.core.direct_item(glue);
-            DropGlue::Direct {
-                item: item.item,
-                link_name: item.link_name,
-            }
+            DropGlue::Direct(self.core.direct_item(glue))
         }
     }
 
-    /// Interns an `ItemKind::Import` item for a `#[js_extern(module = "...")]` descriptor and
+    /// Queues an `ItemKind::Import` item for a `#[js_extern(module = "...")]` descriptor and
     /// records the binding in `extra_refs` so link-time reachability keeps the import alive.
     fn intern_extern_import(&mut self, raw: &str) {
         let Ok(descriptor) = Descriptor::decode(raw) else {
@@ -655,30 +706,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             .unwrap_or_default()
             .to_owned();
         let local = crate::naming::extern_import(module, &head);
-        let js_name = JsName::new(local.clone());
-        let source = module.to_owned();
-        self.core.cgu.intern(js_name.clone(), || {
-            let mut js = if head == local {
-                format!("import {{ {head} }} from ")
-            } else {
-                format!("import {{ {head} as {local} }} from ")
-            };
-            write_js_string(&mut js, &source, StrRepr::Bytes);
-            js.push_str(";\n");
-            JsItem::new_raw(
-                js_name.clone(),
-                ItemKind::Import,
-                js,
-                BTreeSet::new(),
-                Vec::new(),
-                Linkage {
-                    fixed_name: Some(local.clone()),
-                    root: false,
-                    exported: false,
-                    chunk: None,
-                },
-                source.clone(),
-            )
+        let js_name = JsName::new(local);
+        self.core.pending_imports.push(PendingExternImport {
+            name: js_name.clone(),
+            head,
+            source: module.to_owned(),
         });
         self.core.extra_refs.insert(js_name);
     }
@@ -698,7 +730,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 ) {
                     self.core
                         .extra_refs
-                        .insert(self.core.cgu.namer.fn_name(glue));
+                        .insert(self.core.types.namer.fn_name(glue));
                 }
             }
             let peeled = crate::value::peel_transparent(tcx, arg_ty);
@@ -707,7 +739,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     let inst = Instance::new_raw(def, cl_args);
                     self.core
                         .extra_refs
-                        .insert(self.core.cgu.namer.fn_name(inst));
+                        .insert(self.core.types.namer.fn_name(inst));
                 }
                 ty::FnDef(def, fn_args) => {
                     if let Some(Ok(Some(inst))) = fn_args
@@ -716,7 +748,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                     {
                         self.core
                             .extra_refs
-                            .insert(self.core.cgu.namer.fn_name(inst));
+                            .insert(self.core.types.namer.fn_name(inst));
                     }
                 }
                 _ => {}

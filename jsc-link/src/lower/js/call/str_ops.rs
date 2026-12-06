@@ -3,19 +3,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{
+    CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, ItemId, StandardOperation,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, ItemId, StandardOperation,
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind};
 
 use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind};
 
-use super::super::{value, ByteView, ByteViewMode, JsCx, Res};
+use super::super::{shim_call, value, ByteView, JsCx, Res};
 use super::Lowered;
 
 enum StrRange {
@@ -138,14 +141,14 @@ impl JsCx<'_> {
         &mut self,
         op: &Op,
         operation: StandardOperation,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
         track_caller: CallerLocation,
     ) -> Res<Option<Lowered>> {
-        let Callee::Direct { item, link_name } = callee else {
+        let RCallee::Direct { item, link_name } = callee else {
             return Ok(None);
         };
-        if self.abi.is_some_and(|abi| {
+        if self.abi_plan().is_some_and(|abi| {
             abi.call_signature(*item)
                 .is_some_and(|sig| sig.result.is_some())
         }) {
@@ -216,7 +219,7 @@ impl JsCx<'_> {
                 let start = self.hold_str_val(*start, prelude)?;
                 let end = self.hold_str_val(*end, prelude)?;
                 if self.opts.is_optimized() && self.bstr_enabled() {
-                    jsast::rt_call("bstr_sub", vec![s, start, end])
+                    shim_call(ShimHelper::BstrSub, vec![s, start, end])
                 } else {
                     jsast::method_call(s, "slice", vec![start, end])
                 }
@@ -235,11 +238,11 @@ impl JsCx<'_> {
                 [s],
             ) if self.is_str_val(*s)? => {
                 let helper = match operation {
-                    StandardOperation::StrTrim => "bstr_trim",
-                    StandardOperation::StrTrimStart => "bstr_trim_start",
-                    _ => "bstr_trim_end",
+                    StandardOperation::StrTrim => ShimHelper::BstrTrim,
+                    StandardOperation::StrTrimStart => ShimHelper::BstrTrimStart,
+                    _ => ShimHelper::BstrTrimEnd,
                 };
-                jsast::rt_call(helper, vec![self.hold_str_val(*s, prelude)?])
+                shim_call(helper, vec![self.hold_str_val(*s, prelude)?])
             }
             _ => return Ok(None),
         };
@@ -264,7 +267,10 @@ impl JsCx<'_> {
                     }
                     Expr::Bool(true)
                 } else {
-                    jsast::rt_call("_bstr_is_ascii", vec![self.hold_str_atom(expr, prelude)])
+                    shim_call(
+                        ShimHelper::BstrIsAscii,
+                        vec![self.hold_str_atom(expr, prelude)],
+                    )
                 }
             }
             // The same answer one byte at a time over a `{ buf, off, len }` slice (or directly
@@ -282,31 +288,29 @@ impl JsCx<'_> {
                 ) =>
             {
                 if let Some(bv) = self.byte_view(*bytes) {
-                    if matches!(bv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice)
-                        && bv.base_str.is_some_and(|b| self.is_known_ascii(b))
-                    {
+                    if bv.is_slice() && bv.base_str().is_some_and(|b| self.is_known_ascii(b)) {
                         let expr = self.expr_of(*bytes)?;
                         if !jsast::is_droppable(&expr) {
                             prelude.push(jsast::expr_stmt(expr));
                         }
                         Expr::Bool(true)
                     } else {
-                        match bv.mode {
-                            ByteViewMode::FullSlice => {
-                                jsast::rt_call("_bstr_is_ascii", vec![self.expr_of(*bytes)?])
+                        match bv {
+                            ByteView::FullSlice { .. } => {
+                                shim_call(ShimHelper::BstrIsAscii, vec![self.expr_of(*bytes)?])
                             }
-                            ByteViewMode::VarSlice => {
+                            ByteView::VarSlice { .. } => {
                                 let (base, off, len) =
                                     self.extract_byte_view_var_slice(bv, *bytes, prelude)?;
-                                jsast::rt_call("_bstr_is_ascii_range", vec![base, off, len])
+                                shim_call(ShimHelper::BstrIsAsciiRange, vec![base, off, len])
                             }
-                            ByteViewMode::ThinPtr => {
-                                jsast::rt_call("bytes_is_ascii", vec![self.expr_of(*bytes)?])
+                            ByteView::ThinPtr { .. } => {
+                                shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
                             }
                         }
                     }
                 } else {
-                    jsast::rt_call("bytes_is_ascii", vec![self.expr_of(*bytes)?])
+                    shim_call(ShimHelper::BytesIsAscii, vec![self.expr_of(*bytes)?])
                 }
             }
             (StandardOperation::StrIsCharBoundary, [s, index]) if self.is_str_val(*s)? => {
@@ -317,7 +321,9 @@ impl JsCx<'_> {
                         value::kind(table, table.peeled(self.ty_of(*index)?)),
                         Some(TypeKind::Integer {
                             signed: false,
-                            bits: ..=32
+                            width: rcgjs_object::jir::types::IntWidth::W8
+                                | rcgjs_object::jir::types::IntWidth::W16
+                                | rcgjs_object::jir::types::IntWidth::W32,
                         })
                     );
                     let le_len = jsast::binary(
@@ -335,7 +341,7 @@ impl JsCx<'_> {
                         )
                     }
                 } else {
-                    jsast::rt_call("bstr_boundary", vec![s_expr, index_expr])
+                    shim_call(ShimHelper::BstrBoundary, vec![s_expr, index_expr])
                 }
             }
             _ => return Ok(None),
@@ -734,9 +740,11 @@ impl JsCx<'_> {
         }
         let got = match shape {
             StrRange::Full => unreachable!("handled above"),
-            StrRange::From { start, .. } => jsast::rt_call("bstr_get_from", vec![s, start]),
-            StrRange::To { end, .. } => jsast::rt_call("bstr_get_to", vec![s, end]),
-            StrRange::Bounds { start, end, .. } => jsast::rt_call("bstr_get", vec![s, start, end]),
+            StrRange::From { start, .. } => shim_call(ShimHelper::BstrGetFrom, vec![s, start]),
+            StrRange::To { end, .. } => shim_call(ShimHelper::BstrGetTo, vec![s, end]),
+            StrRange::Bounds { start, end, .. } => {
+                shim_call(ShimHelper::BstrGet, vec![s, start, end])
+            }
         };
         let (bind, at) = self.temp(got);
         prelude.push(bind);
@@ -757,7 +765,7 @@ impl JsCx<'_> {
 
     fn lower_str_index_call(
         &mut self,
-        callee: &Callee,
+        callee: &RCallee,
         item: ItemId,
         link_name: StrId,
         args: &[ValueId],
@@ -819,10 +827,12 @@ impl JsCx<'_> {
         let (helper, mut sub_args, range_expr) = match shape {
             StrRange::Full => return Ok(Some(Lowered::Value(std::mem::take(prelude), s))),
             StrRange::Bounds { start, end, range } => {
-                ("bstr_sub", vec![s.clone(), start, end], range)
+                (ShimHelper::BstrSub, vec![s.clone(), start, end], range)
             }
-            StrRange::From { start, range } => ("bstr_sub_from", vec![s.clone(), start], range),
-            StrRange::To { end, range } => ("bstr_sub_to", vec![s.clone(), end], range),
+            StrRange::From { start, range } => {
+                (ShimHelper::BstrSubFrom, vec![s.clone(), start], range)
+            }
+            StrRange::To { end, range } => (ShimHelper::BstrSubTo, vec![s.clone(), end], range),
         };
         let location = self.caller_location_argument(callee, args.len(), track_caller)?;
         match (self.ascii().and_then(|a| a.slice_error_fail), location) {
@@ -832,7 +842,7 @@ impl JsCx<'_> {
             }
             (_, loc) => {
                 if self
-                    .abi
+                    .abi_plan()
                     .is_some_and(|abi| abi.call_signature(item).is_some())
                 {
                     return Ok(None);
@@ -853,7 +863,7 @@ impl JsCx<'_> {
         }
         Ok(Some(Lowered::Value(
             std::mem::take(prelude),
-            jsast::rt_call(helper, sub_args),
+            shim_call(helper, sub_args),
         )))
     }
 
@@ -1105,16 +1115,13 @@ impl JsCx<'_> {
             )));
         }
         let helper = match operation {
-            StandardOperation::BstrFindChar => "bstr_find_char",
-            StandardOperation::BstrRfindChar => "bstr_rfind_char",
-            StandardOperation::BstrFindStr => "bstr_find_str",
-            StandardOperation::BstrRfindStr => "bstr_rfind_str",
+            StandardOperation::BstrFindChar => ShimHelper::BstrFindChar,
+            StandardOperation::BstrRfindChar => ShimHelper::BstrRfindChar,
+            StandardOperation::BstrFindStr => ShimHelper::BstrFindStr,
+            StandardOperation::BstrRfindStr => ShimHelper::BstrRfindStr,
             _ => unreachable!(),
         };
-        Ok(Some(Lowered::value(jsast::rt_call(
-            helper,
-            vec![h, s, e, n],
-        ))))
+        Ok(Some(Lowered::value(shim_call(helper, vec![h, s, e, n]))))
     }
 
     /// Extracts `(base, off, len)` for a `VarSlice` byte-view while evaluating non-atomic
@@ -1125,7 +1132,7 @@ impl JsCx<'_> {
         v: ValueId,
         prelude: &mut Vec<Stmt>,
     ) -> Res<(Expr, Expr, Expr)> {
-        if bv.base_str.is_none() {
+        if bv.base().is_none() {
             let expr = self.expr_of(v)?;
             if let Expr::Object(ref entries) = expr {
                 let field = |k: &str| {
@@ -1218,10 +1225,10 @@ impl JsCx<'_> {
     pub(super) fn lower_bstr_slice_search(
         &mut self,
         op: &Op,
-        callee: &Callee,
+        callee: &RCallee,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        let Callee::Direct { item, link_name } = callee else {
+        let RCallee::Direct { item, link_name } = callee else {
             return Ok(None);
         };
         if let Some(lowered) = self.try_lower_encode_utf8_raw(op, callee, args)? {
@@ -1265,7 +1272,7 @@ impl JsCx<'_> {
         n_v: ValueId,
         nbv: Option<ByteView>,
     ) -> Res<Option<Lowered>> {
-        if !matches!(hbv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice) {
+        if !hbv.is_slice() {
             return Ok(None);
         }
         let mut prelude = Vec::new();
@@ -1273,9 +1280,11 @@ impl JsCx<'_> {
             .const_byte_slice(n_v)
             .or_else(|| self.const_utf8_bytes_from_encoded_str(n_v))
             .or_else(|| {
-                nbv.filter(|b| b.mode == ByteViewMode::FullSlice)
-                    .and_then(|b| b.base_str)
-                    .and_then(|s| self.const_utf8_bytes_from_encoded_str(s))
+                nbv.and_then(|b| match b {
+                    ByteView::FullSlice { base } => base.map(|base| base.value),
+                    _ => None,
+                })
+                .and_then(|s| self.const_utf8_bytes_from_encoded_str(s))
             })
         {
             let expr =
@@ -1285,7 +1294,7 @@ impl JsCx<'_> {
         let Some(nbv) = nbv else {
             return Ok(None);
         };
-        if !matches!(nbv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice) {
+        if !nbv.is_slice() {
             return Ok(None);
         }
         let expr =
@@ -1311,11 +1320,11 @@ impl JsCx<'_> {
         }
         let pat_str: String = bytes.iter().copied().map(char::from).collect();
         let pat = jsast::string(pat_str.clone());
-        Ok(match hbv.mode {
-            ByteViewMode::FullSlice => {
+        Ok(match hbv {
+            ByteView::FullSlice { base } => {
                 if let Some(h_bytes) = self
                     .const_byte_slice(h_v)
-                    .or_else(|| hbv.base_str.and_then(|s| self.const_byte_slice(s)))
+                    .or_else(|| base.and_then(|b| self.const_byte_slice(b.value)))
                 {
                     let matched = if is_starts {
                         h_bytes.starts_with(bytes)
@@ -1345,7 +1354,7 @@ impl JsCx<'_> {
                     guarded_str_affix(is_starts, h, &pat_str, None)
                 }
             }
-            ByteViewMode::VarSlice => {
+            ByteView::VarSlice { .. } => {
                 let (base, off, len) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
                 if nlen == 1 {
                     let code = f64::from(bytes[0]);
@@ -1395,7 +1404,7 @@ impl JsCx<'_> {
                     )
                 }
             }
-            ByteViewMode::ThinPtr => unreachable!(),
+            ByteView::ThinPtr { .. } => unreachable!(),
         })
     }
 
@@ -1408,14 +1417,14 @@ impl JsCx<'_> {
         nbv: ByteView,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Expr> {
-        Ok(match (hbv.mode, nbv.mode) {
-            (ByteViewMode::FullSlice, ByteViewMode::FullSlice) => {
+        Ok(match (hbv, nbv) {
+            (ByteView::FullSlice { .. }, ByteView::FullSlice { .. }) => {
                 let h = self.hold_str_val(h_v, prelude)?;
                 let n = self.hold_str_val(n_v, prelude)?;
                 let method = if is_starts { "startsWith" } else { "endsWith" };
                 jsast::method_call(h, method, vec![n])
             }
-            (ByteViewMode::FullSlice, ByteViewMode::VarSlice) => {
+            (ByteView::FullSlice { .. }, ByteView::VarSlice { .. }) => {
                 let h = self.hold_str_val(h_v, prelude)?;
                 let (nb, no, nl) = self.extract_byte_view_var_slice(nbv, n_v, prelude)?;
                 let nsub = jsast::method_call(
@@ -1430,7 +1439,7 @@ impl JsCx<'_> {
                     jsast::method_call(h, method, vec![nsub]),
                 )
             }
-            (ByteViewMode::VarSlice, ByteViewMode::FullSlice) => {
+            (ByteView::VarSlice { .. }, ByteView::FullSlice { .. }) => {
                 let (hb, ho, hl) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
                 let n = self.hold_str_val(n_v, prelude)?;
                 let check = if is_starts {
@@ -1448,7 +1457,7 @@ impl JsCx<'_> {
                     check,
                 )
             }
-            (ByteViewMode::VarSlice, ByteViewMode::VarSlice) => {
+            (ByteView::VarSlice { .. }, ByteView::VarSlice { .. }) => {
                 let (hb, ho, hl) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
                 let (nb, no, nl) = self.extract_byte_view_var_slice(nbv, n_v, prelude)?;
                 let nsub = jsast::method_call(
@@ -1506,12 +1515,11 @@ impl JsCx<'_> {
     ) -> Res<Option<StrRange>> {
         let table = self.table;
         let range_ty = table.peeled(self.ty_of(range)?);
-        let variants = table.variants(range_ty);
-        let [variant] = variants else {
+        let Some(range_fields) = table.struct_fields(range_ty) else {
             return Ok(None);
         };
         let mut keys = Vec::new();
-        for field in &variant.fields {
+        for field in range_fields {
             match value::key_name(self.interns, field.key) {
                 Some(key) => keys.push(key),
                 None => return Ok(None),
@@ -1726,8 +1734,8 @@ impl JsCx<'_> {
         None
     }
 
-    fn is_core_encode_utf8_callee(&self, callee: &Callee) -> bool {
-        let Callee::Direct { item, link_name } = callee else {
+    fn is_core_encode_utf8_callee(&self, callee: &RCallee) -> bool {
+        let RCallee::Direct { item, link_name } = callee else {
             return false;
         };
         if !self.items.get(item).is_some_and(|e| e.is_core) {
@@ -1754,10 +1762,10 @@ impl JsCx<'_> {
         if track_caller.is_tracked() || !self.is_core_encode_utf8_callee(callee) {
             return None;
         }
-        let Callee::Direct { item, .. } = callee else {
+        let RCallee::Direct { item, .. } = callee else {
             return None;
         };
-        if self.abi.is_some_and(|abi| {
+        if self.abi_plan().is_some_and(|abi| {
             abi.call_signature(*item)
                 .is_some_and(|sig| sig.result.is_some() || sig.params.iter().any(|p| p.is_some()))
         }) {
@@ -1794,7 +1802,7 @@ impl JsCx<'_> {
     /// (either a direct `encode_utf8_raw` call or an inlined 1-byte ASCII `StoreThrough` +
     /// `SliceView` / raw-pointer slice construction) directly to its raw UTF-8 bytes.
     fn const_utf8_bytes_from_encoded_str(&self, mut v: ValueId) -> Option<Vec<u8>> {
-        if !self.opts.is_optimized() || self.fat_str {
+        if !self.opts.is_optimized() || self.is_fat_str() {
             return None;
         }
         for _ in 0..16 {
@@ -1862,34 +1870,34 @@ impl JsCx<'_> {
             return None;
         }
         let mut found: Option<(RBlockId, &[ValueId])> = None;
-        for block in self.func.blocks.iter() {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             match &block.term {
-                RTerm::Goto(t, args) => {
-                    if *t == target {
+                RTerm::Goto(t) => {
+                    if t.block == target {
                         if found.is_some() {
                             return None;
                         }
-                        found = Some((block.id, args.as_slice()));
+                        found = Some((block_id, t.args.as_slice()));
                     }
                 }
                 RTerm::Switch { cases, default, .. } => {
-                    for (_, t, args) in cases {
-                        if *t == target {
+                    for case in cases {
+                        if case.target.block == target {
                             if found.is_some() {
                                 return None;
                             }
-                            found = Some((block.id, args.as_slice()));
+                            found = Some((block_id, case.target.args.as_slice()));
                         }
                     }
-                    if default.0 == target {
+                    if default.block == target {
                         if found.is_some() {
                             return None;
                         }
-                        found = Some((block.id, default.1.as_slice()));
+                        found = Some((block_id, default.args.as_slice()));
                     }
                 }
                 RTerm::Invoke { normal, unwind, .. } => {
-                    if normal.0 == target || unwind.0 == target {
+                    if normal.block == target || unwind.block == target {
                         return None;
                     }
                 }
@@ -1900,9 +1908,9 @@ impl JsCx<'_> {
     }
 
     fn resolve_single_pred_block_param(&self, v: ValueId) -> Option<ValueId> {
-        for block in self.func.blocks.iter() {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             if let Some(idx) = block.params.iter().position(|p| *p == v) {
-                let (_, args) = self.single_pred_non_invoke(block.id)?;
+                let (_, args) = self.single_pred_non_invoke(block_id)?;
                 return args.get(idx).copied();
             }
         }
@@ -2192,16 +2200,15 @@ impl JsCx<'_> {
                 StandardOperation::BstrStartsWith
                 | StandardOperation::BstrEndsWith
                 | StandardOperation::BstrContains => {
-                    return !self.fat_str
+                    return !self.is_fat_str()
                         && self.opts.is_optimized()
                         && args.len() == 2
                         && args[1] == needle_val
                         && args[0] != needle_val;
                 }
                 StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
-                    return !self.fat_str
+                    return self.bstr_enabled()
                         && self.opts.is_optimized()
-                        && self.bstr_enabled()
                         && args.len() == 4
                         && args[3] == needle_val
                         && !args[..3].contains(&needle_val);
@@ -2223,10 +2230,10 @@ impl JsCx<'_> {
                     let Some(res) = op.result else {
                         return false;
                     };
-                    let Callee::Direct { item, .. } = callee else {
+                    let RCallee::Direct { item, .. } = callee else {
                         return false;
                     };
-                    if self.abi.is_some_and(|abi| {
+                    if self.abi_plan().is_some_and(|abi| {
                         abi.call_signature(*item)
                             .is_some_and(|sig| sig.result.is_some())
                     }) {
@@ -2252,8 +2259,8 @@ impl JsCx<'_> {
                 _ => {}
             }
         }
-        if let Callee::Direct { item, .. } = callee {
-            if !self.fat_str
+        if let RCallee::Direct { item, .. } = callee {
+            if !self.is_fat_str()
                 && self.opts.is_optimized()
                 && args.len() == 2
                 && args[1] == needle_val
@@ -2269,9 +2276,7 @@ impl JsCx<'_> {
                         )
                     })
                 })
-                && self.byte_view(args[0]).is_some_and(|hbv| {
-                    matches!(hbv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice)
-                })
+                && self.byte_view(args[0]).is_some_and(|hbv| hbv.is_slice())
             {
                 return true;
             }
@@ -2418,7 +2423,6 @@ impl JsCx<'_> {
     pub(in super::super) fn is_dead_encode_utf8_scratch_cell(&self, cell: CellId) -> bool {
         if !self.opts.is_optimized()
             || !self.bstr_enabled()
-            || self.fat_str
             || self.plan.param_cells.contains_key(&cell)
         {
             return false;
@@ -2482,7 +2486,7 @@ impl JsCx<'_> {
     /// `Repeat(0u8, 4)`) whose only live uses are constant-char `encode_utf8_raw*` calls whose
     /// results are all folded away by string predicates.
     fn is_dead_encode_utf8_scratch_val(&self, mut dst_v: ValueId) -> bool {
-        if !self.opts.is_optimized() || !self.bstr_enabled() || self.fat_str {
+        if !self.opts.is_optimized() || !self.bstr_enabled() {
             return false;
         }
         let mut arr_val = None;
@@ -2536,7 +2540,7 @@ impl JsCx<'_> {
     fn try_lower_encode_utf8_raw(
         &mut self,
         op: &Op,
-        _callee: &Callee,
+        _callee: &RCallee,
         _args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let Some((ch, dst_v)) = self.encode_utf8_const_call(op) else {
@@ -2599,7 +2603,7 @@ impl JsCx<'_> {
                 jsast::binary(jsast::BinOp::Add, off.clone(), jsast::num(i as f64))
             };
             prelude.push(jsast::assign_stmt(
-                jsast::index(buf.clone(), idx),
+                jsast::AssignTarget::index(buf.clone(), idx),
                 jsast::num(f64::from(byte)),
             ));
         }
@@ -2655,7 +2659,7 @@ impl JsCx<'_> {
             return Ok(None);
         }
 
-        let physical = self.abi.and_then(|abi| abi.call_signature(item));
+        let physical = self.abi_plan().and_then(|abi| abi.call_signature(item));
         enum OkBuilder {
             SentinelStr,
             SentinelUnit,
@@ -2806,9 +2810,9 @@ impl JsCx<'_> {
         build_ok: &dyn Fn(Option<Expr>) -> Option<Expr>,
     ) -> Res<Option<Lowered>> {
         let mut prelude = Vec::new();
-        match (bv.mode, param_mode) {
+        match (bv, param_mode) {
             (
-                ByteViewMode::FullSlice,
+                ByteView::FullSlice { base },
                 FromUtf8ParamMode::PlainSlice | FromUtf8ParamMode::ByteStrFull,
             ) => {
                 let is_bstr_full_param = matches!(param_mode, FromUtf8ParamMode::ByteStrFull);
@@ -2816,11 +2820,12 @@ impl JsCx<'_> {
                 let Some(ok_expr) = build_ok(is_from_utf8.then(|| s.clone())) else {
                     return Ok(None);
                 };
-                if bv.base_str.is_some_and(|b| self.is_known_ascii(b)) {
+                if base.is_some_and(|b| self.is_known_ascii(b.value)) {
                     return Ok(Some(Lowered::Value(prelude, ok_expr)));
                 }
                 let (bind_l, len_id) = self.temp(jsast::member(s.clone(), "length"));
-                let (bind_i, i_id) = self.temp(jsast::num(0));
+                let (bind_i, i_name) = self.temp_var(jsast::num(0));
+                let i_id = jsast::id(i_name.clone());
                 prelude.push(bind_l);
                 prelude.push(bind_i);
                 let cond = jsast::binary(
@@ -2835,14 +2840,14 @@ impl JsCx<'_> {
                 prelude.push(jsast::while_(
                     cond,
                     vec![jsast::assign_stmt(
-                        i_id.clone(),
+                        jsast::AssignTarget::ident(i_name),
                         jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
                     )],
                 ));
                 let fb_arg = if is_bstr_full_param {
                     s
                 } else {
-                    jsast::rt_call("bstr_bytes", vec![s])
+                    shim_call(ShimHelper::BstrBytes, vec![s])
                 };
                 let fallback = jsast::call(jsast::id(callee_name), vec![fb_arg]);
                 Ok(Some(Lowered::Value(
@@ -2854,20 +2859,22 @@ impl JsCx<'_> {
                     ),
                 )))
             }
-            (ByteViewMode::VarSlice, FromUtf8ParamMode::ByteStrSub) => {
-                let (base, off, len) =
+            (ByteView::VarSlice { base }, FromUtf8ParamMode::ByteStrSub) => {
+                let (base_expr, off, len) =
                     self.extract_byte_view_var_slice(bv, slice_v, &mut prelude)?;
                 let ok_str = is_from_utf8.then(|| {
                     let end = jsast::binary(jsast::BinOp::Add, off.clone(), len.clone());
-                    jsast::method_call(base.clone(), "slice", vec![off.clone(), end])
+                    jsast::method_call(base_expr.clone(), "slice", vec![off.clone(), end])
                 });
                 let Some(ok_expr) = build_ok(ok_str) else {
                     return Ok(None);
                 };
-                if bv.base_str.is_some_and(|b| self.is_known_ascii(b)) {
+                if base.is_some_and(|b| self.is_known_ascii(b.value)) {
                     return Ok(Some(Lowered::Value(prelude, ok_expr)));
                 }
-                let (bind_i, i_id) = self.temp(jsast::num(0));
+                let base = base_expr;
+                let (bind_i, i_name) = self.temp_var(jsast::num(0));
+                let i_id = jsast::id(i_name.clone());
                 prelude.push(bind_i);
                 let idx = if matches!(off, Expr::Num(v) if v == 0.0) {
                     i_id.clone()
@@ -2886,7 +2893,7 @@ impl JsCx<'_> {
                 prelude.push(jsast::while_(
                     cond,
                     vec![jsast::assign_stmt(
-                        i_id.clone(),
+                        jsast::AssignTarget::ident(i_name),
                         jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
                     )],
                 ));
@@ -2952,7 +2959,8 @@ impl JsCx<'_> {
             Some(true) => vec![buf.clone(), len.clone()],
             Some(false) => vec![buf.clone(), off.clone(), len.clone()],
         };
-        let (bind_i, i_id) = self.temp(jsast::num(0));
+        let (bind_i, i_name) = self.temp_var(jsast::num(0));
+        let i_id = jsast::id(i_name.clone());
         prelude.push(bind_i);
         let idx = if matches!(off, Expr::Num(v) if v == 0.0) {
             i_id.clone()
@@ -2971,11 +2979,12 @@ impl JsCx<'_> {
         prelude.push(jsast::while_(
             cond,
             vec![jsast::assign_stmt(
-                i_id.clone(),
+                jsast::AssignTarget::ident(i_name),
                 jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
             )],
         ));
-        let ok_str = is_from_utf8.then(|| jsast::rt_call("bstr_of", vec![buf, off, len.clone()]));
+        let ok_str =
+            is_from_utf8.then(|| shim_call(ShimHelper::BstrOf, vec![buf, off, len.clone()]));
         let Some(ok_expr) = build_ok(ok_str) else {
             return Ok(None);
         };
@@ -3111,58 +3120,44 @@ fn is_core_str_run_utf8_validation_link_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    use mires_jir_ssa::repr::{Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef};
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, CellDef, Func, RBlock, RBlockId, RCallee, RTerm, ValueDef,
+    };
     use rcgjs_object::index_vec::IndexVec;
-    use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
+    use rcgjs_object::item::{ItemSummary, JsName};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, Signature,
+        AbiSignature, Body, BodySemantic, DefinitionId, FnBody, Signature,
     };
     use rcgjs_object::jir::types::{
-        EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
-        PointerForm, TypeDescriptor, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor,
+        VariantDescriptor,
     };
-    use rcgjs_object::jir::ItemClass;
-    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
 
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::{host, unsize};
     use crate::lower::{LowerInput, NestedClone};
-    use crate::opts::{OptimizerMode, Opts, Profile};
+    use crate::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
 
     fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let tid = TypeId(id);
         let int = match kind {
-            TypeKind::Integer { signed, bits } => Some(IntFacts {
-                signed,
-                bits,
-                repr: if bits > 32 {
-                    IntRepr::BigInt
-                } else {
-                    IntRepr::Number
-                },
-            }),
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
             _ => None,
         };
         let byte_element = matches!(
             kind,
             TypeKind::Integer {
                 signed: false,
-                bits: 8
+                width: rcgjs_object::jir::types::IntWidth::W8
             }
         );
         TypeDescriptor {
             id: tid,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                align: Some(size.max(1)),
-                sized: true,
-                zst: size == 0,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
             js: JsFacts {
                 int,
                 is_indirect,
@@ -3171,13 +3166,11 @@ mod tests {
                 transparent: None,
                 crosses_transparent_union: false,
                 enum_repr: None,
-                is_primitive_enum: false,
                 unsized_tail: None,
                 byte_element,
                 pointer_form: None,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         }
     }
 
@@ -3202,8 +3195,7 @@ mod tests {
     fn mk_entry(name: &str, params: usize, is_core: bool) -> host::ItemEntry {
         host::ItemEntry {
             name: name.to_owned(),
-            params,
-            abi_known: true,
+            params: Some(params),
             result: None,
             arguments: Vec::new(),
             caller_location: false,
@@ -3215,46 +3207,20 @@ mod tests {
     }
 
     fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> String {
-        let body = Body {
+        let body = Body::Function(FnBody {
             item: func.item,
-            kind: BodyKind::Function {
-                locals: IndexVec::new(),
-                blocks: IndexVec::new(),
-            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-        };
-        let summary = ItemSummary {
-            key: SemanticKey {
-                link_name: "test_fn".to_owned(),
-                item: None,
-            },
-            body_hash: None,
-            semantic_hash: None,
-            availability: Availability::Available,
-            deps: Vec::new(),
-            abi: None,
-            physical: None,
-            kind: ItemKind::Fn,
-            linkage: Linkage::internal(),
-            order: None,
-            dts: false,
-            fallback: BlobRef {
-                offset: 0,
-                clen: 0,
-                ulen: 0,
-            },
-            body: None,
-            origin: None,
-            estimated_bytes: 0,
-            class: ItemClass::default(),
-        };
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
         let js_name = JsName::new("test_fn".to_owned());
-        let opts = Opts {
-            optimizer: OptimizerMode::On,
+        let opts = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
             profile: Some(Profile::ReleaseSpeed),
-            ..Opts::default()
-        };
+            ..LinkOpts::default()
+        });
         let vtables = unsize::VtableIndex::new();
         let input = LowerInput {
             name: &js_name,
@@ -3267,18 +3233,12 @@ mod tests {
             items,
             drop_glue: host::EMPTY_DROP_GLUE,
             vtables: &vtables,
-            spills: &[],
-            abi: None,
-            final_lowering: false,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            bigints: None,
-            byte_views: ByteViewPlan {
-                raw_byte_derefs: false,
-                elide_scale_scalar: true,
-            },
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
             heap: None,
             nested_clone: NestedClone::default(),
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
             track_panic_unwind: false,
         };
         let verified = func
@@ -3350,15 +3310,14 @@ mod tests {
             2,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
         ));
         interns.types.insert(mk_desc(3, TypeKind::Char, 4, false));
         let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
-        str_desc.layout.sized = false;
-        str_desc.layout.size = None;
+        str_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(str_desc);
         let mut ref_str_desc = mk_desc(
             5,
@@ -3392,8 +3351,7 @@ mod tests {
         mut_arr4_desc.js.pointer_form = Some(PointerForm::Thin);
         interns.types.insert(mut_arr4_desc);
         let mut slice_u8_desc = mk_desc(8, TypeKind::Slice(u8_ty), 0, false);
-        slice_u8_desc.layout.sized = false;
-        slice_u8_desc.layout.size = None;
+        slice_u8_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(slice_u8_desc);
         let mut mut_slice_desc = mk_desc(
             9,
@@ -3425,7 +3383,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::from(vec![CellDef {
                 ty: arr4_ty,
                 boxed: false,
@@ -3442,7 +3399,6 @@ mod tests {
                 v(bool_ty),         // v7: s.ends_with(v6)
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![
                     mk_op(None, OpKind::CellAlloc(cell)),
@@ -3487,15 +3443,13 @@ mod tests {
                     mk_op(
                         Some(ValueId(5)),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: enc_item,
                                 link_name: enc_sym,
                             },
-                            function: None,
                             args: vec![ValueId(2), ValueId(4)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     mk_op(
@@ -3510,15 +3464,13 @@ mod tests {
                     mk_op(
                         Some(ValueId(7)),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ew_item,
                                 link_name: ew_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0), ValueId(6)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
-                            host: None,
                         },
                     ),
                 ],
@@ -3568,14 +3520,13 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
         ));
         let mut slice_desc = mk_desc(2, TypeKind::Slice(u8_ty), 0, false);
-        slice_desc.layout.sized = false;
-        slice_desc.layout.size = None;
+        slice_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(slice_desc);
         let mut ref_slice_desc = mk_desc(
             3,
@@ -3589,8 +3540,7 @@ mod tests {
         ref_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
         interns.types.insert(ref_slice_desc);
         let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
-        str_desc.layout.sized = false;
-        str_desc.layout.size = None;
+        str_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(str_desc);
         let mut ref_str_desc = mk_desc(
             5,
@@ -3611,40 +3561,39 @@ mod tests {
                     crate_id: 1,
                     local_hash: 77,
                 },
-                form: NominalForm::Enum,
                 args: Vec::new(),
-                variants: vec![
-                    VariantDescriptor {
-                        name: ok_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0_name),
-                            ty: ref_str_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: true,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: err_name,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(f0_name),
-                            ty: err_ty,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: ref_str_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: err_ty,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: Some(0),
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
             16,
             false,
         );
-        res_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        res_desc.js.enum_repr =
+            Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
         interns.types.insert(res_desc);
 
         let from_utf8_item = mk_item(3);
@@ -3658,7 +3607,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -3673,20 +3621,17 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0)],
                 plain_ops: vec![mk_op(
                     Some(ValueId(1)),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: from_utf8_item,
                             link_name: core_sym,
                         },
-                        function: None,
                         args: vec![ValueId(0)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
-                        host: None,
                     },
                 )],
                 term: RTerm::Return(Some(ValueId(1))),
@@ -3741,9 +3686,7 @@ mod tests {
     )]
     fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
         use mires_jir_ssa::repr::{OpKind, Proj, Root};
-        use rcgjs_object::jir::semantic::{
-            CallSemantic, Callee, CastKind, ConstTree, StandardOperation,
-        };
+        use rcgjs_object::jir::semantic::{CallSemantic, CastKind, ConstTree, StandardOperation};
 
         let mut interns = Interns::new();
         let u8_ty = TypeId(1);
@@ -3763,7 +3706,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
@@ -3778,8 +3721,7 @@ mod tests {
             true,
         ));
         let mut slice_desc = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
-        slice_desc.layout.sized = false;
-        slice_desc.layout.size = None;
+        slice_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(slice_desc);
         let mut ref_slice_desc = mk_desc(
             4,
@@ -3814,8 +3756,7 @@ mod tests {
         interns.types.insert(raw_slice_desc);
         interns.types.insert(mk_desc(7, TypeKind::Char, 4, false));
         let mut str_desc = mk_desc(8, TypeKind::Str, 0, false);
-        str_desc.layout.sized = false;
-        str_desc.layout.size = None;
+        str_desc.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(str_desc);
         let mut ref_str_desc = mk_desc(
             9,
@@ -3844,7 +3785,7 @@ mod tests {
             11,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -3898,11 +3839,9 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![v0],
             cells: IndexVec::new(),
             values: IndexVec::from(values),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![v0],
                 plain_ops: vec![
                     mk_op(
@@ -3935,15 +3874,13 @@ mod tests {
                     mk_op(
                         Some(v7),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: encode_item,
                                 link_name: encode_sym,
                             },
-                            function: None,
                             args: vec![v6, v5],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
-                            host: None,
                         },
                     ),
                     mk_op(
@@ -3974,15 +3911,13 @@ mod tests {
                     mk_op(
                         Some(v11),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ends_item,
                                 link_name: ends_sym,
                             },
-                            function: None,
                             args: vec![v0, v10],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
-                            host: None,
                         },
                     ),
                 ],
@@ -3991,47 +3926,21 @@ mod tests {
         };
 
         let lower_bstr_func = |f: &Func, items: &host::ItemIndex| -> String {
-            let body = Body {
+            let body = Body::Function(FnBody {
                 item: f.item,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Ordinary,
                 signature: f.sig.clone(),
-            };
-            let summary = ItemSummary {
-                key: SemanticKey {
-                    link_name: "test_fn".to_owned(),
-                    item: None,
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: Availability::Available,
-                deps: Vec::new(),
-                abi: None,
-                physical: None,
-                kind: ItemKind::Fn,
-                linkage: Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: ItemClass::default(),
-            };
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
             let js_name = JsName::new("test_fn".to_owned());
-            let opts = Opts {
-                optimizer: OptimizerMode::On,
+            let opts = Opts::from_link(LinkOpts {
+                optimizer: OptimizerConfig::on(),
                 profile: Some(Profile::ReleaseSpeed),
                 str_repr: crate::opts::StrRepr::Bytes,
-                ..Opts::default()
-            };
+                ..LinkOpts::default()
+            });
             let vtables = unsize::VtableIndex::new();
             let input = LowerInput {
                 name: &js_name,
@@ -4044,18 +3953,12 @@ mod tests {
                 items,
                 drop_glue: host::EMPTY_DROP_GLUE,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: false,
+                phase: crate::lower::LoweringPhase::CostTrial { abi: None },
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                bigints: None,
-                byte_views: ByteViewPlan {
-                    raw_byte_derefs: false,
-                    elide_scale_scalar: true,
-                },
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let verified = f
@@ -4104,7 +4007,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0), ValueId(1), ValueId(2)],
             cells: IndexVec::new(),
             values: IndexVec::from(vec![
                 ValueDef {
@@ -4129,20 +4031,17 @@ mod tests {
                 },
             ]),
             blocks: IndexVec::from(vec![RBlock {
-                id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1), ValueId(2)],
                 plain_ops: vec![mk_op(
                     Some(ValueId(3)),
                     OpKind::Call {
-                        callee: Callee::Direct {
+                        callee: RCallee::Direct {
                             item: sub_item,
                             link_name: sub_sym,
                         },
-                        function: None,
                         args: vec![ValueId(0), ValueId(1), ValueId(2)],
                         track_caller: CallerLocation::None,
                         semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
-                        host: None,
                     },
                 )],
                 term: RTerm::Return(Some(ValueId(3))),
@@ -4171,7 +4070,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: false,
-                bits: 8,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             },
             1,
             false,
@@ -4186,8 +4085,7 @@ mod tests {
             true,
         ));
         let mut sd = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
-        sd.layout.sized = false;
-        sd.layout.size = None;
+        sd.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(sd);
         let mut msd = mk_desc(
             4,
@@ -4234,8 +4132,7 @@ mod tests {
         rmud.js.pointer_form = Some(PointerForm::Slot);
         interns.types.insert(rmud);
         let mut strd = mk_desc(8, TypeKind::Str, 0, false);
-        strd.layout.sized = false;
-        strd.layout.size = None;
+        strd.layout = rcgjs_object::jir::types::LayoutFacts::unknown(false);
         interns.types.insert(strd);
         let mut rsd = mk_desc(
             9,
@@ -4264,7 +4161,7 @@ mod tests {
             12,
             TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
             4,
             false,
@@ -4288,7 +4185,6 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            params: vec![ValueId(0)],
             cells: IndexVec::from(vec![CellDef {
                 ty: bool_ty,
                 boxed: false,
@@ -4315,7 +4211,6 @@ mod tests {
             ]),
             blocks: IndexVec::from(vec![
                 RBlock {
-                    id: RBlockId(0),
                     params: vec![ValueId(0)],
                     plain_ops: vec![
                         mk_op(None, OpKind::CellAlloc(CellId(0))),
@@ -4376,10 +4271,9 @@ mod tests {
                             },
                         ),
                     ],
-                    term: RTerm::Goto(RBlockId(1), vec![]),
+                    term: RTerm::Goto(BlockTarget::bare(RBlockId(1))),
                 },
                 RBlock {
-                    id: RBlockId(1),
                     params: vec![],
                     plain_ops: vec![
                         mk_op(
@@ -4450,23 +4344,20 @@ mod tests {
                             },
                         ),
                     ],
-                    term: RTerm::Goto(RBlockId(2), vec![ValueId(14)]),
+                    term: RTerm::Goto(BlockTarget::new(RBlockId(2), vec![ValueId(14)])),
                 },
                 RBlock {
-                    id: RBlockId(2),
                     params: vec![ValueId(15)],
                     plain_ops: vec![mk_op(
                         Some(ValueId(16)),
                         OpKind::Call {
-                            callee: Callee::Direct {
+                            callee: RCallee::Direct {
                                 item: ends_item,
                                 link_name: ends_sym,
                             },
-                            function: None,
                             args: vec![ValueId(0), ValueId(15)],
                             track_caller: CallerLocation::None,
                             semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
-                            host: None,
                         },
                     )],
                     term: RTerm::Return(Some(ValueId(16))),

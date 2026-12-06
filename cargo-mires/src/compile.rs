@@ -13,8 +13,8 @@ use mires_config::{CompileJsonOutput, IPC_JSON_SCHEMA};
 
 use crate::build;
 use crate::cli::{
-    check_cfg_expr, CompileCliOptions, Edition, MessageFormat, OutputFormat, PanicFmt, PanicMode,
-    Profile, RuntimeMode,
+    CfgSpec, CompileCliOptions, Edition, ExternArg, MessageFormat, OutputFormat, PanicFmt,
+    PanicMode, Profile, ProfileSelection, ResolvedRuntime, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
@@ -31,17 +31,16 @@ pub struct ResolvedCompileConfig {
     pub crate_name: String,
     pub profile: Profile,
     pub format: OutputFormat,
-    pub runtime: RuntimeMode,
-    pub shim_module: String,
+    pub runtime: ResolvedRuntime,
     pub dts: bool,
     pub source_map: bool,
     pub debug_names: bool,
     pub panic: PanicMode,
     pub panic_fmt: PanicFmt,
     pub edition: Edition,
-    pub externs: Vec<String>,
+    pub externs: Vec<ExternArg>,
     pub search_dirs: Vec<PathBuf>,
-    pub cfgs: Vec<String>,
+    pub cfgs: Vec<CfgSpec>,
     pub message_format: MessageFormat,
     pub verbose: bool,
 }
@@ -136,8 +135,8 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
     let manifest_path = find_artifact_manifest(&cfg.out);
 
     let mut runtime_file: Option<PathBuf> = None;
-    if cfg.runtime == RuntimeMode::External {
-        if let Some(shim_rel) = build::external_shim_relative_path_str(&cfg.shim_module) {
+    if let Some(shim_module) = cfg.runtime.shim_module() {
+        if let Some(shim_rel) = build::external_shim_relative_path_str(shim_module) {
             let manifest = manifest_path.as_ref().ok_or_else(|| {
                 MiresError::Build(format!(
                     "external runtime requested, but no artifact manifest was found beside `{}`",
@@ -184,10 +183,10 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
                 schema: IPC_JSON_SCHEMA,
                 input: cfg.input,
                 crate_name: cfg.crate_name,
-                profile: cfg.profile.as_str().to_owned(),
-                format: cfg.format.as_str().to_owned(),
-                runtime: cfg.runtime.as_str().to_owned(),
-                edition: cfg.edition.as_str().to_owned(),
+                profile: cfg.profile,
+                format: cfg.format,
+                runtime: cfg.runtime.mode(),
+                edition: cfg.edition,
                 out_dir: cfg.out_dir,
                 program: cfg.out,
                 source_map,
@@ -208,15 +207,13 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
 
 /// Resolve defaults and output paths from raw `CompileCliOptions`.
 pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompileConfig> {
-    let profile = if let Some(explicit) = opts.profile {
-        explicit
-    } else if opts.release {
-        Profile::ReleaseSpeed
-    } else {
-        Profile::Dev
-    };
+    let profile = ProfileSelection::resolve_with_default(opts.profile, Profile::Dev);
     let format = opts.format.unwrap_or(OutputFormat::Esm);
-    let runtime = opts.runtime.unwrap_or(RuntimeMode::Inline);
+    let runtime = ResolvedRuntime::resolve(
+        opts.runtime.unwrap_or(RuntimeMode::Inline),
+        format,
+        opts.shim_module.clone(),
+    );
     let dts = opts.dts.unwrap_or(format == OutputFormat::Esm);
     let source_map = opts.source_map.unwrap_or(true);
     let panic = opts.panic.unwrap_or(PanicMode::Abort);
@@ -225,11 +222,6 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
     let edition = opts.edition.unwrap_or(Edition::E2021);
     let message_format = opts.message_format.unwrap_or(MessageFormat::Human);
-
-    let shim_module = opts.shim_module.clone().unwrap_or_else(|| match format {
-        OutputFormat::Esm => "./shim.mjs".to_owned(),
-        OutputFormat::Script => "./shim.js".to_owned(),
-    });
 
     let stem = opts
         .input
@@ -267,7 +259,6 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         profile,
         format,
         runtime,
-        shim_module,
         dts,
         source_map,
         debug_names: opts.debug_names,
@@ -290,10 +281,10 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         "--edition".to_owned(),
         cfg.edition.as_str().to_owned(),
         "--target".to_owned(),
-        toolchain.target_arg.clone(),
+        toolchain.target.rustc_arg().into_owned(),
     ];
 
-    if toolchain.is_json_target {
+    if toolchain.target.is_json() {
         args.push("-Zunstable-options".to_owned());
     }
 
@@ -336,15 +327,13 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     let effective_cfgs = build::effective_cfgs(&cfg.cfgs, None, None);
     for spec in &effective_cfgs {
         args.push("--cfg".to_owned());
-        args.push(spec.clone());
-        if let Some(expr) = check_cfg_expr(spec) {
-            args.push(format!("--check-cfg={expr}"));
-        }
+        args.push(spec.to_string());
+        args.push(format!("--check-cfg={}", spec.check_cfg_expr()));
     }
 
     for ext in &cfg.externs {
         args.push("--extern".to_owned());
-        args.push(ext.clone());
+        args.push(ext.to_string());
     }
 
     for dir in &cfg.search_dirs {
@@ -358,7 +347,10 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     ));
     args.push(format!("-Cllvm-args=js-profile={}", cfg.profile.as_str()));
     args.push(format!("-Cllvm-args=js-modules={}", cfg.format.as_str()));
-    args.push(format!("-Cllvm-args=js-runtime={}", cfg.runtime.as_str()));
+    args.push(format!(
+        "-Cllvm-args=js-runtime={}",
+        cfg.runtime.mode().as_str()
+    ));
     args.push(format!(
         "-Cllvm-args=js-dts={}",
         if cfg.dts { "on" } else { "off" }
@@ -380,8 +372,10 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         args.push("-Cllvm-args=js-minify=locals".to_owned());
     }
 
-    if cfg.format == OutputFormat::Esm && cfg.runtime == RuntimeMode::External {
-        args.push(format!("-Cllvm-args=js-shim-module={}", cfg.shim_module));
+    if let (OutputFormat::Esm, ResolvedRuntime::External { shim_module }) =
+        (cfg.format, &cfg.runtime)
+    {
+        args.push(format!("-Cllvm-args=js-shim-module={shim_module}"));
     }
 
     args.push("-o".to_owned());
@@ -410,27 +404,28 @@ pub fn derive_crate_name(stem: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::Sha256Hex;
+    use crate::sysroot::TargetSpec;
     use crate::util::dts_sidecar_path;
 
     fn sample_toolchain(is_json_target: bool) -> ToolchainInfo {
         ToolchainInfo {
             channel: "nightly-2026-07-27".to_owned(),
             dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
-            dylib_sha256: "0123456789abcdef".repeat(4),
+            dylib_sha256: Sha256Hex::parse(&"0123456789abcdef".repeat(4)).unwrap(),
             jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
-            jsc_link_sha256: "fedcba9876543210".repeat(4),
+            jsc_link_sha256: Sha256Hex::parse(&"fedcba9876543210".repeat(4)).unwrap(),
             sysroot_dir: PathBuf::from("/mires/build/sysroots/abc123"),
-            target_arg: if is_json_target {
-                "/mires/targets/mires32-unwind.json".to_owned()
+            target: if is_json_target {
+                TargetSpec::Json {
+                    spec_path: PathBuf::from("/mires/targets/mires32-unwind.json"),
+                    name: "mires32-unwind".to_owned(),
+                }
             } else {
-                "wasm32-unknown-unknown".to_owned()
+                TargetSpec::Builtin {
+                    name: "wasm32-unknown-unknown".to_owned(),
+                }
             },
-            target_name: if is_json_target {
-                "mires32-unwind".to_owned()
-            } else {
-                "wasm32-unknown-unknown".to_owned()
-            },
-            is_json_target,
         }
     }
 
@@ -446,18 +441,18 @@ mod tests {
         assert_eq!(cfg.crate_name, "hello_world");
         assert_eq!(cfg.profile, Profile::Dev);
         assert_eq!(cfg.format, OutputFormat::Esm);
-        assert_eq!(cfg.runtime, RuntimeMode::Inline);
+        assert_eq!(cfg.runtime, ResolvedRuntime::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.edition, Edition::E2021);
-        assert_eq!(cfg.shim_module, "./shim.mjs");
 
         let script_opts = CompileCliOptions {
             input: PathBuf::from("01_counter.rs"),
             format: Some(OutputFormat::Script),
-            release: true,
+            runtime: Some(RuntimeMode::External),
+            profile: Some(ProfileSelection::Release),
             ..Default::default()
         };
         let script_cfg = resolve_compile_config(&script_opts).unwrap();
@@ -467,11 +462,16 @@ mod tests {
         assert_eq!(script_cfg.panic, PanicMode::Abort);
         assert_eq!(script_cfg.panic_fmt, PanicFmt::Minimal);
         assert!(!script_cfg.dts);
-        assert_eq!(script_cfg.shim_module, "./shim.js");
+        assert_eq!(
+            script_cfg.runtime,
+            ResolvedRuntime::External {
+                shim_module: "./shim.js".to_owned()
+            }
+        );
 
         let override_opts = CompileCliOptions {
             input: PathBuf::from("02_full.rs"),
-            release: true,
+            profile: Some(ProfileSelection::Release),
             panic_fmt: Some(PanicFmt::Full),
             ..Default::default()
         };
@@ -487,9 +487,12 @@ mod tests {
             out: Some(PathBuf::from("dist/app.mjs")),
             debug_names: true,
             panic: Some(PanicMode::Unwind),
-            externs: vec!["view_abi=deps/libview_abi.rlib".to_owned()],
+            externs: vec![ExternArg::parse("view_abi=deps/libview_abi.rlib").unwrap()],
             search_dirs: vec![PathBuf::from("deps")],
-            cfgs: vec!["client".to_owned(), "mode=\"csr\"".to_owned()],
+            cfgs: vec![
+                CfgSpec::parse("client").unwrap(),
+                CfgSpec::parse("mode=\"csr\"").unwrap(),
+            ],
             ..Default::default()
         };
         let dev_cfg = resolve_compile_config(&dev_opts).unwrap();
@@ -537,7 +540,10 @@ mod tests {
         let rel_opts = CompileCliOptions {
             input: PathBuf::from("src/app.rs"),
             out: Some(PathBuf::from("dist/app.mjs")),
-            profile: Some(Profile::ReleaseSize),
+            profile: Some(ProfileSelection::Explicit {
+                profile: Profile::ReleaseSize,
+                cargo_release: true,
+            }),
             format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::External),
             shim_module: Some("./runtime.mjs".to_owned()),
@@ -573,7 +579,7 @@ mod tests {
     fn compile_injects_getrandom_backend_unless_user_opts_out() {
         let opt_out_opts = CompileCliOptions {
             input: PathBuf::from("src/app.rs"),
-            cfgs: vec!["getrandom_backend=\"unsupported\"".to_owned()],
+            cfgs: vec![CfgSpec::parse("getrandom_backend=\"unsupported\"").unwrap()],
             ..Default::default()
         };
         let cfg = resolve_compile_config(&opt_out_opts).unwrap();
@@ -604,10 +610,10 @@ mod tests {
             schema: 1,
             input: PathBuf::from("hello.rs"),
             crate_name: "hello".to_owned(),
-            profile: "dev".to_owned(),
-            format: "esm".to_owned(),
-            runtime: "inline".to_owned(),
-            edition: "2021".to_owned(),
+            profile: Profile::Dev,
+            format: OutputFormat::Esm,
+            runtime: RuntimeMode::Inline,
+            edition: Edition::E2021,
             out_dir: PathBuf::from("dist"),
             program: PathBuf::from("dist/hello.mjs"),
             source_map: Some(PathBuf::from("dist/hello.mjs.map")),

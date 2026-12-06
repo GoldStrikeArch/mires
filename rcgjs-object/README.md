@@ -8,7 +8,7 @@ Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes who
 
 | Module | Contents |
 | --- | --- |
-| `jir/semantic.rs` | JIR-S (`Body`, `BodyKind::{Function, Static, Vtable}`, locals, blocks, statements, rvalues, operands, places, terminators, `Call`/`Callee`/`HostPayload`, and `ConstTree`). |
+| `jir/semantic.rs` | JIR-S (`Body::{Function, Static, Vtable}`, `VtableBody`, locals, blocks, statements, rvalues, operands, places, terminators, `Call`/`Callee`/`CallSemantic::Host`, `DirectItemRef`/`StaticRef`, and `ConstTree`). |
 | `jir/repr.rs` | JIR-R SSA representation (`Func`, `ValueDef`, `CellDef`, `RBlock`, `Op`/`OpKind`, `RTerm`, `Root`, `Proj`, `Carrier`, `FuncBuilder`, `Dominators`, and `Func::verify`). |
 | `jir/types.rs` | Crate-scoped `TypeTable` sorted by `TypeId` (`TypeDescriptor`, `VariantDescriptor`, `FieldDescriptor`/`FieldKey`, `Niche`, `SigTable`) and `TyCtxt`-free query helpers (`is_indirect`, `needs_clone`, `peeled`, `enum_repr`, `field`, `int_info`, `unsized_tail`, `pointer_form`, `is_zst`). |
 | `jir/origin.rs` | `OriginTable`, `Origin`, and `SourceFact` (diagnostic metadata kept outside semantic equality). |

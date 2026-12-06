@@ -171,6 +171,42 @@ pub(crate) struct OGroup {
     pub(super) witnesses_failed: u32,
 }
 
+/// Canonical algebraic representation choice replacing `"baseline"` string sentinels paired with
+/// `decline: Option<String>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReprChoice {
+    /// Remained on baseline representation with the recorded decline reason.
+    Baseline(String),
+    /// Committed to the named native carrier (e.g. `"native-box"`, `"native-map"`, `"native-set"`).
+    Native(String),
+}
+
+impl ReprChoice {
+    /// Returns the sidecar `"chosen"` string (`"baseline"` for [`Self::Baseline`]).
+    #[inline]
+    pub(crate) fn chosen_str(&self) -> &str {
+        match self {
+            Self::Baseline(_) => "baseline",
+            Self::Native(carrier) => carrier.as_str(),
+        }
+    }
+
+    /// Returns the sidecar `"decline"` string for [`Self::Baseline`], or `None` for [`Self::Native`].
+    #[inline]
+    pub(crate) fn decline_str(&self) -> Option<&str> {
+        match self {
+            Self::Baseline(reason) => Some(reason.as_str()),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Whether this choice committed to a native representation.
+    #[inline]
+    pub(crate) const fn is_native(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+}
+
 /// One region's row in the sidecar's `repr.decisions` list: what the solver chose for it.
 ///
 /// D12's shape exactly: `{subject, family, chosen, alternatives, decline?}`. A committed region
@@ -190,6 +226,87 @@ pub(crate) struct ReprDecision {
     pub decline: Option<String>,
     /// Items containing values in the region. Internal final-reachability accounting only.
     pub items: BTreeSet<JsName>,
+}
+
+impl ReprDecision {
+    /// Constructs a committed native [`ReprDecision`] (`decline: None`).
+    pub(crate) fn committed(
+        subject: String,
+        family: &str,
+        carrier: &str,
+        alternatives: Vec<String>,
+        items: BTreeSet<JsName>,
+    ) -> Self {
+        Self::from_choice(
+            subject,
+            family,
+            ReprChoice::Native(carrier.to_owned()),
+            alternatives,
+            items,
+        )
+    }
+
+    /// Constructs a declined baseline [`ReprDecision`] (`chosen: "baseline"`, `decline: Some(..)`).
+    pub(crate) fn declined(
+        subject: String,
+        family: &str,
+        reason: String,
+        alternatives: Vec<String>,
+        items: BTreeSet<JsName>,
+    ) -> Self {
+        Self::from_choice(
+            subject,
+            family,
+            ReprChoice::Baseline(reason),
+            alternatives,
+            items,
+        )
+    }
+
+    /// Constructs a [`ReprDecision`] from an algebraic [`ReprChoice`], guaranteeing `"baseline"`
+    /// and `decline` stay in lockstep.
+    fn from_choice(
+        subject: String,
+        family: &str,
+        choice: ReprChoice,
+        alternatives: Vec<String>,
+        items: BTreeSet<JsName>,
+    ) -> Self {
+        let chosen = choice.chosen_str().to_owned();
+        let decline = choice.decline_str().map(str::to_owned);
+        Self {
+            subject,
+            family: family.to_owned(),
+            chosen,
+            alternatives,
+            decline,
+            items,
+        }
+    }
+
+    /// Projects this decision's `(chosen, decline)` into its canonical [`ReprChoice`].
+    pub(crate) fn choice(&self) -> ReprChoice {
+        match &self.decline {
+            Some(reason) => ReprChoice::Baseline(reason.clone()),
+            None if self.chosen == "baseline" => ReprChoice::Baseline(String::new()),
+            None => ReprChoice::Native(self.chosen.clone()),
+        }
+    }
+
+    /// Whether this decision committed to a non-baseline native carrier.
+    #[inline]
+    pub(crate) fn is_committed(&self) -> bool {
+        self.choice().is_native()
+    }
+
+    /// Demotes a committed native decision back to [`ReprChoice::Baseline`] with `reason`.
+    pub(crate) fn rollback_to_baseline(&mut self, reason: &str) {
+        if self.is_committed() {
+            let rolled = ReprChoice::Baseline(reason.to_owned());
+            self.chosen = rolled.chosen_str().to_owned();
+            self.decline = rolled.decline_str().map(str::to_owned);
+        }
+    }
 }
 
 /// One exported slot's published representation: the sidecar's `repr.exports` row — v2's
@@ -325,8 +442,7 @@ impl ReprBlock {
             .decisions
             .iter()
             .filter(|decision| {
-                decision.decline.is_none()
-                    && decision.chosen != "baseline"
+                decision.is_committed()
                     && decision.items.iter().any(|item| reachable.contains(item))
             })
             .count() as u32;
@@ -359,12 +475,9 @@ pub(crate) struct LaneRun {
     pub(super) added_items: bool,
     /// Whole-program lazy byte-view policy.
     pub(super) byte_views: crate::analysis::byte_views::ByteViewPlan,
-    /// Whole-program finalized heap plan (needed by `link.rs::js_export_facades`).
+    /// Whole-program finalized heap plan (single source of truth for `native_vec_enabled` and
+    /// `fat_str`, needed by `link.rs::js_export_facades`).
     pub(super) heap: crate::analysis::heap::HeapPlan,
-    /// Whether universal flat `Vec<T, Global>` representation was active.
-    pub(super) native_vec_enabled: bool,
-    /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
-    pub(super) fat_str: bool,
 }
 
 impl LaneRun {
@@ -375,12 +488,12 @@ impl LaneRun {
 
     /// Whether universal flat `Vec<T, Global>` representation was active.
     pub(crate) fn native_vec_enabled(&self) -> bool {
-        self.native_vec_enabled
+        self.heap.native_vec_enabled
     }
 
     /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
     pub(crate) fn fat_str(&self) -> bool {
-        self.fat_str
+        self.heap.fat_str
     }
 
     /// Total optimizer witnesses recorded across per-item passes and O-group passes.
@@ -434,7 +547,7 @@ impl LaneRun {
 
     /// Whether the program may alias wide allocations through byte pointers/views.
     pub(crate) fn wide_byte_views(&self) -> bool {
-        self.byte_views.raw_byte_derefs
+        self.byte_views.raw_byte_derefs()
     }
 
     /// Whether any item the lane printed reaches something other than what its baseline reached.

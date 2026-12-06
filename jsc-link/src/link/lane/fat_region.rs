@@ -4,20 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::analysis::byte_views::ByteViewPlan;
+use crate::analysis::byte_views::{ByteViewMode, ByteViewPlan};
 use crate::analysis::heap::HeapPlan;
-use crate::analysis::str_provenance::FatStrRegion;
+use crate::analysis::str_provenance::{ActiveFatStrRegion, FatStrRegion};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
-use crate::jir::repr::{OpKind, VerifiedFunc};
+use crate::jir::repr::{OpKind, RCallee, VerifiedFunc};
 use crate::jir::semantic::{
-    BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, ItemId, StandardOperation,
-    VtableEntry,
+    Body, BodySemantic, CallSemantic, DefinitionId, ItemId, StandardOperation, VtableMethod,
 };
 use crate::jsast;
 use crate::lower::bstr::{
     build_fat_str_fast_op_body, build_fat_str_nstr_bridge_body, fat_slice_to_bstr,
-    is_fat_str_bridged_nstr_op, FatStrOptCtx,
+    is_fat_str_bridged_nstr_op, FatStrFnRole, FatStrOptCtx,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::lower::js::unsize::VtableIndex;
@@ -30,11 +29,10 @@ use super::driver::TableUndoLog;
 /// Synthetic `DefinitionId::crate_id` namespace reserved for fat-region clones and adapters.
 const FAT_CLONE_CRATE_ID: u64 = u64::MAX - 2;
 
-/// Installed region-scoped `fat_str` partition (`fat_items` lowered with `fat_str = true`,
-/// remaining items lowered with `fat_str = false`).
+/// State owned by an active region-scoped `fat_str` partition (`fat_items` lowered with
+/// `fat_str = true`, remaining items lowered with `fat_str = false`).
 #[derive(Default)]
-pub(super) struct InstalledFatRegion {
-    pub(super) enabled: bool,
+pub(super) struct ActiveFatRegion {
     pub(super) fat_items: BTreeSet<JsName>,
     pub(super) added_items: BTreeSet<JsName>,
     pub(super) added_item_ids: Vec<ItemId>,
@@ -44,21 +42,61 @@ pub(super) struct InstalledFatRegion {
     pub(super) abi_excluded_ids: BTreeSet<ItemId>,
 }
 
+/// Installed region-scoped `fat_str` partition: either disabled (whole-program uniform `fat_str`)
+/// or active with its partitioned item sets, retarget maps, and remapped vtables.
+#[derive(Default)]
+pub(super) enum InstalledFatRegion {
+    #[default]
+    Disabled,
+    Active(Box<ActiveFatRegion>),
+}
+
 impl InstalledFatRegion {
+    pub(super) fn is_enabled(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    pub(super) fn has_added_items(&self) -> bool {
+        matches!(self, Self::Active(active) if !active.added_items.is_empty())
+    }
+
+    pub(super) fn added_items(&self) -> impl Iterator<Item = &JsName> {
+        let items = match self {
+            Self::Disabled => None,
+            Self::Active(active) => Some(&active.added_items),
+        };
+        items.into_iter().flat_map(|set| set.iter())
+    }
+
+    pub(super) fn added_item_ids(&self) -> &[ItemId] {
+        match self {
+            Self::Disabled => &[],
+            Self::Active(active) => &active.added_item_ids,
+        }
+    }
+
+    pub(super) fn abi_excluded_ids(&self) -> impl Iterator<Item = ItemId> + '_ {
+        let ids = match self {
+            Self::Disabled => None,
+            Self::Active(active) => Some(&active.abi_excluded_ids),
+        };
+        ids.into_iter().flat_map(|set| set.iter().copied())
+    }
+
     pub(super) fn is_fat(
         &self,
         name: &JsName,
         default_fat_str: bool,
         plan: Option<&AbiPlan>,
     ) -> bool {
-        if !self.enabled {
+        let Self::Active(active) = self else {
             return default_fat_str;
-        }
-        if self.fat_items.contains(name) {
+        };
+        if active.fat_items.contains(name) {
             return true;
         }
         plan.and_then(|p| p.clones().get(name))
-            .is_some_and(|src| self.fat_items.contains(src))
+            .is_some_and(|src| active.fat_items.contains(src))
     }
 
     pub(super) fn vtables_for<'a>(
@@ -66,11 +104,12 @@ impl InstalledFatRegion {
         is_fat: bool,
         default_vtables: &'a VtableIndex,
     ) -> &'a VtableIndex {
-        if self.enabled && is_fat {
-            self.fat_vtables.as_ref().unwrap_or(default_vtables)
-        } else {
-            default_vtables
+        if let Self::Active(active) = self {
+            if is_fat {
+                return active.fat_vtables.as_ref().unwrap_or(default_vtables);
+            }
         }
+        default_vtables
     }
 
     pub(super) fn merged_retargets(
@@ -78,13 +117,13 @@ impl InstalledFatRegion {
         is_fat: bool,
         plan_retargets: &crate::lower::CallRetargets,
     ) -> Option<crate::lower::CallRetargets> {
-        if !self.enabled {
+        let Self::Active(active) = self else {
             return None;
-        }
+        };
         let base = if is_fat {
-            &self.fat_call_retargets
+            &active.fat_call_retargets
         } else {
-            &self.bstr_call_retargets
+            &active.bstr_call_retargets
         };
         if base.is_empty() {
             return None;
@@ -120,12 +159,12 @@ enum ClonePayload<S> {
 }
 
 /// Allocates collision-free synthetic clone/adapter names and [`ItemId`]s and registers cloned
-/// [`LinkItem`]s into `table`, `items`, `funcs`/`repr_bodies`, and [`InstalledFatRegion`].
+/// [`LinkItem`]s into `table`, `items`, `funcs`/`repr_bodies`, and an active region partition.
 struct CloneInstaller<'a> {
     table: &'a mut BTreeMap<JsName, LinkItem>,
     defined: &'a BTreeSet<JsName>,
     items: &'a mut ItemIndex,
-    installed: &'a mut InstalledFatRegion,
+    active: Option<Box<ActiveFatRegion>>,
     next_hash: u64,
 }
 
@@ -134,15 +173,30 @@ impl<'a> CloneInstaller<'a> {
         table: &'a mut BTreeMap<JsName, LinkItem>,
         defined: &'a BTreeSet<JsName>,
         items: &'a mut ItemIndex,
-        installed: &'a mut InstalledFatRegion,
     ) -> Self {
         Self {
             table,
             defined,
             items,
-            installed,
+            active: None,
             next_hash: 1,
         }
+    }
+
+    fn into_installed(self) -> InstalledFatRegion {
+        match self.active {
+            Some(active) => InstalledFatRegion::Active(active),
+            None => InstalledFatRegion::Disabled,
+        }
+    }
+
+    fn activate(&mut self) -> &mut ActiveFatRegion {
+        self.active
+            .get_or_insert_with(|| Box::new(ActiveFatRegion::default()))
+    }
+
+    fn is_region_active(&self) -> bool {
+        self.active.is_some()
     }
 
     fn fresh_name(&mut self, base: &JsName, suffix: &str) -> JsName {
@@ -172,7 +226,7 @@ impl<'a> CloneInstaller<'a> {
 
     /// Clones `orig_name` under a fresh `{orig_name}${suffix}` name and synthetic `ItemId`,
     /// registering its `LinkItem`, `ItemIndex` entry, `VerifiedFunc`/`NativeBody`, and
-    /// `fat_call_retargets`.
+    /// `fat_call_retargets`. Requires an active region partition.
     fn install_synthetic_clone<S>(
         &mut self,
         orig_name: &JsName,
@@ -182,18 +236,22 @@ impl<'a> CloneInstaller<'a> {
         funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     ) -> Option<(JsName, ItemId)> {
+        if !self.is_region_active() {
+            return None;
+        }
         let orig_item = self.table.get(orig_name)?.clone();
         let clone_name = self.fresh_name(orig_name, suffix);
         let synth_id = self.fresh_item_id();
 
         let mut cloned_item = crate::plan::native_types::clone_link_item(orig_item, &clone_name);
-        if let Some(body) = cloned_item.jir.body.as_mut() {
-            body.item = synth_id;
+        if let Some(body) = cloned_item.jir.body_mut() {
+            *body.item_mut() = synth_id;
         }
-        if let Some(summary) = cloned_item.jir.summary.as_mut() {
+        if let Some(summary) = cloned_item.jir.summary_mut() {
             summary.key.item = Some(synth_id);
         }
 
+        let active = self.active.as_deref_mut()?;
         let is_native = matches!(payload, ClonePayload::Native(_));
         if let Some(oid) = orig_id {
             if let Some(mut entry) = self.items.get(&oid).cloned() {
@@ -202,7 +260,7 @@ impl<'a> CloneInstaller<'a> {
                     entry.standard = None;
                 }
                 self.items.insert(synth_id, entry);
-                self.installed.added_item_ids.push(synth_id);
+                active.added_item_ids.push(synth_id);
             }
         }
 
@@ -213,13 +271,13 @@ impl<'a> CloneInstaller<'a> {
             }
             ClonePayload::Native(native_body) => {
                 repr_bodies.insert(clone_name.clone(), native_body);
-                self.installed.abi_excluded_ids.insert(synth_id);
+                active.abi_excluded_ids.insert(synth_id);
             }
         }
 
-        self.installed.fat_items.insert(clone_name.clone());
-        self.installed.added_items.insert(clone_name.clone());
-        self.installed
+        active.fat_items.insert(clone_name.clone());
+        active.added_items.insert(clone_name.clone());
+        active
             .fat_call_retargets
             .insert(synth_id, clone_name.clone());
         Some((clone_name, synth_id))
@@ -234,6 +292,9 @@ impl<'a> CloneInstaller<'a> {
         adapter_body: NativeBody,
         repr_bodies: &mut BTreeMap<JsName, NativeBody>,
     ) {
+        if !self.is_region_active() {
+            return;
+        }
         let Some(entry_item) = self.table.get(entry_name).cloned() else {
             return;
         };
@@ -241,12 +302,12 @@ impl<'a> CloneInstaller<'a> {
         let adapter_item = crate::plan::native_types::clone_link_item(entry_item, &adapter_name);
         self.table.insert(adapter_name.clone(), adapter_item);
         repr_bodies.insert(adapter_name.clone(), adapter_body);
-        self.installed.fat_items.insert(adapter_name.clone());
-        self.installed.added_items.insert(adapter_name.clone());
-        self.installed
-            .bstr_call_retargets
-            .insert(entry_id, adapter_name);
-        self.installed.abi_excluded_ids.insert(entry_id);
+        if let Some(active) = self.active.as_deref_mut() {
+            active.fat_items.insert(adapter_name.clone());
+            active.added_items.insert(adapter_name.clone());
+            active.bstr_call_retargets.insert(entry_id, adapter_name);
+            active.abi_excluded_ids.insert(entry_id);
+        }
     }
 }
 
@@ -331,31 +392,39 @@ fn remap_vtable_item(
     };
     let mut new_interns = orig_interns;
     let mut changed = false;
-    if let Some(body) = vt_item.jir.body.as_mut() {
-        if let BodyKind::Vtable { entries, .. } = &mut body.kind {
-            for entry in entries {
-                match entry {
-                    VtableEntry::Method(d) | VtableEntry::Drop(Some(d)) => {
-                        if let Some(mname) = new_interns.str(d.link_name).map(str::to_owned) {
-                            let key = JsName::new(mname);
-                            if let Some((clone_n, clone_id)) = clone_name_map.get(&key) {
-                                d.item = *clone_id;
-                                d.link_name = new_interns.intern_str(clone_n.as_str());
-                                changed = true;
-                            }
-                        }
-                    }
-                    VtableEntry::TraitVPtr(sv) => {
-                        if let Some(sname) = new_interns.str(*sv).map(str::to_owned) {
-                            let key = JsName::new(sname);
-                            if let Some(clone_sv) = vtable_clone_names.get(&key) {
-                                *sv = new_interns.intern_str(clone_sv.as_str());
-                                changed = true;
-                            }
-                        }
-                    }
-                    _ => {}
+    if let Some(vtable) = vt_item.jir.body_mut().and_then(Body::as_vtable_mut) {
+        if let Some(d) = &mut vtable.drop_in_place {
+            if let Some(mname) = new_interns.str(d.link_name).map(str::to_owned) {
+                let key = JsName::new(mname);
+                if let Some((clone_n, clone_id)) = clone_name_map.get(&key) {
+                    d.item = *clone_id;
+                    d.link_name = new_interns.intern_str(clone_n.as_str());
+                    changed = true;
                 }
+            }
+        }
+        for entry in &mut vtable.methods {
+            match entry {
+                VtableMethod::Method(d) => {
+                    if let Some(mname) = new_interns.str(d.link_name).map(str::to_owned) {
+                        let key = JsName::new(mname);
+                        if let Some((clone_n, clone_id)) = clone_name_map.get(&key) {
+                            d.item = *clone_id;
+                            d.link_name = new_interns.intern_str(clone_n.as_str());
+                            changed = true;
+                        }
+                    }
+                }
+                VtableMethod::TraitVPtr(sv) => {
+                    if let Some(sname) = new_interns.str(*sv).map(str::to_owned) {
+                        let key = JsName::new(sname);
+                        if let Some(clone_sv) = vtable_clone_names.get(&key) {
+                            *sv = new_interns.intern_str(clone_sv.as_str());
+                            changed = true;
+                        }
+                    }
+                }
+                VtableMethod::Vacant => {}
             }
         }
     }
@@ -376,28 +445,27 @@ pub(super) fn install_fat_region_and_bodies<S>(
     if !env.fat_str
         || !env.opts.is_optimized()
         || !crate::lower::bstr::enabled_for(env.opts)
-        || crate::lower::js::pass_disabled("bstr_opt")
+        || crate::lower::js::PassGroup::BstrOpt.is_disabled()
     {
         return (InstalledFatRegion::default(), FatStrOptCtx::default());
     }
 
-    let mut installed = InstalledFatRegion::default();
     let mut opt_ctx = FatStrOptCtx::default();
     let offered_set: BTreeSet<JsName> = env.names.iter().cloned().collect();
 
-    {
-        let mut installer = CloneInstaller::new(env.table, env.defined, env.items, &mut installed);
+    let installed = {
+        let mut installer = CloneInstaller::new(env.table, env.defined, env.items);
 
         // 0. If region-scoped `fat_str` is enabled, install `$fstr` clones for shared downward
         //    callees, clone shared `&str`-carrying vtables, install `$f2b`/`$b2f` adapters, and
         //    retarget `R` calls/drops to the `$fstr` clones.
-        if region_plan.enabled {
+        if let FatStrRegion::Active(active_region) = region_plan {
             install_region_partition(
                 &mut installer,
                 env.vtables,
                 funcs,
                 repr_bodies,
-                region_plan,
+                active_region,
                 &mut opt_ctx,
                 &mut table_undo,
             );
@@ -422,8 +490,8 @@ pub(super) fn install_fat_region_and_bodies<S>(
         // 2. Install fast `Uint8Array` fat-slice `NativeBody`s for all live `is_fast_str_op()`
         //    items when Tier A typed heap is active and raw byte views are absent.
         let fast_direct_bytes = env.heap.typed_heap_enabled
-            && !env.heap.non_rc_raw_alloc_reachable
-            && !env.byte_views.raw_byte_derefs;
+            && !env.heap.non_rc_raw_alloc_reachable()
+            && env.byte_views.mode() != ByteViewMode::RawByteDerefs;
         opt_ctx.fast_direct_bytes = fast_direct_bytes;
         if fast_direct_bytes {
             install_fast_str_op_bodies(
@@ -453,9 +521,9 @@ pub(super) fn install_fat_region_and_bodies<S>(
         }
 
         // Retarget calls inside `fat_items` to the dedicated `$fstr` fast-str and bridge clones.
-        if installer.installed.enabled {
+        if let Some(active) = installer.active.as_deref() {
             retarget_fat_item_calls(
-                &installer.installed.fat_items,
+                &active.fat_items,
                 installer.table,
                 funcs,
                 repr_bodies,
@@ -464,11 +532,12 @@ pub(super) fn install_fat_region_and_bodies<S>(
                 false,
             );
         }
-    }
+        installer.into_installed()
+    };
 
     // Register all added region items (`$fstr` clones, vtables, `$b2f` adapters, bridges).
-    if !installed.added_items.is_empty() {
-        for added in &installed.added_items {
+    if installed.has_added_items() {
+        for added in installed.added_items() {
             env.names.push(added.clone());
             env.defined.insert(added.clone());
             env.live.insert(added.clone());
@@ -485,23 +554,22 @@ fn install_region_partition<S>(
     default_vtables: &VtableIndex,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
     repr_bodies: &mut BTreeMap<JsName, NativeBody>,
-    region_plan: &FatStrRegion,
+    region_plan: &ActiveFatStrRegion,
     opt_ctx: &mut FatStrOptCtx,
     table_undo: &mut Option<&mut TableUndoLog>,
 ) {
-    installer.installed.enabled = true;
-    installer
-        .installed
-        .fat_items
-        .extend(region_plan.fat_only.iter().cloned());
-    installer
-        .installed
-        .fat_items
-        .extend(region_plan.fat_statics.iter().cloned());
-    installer
-        .installed
-        .fat_items
-        .extend(region_plan.fat_only_vtables.iter().cloned());
+    {
+        let active = installer.activate();
+        active
+            .fat_items
+            .extend(region_plan.fat_only.iter().cloned());
+        active
+            .fat_items
+            .extend(region_plan.fat_statics.iter().cloned());
+        active
+            .fat_items
+            .extend(region_plan.fat_only_vtables.iter().cloned());
+    }
 
     // Allocate `$fstr` clones for shared downward callees.
     let mut clone_name_map: BTreeMap<JsName, (JsName, ItemId)> = BTreeMap::new();
@@ -544,7 +612,9 @@ fn install_region_partition<S>(
     for vt_name in &region_plan.fat_only_vtables {
         if let Some(vt_item) = installer.table.get_mut(vt_name) {
             if let Some(log) = table_undo.as_deref_mut() {
-                log.record_body(vt_name, vt_item.jir.body.clone());
+                if let Some(body) = vt_item.jir.body() {
+                    log.record_body(vt_name, body.clone());
+                }
             }
             remap_vtable_item(vt_item, &clone_name_map, &vtable_clone_names);
         }
@@ -557,20 +627,19 @@ fn install_region_partition<S>(
             if let Some(orig_item) = installer.table.get(orig_vt).cloned() {
                 let mut cloned_vt = crate::plan::native_types::clone_link_item(orig_item, clone_vt);
                 remap_vtable_item(&mut cloned_vt, &clone_name_map, &vtable_clone_names);
-                if let Some(BodyKind::Vtable {
-                    concrete,
-                    trait_ref,
-                    ..
-                }) = cloned_vt.jir.body.as_ref().map(|b| &b.kind)
-                {
-                    fat_vt_idx.insert((*concrete, *trait_ref), clone_vt.as_str().to_owned());
+                if let Some(vtable) = cloned_vt.jir.body().and_then(Body::as_vtable) {
+                    fat_vt_idx.insert(
+                        (vtable.concrete, vtable.trait_ref),
+                        clone_vt.as_str().to_owned(),
+                    );
                 }
                 installer.table.insert(clone_vt.clone(), cloned_vt);
-                installer.installed.fat_items.insert(clone_vt.clone());
-                installer.installed.added_items.insert(clone_vt.clone());
+                let active = installer.activate();
+                active.fat_items.insert(clone_vt.clone());
+                active.added_items.insert(clone_vt.clone());
             }
         }
-        installer.installed.fat_vtables = Some(fat_vt_idx);
+        installer.activate().fat_vtables = Some(fat_vt_idx);
     }
 
     // Install thin `$f2b` downward exit adapters for large shared single-`&str`-param
@@ -595,7 +664,7 @@ fn install_region_partition<S>(
             funcs,
             repr_bodies,
         ) {
-            installer.installed.abi_excluded_ids.insert(exit_id);
+            installer.activate().abi_excluded_ids.insert(exit_id);
             orig_id_to_clone.insert(exit_id, synth_id);
             orig_name_to_clone.insert(exit_name.clone(), synth_id);
         }
@@ -604,15 +673,17 @@ fn install_region_partition<S>(
     // Retarget direct calls and drops inside all `fat_items` functions from `orig_id`
     // (or `orig_name`) -> `clone_id` so `fat_items` exclusively call `$fstr` clones and
     // `$f2b` exit adapters.
-    retarget_fat_item_calls(
-        &installer.installed.fat_items,
-        installer.table,
-        funcs,
-        repr_bodies,
-        &orig_id_to_clone,
-        &orig_name_to_clone,
-        true,
-    );
+    if let Some(active) = installer.active.as_deref() {
+        retarget_fat_item_calls(
+            &active.fat_items,
+            installer.table,
+            funcs,
+            repr_bodies,
+            &orig_id_to_clone,
+            &orig_name_to_clone,
+            true,
+        );
+    }
 
     // Install thin `$b2f` boundary entry adapters for any `!R -> R` entry with 1 `&str` param.
     for (entry_name, &str_param_idx) in &region_plan.entry_str_params {
@@ -648,9 +719,9 @@ fn record_encode_utf8_names(items: &ItemIndex, opt_ctx: &mut FatStrOptCtx) {
                 .starts_with("core$char$encode_utf8_raw_unchecked$h")
             || entry.name.starts_with("core$char$methods$encode_utf8$h");
         if is_encode_utf8 {
-            opt_ctx.encode_utf8.insert(entry.name.clone());
+            opt_ctx.register_role(entry.name.clone(), FatStrFnRole::EncodeUtf8);
             if let Some(cloned) = opt_ctx.vtable_remaps.get(&entry.name).cloned() {
-                opt_ctx.encode_utf8.insert(cloned);
+                opt_ctx.register_role(cloned, FatStrFnRole::EncodeUtf8);
             }
         }
     }
@@ -677,22 +748,22 @@ fn install_fast_str_op_bodies<S>(
         if !live.contains(name) || !offered_set.contains(name) || repr_bodies.contains_key(name) {
             continue;
         }
-        let Some(body) = item.jir.body.as_ref() else {
+        let Some(body) = item.jir.body() else {
             continue;
         };
-        let BodySemantic::Standard(op) = body.semantic else {
+        let Some(BodySemantic::Standard(op)) = body.semantic() else {
             continue;
         };
         if !op.is_fast_str_op() {
             continue;
         }
         if let Some((native_body, cmp_variants)) = build_fat_str_fast_op_body(op, item, body) {
-            fast_ops.push((name.clone(), body.item, op, native_body, cmp_variants));
+            fast_ops.push((name.clone(), body.item(), op, native_body, cmp_variants));
         }
     }
 
     for (name, orig_id, op, native_body, cmp_variants) in fast_ops {
-        let installed_name = if installer.installed.enabled {
+        let installed_name = if installer.is_region_active() {
             let Some((clone_name, synth_id)) = installer.install_synthetic_clone(
                 &name,
                 Some(orig_id),
@@ -712,24 +783,31 @@ fn install_fast_str_op_bodies<S>(
         };
         match op {
             StandardOperation::BstrEq => {
-                opt_ctx.str_eq.insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(installed_name.as_str().to_owned(), FatStrFnRole::StrEq);
             }
             StandardOperation::BstrCmp => {
-                if let Some(variants) = cmp_variants {
-                    opt_ctx
-                        .str_cmp
-                        .insert(installed_name.as_str().to_owned(), variants);
+                if let Some((less, equal, greater)) = cmp_variants {
+                    opt_ctx.register_role(
+                        installed_name.as_str().to_owned(),
+                        FatStrFnRole::StrCmp {
+                            less,
+                            equal,
+                            greater,
+                        },
+                    );
                 }
             }
             StandardOperation::BstrStartsWith => {
-                opt_ctx
-                    .str_starts_with
-                    .insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(
+                    installed_name.as_str().to_owned(),
+                    FatStrFnRole::StrStartsWith,
+                );
             }
             StandardOperation::BstrEndsWith => {
-                opt_ctx
-                    .str_ends_with
-                    .insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(
+                    installed_name.as_str().to_owned(),
+                    FatStrFnRole::StrEndsWith,
+                );
             }
             _ => {}
         }
@@ -752,12 +830,12 @@ fn install_nstr_bridges<S>(
 ) {
     let mut bridge_targets: BTreeMap<JsName, StandardOperation> = BTreeMap::new();
     let mut unbridgeable = false;
-    if !installer.installed.enabled {
+    if !installer.is_region_active() {
         for (name, item) in installer.table.iter() {
             if !live.contains(name) || !offered_set.contains(name) {
                 continue;
             }
-            if let Some(BodySemantic::Standard(op)) = item.jir.body.as_ref().map(|b| b.semantic) {
+            if let Some(BodySemantic::Standard(op)) = item.jir.body().and_then(Body::semantic) {
                 if is_fat_str_bridged_nstr_op(op) {
                     bridge_targets.insert(name.clone(), op);
                 }
@@ -766,7 +844,10 @@ fn install_nstr_bridges<S>(
     }
     for (fname, entry) in funcs.iter() {
         if repr_bodies.contains_key(fname)
-            || (installer.installed.enabled && !installer.installed.fat_items.contains(fname))
+            || installer
+                .active
+                .as_deref()
+                .is_some_and(|active| !active.fat_items.contains(fname))
         {
             continue;
         }
@@ -789,7 +870,7 @@ fn install_nstr_bridges<S>(
                     if !is_fat_str_bridged_nstr_op(*std_op) {
                         continue;
                     }
-                    let Callee::Direct { link_name, .. } = callee else {
+                    let RCallee::Direct { link_name, .. } = callee else {
                         unbridgeable = true;
                         continue;
                     };
@@ -818,12 +899,12 @@ fn install_nstr_bridges<S>(
     }
 
     for (target_name, op) in bridge_targets {
-        let installed_name = if installer.installed.enabled {
+        let installed_name = if installer.is_region_active() {
             let orig_id = installer
                 .table
                 .get(&target_name)
-                .and_then(|item| item.jir.body.as_ref())
-                .map(|b| b.item);
+                .and_then(|item| item.jir.body())
+                .map(Body::item);
             let Some((clone_name, synth_id)) = installer.install_synthetic_clone(
                 &target_name,
                 orig_id,
@@ -847,19 +928,19 @@ fn install_nstr_bridges<S>(
         };
         match op {
             StandardOperation::NativeStrAsStr | StandardOperation::StringAsStr => {
-                opt_ctx
-                    .nstr_as_str
-                    .insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(installed_name.as_str().to_owned(), FatStrFnRole::NstrAsStr);
             }
             StandardOperation::NativeStrFromStr => {
-                opt_ctx
-                    .nstr_from_str
-                    .insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(
+                    installed_name.as_str().to_owned(),
+                    FatStrFnRole::NstrFromStr,
+                );
             }
             StandardOperation::NativeStrPushStr => {
-                opt_ctx
-                    .nstr_push_str
-                    .insert(installed_name.as_str().to_owned());
+                opt_ctx.register_role(
+                    installed_name.as_str().to_owned(),
+                    FatStrFnRole::NstrPushStr,
+                );
             }
             _ => {}
         }
@@ -867,7 +948,10 @@ fn install_nstr_bridges<S>(
 
     for (fname, entry) in funcs.iter_mut() {
         if repr_bodies.contains_key(fname)
-            || (installer.installed.enabled && !installer.installed.fat_items.contains(fname))
+            || installer
+                .active
+                .as_deref()
+                .is_some_and(|active| !active.fat_items.contains(fname))
         {
             continue;
         }

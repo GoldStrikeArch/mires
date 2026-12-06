@@ -53,13 +53,20 @@ use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
 use crate::item::{JsName, Linkage};
 use crate::opts::NameStyle;
 
+/// Where an ADT's unified export/codec schema originated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportSchemaSource {
+    /// Loaded from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA`).
+    JsExport,
+    /// Loaded from derive-only `__MIRES_TO_JS_SCHEMA` / `__MIRES_FROM_JS_SCHEMA`.
+    DeriveCodec,
+}
+
 /// Evaluated unified export/codec schema for one ADT together with its provenance.
 #[derive(Clone, Debug)]
 pub(crate) struct LoadedExportSchema {
     pub(crate) schema: ExportSchemaWire,
-    /// `true` when loaded from `#[js_export]` metadata (`__MIRES_EXPORT_SCHEMA`), `false` when
-    /// loaded from derive-only `__MIRES_TO_JS_SCHEMA` / `__MIRES_FROM_JS_SCHEMA`.
-    pub(crate) from_js_export: bool,
+    pub(crate) source: ExportSchemaSource,
 }
 
 pub(crate) struct Namer<'tcx> {
@@ -334,7 +341,7 @@ impl<'tcx> Namer<'tcx> {
             .entry(def_id)
             .or_insert_with(|| load_export_schema(self.tcx, def_id))
             .as_ref()?;
-        if !loaded.from_js_export {
+        if loaded.source != ExportSchemaSource::JsExport {
             return None;
         }
         safe_internal_field_rename(&loaded.schema, is_enum, variant, field)
@@ -365,10 +372,11 @@ impl<'tcx> Namer<'tcx> {
         if !self.is_exported(instance.def_id()) {
             return Linkage::internal();
         }
-        let mut linkage = Linkage::exported(self.tcx.symbol_name(instance).name.to_owned());
+        let mut linkage =
+            Linkage::exported(JsName::new(self.tcx.symbol_name(instance).name.to_owned()));
         if let ty::InstanceKind::Item(def_id) = instance.def {
             if let Some(chunk) = self.export_chunk(def_id) {
-                linkage = linkage.with_chunk(chunk.name, map_chunk_role(chunk.role));
+                linkage = linkage.with_chunk(chunk.name.into_string(), map_chunk_role(chunk.role));
             }
         }
         linkage
@@ -376,7 +384,7 @@ impl<'tcx> Namer<'tcx> {
 
     fn export_chunk(&self, def_id: DefId) -> Option<mires_marker_abi::export::ChunkSpec> {
         let section = self.tcx.codegen_fn_attrs(def_id).link_section?;
-        mires_marker_abi::export::parse_export_section(section.as_str())?.chunk
+        mires_marker_abi::export::parse_export_section(section.as_str())?.into_chunk()
     }
 
     /// Whether the item's JavaScript name is its symbol name, spelled exactly.
@@ -506,7 +514,7 @@ fn load_export_schema(tcx: TyCtxt<'_>, def_id: DefId) -> Option<LoadedExportSche
         if let Some(schema) = parse_export_schema(&raw) {
             return Some(LoadedExportSchema {
                 schema,
-                from_js_export: true,
+                source: ExportSchemaSource::JsExport,
             });
         }
     }
@@ -514,7 +522,7 @@ fn load_export_schema(tcx: TyCtxt<'_>, def_id: DefId) -> Option<LoadedExportSche
         if let Some(schema) = parse_export_schema(&raw) {
             return Some(LoadedExportSchema {
                 schema,
-                from_js_export: false,
+                source: ExportSchemaSource::DeriveCodec,
             });
         }
     }
@@ -522,7 +530,7 @@ fn load_export_schema(tcx: TyCtxt<'_>, def_id: DefId) -> Option<LoadedExportSche
         if let Some(schema) = parse_export_schema(&raw) {
             return Some(LoadedExportSchema {
                 schema,
-                from_js_export: false,
+                source: ExportSchemaSource::DeriveCodec,
             });
         }
     }
@@ -588,7 +596,7 @@ pub(crate) fn raw_internal_field_rename(
     field: FieldIdx,
 ) -> Option<String> {
     let loaded = load_export_schema(tcx, def_id)?;
-    if !loaded.from_js_export {
+    if loaded.source != ExportSchemaSource::JsExport {
         return None;
     }
     safe_internal_field_rename(&loaded.schema, is_enum, variant, field)
@@ -599,7 +607,7 @@ pub(crate) fn raw_internal_field_rename(
 ///
 /// Returns `None` when absent, empty, or equal to the default internal discriminant key `"TAG"`.
 pub(crate) fn export_enum_tag(tcx: TyCtxt<'_>, def_id: DefId) -> Option<String> {
-    let tag = export_schema(tcx, def_id)?.tag?;
+    let tag = export_schema(tcx, def_id)?.tag()?.to_owned();
     normalize_export_enum_tag(tag)
 }
 

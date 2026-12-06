@@ -33,7 +33,7 @@ use rustc_span::Symbol;
 
 use crate::cgu::CguCx;
 use crate::item::{
-    object_identity, prologue, Decline, Interns, ItemKind, JsItem, JsItemJir, JsName, Linkage,
+    object_identity, prologue, Decline, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage,
     ObjectIdentity, Zombie, ZombieKind, ZombieLog,
 };
 
@@ -78,29 +78,20 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
     let mono_items = cgu.items_in_deterministic_order(tcx);
 
     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-    let mut module = JsModule::new(
-        cgu_name.as_str(),
-        crate_name.as_str(),
-        object_identity(tcx.sess),
-    );
-    let cx = CguCx::new(tcx, crate::opts::get());
+    let mut cx = CguCx::new(tcx, crate::opts::get());
 
     for (mono_item, _) in mono_items {
         match mono_item {
             MonoItem::Fn(instance) => {
-                let item = codegen_jir_fn(&cx, instance);
+                let item = codegen_jir_fn(&mut cx, instance);
                 if tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind {
                     crate::unwind_check::reject_unwind_crossing_calls(tcx, instance);
                 }
-                if cx.claim(&item.name) {
-                    module.items.push(item);
-                }
+                cx.push_claimed(item);
             }
             MonoItem::Static(def_id) => {
-                let item = codegen_jir_static(&cx, def_id);
-                if cx.claim(&item.name) {
-                    module.items.push(item);
-                }
+                let item = codegen_jir_static(&mut cx, def_id);
+                cx.push_claimed(item);
             }
             MonoItem::GlobalAsm(item_id) => {
                 let def_id = item_id.owner_id.to_def_id();
@@ -121,46 +112,31 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
                 // root: the zombie in it is always reported.
                 let js = format!("let {name} = {value};\n");
                 let refs = BTreeSet::from([JsName::new("__rt".to_owned())]);
-                module.items.push(JsItem::new_raw(
+                cx.push_item(JsItem::new_raw(
                     name.clone(),
                     ItemKind::Static,
                     js,
                     refs,
                     zombies.take(),
-                    Linkage::rooted(name.into_string()),
+                    Linkage::rooted(name),
                     debug_path,
                 ));
             }
         }
     }
 
-    // Drain on-demand `Default::default` instances discovered while populating export schemas
-    // together with interned extras (vtables, `#[js_extern]` imports) to a fixed point so every
-    // reachable default helper is emitted in this unit when MIR is locally available.
-    loop {
-        let pending_defaults = cx.take_pending_defaults();
-        let extra = cx.take_extra();
-        if pending_defaults.is_empty() && extra.is_empty() {
-            break;
-        }
-        module.items.extend(extra);
-        for inst in pending_defaults {
-            if !tcx.is_mir_available(inst.def_id()) {
-                continue;
-            }
-            let name = cx.namer.fn_name(inst);
-            if !cx.claim(&name) {
-                continue;
-            }
-            let item = codegen_jir_fn(&cx, inst);
+    cx.finish(
+        cgu_name.as_str(),
+        crate_name.as_str(),
+        object_identity(tcx.sess),
+        |cx, inst| {
+            let item = codegen_jir_fn(cx, inst);
             if tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind {
                 crate::unwind_check::reject_unwind_crossing_calls(tcx, inst);
             }
-            module.items.push(item);
-        }
-    }
-    module.interns = cx.take_interns();
-    module
+            item
+        },
+    )
 }
 
 /// Whether the body carries unwind cleanup that only the JIR lane can keep.
@@ -187,7 +163,7 @@ fn collect_jir_outcome<'tcx>(
     on_decline: impl FnOnce(
         &rcgjs_object::jir::decline::EncodeDecline,
     ) -> (Option<rcgjs_object::jir::semantic::ItemId>, String),
-) -> (JsItemJir, BTreeSet<JsName>, Vec<Zombie>) {
+) -> (JsItemPayload, BTreeSet<JsName>, Vec<Zombie>) {
     match encoded {
         Ok(encoded) => {
             let mut refs = encoded.extra_refs;
@@ -201,7 +177,7 @@ fn collect_jir_outcome<'tcx>(
             }
             // Keep any self-reference out of `refs` so dependency ordering stays acyclic.
             refs.remove(name);
-            (JsItemJir::from(encoded.item), refs, Vec::new())
+            (JsItemPayload::encoded(encoded.item), refs, Vec::new())
         }
         Err(decline) => {
             let loc = cx
@@ -217,10 +193,7 @@ fn collect_jir_outcome<'tcx>(
                 kind: ZombieKind::Unsupported,
             }];
             (
-                JsItemJir::Declined {
-                    item,
-                    decline: Decline::Encode(decline),
-                },
+                JsItemPayload::declined(item, Decline::Encode(decline)),
                 BTreeSet::new(),
                 zombies,
             )
@@ -230,13 +203,16 @@ fn collect_jir_outcome<'tcx>(
 
 /// Builds a JIR-only function item: encodes MIR to JIR-S and populates `refs` from the JIR
 /// body's dependencies plus auxiliary refs so link-time reachability needs no v1 JS emission.
-fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'tcx>) -> JsItem {
+fn codegen_jir_fn<'tcx>(
+    cx: &mut CguCx<'tcx>,
+    instance: rustc_middle::ty::Instance<'tcx>,
+) -> JsItem {
     let tcx = cx.tcx;
     let mir = tcx.instance_mir(instance.def);
     let name = cx.namer.fn_name(instance);
     let linkage = cx.namer.linkage_of(instance);
     let debug_path = with_no_trimmed_paths!(tcx.def_path_str(instance.def_id()));
-    let dts = if linkage.exported {
+    let dts = if linkage.is_exported() {
         let params = crate::jir::encode::dts_params(tcx, instance, mir);
         let is_js_export = crate::jir::encode::is_js_export_fn(tcx, instance);
         crate::dts::signature(tcx, instance, &params, is_js_export)
@@ -244,12 +220,9 @@ fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'
         None
     };
 
-    let (jir, refs, zombies) = collect_jir_outcome(
-        cx,
-        &name,
-        instance.def_id(),
-        crate::jir::encode::function(cx, instance, mir),
-        |decline| {
+    let encoded = crate::jir::encode::function(cx, instance, mir);
+    let (jir, refs, zombies) =
+        collect_jir_outcome(cx, &name, instance.def_id(), encoded, |decline| {
             let message = if requires_cleanup_lowering(cx, instance) {
                 format!(
                     "{} (encoding: {decline})",
@@ -258,14 +231,13 @@ fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'
             } else {
                 format!("JIR encoding declined: {decline}")
             };
-            (Some(crate::jir::encode::item_id(cx, instance)), message)
-        },
-    );
+            (Some(crate::jir::encode::item_id(tcx, instance)), message)
+        });
     JsItem::new_jir(name, ItemKind::Fn, refs, zombies, linkage, debug_path, jir).with_dts(dts)
 }
 
 /// Builds a JIR-only static item. See [`codegen_jir_fn`].
-fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) -> JsItem {
+fn codegen_jir_static<'tcx>(cx: &mut CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) -> JsItem {
     let tcx = cx.tcx;
     let name = cx.namer.static_name(def_id);
     let linkage = cx
@@ -273,13 +245,10 @@ fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) 
         .linkage_of(rustc_middle::ty::Instance::mono(tcx, def_id));
     let debug_path = with_no_trimmed_paths!(tcx.def_path_str(def_id));
 
-    let (jir, refs, zombies) = collect_jir_outcome(
-        cx,
-        &name,
-        def_id,
-        crate::jir::encode::static_item(cx, def_id),
-        |decline| (None, format!("JIR encoding declined: {decline}")),
-    );
+    let encoded = crate::jir::encode::static_item(cx, def_id);
+    let (jir, refs, zombies) = collect_jir_outcome(cx, &name, def_id, encoded, |decline| {
+        (None, format!("JIR encoding declined: {decline}"))
+    });
     JsItem::new_jir(
         name,
         ItemKind::Static,
@@ -299,20 +268,19 @@ fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) 
 fn emit_module(
     output_filenames: &OutputFilenames,
     prof: &SelfProfilerRef,
-    mut module: JsModule,
+    module: JsModule,
     kind: ModuleKind,
     name: String,
 ) -> Result<CompiledModule, String> {
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
 
-    let interns = std::mem::take(&mut module.interns);
     let text = crate::item::write_object(
         &prologue(&format!("codegen unit `{}`", module.cgu_name)),
         &module.items,
-        crate::opts::get().comments,
+        crate::opts::get().link.comments,
         &module.crate_name,
         &module.identity,
-        interns,
+        module.interns,
         &Default::default(),
     );
 

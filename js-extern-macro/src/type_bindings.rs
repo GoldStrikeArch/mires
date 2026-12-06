@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use mires_marker_abi::descriptor::Shape;
+use mires_marker_abi::descriptor::{ModuleSpecifier, Shape};
 use mires_marker_abi::export::RenameRule;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -30,7 +30,7 @@ use crate::attr_common::{
     strip_raw_ident, try_parse_crate_attr, unwrap_type_parens, validate_and_set_ts,
     where_clause_with_predicate, ExtendsAttrSyntax, TsEmptyPolicy,
 };
-use crate::{inline_marker, is_js_name, marker, opaque, JsAttr};
+use crate::{inline_marker, is_js_name, marker, opaque, JsAttr, RootOverride, ValidatedShape};
 
 const TYPE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
     attr_name: "js",
@@ -40,7 +40,7 @@ const TYPE_EXTENDS_SYNTAX: ExtendsAttrSyntax = ExtendsAttrSyntax {
 
 /// A safe JavaScript bindings block parsed from `js_bindings! { ... }`.
 pub(crate) struct Bindings {
-    module: String,
+    module: Option<ModuleSpecifier>,
     crate_path: Option<Path>,
     items: Vec<BindingItem>,
 }
@@ -127,7 +127,7 @@ impl Parse for Bindings {
         }
 
         Ok(Self {
-            module: module.unwrap_or_default(),
+            module: module.and_then(ModuleSpecifier::from_string),
             crate_path,
             items,
         })
@@ -265,64 +265,35 @@ impl Parse for BindingMethod {
     }
 }
 
-/// Module override explicitly specified on a `type`, `impl`, or method.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ModuleOverride {
-    /// Non-empty ES module specifier (`module = "chart.js"`).
-    Module(String),
-    /// Explicitly cleared to browser global (`global` or `module = ""`).
-    Global,
-}
-
-impl ModuleOverride {
-    fn from_flags(
-        global: Option<Span>,
-        module: Option<(Span, String)>,
-    ) -> syn::Result<Option<Self>> {
-        if let (Some(span), Some((_, value))) = (global, &module) {
-            if !value.is_empty() {
-                return Err(syn::Error::new(
-                    span,
-                    format!("`global` and `module = \"{value}\"` name two different roots"),
-                ));
-            }
-        }
-        if global.is_some() {
-            return Ok(Some(Self::Global));
-        }
-        Ok(module.map(|(_, value)| {
-            if value.is_empty() {
-                Self::Global
-            } else {
-                Self::Module(value)
-            }
-        }))
-    }
-}
-
-/// Resolves the most specific module specifier across method, `impl`, `type`, and block levels.
-fn resolve_module<'a>(
-    method: Option<&'a ModuleOverride>,
-    impl_level: Option<&'a ModuleOverride>,
-    type_level: Option<&'a ModuleOverride>,
-    block_module: &'a str,
-) -> &'a str {
+/// Resolves the most specific static-method root override across method, `impl`, `type`, and
+/// block levels, producing a canonical [`RootOverride`] (`Module` or `ExplicitGlobal`).
+fn resolve_static_root(
+    method: Option<&RootOverride>,
+    impl_level: Option<&RootOverride>,
+    type_level: Option<&RootOverride>,
+    block_module: Option<&ModuleSpecifier>,
+) -> RootOverride {
     if let Some(override_spec) = [method, impl_level, type_level]
         .into_iter()
         .flatten()
         .next()
     {
         return match override_spec {
-            ModuleOverride::Module(module) => module.as_str(),
-            ModuleOverride::Global => "",
+            RootOverride::Module(spec) => RootOverride::Module(spec.clone()),
+            RootOverride::ExplicitGlobal | RootOverride::ClearModule => {
+                RootOverride::ExplicitGlobal
+            }
         };
     }
-    block_module
+    match block_module {
+        Some(spec) => RootOverride::Module(spec.clone()),
+        None => RootOverride::ExplicitGlobal,
+    }
 }
 
 /// Metadata remembered for each `type Foo;` declared in the same `js_bindings!` block.
 struct DeclaredTypeInfo {
-    module: Option<ModuleOverride>,
+    module: Option<RootOverride>,
     js_name: Option<String>,
 }
 
@@ -387,7 +358,7 @@ impl Parse for TypeJsEntry {
 #[derive(Default)]
 struct TypeAttr {
     ts: Option<String>,
-    module: Option<ModuleOverride>,
+    module: Option<RootOverride>,
     js_name: Option<String>,
     extends: Vec<TypePath>,
     crate_path: Option<Path>,
@@ -447,7 +418,7 @@ fn parse_type_attrs(attrs: &[Attribute]) -> syn::Result<(TypeAttr, Vec<&Attribut
         }
     }
 
-    let resolved_module = ModuleOverride::from_flags(global, module)?;
+    let resolved_module = RootOverride::from_flags(global, module)?;
     Ok((
         TypeAttr {
             ts,
@@ -520,7 +491,7 @@ impl Parse for ImplJsEntry {
 /// Parsed `#[js(..)]` options on an `impl Foo` block.
 #[derive(Default)]
 struct ImplAttr {
-    module: Option<ModuleOverride>,
+    module: Option<RootOverride>,
     js_name: Option<String>,
     rename_all: Option<RenameRule>,
     crate_path: Option<Path>,
@@ -577,7 +548,7 @@ fn parse_impl_attrs(attrs: &[Attribute]) -> syn::Result<(ImplAttr, Vec<&Attribut
         }
     }
 
-    let resolved_module = ModuleOverride::from_flags(global, module)?;
+    let resolved_module = RootOverride::from_flags(global, module)?;
     Ok((
         ImplAttr {
             module: resolved_module,
@@ -790,7 +761,7 @@ pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
         match item {
             BindingItem::Fn(function) => {
                 out.extend(marker(
-                    &bindings.module,
+                    bindings.module.as_ref(),
                     &function.attrs,
                     &function.visibility,
                     &function.signature,
@@ -810,7 +781,7 @@ pub(crate) fn expand_bindings(bindings: &Bindings) -> syn::Result<TokenStream> {
             BindingItem::Impl(binding_impl) => {
                 out.extend(expand_binding_impl(
                     binding_impl,
-                    &bindings.module,
+                    bindings.module.as_ref(),
                     &type_registry,
                 )?);
             }
@@ -987,15 +958,15 @@ struct ImplContext<'a> {
     impl_generics: &'a Generics,
     js_name: String,
     rename_all: Option<RenameRule>,
-    impl_module: Option<&'a ModuleOverride>,
-    type_module: Option<&'a ModuleOverride>,
-    block_module: &'a str,
+    impl_module: Option<&'a RootOverride>,
+    type_module: Option<&'a RootOverride>,
+    block_module: Option<&'a ModuleSpecifier>,
 }
 
 /// Expands one inherent `impl Type { ... }` block inside `js_bindings!`.
 fn expand_binding_impl(
     binding_impl: &BindingImpl,
-    block_module: &str,
+    block_module: Option<&ModuleSpecifier>,
     type_registry: &HashMap<String, DeclaredTypeInfo>,
 ) -> syn::Result<TokenStream> {
     let (impl_attr, kept_attrs) = parse_impl_attrs(&binding_impl.attrs)?;
@@ -1301,16 +1272,10 @@ fn resolve_method_spec(
         )?
     };
 
-    if let Some(span) = attr.variadic {
-        if !shape.supports_variadic() {
-            return Err(syn::Error::new(
-                span,
-                "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
-            ));
-        }
-    }
+    let validated_shape =
+        ValidatedShape::from_raw(shape, attr.nullable, attr.fallible, attr.variadic)?;
 
-    let (global, module_override) = if has_receiver {
+    let root = if has_receiver {
         if let Some(span) = attr.global {
             return Err(syn::Error::new(
                 span,
@@ -1323,30 +1288,21 @@ fn resolve_method_spec(
                 "`module` cannot be used on an instance method taking `self`",
             ));
         }
-        (false, None)
+        None
     } else {
-        let method_override = ModuleOverride::from_flags(attr.global, attr.module.clone())?;
-        let effective = resolve_module(
+        let method_override = RootOverride::from_flags(attr.global, attr.module.clone())?;
+        Some(resolve_static_root(
             method_override.as_ref(),
             ctx.impl_module,
             ctx.type_module,
             ctx.block_module,
-        );
-        if effective.is_empty() {
-            (true, None)
-        } else {
-            (false, Some(effective.to_owned()))
-        }
+        ))
     };
 
     Ok(JsAttr {
-        shape,
+        shape: validated_shape,
         name,
-        nullable: attr.nullable.is_some(),
-        fallible: attr.fallible.is_some(),
-        global,
-        variadic: attr.variadic.is_some(),
-        module: module_override,
+        root,
     })
 }
 
@@ -1495,7 +1451,7 @@ fn expand_impl_method(method: &BindingMethod, ctx: &ImplContext<'_>) -> syn::Res
         strip_raw_ident(ctx.type_ident),
         strip_raw_ident(&sig.ident)
     );
-    let marker_fn = inline_marker("", js_attr, &marker_sig, &display_name)?;
+    let marker_fn = inline_marker(None, js_attr, &marker_sig, &display_name)?;
 
     let call_expr = if !turbofish_args.is_empty() && !has_impl_trait_param {
         quote! { #marker_ident::<#(#turbofish_args),*>(#(#call_args),*) }
@@ -1782,7 +1738,9 @@ fn require_non_empty(span: Span, value: &str, attr_name: &str) -> syn::Result<()
 
 #[cfg(test)]
 mod tests {
-    use mires_marker_abi::descriptor::{Descriptor, Fact, ReturnKind, Root, RootSpec, Shape, Slot};
+    use mires_marker_abi::descriptor::{
+        CarrierFact, Descriptor, ObservationFact, ReturnKind, Root, Shape, Slot,
+    };
 
     use super::*;
 
@@ -2095,11 +2053,11 @@ mod tests {
         ];
 
         for (i, ((raw, desc), exp)) in descriptors.iter().zip(expected.iter()).enumerate() {
-            assert_eq!(desc.shape, exp.shape, "method #{i}: {raw}");
-            assert_eq!(desc.return_kind, exp.ret, "method #{i}: {raw}");
+            assert_eq!(desc.shape(), exp.shape, "method #{i}: {raw}");
+            assert_eq!(desc.return_kind(), exp.ret, "method #{i}: {raw}");
             assert_eq!(desc.root(), exp.root, "method #{i}: {raw}");
             assert_eq!(desc.module(), exp.module, "method #{i}: {raw}");
-            assert_eq!(desc.variadic, exp.variadic, "method #{i}: {raw}");
+            assert_eq!(desc.is_variadic(), exp.variadic, "method #{i}: {raw}");
             assert_eq!(desc.name, exp.name, "method #{i}: {raw}");
         }
     }
@@ -2165,48 +2123,40 @@ mod tests {
         assert_eq!(descriptors.len(), 8, "{descriptors:#?}");
 
         // Alpha::new -> default-pkg
-        assert_eq!(
-            descriptors[0].1.root_spec,
-            RootSpec::Module("default-pkg".into())
-        );
+        assert_eq!(descriptors[0].1.module(), Some("default-pkg"));
         assert_eq!(descriptors[0].1.name, "Alpha");
 
         // Chart::new -> chart.js (inherited from `#[js(module = "chart.js")] pub type Chart;`)
-        assert_eq!(
-            descriptors[1].1.root_spec,
-            RootSpec::Module("chart.js".into())
-        );
+        assert_eq!(descriptors[1].1.module(), Some("chart.js"));
         assert_eq!(descriptors[1].1.name, "Chart");
 
         // Chart::register -> chart.js
-        assert_eq!(
-            descriptors[2].1.root_spec,
-            RootSpec::Module("chart.js".into())
-        );
+        assert_eq!(descriptors[2].1.module(), Some("chart.js"));
         assert_eq!(descriptors[2].1.name, "Chart.register");
 
         // Chart::global_flag -> Global (method-level override)
-        assert_eq!(descriptors[3].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[3].1.root(), Root::Global);
+        assert!(descriptors[3].1.op.has_global_flag());
         assert_eq!(descriptors[3].1.name, "Chart.global_flag");
 
         // URL::new -> Global (inherited from `#[js(global)] pub type URL;`)
-        assert_eq!(descriptors[4].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[4].1.root(), Root::Global);
+        assert!(descriptors[4].1.op.has_global_flag());
         assert_eq!(descriptors[4].1.name, "URL");
 
         // URL::can_parse -> Global
-        assert_eq!(descriptors[5].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[5].1.root(), Root::Global);
+        assert!(descriptors[5].1.op.has_global_flag());
         assert_eq!(descriptors[5].1.name, "URL.canParse");
 
         // URL::version -> Global static getter works with 0 args
-        assert_eq!(descriptors[6].1.root_spec, RootSpec::Global);
-        assert_eq!(descriptors[6].1.shape, Shape::Get);
+        assert_eq!(descriptors[6].1.root(), Root::Global);
+        assert!(descriptors[6].1.op.has_global_flag());
+        assert_eq!(descriptors[6].1.shape(), Shape::Get);
         assert_eq!(descriptors[6].1.name, "URL.version");
 
         // Chart::from_custom -> custom-chart, js_name = ChartJS
-        assert_eq!(
-            descriptors[7].1.root_spec,
-            RootSpec::Module("custom-chart".into())
-        );
+        assert_eq!(descriptors[7].1.module(), Some("custom-chart"));
         assert_eq!(descriptors[7].1.name, "ChartJS");
     }
 
@@ -2238,22 +2188,24 @@ mod tests {
         let descriptors = extract_descriptors(&expanded);
         assert_eq!(descriptors.len(), 4);
 
-        assert_eq!(descriptors[0].1.shape, Shape::New);
-        assert_eq!(descriptors[0].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[0].1.shape(), Shape::New);
+        assert_eq!(descriptors[0].1.root(), Root::Global);
+        assert!(descriptors[0].1.op.has_global_flag());
         assert_eq!(descriptors[0].1.name, "URL");
 
-        assert_eq!(descriptors[1].1.shape, Shape::Get);
-        assert_eq!(descriptors[1].1.root_spec, RootSpec::Default);
+        assert_eq!(descriptors[1].1.shape(), Shape::Get);
+        assert!(!descriptors[1].1.op.has_global_flag());
         assert_eq!(descriptors[1].1.root(), Root::Argument);
         assert_eq!(descriptors[1].1.name, "href");
 
-        assert_eq!(descriptors[2].1.shape, Shape::Get);
-        assert_eq!(descriptors[2].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[2].1.shape(), Shape::Get);
+        assert!(descriptors[2].1.op.has_global_flag());
         assert_eq!(descriptors[2].1.root(), Root::Global);
         assert_eq!(descriptors[2].1.name, "URL.prototype");
 
-        assert_eq!(descriptors[3].1.shape, Shape::Call);
-        assert_eq!(descriptors[3].1.root_spec, RootSpec::Global);
+        assert_eq!(descriptors[3].1.shape(), Shape::Call);
+        assert_eq!(descriptors[3].1.root(), Root::Global);
+        assert!(descriptors[3].1.op.has_global_flag());
         assert_eq!(descriptors[3].1.name, "URL.create_object_url");
     }
 
@@ -2299,7 +2251,7 @@ mod tests {
         let descriptors = extract_descriptors(&expanded);
         let names: Vec<(&str, Shape)> = descriptors
             .iter()
-            .map(|(_, d)| (d.name.as_str(), d.shape))
+            .map(|(_, d)| (d.name.as_str(), d.shape()))
             .collect();
         assert_eq!(
             names,
@@ -2476,27 +2428,27 @@ mod tests {
         assert_eq!(descriptors[0].0, "rcgjs.ext.3.c-.-.6,7.my-libinitLib");
 
         // 1: Sink::open (fallible constructor + param 0 slot facts)
-        assert_eq!(descriptors[1].1.shape, Shape::New);
-        assert_eq!(descriptors[1].1.return_kind, ReturnKind::Fallible);
+        assert_eq!(descriptors[1].1.shape(), Shape::New);
+        assert_eq!(descriptors[1].1.return_kind(), ReturnKind::Fallible);
         assert_eq!(descriptors[1].1.module(), Some("my-lib"));
         assert_eq!(descriptors[1].1.name, "Sink");
         let slot0 = descriptors[1].1.slot(Slot::Parameter(0)).unwrap();
-        assert!(slot0.has(Fact::Reads));
-        assert!(slot0.has(Fact::HostString));
+        assert!(slot0.has_observation(ObservationFact::Reads));
+        assert!(slot0.has_carrier(CarrierFact::HostString));
 
         // 2: Sink::write (slot 1 and slot 2 because slot 0 is `__mires_this`)
         assert_eq!(descriptors[2].0, "rcgjs.ext.3.s-.1hcr,2mt.0,5.write");
 
         // 3: Sink::contains (`has`)
-        assert_eq!(descriptors[3].1.shape, Shape::Has);
+        assert_eq!(descriptors[3].1.shape(), Shape::Has);
         assert_eq!(descriptors[3].1.root(), Root::Argument);
 
         // 4: Sink::invoke (`computed_method`)
-        assert_eq!(descriptors[4].1.shape, Shape::ComputedMethod);
+        assert_eq!(descriptors[4].1.shape(), Shape::ComputedMethod);
         assert_eq!(descriptors[4].1.root(), Root::Argument);
 
         // 5: Sink::ignored_param (`ping`)
-        assert_eq!(descriptors[5].1.shape, Shape::Method);
+        assert_eq!(descriptors[5].1.shape(), Shape::Method);
         assert_eq!(descriptors[5].1.name, "ping");
 
         // 6: free fn Math.max
@@ -2528,9 +2480,9 @@ mod tests {
 
         let descriptors = extract_descriptors(&expanded);
         assert_eq!(descriptors.len(), 2);
-        assert_eq!(descriptors[0].1.shape, Shape::Method);
+        assert_eq!(descriptors[0].1.shape(), Shape::Method);
         assert_eq!(descriptors[0].1.name, "hasOwnProperty");
-        assert_eq!(descriptors[1].1.shape, Shape::New);
+        assert_eq!(descriptors[1].1.shape(), Shape::New);
         assert_eq!(descriptors[1].1.module(), Some("late-mod"));
         assert_eq!(descriptors[1].1.name, "LateJS");
     }
@@ -2605,21 +2557,23 @@ mod tests {
         assert_eq!(descriptors.len(), 6, "{descriptors:#?}");
 
         // `module = ""` cleared block module to Global.
-        assert_eq!(descriptors[0].1.shape, Shape::New);
-        assert_eq!(descriptors[0].1.root_spec, RootSpec::Global);
-        assert!(descriptors[0].1.variadic);
+        assert_eq!(descriptors[0].1.shape(), Shape::New);
+        assert_eq!(descriptors[0].1.root(), Root::Global);
+        assert!(descriptors[0].1.op.has_global_flag());
+        assert!(descriptors[0].1.is_variadic());
         assert_eq!(descriptors[0].1.name, "ArrayLike");
 
-        assert_eq!(descriptors[1].1.shape, Shape::Call);
-        assert_eq!(descriptors[1].1.root_spec, RootSpec::Global);
-        assert!(descriptors[1].1.variadic);
+        assert_eq!(descriptors[1].1.shape(), Shape::Call);
+        assert_eq!(descriptors[1].1.root(), Root::Global);
+        assert!(descriptors[1].1.op.has_global_flag());
+        assert!(descriptors[1].1.is_variadic());
         assert_eq!(descriptors[1].1.name, "ArrayLike.of");
 
-        assert_eq!(descriptors[2].1.shape, Shape::Index);
-        assert_eq!(descriptors[2].1.return_kind, ReturnKind::Nullable);
+        assert_eq!(descriptors[2].1.shape(), Shape::Index);
+        assert_eq!(descriptors[2].1.return_kind(), ReturnKind::Nullable);
         assert_eq!(descriptors[2].1.name, "data.items");
 
-        assert_eq!(descriptors[3].1.shape, Shape::IndexSet);
+        assert_eq!(descriptors[3].1.shape(), Shape::IndexSet);
         assert_eq!(descriptors[3].1.name, "data.items");
     }
 

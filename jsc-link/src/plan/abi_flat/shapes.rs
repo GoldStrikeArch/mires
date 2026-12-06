@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::jir::repr::{Func, Op, OpKind, ValueId};
-use crate::jir::semantic::{Callee, ConstTree, TypeId};
+use crate::jir::repr::{Func, Op, OpKind, RCallee, ValueId};
+use crate::jir::semantic::{ConstTree, TypeId};
 use crate::jir::types::{
-    BoundaryKind, EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
-    TypeKind, TypeTable,
+    AdtKind, BoundaryKind, EnumRepr, FieldKey, FloatWidth, IntWidth, NominalAbi, PinnedBoundary,
+    PointerForm, TypeKind, TypeTable,
 };
 use crate::opt::candidates;
 
@@ -76,6 +76,37 @@ impl ParamAccess {
     }
 }
 
+/// Mutability and write-back mode for a 1-lane flattened scalar reference parameter
+/// (`&Scalar` / `&mut Scalar`), making the impossible `(mutable: false, written: true)` state
+/// unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarRefAccess {
+    /// Immutable `&Scalar` (passed by value, never copied back).
+    Shared,
+    /// Mutable `&mut Scalar` proven read-only by the callee (passed by value, no copy-back).
+    MutReadOnly,
+    /// Mutable `&mut Scalar` written by the callee (passed by value and copied back at `Return`).
+    MutWritten,
+}
+
+impl ScalarRefAccess {
+    /// Builds a canonical [`ScalarRefAccess`] from legacy `(mutable, written)` booleans.
+    #[inline]
+    pub const fn from_flags(mutable: bool, written: bool) -> Self {
+        match (mutable, written) {
+            (false, _) => Self::Shared,
+            (true, false) => Self::MutReadOnly,
+            (true, true) => Self::MutWritten,
+        }
+    }
+
+    /// Whether the underlying Rust parameter is `&mut Scalar`.
+    #[inline]
+    pub const fn is_mutable(self) -> bool {
+        matches!(self, Self::MutReadOnly | Self::MutWritten)
+    }
+}
+
 /// Exclusive physical representation of a flattened parameter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlatParamKind {
@@ -89,8 +120,8 @@ pub enum FlatParamKind {
         access: ParamAccess,
     },
     /// A 1-lane scalar reference (`&Scalar` / `&mut Scalar`) passed by value (and copied back iff
-    /// `mutable && written`).
-    ScalarRef { mutable: bool, written: bool },
+    /// [`ScalarRefAccess::MutWritten`]).
+    ScalarRef { access: ScalarRefAccess },
     /// A `&mut Enum` (`EnumRepr::Tag | IntTag`, 2..=4 variants) passed as `(tag, payload_lanes...)`
     /// and copied back at `Return` iff `written`.
     MutEnum {
@@ -169,8 +200,7 @@ impl FlatParam {
         Self {
             ty,
             kind: FlatParamKind::ScalarRef {
-                mutable,
-                written: mutable && written,
+                access: ScalarRefAccess::from_flags(mutable, written),
             },
         }
     }
@@ -234,8 +264,9 @@ impl FlatParam {
             FlatParamKind::Aggregate {
                 access: ParamAccess::MutRef { .. },
                 ..
-            } | FlatParamKind::ScalarRef { mutable: true, .. }
-                | FlatParamKind::MutEnum { .. }
+            } | FlatParamKind::ScalarRef {
+                access: ScalarRefAccess::MutReadOnly | ScalarRefAccess::MutWritten,
+            } | FlatParamKind::MutEnum { .. }
         )
     }
 
@@ -252,8 +283,7 @@ impl FlatParam {
         ) || matches!(
             self.kind,
             FlatParamKind::ScalarRef {
-                mutable: true,
-                written: true,
+                access: ScalarRefAccess::MutWritten,
             } | FlatParamKind::MutEnum { written: true, .. }
         )
     }
@@ -272,11 +302,14 @@ impl FlatParam {
                     0
                 };
             }
-            FlatParamKind::ScalarRef {
-                mutable: true,
-                written,
+            FlatParamKind::ScalarRef { access } if access.is_mutable() => {
+                *access = if value {
+                    ScalarRefAccess::MutWritten
+                } else {
+                    ScalarRefAccess::MutReadOnly
+                };
             }
-            | FlatParamKind::MutEnum { written, .. } => {
+            FlatParamKind::MutEnum { written, .. } => {
                 *written = value;
             }
             _ => {}
@@ -479,6 +512,14 @@ impl RecursiveShape {
     }
 }
 
+/// One packed sub-lane of a [`TaggedLane`], pairing its physical payload slot offset with its
+/// object-holding GC flag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaggedSubLane {
+    pub slot_offset: u32,
+    pub may_hold_object: bool,
+}
+
 /// One payload property of a tagged physical product.
 ///
 /// `variant` and `field` name a representative declaration whose JavaScript key carries the
@@ -498,6 +539,54 @@ pub struct TaggedLane {
     pub may_hold_object: Vec<bool>,
     /// Zero-based physical payload-lane offset (`0..payload_lanes`).
     pub slot_offset: u32,
+}
+
+impl TaggedLane {
+    /// Constructs a [`TaggedLane`] verifying `may_hold_object.len() == node.fields()`.
+    pub(crate) fn new(
+        variant: u32,
+        field: u32,
+        node: ProductNode,
+        may_hold_object: Vec<bool>,
+    ) -> Self {
+        debug_assert_eq!(
+            may_hold_object.len(),
+            node.fields() as usize,
+            "TaggedLane may_hold_object length must match node.fields()"
+        );
+        Self {
+            variant,
+            field,
+            present_variants: vec![variant],
+            node,
+            may_hold_object,
+            slot_offset: 0,
+        }
+    }
+
+    /// Merges another compatible variant sharing the same canonical property into this lane.
+    pub(crate) fn merge_variant(&mut self, variant: u32, node_may_hold_object: Vec<bool>) {
+        debug_assert_eq!(self.may_hold_object.len(), node_may_hold_object.len());
+        for (dst, src) in self.may_hold_object.iter_mut().zip(node_may_hold_object) {
+            *dst |= src;
+        }
+        self.present_variants.push(variant);
+    }
+
+    /// Iterates zipped `(slot_offset, may_hold_object)` sub-lane descriptors for this lane.
+    #[allow(
+        dead_code,
+        reason = "zipped TaggedLane sub-lane accessor prepared for lower/js/value.rs follow-up"
+    )]
+    pub fn sub_lanes(&self) -> impl Iterator<Item = TaggedSubLane> + '_ {
+        self.may_hold_object
+            .iter()
+            .enumerate()
+            .map(|(k, &may_hold_object)| TaggedSubLane {
+                slot_offset: self.slot_offset + k as u32,
+                may_hold_object,
+            })
+    }
 }
 
 /// The common product description for a small tagged value: `tag, payload...`.
@@ -618,6 +707,60 @@ impl SentinelResultShape {
     }
 }
 
+/// Guaranteed non-empty sequence of non-ZST field indices for a flattened aggregate result,
+/// making zero-lane `FlatResultKind::Aggregate` unrepresentable by construction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NonEmptyFields {
+    pub first: u32,
+    pub rest: Vec<u32>,
+}
+
+#[allow(
+    clippy::len_without_is_empty,
+    reason = "NonEmptyFields always contains at least one field by construction"
+)]
+impl NonEmptyFields {
+    /// Builds [`NonEmptyFields`] from a field-index vector, returning `None` if empty.
+    pub fn from_vec(passed: Vec<u32>) -> Option<Self> {
+        let mut iter = passed.into_iter();
+        let first = iter.next()?;
+        Some(Self {
+            first,
+            rest: iter.collect(),
+        })
+    }
+
+    /// Total number of passed field lanes (`>= 1`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    /// The primary returned field index.
+    #[inline]
+    pub const fn first(&self) -> u32 {
+        self.first
+    }
+
+    /// Iterates every passed field index in lane order (`first`, then `rest`).
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self.first).chain(self.rest.iter().copied())
+    }
+
+    /// Returns `true` iff `field` is among the passed field indices.
+    #[inline]
+    pub fn contains(&self, field: u32) -> bool {
+        self.first == field || self.rest.contains(&field)
+    }
+
+    /// Checks elementwise equality against a plain slice of field indices.
+    #[inline]
+    pub fn matches_slice(&self, slice: &[u32]) -> bool {
+        slice.first() == Some(&self.first) && slice[1..] == self.rest[..]
+    }
+}
+
 /// Exclusive physical representation of a flattened return value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlatResultKind {
@@ -625,8 +768,8 @@ pub enum FlatResultKind {
     Aggregate {
         /// The fields in declaration order, which is also the caller's rebuild order.
         field_tys: Vec<TypeId>,
-        /// The non-zero-sized fields that travel as result lanes, by index into `field_tys`.
-        passed: Vec<u32>,
+        /// The non-zero-sized fields (`>= 1`) that travel as result lanes, by index into `field_tys`.
+        passed: NonEmptyFields,
     },
     /// A 64-bit integer (`i64`/`u64`) returned as `(lo, hi)` (`lo` primary, `hi` in spill 1).
     I64Pair,
@@ -655,7 +798,7 @@ pub struct FlatResult {
 }
 
 impl FlatResult {
-    pub fn aggregate(ty: TypeId, field_tys: Vec<TypeId>, passed: Vec<u32>) -> Self {
+    pub fn aggregate(ty: TypeId, field_tys: Vec<TypeId>, passed: NonEmptyFields) -> Self {
         Self {
             ty,
             kind: FlatResultKind::Aggregate { field_tys, passed },
@@ -818,13 +961,34 @@ impl FlatResult {
                     passed: pp,
                     access: ParamAccess::ByValue,
                 },
-            ) => rf == pf && rp == pp,
+            ) => rf == pf && rp.matches_slice(pp),
             (FlatResultKind::Tagged(rt), FlatParamKind::Tagged(pt)) => rt == pt,
             (FlatResultKind::Recursive(rr), FlatParamKind::Recursive(pr)) => rr == pr,
             (FlatResultKind::Slice { .. }, FlatParamKind::Slice { .. }) => true,
             _ => false,
         }
     }
+}
+
+/// Exclusive physical return-channel mode of a [`FlatSig`], eliminating the impossible
+/// `(result: Some(_), returns_out_field: true)` combination.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum FlatReturnMode {
+    /// Return value stays canonical; any out-fields go purely through spill registers.
+    #[default]
+    Canonical,
+    /// Return value is flattened into primary return + `result.fields() - 1` spill lanes.
+    Direct(FlatResult),
+    /// Callee returned `()`, so the first mutable-reference out-field rides the primary return.
+    OutFieldPrimary,
+}
+
+/// Borrowed view of [`FlatReturnMode`] for zero-allocation matching on [`FlatSig`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlatReturnModeRef<'a> {
+    Canonical,
+    Direct(&'a FlatResult),
+    OutFieldPrimary,
 }
 
 /// One callee's flat signature: what happens to each parameter, and how many spill registers its
@@ -842,6 +1006,56 @@ pub struct FlatSig {
 }
 
 impl FlatSig {
+    /// Constructs a [`FlatSig`] from its canonical [`FlatReturnMode`], deriving `spill` directly
+    /// from the parameters and return mode so `spill`, `result`, and `returns_out_field` cannot
+    /// drift out of sync.
+    pub fn from_parts(params: Vec<Option<FlatParam>>, mode: FlatReturnMode) -> Self {
+        let (result, returns_out_field) = match mode {
+            FlatReturnMode::Canonical => (None, false),
+            FlatReturnMode::Direct(res) => (Some(res), false),
+            FlatReturnMode::OutFieldPrimary => (None, true),
+        };
+        let mut sig = Self {
+            params,
+            result,
+            spill: 0,
+            returns_out_field,
+        };
+        sig.recompute_spill();
+        sig
+    }
+
+    /// Projects `(self.result, self.returns_out_field)` into the exclusive [`FlatReturnModeRef`].
+    #[inline]
+    pub fn return_mode(&self) -> FlatReturnModeRef<'_> {
+        if let Some(res) = &self.result {
+            debug_assert!(
+                !self.returns_out_field,
+                "FlatSig cannot carry both a direct FlatResult and OutFieldPrimary"
+            );
+            FlatReturnModeRef::Direct(res)
+        } else if self.returns_out_field {
+            FlatReturnModeRef::OutFieldPrimary
+        } else {
+            FlatReturnModeRef::Canonical
+        }
+    }
+
+    /// Derives the exact spill-register count required by `self.params` and `self.return_mode()`.
+    pub fn derived_spill(&self) -> u32 {
+        let outs = self.out_fields().len() as u32;
+        match self.return_mode() {
+            FlatReturnModeRef::Canonical => outs,
+            FlatReturnModeRef::Direct(res) => (res.fields() - 1) + outs,
+            FlatReturnModeRef::OutFieldPrimary => outs.saturating_sub(1),
+        }
+    }
+
+    /// Re-synchronizes `self.spill` with [`Self::derived_spill`] after in-place parameter/result
+    /// refinement (e.g. zero-offset slice specialization).
+    pub(crate) fn recompute_spill(&mut self) {
+        self.spill = self.derived_spill();
+    }
     /// Yields `(jir_position, &FlatParam)` for each flattened parameter after JIR-level parameter
     /// expansion (`Aggregate` / `MutEnum` / `ScalarRef` expand in JIR; physical-only params remain
     /// 1 semantic JIR parameter).
@@ -977,8 +1191,7 @@ impl FlatSig {
                     out.extend(passed.iter().map(|field| (position, *field)));
                 }
                 FlatParamKind::ScalarRef {
-                    mutable: true,
-                    written: true,
+                    access: ScalarRefAccess::MutWritten,
                 } => {
                     out.push((position, 0));
                 }
@@ -1075,7 +1288,7 @@ pub(super) fn flat_param_with_opaque(
 ) -> Option<FlatParam> {
     let unpeeled_desc = table.get(ty);
     let (aggregate, by_ref, mutable) =
-        match unpeeled_desc.map(|d| (&d.kind, d.meta.boundary, d.js.transparent)) {
+        match unpeeled_desc.map(|d| (&d.kind, d.boundary(), d.js.transparent)) {
             Some((TypeKind::Reference { pointee, mutable }, PinnedBoundary::None, None)) => {
                 (*pointee, true, *mutable)
             }
@@ -1169,7 +1382,7 @@ pub(super) fn slice_param(
                     descriptor.kind,
                     TypeKind::Integer {
                         signed: false,
-                        bits: 32
+                        width: IntWidth::W32,
                     }
                 )
                 .then_some(descriptor.id)
@@ -1226,41 +1439,43 @@ pub(super) fn flat_result_with_opaque(
         return Some(FlatResult::recursive_result(ty, recursive));
     }
     let (field_tys, passed) = flat_shape_with_opaque(table, ty, opaque_types)?;
+    let passed = NonEmptyFields::from_vec(passed)?;
     Some(FlatResult::aggregate(ty, field_tys, passed))
 }
 
 /// Checks whether `ty` is an eligible two-variant payload-bearing enum for [`SentinelResultShape`].
 ///
-/// Unlike [`tagged_shape`], this deliberately allows `descriptor.layout.needs_drop == true`
+/// Unlike [`tagged_shape`], this deliberately allows `descriptor.layout.needs_drop() == true`
 /// because returning `Ok(v)` / `Err(e)` moves ownership without copying or cloning.
 pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<SentinelResultShape> {
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized
-        || descriptor.layout.zst
-        || descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
         || !matches!(
-            descriptor.js.enum_repr,
+            table.enum_repr(ty),
             Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
         )
     {
         return None;
     }
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
-        niche,
+        kind:
+            AdtKind::Enum {
+                variants,
+                tag_layout,
+                result_ok_variant,
+                ..
+            },
         ..
     } = &descriptor.kind
     else {
         return None;
     };
-    if variants.len() != 2 {
-        return None;
-    }
-    if niche.is_none() && variants.iter().all(|v| v.physical_tag.is_none()) {
+    if variants.len() != 2 || tag_layout.is_untagged() {
         return None;
     }
     let single_non_zst = |variant_index: u32| -> Option<Option<(u32, TypeId)>> {
@@ -1287,16 +1502,12 @@ pub(crate) fn sentinel_result_shape(table: &TypeTable, ty: TypeId) -> Option<Sen
     };
     let f0 = single_non_zst(0)?;
     let f1 = single_non_zst(1)?;
-    let (ok_variant, ok_field, err_variant, err_field) = if variants[0].result_ok {
-        (0, f0, 1, f1)
-    } else if variants[1].result_ok {
-        (1, f1, 0, f0)
-    } else if f0.is_some() && f1.is_none() {
-        (0, f0, 1, None)
-    } else if f1.is_some() && f0.is_none() {
-        (1, f1, 0, None)
-    } else {
-        (0, f0, 1, f1)
+    let (ok_variant, ok_field, err_variant, err_field) = match result_ok_variant {
+        Some(0) => (0, f0, 1, f1),
+        Some(1) => (1, f1, 0, f0),
+        _ if f0.is_some() && f1.is_none() => (0, f0, 1, None),
+        _ if f1.is_some() && f0.is_none() => (1, f1, 0, None),
+        _ => (0, f0, 1, f1),
     };
     Some(SentinelResultShape {
         ty,
@@ -1340,13 +1551,12 @@ pub(super) fn scalar_leaf_op(table: &TypeTable, func: &Func, op: &Op) -> bool {
     };
     match &op.kind {
         OpKind::Call {
-            callee: Callee::Direct { .. },
-            function: None,
+            callee: RCallee::Direct { .. },
             args,
-            host: None,
+            semantic,
             ..
-        }
-        | OpKind::Intrinsic { args, .. } => scalar_signature(args),
+        } if !semantic.is_host() => scalar_signature(args),
+        OpKind::Intrinsic { args, .. } => scalar_signature(args),
         OpKind::Call { .. } | OpKind::Host { .. } | OpKind::Drop { .. } => false,
         _ => true,
     }
@@ -1372,20 +1582,19 @@ pub(super) fn niche_product_result_shape_with_opaque(
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<NicheProductResultShape> {
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized
-        || descriptor.layout.zst
-        || descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
     {
         return None;
     }
-    let repr = descriptor.js.enum_repr?;
+    let repr = table.enum_repr(ty)?;
     let (none_variant, some_variant, some_field) = repr.niche_variants()?;
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &descriptor.kind
     else {
@@ -1446,9 +1655,9 @@ pub(super) fn niche_product_result_shape_with_opaque(
 /// Top-level slice reference (`&[T]` / `&mut [T]`) flat-return shape.
 pub(super) fn slice_result_shape(table: &TypeTable, ty: TypeId) -> Option<FlatResult> {
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized
-        || descriptor.layout.zst
-        || descriptor.meta.boundary != PinnedBoundary::None
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || descriptor.boundary() != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.pointer_form != Some(PointerForm::FatSlice)
     {
@@ -1529,24 +1738,23 @@ fn tagged_shape_inner(
     opaque_types: Option<&BTreeSet<TypeId>>,
 ) -> Option<TaggedShape> {
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized
-        || descriptor.layout.zst
-        || (!allow_needs_drop && descriptor.layout.needs_drop)
-        || descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || (!allow_needs_drop && descriptor.layout.needs_drop())
+        || descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
         || !matches!(
-            descriptor.js.enum_repr,
+            table.enum_repr(ty),
             Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
-                | Some(EnumRepr::State) if allow_state || !matches!(descriptor.js.enum_repr, Some(EnumRepr::State))
+                | Some(EnumRepr::State) if allow_state || !matches!(table.enum_repr(ty), Some(EnumRepr::State))
         )
     {
         return None;
     }
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &descriptor.kind
     else {
@@ -1581,22 +1789,12 @@ fn tagged_shape_inner(
                 if !product_nodes_compatible(&lane.node, &node) {
                     return None;
                 }
-                for (dst, src) in lane.may_hold_object.iter_mut().zip(node_may_hold_object) {
-                    *dst |= src;
-                }
-                lane.present_variants.push(variant as u32);
+                lane.merge_variant(variant as u32, node_may_hold_object);
                 continue;
             }
             keyed.push((
                 fdesc.key,
-                TaggedLane {
-                    variant: variant as u32,
-                    field: field as u32,
-                    present_variants: vec![variant as u32],
-                    node,
-                    may_hold_object: node_may_hold_object,
-                    slot_offset: 0,
-                },
+                TaggedLane::new(variant as u32, field as u32, node, node_may_hold_object),
             ));
         }
     }
@@ -1661,10 +1859,10 @@ fn niche_product_node(
 ) -> Option<ProductNode> {
     if depth > MAX_RECURSIVE_DEPTH {
         let descriptor = table.get(ty)?;
-        if !descriptor.layout.sized || crate::lower::js::value::is_uninhabited(table, ty) {
+        if !descriptor.layout.is_sized() || crate::lower::js::value::is_uninhabited(table, ty) {
             return None;
         }
-        if descriptor.layout.zst {
+        if descriptor.layout.is_zst() {
             return Some(ProductNode::Zst { ty });
         }
         return Some(ProductNode::Leaf {
@@ -1673,10 +1871,10 @@ fn niche_product_node(
         });
     }
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized || crate::lower::js::value::is_uninhabited(table, ty) {
+    if !descriptor.layout.is_sized() || crate::lower::js::value::is_uninhabited(table, ty) {
         return None;
     }
-    if descriptor.layout.zst {
+    if descriptor.layout.is_zst() {
         return Some(ProductNode::Zst { ty });
     }
     if let Some(pointer) = descriptor.js.pointer_form {
@@ -1695,7 +1893,7 @@ fn niche_product_node(
             }
             PointerForm::FatSlice => {
                 if descriptor.js.transparent.is_none()
-                    && descriptor.meta.boundary == PinnedBoundary::None
+                    && descriptor.boundary() == PinnedBoundary::None
                 {
                     vec![
                         LaneComponent::Buffer,
@@ -1724,10 +1922,10 @@ fn niche_product_node(
         TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
+            | TypeKind::Float(_)
             | TypeKind::Str
             | TypeKind::FnPtr { .. }
-    ) || descriptor.js.is_primitive_enum
+    ) || table.is_primitive_enum(ty)
     {
         return Some(ProductNode::Leaf {
             ty,
@@ -1735,10 +1933,10 @@ fn niche_product_node(
         });
     }
 
-    let can_expand_product = descriptor.meta.abi != NominalAbi::C
-        && descriptor.meta.boundary == PinnedBoundary::None
-        && !descriptor.meta.candidate.is_special_repr()
-        && descriptor.meta.boundary_kind == BoundaryKind::None
+    let can_expand_product = descriptor.abi() != NominalAbi::C
+        && descriptor.boundary() == PinnedBoundary::None
+        && !descriptor.candidate().is_special_repr()
+        && descriptor.boundary_kind() == BoundaryKind::None
         && !is_opaque_native_type(opaque_types, table, ty)
         && descriptor.js.transparent.is_none()
         && descriptor.js.unsized_tail.is_none()
@@ -1748,7 +1946,7 @@ fn niche_product_node(
                 | TypeKind::Array { .. }
                 | TypeKind::Closure { .. }
                 | TypeKind::Adt {
-                    form: NominalForm::Struct,
+                    kind: AdtKind::Struct { .. },
                     ..
                 }
         );
@@ -1757,7 +1955,7 @@ fn niche_product_node(
         let field_tys: Option<Vec<TypeId>> = match &descriptor.kind {
             TypeKind::Tuple(_)
             | TypeKind::Adt {
-                form: NominalForm::Struct,
+                kind: AdtKind::Struct { .. },
                 ..
             } => Some(descriptor.js.fields.iter().map(|f| f.ty).collect()),
             TypeKind::Array { element, length } => {
@@ -1857,10 +2055,10 @@ fn product_node_with_opaque(
         return None;
     }
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized || descriptor.layout.needs_drop {
+    if !descriptor.layout.is_sized() || descriptor.layout.needs_drop() {
         return None;
     }
-    if descriptor.layout.zst {
+    if descriptor.layout.is_zst() {
         return Some(ProductNode::Zst { ty });
     }
 
@@ -1896,10 +2094,10 @@ fn product_node_with_opaque(
         TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
+            | TypeKind::Float(_)
             | TypeKind::Str
             | TypeKind::FnPtr { .. }
-    ) || descriptor.js.is_primitive_enum
+    ) || table.is_primitive_enum(ty)
     {
         return Some(ProductNode::Leaf {
             ty,
@@ -1907,10 +2105,10 @@ fn product_node_with_opaque(
         });
     }
 
-    if descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
-        || descriptor.meta.candidate.is_special_repr()
-        || descriptor.meta.boundary_kind != BoundaryKind::None
+    if descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
+        || descriptor.candidate().is_special_repr()
+        || descriptor.boundary_kind() != BoundaryKind::None
         || is_opaque_native_type(opaque_types, table, ty)
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
@@ -1923,7 +2121,7 @@ fn product_node_with_opaque(
             | TypeKind::Array { .. }
             | TypeKind::Closure { .. }
             | TypeKind::Adt {
-                form: NominalForm::Struct,
+                kind: AdtKind::Struct { .. },
                 ..
             }
     ) {
@@ -1954,17 +2152,18 @@ fn flat_shape_with_opaque(
         table.get(aggregate).map(|d| &d.kind),
         Some(TypeKind::Tuple(_) | TypeKind::Array { .. } | TypeKind::Closure { .. })
             | Some(TypeKind::Adt {
-                form: NominalForm::Struct,
+                kind: AdtKind::Struct { .. },
                 ..
             })
     ) {
         return None;
     }
-    let field_tys = candidates::shape(table, aggregate, 0)?;
-    if !candidates::field_reads_resolve(table, aggregate, 0, field_tys.len()) {
+    let shape = candidates::scalar_shape(table, aggregate)?;
+    if !shape.survives_copy {
         return None;
     }
-    if !candidates::shape_survives_copy(table, &field_tys) {
+    let field_tys = shape.fields;
+    if !candidates::field_reads_resolve(table, aggregate, 0, field_tys.len()) {
         return None;
     }
     let passed: Vec<u32> = (0..field_tys.len() as u32)
@@ -2039,7 +2238,7 @@ pub(super) fn shape_agrees_with_opaque(
             access,
         } => {
             !is_opaque_native_type(opaque_types, types, shape.ty)
-                && candidates::shape(types, shape.ty, 0).as_deref() == Some(field_tys.as_slice())
+                && candidates::scalar_shape(types, shape.ty).is_some_and(|s| s.fields == *field_tys)
                 && candidates::field_reads_resolve(types, shape.ty, 0, field_tys.len())
                 && (!check_copy_back
                     || passed.iter().all(|&field| {
@@ -2066,21 +2265,21 @@ pub(super) fn is_flattenable_scalar(table: &TypeTable, ty: TypeId) -> bool {
     let Some(outer) = table.get(ty) else {
         return false;
     };
-    if !outer.layout.sized
-        || outer.layout.zst
-        || outer.layout.needs_drop
+    if !outer.layout.is_sized()
+        || outer.layout.is_zst()
+        || outer.layout.needs_drop()
         || outer.js.crosses_transparent_union
-        || outer.meta.boundary != PinnedBoundary::None
-        || outer.meta.abi == NominalAbi::C
+        || outer.boundary() != PinnedBoundary::None
+        || outer.abi() == NominalAbi::C
     {
         return false;
     }
     let Some(peeled) = table.get(table.peeled(ty)) else {
         return false;
     };
-    if !peeled.layout.sized
-        || peeled.layout.zst
-        || peeled.layout.needs_drop
+    if !peeled.layout.is_sized()
+        || peeled.layout.is_zst()
+        || peeled.layout.needs_drop()
         || peeled.js.is_indirect
         || peeled.js.needs_clone
         || peeled.js.pointer_form.is_some()
@@ -2089,9 +2288,14 @@ pub(super) fn is_flattenable_scalar(table: &TypeTable, ty: TypeId) -> bool {
     }
     matches!(
         peeled.kind,
-        TypeKind::Bool | TypeKind::Char | TypeKind::Float { .. }
-    ) || matches!(peeled.kind, TypeKind::Integer { bits, .. } if bits <= 32)
-        || peeled.js.is_primitive_enum
+        TypeKind::Bool | TypeKind::Char | TypeKind::Float(_)
+    ) || matches!(
+        peeled.kind,
+        TypeKind::Integer {
+            width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+            ..
+        }
+    ) || table.is_primitive_enum(peeled.id)
 }
 
 fn has_pattern_type(table: &TypeTable, ty: TypeId) -> bool {
@@ -2137,24 +2341,23 @@ pub(super) fn mut_enum_shape(
     const MAX_MUT_ENUM_PAYLOADS: usize = 8;
 
     let descriptor = table.get(ty)?;
-    if !descriptor.layout.sized
-        || descriptor.layout.zst
-        || descriptor.layout.needs_drop
-        || descriptor.meta.abi == NominalAbi::C
-        || descriptor.meta.boundary != PinnedBoundary::None
+    if !descriptor.layout.is_sized()
+        || descriptor.layout.is_zst()
+        || descriptor.layout.needs_drop()
+        || descriptor.abi() == NominalAbi::C
+        || descriptor.boundary() != PinnedBoundary::None
         || descriptor.js.transparent.is_some()
         || descriptor.js.unsized_tail.is_some()
         || !table.is_indirect(ty)
         || !matches!(
-            descriptor.js.enum_repr,
+            table.enum_repr(ty),
             Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
         )
     {
         return None;
     }
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &descriptor.kind
     else {
@@ -2272,7 +2475,7 @@ fn enum_discr_type(
                 d.kind,
                 TypeKind::Integer {
                     signed: true,
-                    bits: 32
+                    width: IntWidth::W32,
                 }
             )
         })
@@ -2288,7 +2491,7 @@ fn enum_discr_type(
 
 pub(super) fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
     let descriptor = table.get(ty)?;
-    if descriptor.layout.zst {
+    if descriptor.layout.is_zst() {
         return Some(ConstTree::Unit);
     }
     if let Some(inner) = descriptor.js.transparent {
@@ -2297,17 +2500,20 @@ pub(super) fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstT
     match &descriptor.kind {
         TypeKind::Bool => Some(ConstTree::Scalar { bits: 0, bytes: 1 }),
         TypeKind::Char => Some(ConstTree::Scalar { bits: 0, bytes: 4 }),
-        TypeKind::Integer { bits, .. } | TypeKind::Float { bits } if *bits <= 64 => {
+        TypeKind::Integer { width, .. } if width.bits() <= 64 => Some(ConstTree::Scalar {
+            bits: 0,
+            bytes: width.bytes(),
+        }),
+        TypeKind::Float(width @ (FloatWidth::F16 | FloatWidth::F32 | FloatWidth::F64)) => {
             Some(ConstTree::Scalar {
                 bits: 0,
-                bytes: (*bits / 8).max(1) as u8,
+                bytes: width.bytes(),
             })
         }
         TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
+            kind: AdtKind::Enum { variants, .. },
             ..
-        } if descriptor.js.is_primitive_enum && !variants.is_empty() => {
+        } if table.is_primitive_enum(ty) && !variants.is_empty() => {
             let fields = variants
                 .first()?
                 .fields
@@ -2333,8 +2539,7 @@ mod v6_2d_tests {
     use super::*;
     use crate::jir::semantic::DefinitionId;
     use crate::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
-        TypeMeta,
+        FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
     };
 
     #[test]
@@ -2350,19 +2555,13 @@ mod v6_2d_tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: true,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -2371,12 +2570,10 @@ mod v6_2d_tests {
                 unsized_tail: None,
                 peeled: i32_ty,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
             },
-            meta: TypeMeta::default(),
         });
         table.insert(TypeDescriptor {
             id: closure_ty,
@@ -2389,12 +2586,7 @@ mod v6_2d_tests {
                 upvars: vec![i32_ty, i32_ty],
                 fn_pointer_shim: None,
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -2404,7 +2596,6 @@ mod v6_2d_tests {
                 unsized_tail: None,
                 peeled: closure_ty,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: vec![
@@ -2420,7 +2611,6 @@ mod v6_2d_tests {
                     },
                 ],
             },
-            meta: TypeMeta::default(),
         });
         for (id, mutable) in [(ref_closure_ty, false), (mut_ref_closure_ty, true)] {
             table.insert(TypeDescriptor {
@@ -2430,12 +2620,7 @@ mod v6_2d_tests {
                     pointee: closure_ty,
                     mutable,
                 },
-                layout: LayoutFacts {
-                    size: Some(8),
-                    align: Some(8),
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
                 js: JsFacts {
                     int: None,
                     is_indirect: false,
@@ -2445,12 +2630,10 @@ mod v6_2d_tests {
                     unsized_tail: None,
                     peeled: id,
                     enum_repr: None,
-                    is_primitive_enum: false,
                     pointer_form: Some(PointerForm::Thin),
                     byte_element: false,
                     fields: Vec::new(),
                 },
-                meta: TypeMeta::default(),
             });
         }
 

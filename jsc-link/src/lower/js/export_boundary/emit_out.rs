@@ -1,7 +1,9 @@
 //! Rust → JS value marshaling and top-level `Result<T, E>` unwrap/throw lowering driven
 //! exhaustively by [`MarshalPlan`].
 
+use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr;
 use rcgjs_object::jir::types::{
     AllocatorIdentity, EnumRepr, FieldDescriptor, TypeId, VariantDescriptor,
 };
@@ -13,6 +15,8 @@ use super::classify::{
     StdHashSetInfo,
 };
 use super::helpers::{and_all, is_proto_of, or_all, typeof_is, MarshalEmitter};
+use super::rt_call;
+use crate::lower::bstr::ByteStrExpr;
 use crate::lower::js::value;
 
 impl MarshalEmitter<'_, '_> {
@@ -24,10 +28,6 @@ impl MarshalEmitter<'_, '_> {
             | MarshalPlan::CodecFloat { .. }
             | MarshalPlan::CodecHostCheck(_) => expr,
             MarshalPlan::CodecUnit => jsast::null(),
-            MarshalPlan::DisposableCallback { func_key, .. } => {
-                let key = self.cx.interns.str(*func_key).unwrap_or("func");
-                jsast::member(expr, key)
-            }
             MarshalPlan::CodecBigInt { .. } => jsast::to_number(expr),
             MarshalPlan::CodecChar => self.codec_char_rust_to_js(expr),
             MarshalPlan::StrRef => self.cx.str_ref_out(expr),
@@ -88,14 +88,11 @@ impl MarshalEmitter<'_, '_> {
             };
         }
         if let Some(len) = info.array_len {
-            let raw = jsast::rt_call("read_array", vec![expr, jsast::num(len as f64)]);
+            let raw = rt_call(ShimHelper::ReadArray, vec![expr, jsast::num(len as f64)]);
             return self.rust_to_js(raw, info.inner_ty);
         }
         self.bind_once_rust(expr, "bx", |this, p| {
-            let raw = jsast::index(
-                jsast::member(p.clone(), mires_jsast::ptr::BUF),
-                jsast::member(p, mires_jsast::ptr::OFF),
-            );
+            let raw = ptr::slot_element(p);
             this.rust_to_js(raw, info.inner_ty)
         })
     }
@@ -130,7 +127,9 @@ impl MarshalEmitter<'_, '_> {
 
     fn string_rust_to_js(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
         if self.cx.heap.native_string_enabled {
-            return jsast::rt_call("bstr_out", vec![jsast::member(expr, "s")]);
+            return ByteStrExpr::from_nstr_field(expr)
+                .decode_to_host()
+                .into_expr();
         }
 
         let (vec_key, vec_ty_opt, _) = string_vec_field(self.cx.table, self.cx.interns, str_ty);
@@ -140,17 +139,16 @@ impl MarshalEmitter<'_, '_> {
                 self.cx
                     .table
                     .get(self.cx.table.peeled(vt))
-                    .is_none_or(|d| d.meta.allocator != AllocatorIdentity::Custom)
+                    .is_none_or(|d| d.allocator() != AllocatorIdentity::Custom)
             });
 
         let decode = |buf: Expr, off: Expr, len: Expr| -> Expr {
-            if self.cx.bstr {
-                jsast::rt_call(
-                    "bstr_out",
-                    vec![jsast::rt_call("bstr_of", vec![buf, off, len])],
-                )
+            if self.cx.str_repr.is_bytes() {
+                ByteStrExpr::from_slice_parts(buf, off, len)
+                    .decode_to_host()
+                    .into_expr()
             } else {
-                jsast::rt_call("bytes_str", vec![buf, off, len])
+                rt_call(ShimHelper::BytesStr, vec![buf, off, len])
             }
         };
 
@@ -173,8 +171,8 @@ impl MarshalEmitter<'_, '_> {
                     jsast::arrow(
                         vec![p_name],
                         decode(
-                            jsast::member(p_id.clone(), mires_jsast::ptr::BUF),
-                            jsast::member(p_id, mires_jsast::ptr::OFF),
+                            ptr::slot_buf(p_id.clone()),
+                            ptr::slot_off(p_id),
                             len.clone(),
                         ),
                     ),
@@ -211,10 +209,7 @@ impl MarshalEmitter<'_, '_> {
             let p_name = self.fresh("p");
             let p_id = jsast::id(p_name.clone());
             stmts.push(jsast::const_(p_name, ptr));
-            (
-                jsast::member(p_id.clone(), mires_jsast::ptr::BUF),
-                Some(jsast::member(p_id, mires_jsast::ptr::OFF)),
-            )
+            (ptr::slot_buf(p_id.clone()), Some(ptr::slot_off(p_id)))
         } else {
             (jsast::member(v_id, "buf"), None)
         }
@@ -402,7 +397,7 @@ impl MarshalEmitter<'_, '_> {
                 ]),
             ],
         ));
-        let normal_assign = jsast::assign_stmt(jsast::index(out_id, k_id), v_id);
+        let normal_assign = jsast::assign_stmt(jsast::AssignTarget::index(out_id, k_id), v_id);
         vec![
             jsast::const_(k_name, js_key),
             jsast::const_(v_name, js_val),
@@ -660,8 +655,8 @@ impl MarshalEmitter<'_, '_> {
             } else {
                 jsast::new(jsast::id("Map"), Vec::new())
             };
-            let js_key = if string_key && this.cx.bstr {
-                jsast::rt_call("bstr_out", vec![rk_id])
+            let js_key = if string_key && this.cx.str_repr.is_bytes() {
+                ByteStrExpr::from_bytes(rk_id).decode_to_host().into_expr()
             } else {
                 rk_id
             };
@@ -719,7 +714,7 @@ impl MarshalEmitter<'_, '_> {
 
     fn mires_js_hashset_rust_to_js(&mut self, expr: Expr, info: &MiresJsHashSetInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.elem_ty);
-        if string_key && self.cx.bstr {
+        if string_key && self.cx.str_repr.is_bytes() {
             return self.iife_block("hs", expr, |this, hs_id| {
                 let out_name = this.fresh("out");
                 let out_id = jsast::id(out_name.clone());
@@ -736,7 +731,7 @@ impl MarshalEmitter<'_, '_> {
                             vec![jsast::expr_stmt(jsast::method_call(
                                 out_id.clone(),
                                 "add",
-                                vec![jsast::rt_call("bstr_out", vec![k_id])],
+                                vec![ByteStrExpr::from_bytes(k_id).decode_to_host().into_expr()],
                             ))],
                         )],
                     )),
@@ -817,10 +812,7 @@ impl MarshalEmitter<'_, '_> {
             return jsast::call(
                 jsast::arrow(
                     vec![s_name],
-                    jsast::new(
-                        jsast::id("Array"),
-                        vec![jsast::member(s_id, mires_jsast::ptr::LEN)],
-                    ),
+                    jsast::new(jsast::id("Array"), vec![ptr::slot_len(s_id)]),
                 ),
                 vec![expr],
             );
@@ -830,14 +822,14 @@ impl MarshalEmitter<'_, '_> {
             let n_name = this.fresh("n");
             let n_id = jsast::id(n_name.clone());
             let mut stmts = vec![
-                jsast::const_(n_name, jsast::member(s_id.clone(), mires_jsast::ptr::LEN)),
+                jsast::const_(n_name, ptr::slot_len(s_id.clone())),
                 jsast::if_(
                     jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
                     vec![jsast::ret(jsast::array(Vec::new()))],
                 ),
             ];
-            let buf_expr = jsast::member(s_id.clone(), mires_jsast::ptr::BUF);
-            let off_expr = Some(jsast::member(s_id, mires_jsast::ptr::OFF));
+            let buf_expr = ptr::slot_buf(s_id.clone());
+            let off_expr = Some(ptr::slot_off(s_id));
             if !elem_needs {
                 let sliced = this.slice_identity_array(buf_expr, off_expr, n_id, false);
                 stmts.push(jsast::ret(sliced));
@@ -920,7 +912,7 @@ impl MarshalEmitter<'_, '_> {
                     let taken = std::mem::replace(expr, Expr::Undefined);
                     *expr = self.rust_to_js(taken, ret_ty);
                 }
-                Stmt::Block(inner) | Stmt::LoopForever(_, inner) | Stmt::While(_, inner) => {
+                Stmt::Block(inner) | Stmt::LoopForever(inner) | Stmt::While(_, inner) => {
                     self.rewrite_returns_value(inner, ret_ty);
                 }
                 Stmt::If(_, then_body, else_body) => {
@@ -931,7 +923,7 @@ impl MarshalEmitter<'_, '_> {
                 }
                 Stmt::Switch(_, cases) => {
                     for case in cases {
-                        self.rewrite_returns_value(&mut case.body, ret_ty);
+                        self.rewrite_returns_value(case.body_mut(), ret_ty);
                     }
                 }
                 Stmt::Labeled(_, inner) => {
@@ -959,9 +951,9 @@ impl MarshalEmitter<'_, '_> {
                     self.rewrite_returns_result(&mut inner, res);
                     out.push(Stmt::Block(inner));
                 }
-                Stmt::LoopForever(label, mut inner) => {
+                Stmt::LoopForever(mut inner) => {
                     self.rewrite_returns_result(&mut inner, res);
-                    out.push(Stmt::LoopForever(label, inner));
+                    out.push(Stmt::LoopForever(inner));
                 }
                 Stmt::While(cond, mut inner) => {
                     self.rewrite_returns_result(&mut inner, res);
@@ -977,7 +969,7 @@ impl MarshalEmitter<'_, '_> {
                 }
                 Stmt::Switch(disc, mut cases) => {
                     for case in &mut cases {
-                        self.rewrite_returns_result(&mut case.body, res);
+                        self.rewrite_returns_result(case.body_mut(), res);
                     }
                     out.push(Stmt::Switch(disc, cases));
                 }
@@ -1083,8 +1075,8 @@ mod tests {
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::DefinitionId;
     use rcgjs_object::jir::types::{
-        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
-        NominalForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+        BoundaryKind, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, TypeDescriptor,
+        TypeId, TypeKind, VariantDescriptor,
     };
 
     use super::super::{lower_export_out_body, BoundaryCx};
@@ -1097,20 +1089,13 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -1119,7 +1104,6 @@ mod tests {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1142,41 +1126,33 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: vec![inner],
-                form: NominalForm::Enum,
-                variants: vec![
-                    VariantDescriptor {
-                        name: s_none,
-                        fields: Vec::new(),
-                        logical_discr: 0,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                    VariantDescriptor {
-                        name: s_some,
-                        fields: vec![FieldDescriptor {
-                            key: FieldKey::Name(s_0),
-                            ty: inner,
-                            offset: 0,
-                        }],
-                        logical_discr: 1,
-                        physical_tag: None,
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    },
-                ],
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_0),
+                                ty: inner,
+                                offset: 0,
+                            }],
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    boundary_kind: BoundaryKind::Option,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                boundary_kind: BoundaryKind::Option,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1185,8 +1161,7 @@ mod tests {
                 transparent: None,
                 peeled: ty,
                 unsized_tail: None,
-                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-                is_primitive_enum: false,
+                enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1218,9 +1193,6 @@ mod tests {
                     })
                     .collect(),
                 logical_discr: idx as i128,
-                physical_tag: None,
-                result_ok: false,
-                saved_local_keys: Vec::new(),
             })
             .collect();
         interns.intern_type(TypeDescriptor {
@@ -1232,20 +1204,15 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vds,
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Enum {
+                    variants: vds,
+                    tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(12),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                tag_key,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1254,8 +1221,7 @@ mod tests {
                 transparent: None,
                 peeled: ty,
                 unsized_tail: None,
-                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
-                is_primitive_enum: false,
+                enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1295,8 +1261,7 @@ mod tests {
             table: &interns.types,
             interns: &interns,
             heap: &heap,
-            bstr: false,
-            fat_str: false,
+            str_repr: crate::lower::StrWireRepr::Utf16,
         };
 
         let custom_fn = jsast::function(

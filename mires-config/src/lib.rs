@@ -9,30 +9,38 @@
 #[cfg(feature = "serde")]
 mod ipc;
 mod path;
+mod sha256;
 #[cfg(feature = "sysroot")]
 mod sysroot;
 
 #[cfg(feature = "serde")]
 pub use ipc::{BuildJsonOutput, CompileJsonOutput, JsonChunkInfo, IPC_JSON_SCHEMA};
 pub use path::{SafeRelPath, SafeRelPathError};
+pub use sha256::{Sha256Hex, Sha256HexError};
 #[cfg(feature = "sysroot")]
 pub use sysroot::{
     collect_rs_files, collect_sorted_patches, compute_sysroot_key, format_sysroot_key_material,
-    mires_crate_digest, patches_digest, sha256_bytes, sha256_file, SysrootKeyInput,
+    mires_crate_digest, patches_digest, sha256_bytes, sha256_file, PanicTarget, SysrootKeyInput,
 };
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::process::Command;
+use std::str::FromStr;
 
 /// Named bundle of compiler option settings (`js-profile=<name>`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Profile {
     /// Fastest compile with optimizer and minification disabled.
     Dev,
     /// Speed-oriented release policy (default for Cargo release builds).
+    #[cfg_attr(
+        feature = "serde",
+        serde(alias = "release", alias = "release-balanced")
+    )]
     ReleaseSpeed,
     /// Size-oriented release policy.
     ReleaseSize,
@@ -100,6 +108,7 @@ impl fmt::Display for Profile {
 /// Output JavaScript module format (`js-modules=<esm|script>`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Modules {
     /// An ES module: imports the runtime (unless inlined) and exports items with `export`.
     Esm,
@@ -146,6 +155,7 @@ impl fmt::Display for Modules {
 /// How the runtime shim is supplied to the linked JavaScript program (`js-runtime`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum RuntimeMode {
     /// Import `__rt` from `js-shim-module` in ESM output, or expect global `__rt` in script output.
     #[default]
@@ -189,6 +199,7 @@ impl fmt::Display for RuntimeMode {
 /// (`js-discover-chunks=<auto|on|off>`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum DiscoverChunks {
     /// Discover attribute-declared chunks automatically when `js-modules=esm`; ignore them in
     /// plain script builds.
@@ -232,6 +243,7 @@ impl fmt::Display for DiscoverChunks {
 /// File extension used for code-split chunks (`js-chunk-ext=<js|mjs>`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum ChunkExt {
     #[default]
     Js,
@@ -283,6 +295,7 @@ impl fmt::Display for ChunkExt {
 /// Target panic strategy (`-Cpanic=unwind` on `mires32-unwind` or `-Cpanic=abort` on `wasm32`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum PanicMode {
     /// `-Cpanic=unwind` on `targets/mires32-unwind.json` (default).
     #[default]
@@ -353,6 +366,7 @@ impl fmt::Display for PanicMode {
 /// from stdlib panic paths, while `dev` builds default to [`PanicFmt::Full`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum PanicFmt {
     /// Strip `core::fmt::Formatter` from stdlib panic paths (`--cfg mires_panic_fmt_minimal`).
     Minimal,
@@ -399,6 +413,7 @@ impl fmt::Display for PanicFmt {
 /// How aggressively emitted JavaScript is minified (`js-minify` / `--minify`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum MinifyMode {
     /// Readable output with original local and item names.
     #[default]
@@ -407,6 +422,7 @@ pub enum MinifyMode {
     /// profile or grep still names Rust items.
     Locals,
     /// Compact printing, shortened local names, and link-time item renaming.
+    #[cfg_attr(feature = "serde", serde(rename = "on"))]
     All,
 }
 
@@ -446,6 +462,165 @@ impl MinifyMode {
 }
 
 impl fmt::Display for MinifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Rust language edition supported for standalone single-file compilation (`--edition`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Edition {
+    /// Rust 2021 edition (default).
+    #[default]
+    #[cfg_attr(feature = "serde", serde(rename = "2021"))]
+    E2021,
+    /// Rust 2024 edition.
+    #[cfg_attr(feature = "serde", serde(rename = "2024"))]
+    E2024,
+}
+
+impl Edition {
+    /// Canonical CLI spelling (`"2021"` or `"2024"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::E2021 => "2021",
+            Self::E2024 => "2024",
+        }
+    }
+
+    /// Parse a Rust edition from its CLI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "2021" => Some(Self::E2021),
+            "2024" => Some(Self::E2024),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Edition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<Edition> for String {
+    fn from(edition: Edition) -> Self {
+        edition.as_str().to_owned()
+    }
+}
+
+/// Deployment entry/chunk role shared across CLI options, linker manifests, and JSON IPC.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum EntryRole {
+    /// Primary application entry module.
+    #[default]
+    Main,
+    /// Dedicated Web Worker entry module.
+    Worker,
+    /// Lazy-loaded interactive island chunk.
+    Island,
+    /// Server/RPC procedure chunk.
+    Procedure,
+    /// Shared module holding items deduplicated across multiple chunks.
+    Shared,
+}
+
+/// Alias for [`EntryRole`] in chunk-oriented APIs.
+pub type ChunkRole = EntryRole;
+
+impl EntryRole {
+    /// Canonical kebab-case wire spelling (`"main"`, `"worker"`, `"island"`, `"procedure"`, `"shared"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Worker => "worker",
+            Self::Island => "island",
+            Self::Procedure => "procedure",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Parse a deployment entry role from its wire/CLI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "main" => Some(Self::Main),
+            "worker" => Some(Self::Worker),
+            "island" => Some(Self::Island),
+            "procedure" => Some(Self::Procedure),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EntryRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validated `rustc -Copt-level` override for sysroot compilation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum RustOptLevel {
+    /// `-Copt-level=0`
+    #[cfg_attr(feature = "serde", serde(rename = "0"))]
+    O0,
+    /// `-Copt-level=1`
+    #[cfg_attr(feature = "serde", serde(rename = "1"))]
+    O1,
+    /// `-Copt-level=2`
+    #[cfg_attr(feature = "serde", serde(rename = "2"))]
+    O2,
+    /// `-Copt-level=3`
+    #[cfg_attr(feature = "serde", serde(rename = "3"))]
+    O3,
+    /// `-Copt-level=s`
+    #[cfg_attr(feature = "serde", serde(rename = "s"))]
+    Os,
+    /// `-Copt-level=z`
+    #[cfg_attr(feature = "serde", serde(rename = "z"))]
+    Oz,
+}
+
+impl RustOptLevel {
+    /// Canonical `rustc -Copt-level` value (`"0"`, `"1"`, `"2"`, `"3"`, `"s"`, or `"z"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::O0 => "0",
+            Self::O1 => "1",
+            Self::O2 => "2",
+            Self::O3 => "3",
+            Self::Os => "s",
+            Self::Oz => "z",
+        }
+    }
+
+    /// Parse a `rustc -Copt-level` string.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "0" => Some(Self::O0),
+            "1" => Some(Self::O1),
+            "2" => Some(Self::O2),
+            "3" => Some(Self::O3),
+            "s" => Some(Self::Os),
+            "z" => Some(Self::Oz),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for RustOptLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -553,19 +728,160 @@ pub fn is_valid_cfg_ident(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Reason a candidate `--cfg` specification was rejected by [`CfgSpec::parse`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum CfgSpecError {
+    /// Specification was empty or whitespace-only.
+    Empty,
+    /// Identifier key was not a valid ASCII Rust identifier.
+    InvalidKey(String),
+    /// Key-value specification had an empty value after `=`.
+    EmptyValue(String),
+    /// Key-value specification contained whitespace inside the value.
+    WhitespaceInValue(String),
+}
+
+impl fmt::Display for CfgSpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("cfg specification must not be empty"),
+            Self::InvalidKey(raw) => write!(
+                f,
+                "invalid cfg specification `{raw}` (expected `<ident>` or `<ident>=\"<value>\"`)"
+            ),
+            Self::EmptyValue(raw) => write!(
+                f,
+                "invalid cfg specification `{raw}` (expected non-empty value after `=`)"
+            ),
+            Self::WhitespaceInValue(raw) => write!(
+                f,
+                "invalid cfg specification `{raw}`: whitespace inside cfg value is not supported"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CfgSpecError {}
+
+/// Canonical validated Rust `--cfg` specification: either a bare flag (`client_mode`) or a
+/// key-value pair (`mode="csr"`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "String", into = "String"))]
+pub enum CfgSpec {
+    /// Bare boolean cfg flag (e.g., `client_mode`).
+    Flag(String),
+    /// Key-value cfg pair (e.g., `mode="csr"`).
+    KeyValue { key: String, value: String },
+}
+
+impl CfgSpec {
+    /// Validate and normalize a `--cfg` specification (either `<ident>` or `<ident>=<value>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CfgSpecError`] if `raw` is empty, has an invalid ASCII Rust identifier key,
+    /// omits the value after `=`, or contains whitespace inside the value.
+    pub fn parse(raw: &str) -> Result<Self, CfgSpecError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CfgSpecError::Empty);
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if !is_valid_cfg_ident(key) {
+                return Err(CfgSpecError::InvalidKey(raw.to_owned()));
+            }
+            if value.is_empty() {
+                return Err(CfgSpecError::EmptyValue(raw.to_owned()));
+            }
+            if value.chars().any(char::is_whitespace) {
+                return Err(CfgSpecError::WhitespaceInValue(raw.to_owned()));
+            }
+            Ok(Self::KeyValue {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            })
+        } else if is_valid_cfg_ident(trimmed) {
+            Ok(Self::Flag(trimmed.to_owned()))
+        } else {
+            Err(CfgSpecError::InvalidKey(raw.to_owned()))
+        }
+    }
+
+    /// Borrow the cfg identifier key.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Flag(key) | Self::KeyValue { key, .. } => key,
+        }
+    }
+
+    /// Borrow the cfg value for key-value specs (`None` for bare flags).
+    #[must_use]
+    pub fn value(&self) -> Option<&str> {
+        match self {
+            Self::Flag(_) => None,
+            Self::KeyValue { value, .. } => Some(value),
+        }
+    }
+
+    /// Derive the matching `rustc --check-cfg=<expr>` expression (`cfg(k)` or
+    /// `cfg(k,values(any()))`).
+    #[must_use]
+    pub fn check_cfg_expr(&self) -> String {
+        match self {
+            Self::Flag(key) => format!("cfg({key})"),
+            Self::KeyValue { key, .. } => format!("cfg({key},values(any()))"),
+        }
+    }
+
+    /// Format this cfg specification into its normalized `--cfg` value string.
+    #[must_use]
+    pub fn to_spec_string(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for CfgSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Flag(key) => f.write_str(key),
+            Self::KeyValue { key, value } => write!(f, "{key}={value}"),
+        }
+    }
+}
+
+impl FromStr for CfgSpec {
+    type Err = CfgSpecError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for CfgSpec {
+    type Error = CfgSpecError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<CfgSpec> for String {
+    fn from(spec: CfgSpec) -> Self {
+        spec.to_string()
+    }
+}
+
 /// Derive a `rustc --check-cfg=<expr>` expression for a cfg specification (either `<ident>` or
 /// `<ident>="<value>"`) so crates using `#[cfg(...)]` emit zero `unexpected_cfgs` warnings.
 ///
-/// Returns `None` if the cfg key is not a valid ASCII identifier.
+/// Returns `None` if the cfg specification is invalid.
 #[must_use]
 pub fn check_cfg_expr(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    if let Some((key, _)) = trimmed.split_once('=') {
-        let key = key.trim();
-        is_valid_cfg_ident(key).then(|| format!("cfg({key},values(any()))"))
-    } else {
-        is_valid_cfg_ident(trimmed).then(|| format!("cfg({trimmed})"))
-    }
+    CfgSpec::parse(spec).ok().map(|cfg| cfg.check_cfg_expr())
 }
 
 fn should_scrub_env_key(name: &str) -> bool {
@@ -844,6 +1160,40 @@ mod tests {
         assert_eq!(check_cfg_expr("123bad"), None);
         assert_eq!(check_cfg_expr("bad-key=\"v\""), None);
         assert_eq!(check_cfg_expr(""), None);
+
+        let flag = CfgSpec::parse(" topcoat_client ").unwrap();
+        assert_eq!(flag, CfgSpec::Flag("topcoat_client".to_owned()));
+        assert_eq!(flag.key(), "topcoat_client");
+        assert_eq!(flag.value(), None);
+        assert_eq!(flag.to_string(), "topcoat_client");
+        assert_eq!(flag.check_cfg_expr(), "cfg(topcoat_client)");
+
+        let kv = CfgSpec::parse(" mode = \"csr\" ").unwrap();
+        assert_eq!(
+            kv,
+            CfgSpec::KeyValue {
+                key: "mode".to_owned(),
+                value: "\"csr\"".to_owned(),
+            }
+        );
+        assert_eq!(kv.key(), "mode");
+        assert_eq!(kv.value(), Some("\"csr\""));
+        assert_eq!(kv.to_string(), "mode=\"csr\"");
+        assert_eq!(kv.check_cfg_expr(), "cfg(mode,values(any()))");
+
+        assert_eq!(CfgSpec::parse("   "), Err(CfgSpecError::Empty));
+        assert!(matches!(
+            CfgSpec::parse("123bad"),
+            Err(CfgSpecError::InvalidKey(_))
+        ));
+        assert!(matches!(
+            CfgSpec::parse("mode="),
+            Err(CfgSpecError::EmptyValue(_))
+        ));
+        assert!(matches!(
+            CfgSpec::parse("mode=\"a b\""),
+            Err(CfgSpecError::WhitespaceInValue(_))
+        ));
     }
 
     #[test]
@@ -1006,9 +1356,8 @@ profile = \"minimal\"
                 sources_root: &root,
                 dylib_path: &dylib,
                 channel: "nightly-2026-07-27",
-                panic: PanicMode::Abort,
+                panic_target: PanicTarget::Abort,
                 panic_fmt: PanicFmt::Full,
-                target_spec: None,
                 emit_args_raw: "js-profile=dev",
                 rust_opt_level: None,
             },
@@ -1026,11 +1375,12 @@ profile = \"minimal\"
                 sources_root: &root,
                 dylib_path: &dylib,
                 channel: "nightly-2026-07-27",
-                panic: PanicMode::Unwind,
+                panic_target: PanicTarget::Unwind {
+                    target_spec: Some(&spec),
+                },
                 panic_fmt: PanicFmt::Minimal,
-                target_spec: Some(&spec),
                 emit_args_raw: "js-profile=release-speed",
-                rust_opt_level: Some("3"),
+                rust_opt_level: Some(RustOptLevel::O3),
             },
             "rustc 1.90.0-nightly",
         )
@@ -1047,16 +1397,15 @@ profile = \"minimal\"
                 sources_root: &root,
                 dylib_path: &dylib,
                 channel: "nightly-2026-07-27",
-                panic: PanicMode::Abort,
+                panic_target: PanicTarget::Abort,
                 panic_fmt: PanicFmt::Full,
-                target_spec: None,
                 emit_args_raw: "",
                 rust_opt_level: None,
             },
             "rustc 1.90.0-nightly",
         )
         .unwrap();
-        assert_eq!(k1.len(), 64);
+        assert_eq!(k1.as_str().len(), 64);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1074,7 +1423,12 @@ profile = \"minimal\"
         assert_serde::<PanicMode>();
         assert_serde::<PanicFmt>();
         assert_serde::<MinifyMode>();
+        assert_serde::<Edition>();
+        assert_serde::<EntryRole>();
+        assert_serde::<RustOptLevel>();
+        assert_serde::<CfgSpec>();
         assert_serde::<SafeRelPath>();
+        assert_serde::<Sha256Hex>();
         assert_serde::<JsonChunkInfo>();
         assert_serde::<BuildJsonOutput>();
         assert_serde::<CompileJsonOutput>();

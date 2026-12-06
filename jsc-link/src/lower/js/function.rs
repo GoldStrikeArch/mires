@@ -1,7 +1,6 @@
 //! One item as a top level declaration: a function (`base.rs::codegen_fn` and `codegen_body`),
 //! a `static` (`base.rs::codegen_static`), or a vtable (`vtable.rs`).
 
-use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mires_jir_ssa::repr::Func;
@@ -10,14 +9,14 @@ use mires_jsast::ptr;
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::{Decline, OpClass};
-use rcgjs_object::jir::semantic::{BodyKind, BodySemantic, VtableEntry};
+use rcgjs_object::jir::semantic::{BodySemantic, VtableMethod};
 use structurizer::Region;
 
 use crate::opts::OptimizerPass;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
-use super::super::{LowerInput, LoweredItem};
-use super::{decline, emit, fn_opt, value, JsCx, ProgramPlans};
+use super::super::{ActiveAbi, LowerInput, LoweredItem, LoweringPhase};
+use super::{decline, emit, fn_opt, value, JsCx, PassGroup, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 #[allow(
@@ -27,35 +26,6 @@ pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_stmts;
 #[cfg(test)]
 pub(super) use super::fn_opt::fuse_local_bytes_str;
-
-thread_local! {
-    static INLINE_SIZING_PROBE: Cell<bool> = const { Cell::new(false) };
-}
-
-struct InlineSizingProbeGuard(bool);
-
-impl Drop for InlineSizingProbeGuard {
-    fn drop(&mut self) {
-        INLINE_SIZING_PROBE.with(|slot| slot.set(self.0));
-    }
-}
-
-/// Runs `f` with the thread-local inline-sizing probe flag enabled, restoring the previous state
-/// even if `f` unwinds.
-///
-/// Used exclusively by [`crate::plan::cost::measure_inline_item`] so throwaway inliner byte-sizing
-/// probes skip post-AST cleanups that do not affect inlining decisions while leaving physical ABI
-/// screening (`plan::cost::lower_item`), Phase C final lowering, and direct lowering unit tests
-/// completely untouched.
-pub(crate) fn with_inline_sizing_probe<R>(f: impl FnOnce() -> R) -> R {
-    let prev = INLINE_SIZING_PROBE.with(|slot| slot.replace(true));
-    let _guard = InlineSizingProbeGuard(prev);
-    f()
-}
-
-fn is_inline_sizing_probe() -> bool {
-    INLINE_SIZING_PROBE.with(Cell::get)
-}
 
 struct LoweredParams {
     params: Vec<String>,
@@ -104,29 +74,34 @@ pub fn lower_with_plans(
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
 ) -> Result<LoweredItem, Decline> {
-    let physical = input
-        .abi
-        .and_then(|abi| abi.target_signature(input.name, func.item));
+    let active_abi = input
+        .phase
+        .abi()
+        .map(|abi| abi.for_target(input.name, func.item));
+    let physical = active_abi.and_then(ActiveAbi::target);
     if let Some(lowered) = try_lower_noop_drop_glue(input, func) {
         return Ok(lowered);
     }
-    match input.body.semantic {
-        BodySemantic::JsExportOut => return lower_js_export_out(input, func),
-        BodySemantic::JsMarshalToJs => return lower_js_marshal_to_js(input, func),
-        BodySemantic::JsMarshalFromJs => return lower_js_marshal_from_js(input, func),
-        BodySemantic::JsCodecToJs => return lower_js_codec_to_js(input, func),
-        BodySemantic::JsCodecFromJs => return lower_js_codec_from_js(input, func),
+    let semantic = input.body.semantic();
+    match semantic {
+        Some(BodySemantic::JsExportOut) => return lower_js_export_out(input, func),
+        Some(BodySemantic::JsMarshalToJs) => return lower_js_marshal_to_js(input, func),
+        Some(BodySemantic::JsMarshalFromJs) => return lower_js_marshal_from_js(input, func),
+        Some(BodySemantic::JsCodecToJs) => return lower_js_codec_to_js(input, func),
+        Some(BodySemantic::JsCodecFromJs) => return lower_js_codec_from_js(input, func),
         _ => {}
     }
-    if input.body.semantic
-        == BodySemantic::Standard(rcgjs_object::jir::semantic::StandardOperation::SliceSort)
+    if semantic
+        == Some(BodySemantic::Standard(
+            rcgjs_object::jir::semantic::StandardOperation::SliceSort,
+        ))
     {
         if let Some(lowered) = try_lower_slice_sort(input, func, physical)? {
             return Ok(lowered);
         }
     }
     let mut cx = crate::profile::time("js_emit.build_cx", || {
-        build_js_cx(input, func, plan, physical, ascii, soa)
+        build_js_cx(input, func, plan, active_abi, ascii, soa)
     });
     let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
     let mut lowered_body = crate::profile::time("js_emit.emit_body", || {
@@ -147,12 +122,12 @@ pub fn lower_with_plans(
 
 fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
     let heap = input.heap?;
-    let BodySemantic::DropGlue(ty) = input.body.semantic else {
+    let Some(BodySemantic::DropGlue { ty, .. }) = input.body.semantic() else {
         return None;
     };
     let is_noop_str = heap.native_string_enabled
         && input.table.get(ty).is_some_and(|d| {
-            d.meta.candidate == rcgjs_object::jir::types::RepresentationCandidate::String
+            d.candidate() == rcgjs_object::jir::types::RepresentationCandidate::String
         });
     let is_noop_vec = heap.native_vec_enabled
         && !heap.non_rc_raw_alloc_reachable
@@ -166,7 +141,7 @@ fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<Lower
     if !is_noop_str && !is_noop_vec {
         return None;
     }
-    let params: Vec<String> = (0..func.params.len()).map(|i| format!("$p{i}")).collect();
+    let params: Vec<String> = (0..func.params().len()).map(|i| format!("$p{i}")).collect();
     let decl = jsast::function(input.name.as_str(), params, Vec::new());
     Some(LoweredItem {
         decl,
@@ -192,8 +167,7 @@ fn lower_boundary_helper(
         table: input.table,
         interns: input.interns,
         heap: input.heap.unwrap_or(&default_heap),
-        bstr: !input.fat_str && crate::lower::bstr::enabled_for(input.opts),
-        fat_str: input.fat_str,
+        str_repr: input.str_repr,
     };
     let param = "$p0".to_owned();
     let body = build_body(&boundary, &param);
@@ -204,7 +178,7 @@ fn lower_boundary_helper(
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        input.bigints,
+        input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
     )
@@ -227,7 +201,8 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIte
 
 /// Directly lowers an internal `BodySemantic::JsMarshalToJs` intrinsic (`link_section =
 /// "rcgjs.export.tojs.v1"`) backing `mires::marshal_to_js`, replacing its dummy MIR body with
-/// Rust→JS value marshaling via `MarshalPool` (preserving `Result<T, E>` as a tagged value).
+/// Rust→JS value marshaling via [`super::export_boundary::MarshalRecorder`] /
+/// [`super::export_boundary::FinalizedMarshalPool`] (preserving `Result<T, E>` as a tagged value).
 fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
         return Err(decline(
@@ -242,7 +217,8 @@ fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
 
 /// Directly lowers an internal `BodySemantic::JsMarshalFromJs` intrinsic (`link_section =
 /// "rcgjs.export.fromjs.v1"`) backing `mires::marshal_from_js`, replacing its dummy MIR body with
-/// JS→Rust value marshaling via `MarshalPool`.
+/// JS→Rust value marshaling via [`super::export_boundary::MarshalRecorder`] /
+/// [`super::export_boundary::FinalizedMarshalPool`].
 fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
     if func.sig.arguments.is_empty() {
         return Err(decline(
@@ -257,7 +233,8 @@ fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lower
 }
 
 /// Directly lowers a compiler-driven `#[derive(ToJs)]` method (`BodySemantic::JsCodecToJs`,
-/// `fn to_js(&self) -> JsValue`), replacing its fallback Rust MIR body with `MarshalPool`
+/// `fn to_js(&self) -> JsValue`), replacing its fallback Rust MIR body with
+/// [`super::export_boundary::MarshalRecorder`] / [`super::export_boundary::FinalizedMarshalPool`]
 /// lowering under `WireStyle::JsonCodec`.
 fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
     let Some(&value_ty) = func.sig.arguments.first() else {
@@ -273,7 +250,8 @@ fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIt
 
 /// Directly lowers a compiler-driven `#[derive(FromJs)]` method (`BodySemantic::JsCodecFromJs`,
 /// `fn from_js(value: JsValue) -> Result<T, JsDecodeError>`), replacing its fallback Rust MIR
-/// body with `MarshalPool` lowering under `WireStyle::JsonCodec`.
+/// body with [`super::export_boundary::MarshalRecorder`] /
+/// [`super::export_boundary::FinalizedMarshalPool`] lowering under `WireStyle::JsonCodec`.
 fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
     if func.sig.arguments.is_empty() {
         return Err(decline(
@@ -286,8 +264,7 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         table: input.table,
         interns: input.interns,
         heap: input.heap.unwrap_or(&default_heap),
-        bstr: !input.fat_str && crate::lower::bstr::enabled_for(input.opts),
-        fat_str: input.fat_str,
+        str_repr: input.str_repr,
     };
     let param = "$p0".to_owned();
     let Some(body) =
@@ -305,7 +282,7 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        input.bigints,
+        input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
     )
@@ -315,7 +292,7 @@ fn build_js_cx<'a>(
     input: &LowerInput<'a>,
     func: &'a Func,
     plan: &'a Plan,
-    physical: Option<&'a crate::plan::abi_flat::FlatSig>,
+    active_abi: Option<ActiveAbi<'a>>,
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
 ) -> JsCx<'a> {
@@ -331,18 +308,16 @@ fn build_js_cx<'a>(
             items: input.items,
             drop_glue: input.drop_glue,
             vtables: input.vtables,
-            spills: input.spills,
-            abi: input.abi,
-            target_abi: physical,
+            active_abi,
             call_retargets: input.call_retargets,
-            hoists_bigints: input.bigints.is_some(),
+            hoists_bigints: input.phase.bigints().is_some(),
             byte_views: input.byte_views,
             heap: input.heap,
             soa,
             nested_clone: input.nested_clone,
             ascii,
-            fat_str: input.fat_str,
-            track_alloc_origins: input.final_lowering && input.opts.needs_lane_telemetry(),
+            str_repr: input.str_repr,
+            track_alloc_origins: input.phase.is_final() && input.opts.needs_lane_telemetry(),
             track_panic_unwind: input.track_panic_unwind,
         },
     )
@@ -397,10 +372,10 @@ fn setup_flat_abi_params(
         );
     }
 
-    let mut params: Vec<String> = Vec::with_capacity(func.params.len());
+    let mut params: Vec<String> = Vec::with_capacity(func.params().len());
     let mut logical_param_names = Vec::new();
     let mut unpacked_i64_params: Vec<(String, String, String)> = Vec::new();
-    for (position, param) in func.params.iter().enumerate() {
+    for (position, param) in func.params().iter().enumerate() {
         let Some(name) = cx.name_of(*param) else {
             return Err(decline(
                 OpClass::Other,
@@ -505,7 +480,7 @@ fn setup_flat_abi_params(
     // survive `byte_view_analysis` with the exact physical mode (`Full => FullSlice`,
     // `Sub => VarSlice`); otherwise decline so the lane retries cleanly.
     for &(pos, bs_mode) in &byte_str_positions {
-        let Some(&param) = func.params.get(pos) else {
+        let Some(&param) = func.params().get(pos) else {
             return Err(decline(
                 OpClass::Other,
                 format!("byte_str param position {pos} out of bounds"),
@@ -515,7 +490,7 @@ fn setup_flat_abi_params(
             crate::plan::abi_flat::ByteStrParam::Full => super::ByteViewMode::FullSlice,
             crate::plan::abi_flat::ByteStrParam::Sub => super::ByteViewMode::VarSlice,
         };
-        if cx.byte_view(param).map(|bv| bv.mode) != Some(expected) {
+        if cx.byte_view(param).map(|bv| bv.mode()) != Some(expected) {
             return Err(decline(
                 OpClass::Other,
                 format!("byte_str param {pos} did not survive byte_view_analysis as {expected:?}"),
@@ -560,11 +535,17 @@ fn lower_body_regions(
             }
             let (lo_expr, hi_expr) = super::i64_pair::unpack_bigint_exprs(jsast::id(canonical));
             if uses_lo {
-                entry_unpacks.push(jsast::assign_stmt(jsast::id(lo.clone()), lo_expr));
+                entry_unpacks.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lo.clone()),
+                    lo_expr,
+                ));
                 unpacked_pair_locals.push(lo);
             }
             if uses_hi {
-                entry_unpacks.push(jsast::assign_stmt(jsast::id(hi.clone()), hi_expr));
+                entry_unpacks.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(hi.clone()),
+                    hi_expr,
+                ));
                 unpacked_pair_locals.push(hi);
             }
         }
@@ -664,9 +645,11 @@ fn lower_body_regions(
             }
         }
     }
-    for name in plan.invoke_names.values().chain(plan.exception_name.iter()) {
-        if declared.insert(name.clone()) {
-            declarations.push((name.clone(), None));
+    if let Some(invoke) = &plan.invoke {
+        for name in invoke.declared_locals() {
+            if declared.insert(name.to_owned()) {
+                declarations.push((name.to_owned(), None));
+            }
         }
     }
     for name in &plan.copy_temps {
@@ -697,7 +680,7 @@ fn lower_body_regions(
 }
 
 fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
-    if !super::pass_disabled("fn_opt") {
+    if !PassGroup::FnOpt.is_disabled() {
         fn_opt::run_local_passes(
             &mut lowered_body.body,
             &mut lowered_body.declarations,
@@ -705,11 +688,11 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             fn_opt::LocalOptConfig {
                 ast_dce: input.opts.applies(OptimizerPass::AstDce),
                 needs_byte_slice_ref: cx.needs_byte_slice_ref(),
-                bstr_enabled: cx.bstr_enabled() && !super::pass_disabled("bstr_opt"),
+                bstr_enabled: cx.bstr_enabled() && !PassGroup::BstrOpt.is_disabled(),
             },
         );
     }
-    if input.opts.queue && !lowered_body.declarations.is_empty() {
+    if input.opts.link.queue && !lowered_body.declarations.is_empty() {
         retain_used_declarations(&mut lowered_body.declarations, &lowered_body.body);
     }
 }
@@ -736,17 +719,17 @@ fn build_function_decl(
     }
     out.extend(body);
 
-    if input.body.semantic == BodySemantic::PanicImpl {
+    if input.body.semantic() == Some(BodySemantic::PanicImpl) {
         out = jsast::wrap_panic_impl_body(out);
     }
 
     let decl = jsast::function(input.name.as_str(), params, out);
     let mut immutable_slices: HashSet<String> = HashSet::new();
-    if input.final_lowering {
-        for &param in &func.params {
+    if input.phase.is_final() {
+        for &param in func.params() {
             let Ok(ty) = cx.ty_of(param) else { continue };
             if input.table.pointer_form(ty) != Some(rcgjs_object::jir::types::PointerForm::FatSlice)
-                && !(input.fat_str && value::is_const_str_ptr(input.table, ty))
+                && !(input.str_repr.is_fat() && value::is_const_str_ptr(input.table, ty))
             {
                 continue;
             }
@@ -762,7 +745,7 @@ fn build_function_decl(
             }
         }
     }
-    let allocation_origins = if input.final_lowering && input.opts.needs_lane_telemetry() {
+    let allocation_origins = if input.phase.is_final() && input.opts.needs_lane_telemetry() {
         crate::analysis::js_alloc::Origin::many(
             cx.take_allocation_origins(),
             func,
@@ -778,7 +761,7 @@ fn build_function_decl(
         plan.source_names.clone(),
         cx.take_zombies(),
         allocation_origins,
-        input.bigints,
+        input.phase.bigints(),
         &immutable_slices,
         cx.take_hoisted_consts(),
     )
@@ -794,12 +777,12 @@ fn try_lower_slice_sort(
     func: &Func,
     physical: Option<&crate::plan::abi_flat::FlatSig>,
 ) -> Result<Option<LoweredItem>, Decline> {
-    use mires_jir_ssa::repr::OpKind;
-    use rcgjs_object::jir::semantic::{CallSemantic, Callee, StandardOperation};
+    use mires_jir_ssa::repr::{OpKind, RCallee};
+    use rcgjs_object::jir::semantic::{CallSemantic, StandardOperation};
     use rcgjs_object::jir::types::TypeKind;
 
     if physical.is_some()
-        || func.params.len() != 2
+        || func.params().len() != 2
         || func.sig.abi.caller_location
         || func.sig.abi.spread.is_some()
     {
@@ -821,11 +804,11 @@ fn try_lower_slice_sort(
     let Some(elem_desc) = input.table.get(*elem_ty) else {
         return Ok(None);
     };
-    if !elem_desc.layout.sized {
+    if !elem_desc.layout.is_sized() {
         return Ok(None);
     }
     let params = vec!["_v".to_owned(), "_is_less".to_owned()];
-    if elem_desc.layout.zst {
+    if elem_desc.layout.is_zst() {
         let decl = jsast::function(input.name.as_str(), params, vec![jsast::ret_void()]);
         return finish(
             input,
@@ -833,7 +816,7 @@ fn try_lower_slice_sort(
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            input.bigints,
+            input.phase.bigints(),
             &HashSet::new(),
             std::collections::BTreeMap::new(),
         )
@@ -843,7 +826,7 @@ fn try_lower_slice_sort(
     'search: for block in &func.blocks {
         for op in block.all_ops() {
             if let OpKind::Call {
-                callee: Callee::Direct { item, link_name },
+                callee: RCallee::Direct { item, link_name },
                 semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
                 ..
             } = &op.kind
@@ -960,7 +943,7 @@ fn try_lower_slice_sort(
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        input.bigints,
+        input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
     )
@@ -979,7 +962,7 @@ fn try_lower_slice_sort(
     reason = "structured JS AST emission for monomorphized insertion + bottom-up merge sort"
 )]
 fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
-    use jsast::{BinOp, CompoundOp};
+    use jsast::{AssignTarget, BinOp, CompoundOp};
     use mires_jsast::ptr::{BUF, LEN, OFF};
 
     fn id(s: &str) -> jsast::Expr {
@@ -988,15 +971,28 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
     let num = jsast::num;
     let bin = jsast::binary;
     let idx = jsast::index;
-    let assign = jsast::assign_stmt;
+    let set_id = |var: &str, rhs: jsast::Expr| jsast::assign_stmt(AssignTarget::ident(var), rhs);
+    let set_idx = |arr: &str, i: jsast::Expr, rhs: jsast::Expr| {
+        jsast::assign_stmt(AssignTarget::index(id(arr), i), rhs)
+    };
     let add_assign = |var: &str, rhs: jsast::Expr| {
-        jsast::expr_stmt(jsast::compound_assign(CompoundOp::Add, id(var), rhs))
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            AssignTarget::ident(var),
+            rhs,
+        ))
     };
     let sub_assign = |var: &str, rhs: jsast::Expr| {
-        jsast::expr_stmt(jsast::compound_assign(CompoundOp::Sub, id(var), rhs))
+        jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            AssignTarget::ident(var),
+            rhs,
+        ))
     };
-    let set_ra = |off_expr: jsast::Expr| assign(jsast::member(id("_sra"), OFF), off_expr);
-    let set_rb = |off_expr: jsast::Expr| assign(jsast::member(id("_srb"), OFF), off_expr);
+    let set_ra =
+        |off_expr: jsast::Expr| jsast::assign_stmt(AssignTarget::member(id("_sra"), OFF), off_expr);
+    let set_rb =
+        |off_expr: jsast::Expr| jsast::assign_stmt(AssignTarget::member(id("_srb"), OFF), off_expr);
     let cmp_call = |a: &str, b: &str| jsast::call(id(cmp_name), vec![id("_is_less"), id(a), id(b)]);
 
     // len === 2 fast path
@@ -1007,14 +1003,12 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                 cmp_call("_srb", "_sra"),
                 vec![
                     jsast::let_("_st", idx(id("_sb"), id("_so"))),
-                    assign(
-                        idx(id("_sb"), id("_so")),
+                    set_idx(
+                        "_sb",
+                        id("_so"),
                         idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0))),
                     ),
-                    assign(
-                        idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0))),
-                        id("_st"),
-                    ),
+                    set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_st")),
                 ],
             ),
             jsast::ret_void(),
@@ -1052,17 +1046,15 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                             jsast::while_(
                                 bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
                                 vec![
-                                    assign(
-                                        idx(id("_sb"), id("_sk")),
+                                    set_idx(
+                                        "_sb",
+                                        id("_sk"),
                                         idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
                                     ),
                                     sub_assign("_sk", num(1.0)),
                                 ],
                             ),
-                            assign(
-                                idx(id("_sb"), bin(BinOp::Add, id("_sj"), num(1.0))),
-                                id("_st"),
-                            ),
+                            set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_st")),
                         ],
                     ),
                     add_assign("_si", num(1.0)),
@@ -1079,10 +1071,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
         jsast::while_(
             bin(BinOp::Lt, id("_si"), id("_sl")),
             vec![
-                assign(
-                    idx(id("_sa"), id("_si")),
-                    bin(BinOp::Add, id("_so"), id("_si")),
-                ),
+                set_idx("_sa", id("_si"), bin(BinOp::Add, id("_so"), id("_si"))),
                 add_assign("_si", num(1.0)),
             ],
         ),
@@ -1113,9 +1102,10 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                         jsast::if_(
                             cmp_call("_sra", "_srb"),
                             vec![
-                                assign(id("_sch"), jsast::boolean(true)),
-                                assign(
-                                    idx(id("_sa"), bin(BinOp::Add, id("_sj"), num(1.0))),
+                                set_id("_sch", jsast::boolean(true)),
+                                set_idx(
+                                    "_sa",
+                                    bin(BinOp::Add, id("_sj"), num(1.0)),
                                     idx(id("_sa"), id("_sj")),
                                 ),
                                 sub_assign("_sj", num(1.0)),
@@ -1127,17 +1117,15 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                                             jsast::not(cmp_call("_sra", "_srb")),
                                             vec![Stmt::Break(None)],
                                         ),
-                                        assign(
-                                            idx(id("_sa"), bin(BinOp::Add, id("_sj"), num(1.0))),
+                                        set_idx(
+                                            "_sa",
+                                            bin(BinOp::Add, id("_sj"), num(1.0)),
                                             idx(id("_sa"), id("_sj")),
                                         ),
                                         sub_assign("_sj", num(1.0)),
                                     ],
                                 ),
-                                assign(
-                                    idx(id("_sa"), bin(BinOp::Add, id("_sj"), num(1.0))),
-                                    id("_soi"),
-                                ),
+                                set_idx("_sa", bin(BinOp::Add, id("_sj"), num(1.0)), id("_soi")),
                             ],
                         ),
                         add_assign("_si", num(1.0)),
@@ -1190,7 +1178,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                                 jsast::if_(
                                     cmp_call("_sra", "_srb"),
                                     vec![
-                                        assign(id("_sch"), jsast::boolean(true)),
+                                        set_id("_sch", jsast::boolean(true)),
                                         jsast::while_(
                                             bin(
                                                 BinOp::And,
@@ -1203,15 +1191,17 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                                                 jsast::if_else(
                                                     cmp_call("_sra", "_srb"),
                                                     vec![
-                                                        assign(
-                                                            idx(id("_sc"), id("_sk")),
+                                                        set_idx(
+                                                            "_sc",
+                                                            id("_sk"),
                                                             idx(id("_sa"), id("_sj")),
                                                         ),
                                                         add_assign("_sj", num(1.0)),
                                                     ],
                                                     vec![
-                                                        assign(
-                                                            idx(id("_sc"), id("_sk")),
+                                                        set_idx(
+                                                            "_sc",
+                                                            id("_sk"),
                                                             idx(id("_sa"), id("_si")),
                                                         ),
                                                         add_assign("_si", num(1.0)),
@@ -1227,7 +1217,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                         jsast::while_(
                             bin(BinOp::Lt, id("_si"), id("_smid")),
                             vec![
-                                assign(idx(id("_sc"), id("_sk")), idx(id("_sa"), id("_si"))),
+                                set_idx("_sc", id("_sk"), idx(id("_sa"), id("_si"))),
                                 add_assign("_si", num(1.0)),
                                 add_assign("_sk", num(1.0)),
                             ],
@@ -1235,7 +1225,7 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                         jsast::while_(
                             bin(BinOp::Lt, id("_sj"), id("_shi")),
                             vec![
-                                assign(idx(id("_sc"), id("_sk")), idx(id("_sa"), id("_sj"))),
+                                set_idx("_sc", id("_sk"), idx(id("_sa"), id("_sj"))),
                                 add_assign("_sj", num(1.0)),
                                 add_assign("_sk", num(1.0)),
                             ],
@@ -1244,9 +1234,9 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                     ],
                 ),
                 jsast::let_("_st", id("_sa")),
-                assign(id("_sa"), id("_sc")),
-                assign(id("_sc"), id("_st")),
-                assign(id("_sw"), id("_s2w")),
+                set_id("_sa", id("_sc")),
+                set_id("_sc", id("_st")),
+                set_id("_sw", id("_s2w")),
             ],
         ),
     ];
@@ -1273,14 +1263,11 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                 jsast::new(id("Array"), vec![id("_sl")]),
             ),
         ),
-        assign(id("_si"), num(0.0)),
+        set_id("_si", num(0.0)),
         jsast::while_(
             bin(BinOp::Lt, id("_si"), id("_sl")),
             vec![
-                assign(
-                    idx(id("_stp"), id("_si")),
-                    idx(id("_sb"), idx(id("_sa"), id("_si"))),
-                ),
+                set_idx("_stp", id("_si"), idx(id("_sb"), idx(id("_sa"), id("_si")))),
                 add_assign("_si", num(1.0)),
             ],
         ),
@@ -1292,12 +1279,13 @@ fn build_monomorphized_direct_slice_sort(cmp_name: &str) -> Vec<Stmt> {
                 vec![id("_stp"), id("_so")],
             ))],
             vec![
-                assign(id("_si"), num(0.0)),
+                set_id("_si", num(0.0)),
                 jsast::while_(
                     bin(BinOp::Lt, id("_si"), id("_sl")),
                     vec![
-                        assign(
-                            idx(id("_sb"), bin(BinOp::Add, id("_so"), id("_si"))),
+                        set_idx(
+                            "_sb",
+                            bin(BinOp::Add, id("_so"), id("_si")),
                             idx(id("_stp"), id("_si")),
                         ),
                         add_assign("_si", num(1.0)),
@@ -1343,11 +1331,10 @@ fn str_slice_sort_kind(
     desc: &rcgjs_object::jir::types::TypeDescriptor,
 ) -> Option<bool> {
     use rcgjs_object::jir::types::{RepresentationCandidate, TypeKind};
-    if input.fat_str
-        || !crate::lower::bstr::enabled_for(input.opts)
+    if !input.str_repr.is_bytes()
         || desc.js.transparent.is_some()
-        || desc.layout.zst
-        || !desc.layout.sized
+        || desc.layout.is_zst()
+        || !desc.layout.is_sized()
     {
         return None;
     }
@@ -1365,7 +1352,7 @@ fn str_slice_sort_kind(
         }
     }
     if input.heap.is_some_and(|h| h.native_string_enabled)
-        && desc.meta.candidate == RepresentationCandidate::String
+        && desc.candidate() == RepresentationCandidate::String
     {
         return Some(true);
     }
@@ -1378,33 +1365,33 @@ fn str_slice_sort_kind(
 /// 64/128-bit BigInt integers.
 fn int_typed_array_ctor(desc: &rcgjs_object::jir::types::TypeDescriptor) -> Option<&'static str> {
     use rcgjs_object::jir::types::TypeKind;
-    if desc.js.transparent.is_some() || desc.layout.zst || !desc.layout.sized {
+    if desc.js.transparent.is_some() || desc.layout.is_zst() || !desc.layout.is_sized() {
         return None;
     }
     match desc.kind {
         TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         } => Some("Uint8Array"),
         TypeKind::Integer {
             signed: true,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         } => Some("Int8Array"),
         TypeKind::Integer {
             signed: false,
-            bits: 16,
+            width: rcgjs_object::jir::types::IntWidth::W16,
         } => Some("Uint16Array"),
         TypeKind::Integer {
             signed: true,
-            bits: 16,
+            width: rcgjs_object::jir::types::IntWidth::W16,
         } => Some("Int16Array"),
         TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         } => Some("Uint32Array"),
         TypeKind::Integer {
             signed: true,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         } => Some("Int32Array"),
         _ => None,
     }
@@ -1428,7 +1415,7 @@ fn is_standard_partial_ord_lt(
     let Some(f_desc) = input.table.get(*fn_ty) else {
         return false;
     };
-    if !f_desc.layout.zst {
+    if !f_desc.layout.is_zst() {
         return false;
     }
     let TypeKind::FnDef {
@@ -1457,10 +1444,10 @@ fn is_standard_partial_ord_lt(
 /// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct
 /// (`base.rs::codegen_static`).
 pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, Decline> {
-    let BodyKind::Static { init, .. } = &input.body.kind else {
+    let Some(static_body) = input.body.as_static() else {
         return Err(decline(OpClass::Static, "not a static"));
     };
-    let func = empty_func(input);
+    let func = empty_func(static_body.item, static_body.ty);
     let mut cx = JsCx::with_plans(
         &func,
         plan,
@@ -1473,15 +1460,14 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
             items: input.items,
             drop_glue: input.drop_glue,
             vtables: input.vtables,
-            spills: input.spills,
-            abi: input.abi,
+            active_abi: input.phase.abi(),
             call_retargets: input.call_retargets,
-            fat_str: input.fat_str,
+            str_repr: input.str_repr,
             ..ProgramPlans::default()
         },
     );
-    let ty = input.body.signature.result;
-    let value = cx.const_expr(init, ty)?;
+    let ty = static_body.ty;
+    let value = cx.const_expr(&static_body.init, ty)?;
     let value = if input.table.is_indirect(ty) {
         value
     } else {
@@ -1504,33 +1490,24 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
 
 /// A vtable: `const NAME = [<drop or null>, <size>, <align>, <method>, ..]` (`vtable.rs`).
 pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
-    let BodyKind::Vtable {
-        concrete, entries, ..
-    } = &input.body.kind
-    else {
+    let Some(vtable) = input.body.as_vtable() else {
         return Err(decline(OpClass::Vtable, "not a vtable"));
     };
-    let table = input.table;
-    let (size, align) = match table.get(*concrete) {
-        Some(descriptor) => (
-            descriptor.layout.size.unwrap_or(0),
-            descriptor.layout.align.unwrap_or(1),
-        ),
-        None => (0, 1),
-    };
     let name_of = |id| input.interns.str(id).unwrap_or("").to_owned();
-    let slots = entries
-        .iter()
-        .map(|entry| match entry {
-            VtableEntry::Drop(None) | VtableEntry::Vacant => jsast::null(),
-            VtableEntry::Drop(Some(glue)) => jsast::id(name_of(glue.link_name)),
-            VtableEntry::Size(size) => jsast::num(*size as f64),
-            VtableEntry::Align(align) => jsast::num(*align as f64),
-            VtableEntry::Method(method) => jsast::id(name_of(method.link_name)),
-            VtableEntry::TraitVPtr(name) => jsast::id(name_of(*name)),
-        })
-        .collect();
-    let _ = (size, align);
+    let mut slots = Vec::with_capacity(vtable.methods.len() + 3);
+    slots.push(match &vtable.drop_in_place {
+        Some(glue) => jsast::id(name_of(glue.link_name)),
+        None => jsast::null(),
+    });
+    slots.push(jsast::num(vtable.size as f64));
+    slots.push(jsast::num(vtable.align.get() as f64));
+    for method in &vtable.methods {
+        slots.push(match method {
+            VtableMethod::Vacant => jsast::null(),
+            VtableMethod::Method(method) => jsast::id(name_of(method.link_name)),
+            VtableMethod::TraitVPtr(name) => jsast::id(name_of(*name)),
+        });
+    }
     let decl = jsast::const_(input.name.as_str(), jsast::array(slots));
     finish(
         input,
@@ -1545,11 +1522,17 @@ pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
 }
 
 /// A function with no blocks, for the contexts that lower a static (constants only).
-fn empty_func(input: &LowerInput<'_>) -> Func {
+fn empty_func(
+    item: rcgjs_object::jir::semantic::ItemId,
+    result: rcgjs_object::jir::types::TypeId,
+) -> Func {
     Func {
-        item: input.body.item,
-        sig: input.body.signature.clone(),
-        params: Vec::new(),
+        item,
+        sig: rcgjs_object::jir::semantic::Signature {
+            arguments: Vec::new(),
+            result,
+            abi: rcgjs_object::jir::semantic::AbiSignature::default(),
+        },
         values: IndexVec::new(),
         cells: IndexVec::new(),
         blocks: IndexVec::new(),
@@ -1573,81 +1556,91 @@ fn finish(
     immutable_slices: &HashSet<String>,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
 ) -> Result<LoweredItem, Decline> {
-    let inline_probe = !input.final_lowering && is_inline_sizing_probe();
     // A baseline item passes through the shared finished-JavaScript SROA and DCE pipeline in
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa)
-        && !super::pass_disabled("sroa")
-    {
-        let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
-        crate::profile::time("finish.sroa", || {
-            if input.final_lowering {
-                mires_jsast::sroa::optimize_jir_for_speed_tracked(
+    let (decl, sroa_changed) =
+        if input.opts.applies(OptimizerPass::Sroa) && !PassGroup::Sroa.is_disabled() {
+            let speed_priority =
+                input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
+            crate::profile::time("finish.sroa", || match input.phase {
+                LoweringPhase::Final { .. } => mires_jsast::sroa::optimize_jir_for_speed_tracked(
                     decl,
-                    input.opts.optimizer,
-                    input.opts.ecma_target,
-                    input.opts.str_repr,
+                    input.opts.optimizer_mode(),
+                    input.opts.link.ecma_target,
+                    input.opts.link.str_repr,
                     speed_priority,
-                )
-            } else {
-                mires_jsast::sroa::optimize_jir_for_probe_tracked(
-                    decl,
-                    input.opts.optimizer,
-                    input.opts.ecma_target,
-                    input.opts.str_repr,
-                    speed_priority,
-                )
-            }
-        })
-    } else {
-        (decl, false)
-    };
+                ),
+                LoweringPhase::CostTrial { .. } | LoweringPhase::InlineSizingProbe => {
+                    mires_jsast::sroa::optimize_jir_for_probe_tracked(
+                        decl,
+                        input.opts.optimizer_mode(),
+                        input.opts.link.ecma_target,
+                        input.opts.link.str_repr,
+                        speed_priority,
+                    )
+                }
+            })
+        } else {
+            (decl, false)
+        };
     let (mut decl, ast_opt_changed) = if input.opts.applies(OptimizerPass::AstDce) {
         crate::profile::time("finish.ast_opt", || {
-            mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer)
+            mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode())
         })
     } else {
         (decl, false)
     };
     if input.opts.applies(OptimizerPass::AstDce) {
-        let run_fn_opt = !super::pass_disabled("fn_opt");
-        let run_post_opt = !super::pass_disabled("post_opt");
-        if run_fn_opt
-            && (input.final_lowering || sroa_changed || (!inline_probe && ast_opt_changed))
-        {
+        let run_fn_opt = !PassGroup::FnOpt.is_disabled();
+        let run_post_opt = !PassGroup::PostOpt.is_disabled();
+        let run_post_sroa_fn_opt = match input.phase {
+            LoweringPhase::Final { .. } => true,
+            LoweringPhase::CostTrial { .. } => sroa_changed || ast_opt_changed,
+            LoweringPhase::InlineSizingProbe => sroa_changed,
+        };
+        if run_fn_opt && run_post_sroa_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
-        let is_size_profile = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
+        let is_size_profile =
+            input.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize);
         if run_post_opt {
-            if input.final_lowering {
-                let mode = if is_size_profile {
-                    super::post_opt::PostOptMode::SizeFirst
-                } else {
-                    super::post_opt::PostOptMode::SpeedFirst
-                };
-                super::post_opt::run_speed_post_opts_with_mode(&mut decl, mode, immutable_slices);
-            } else if inline_probe {
-                if sroa_changed {
-                    super::post_opt::run_inline_probe_fold_const(&mut decl);
+            match input.phase {
+                LoweringPhase::Final { .. } => {
+                    let mode = if is_size_profile {
+                        super::post_opt::PostOptMode::SizeFirst
+                    } else {
+                        super::post_opt::PostOptMode::SpeedFirst
+                    };
+                    super::post_opt::run_speed_post_opts_with_mode(
+                        &mut decl,
+                        mode,
+                        immutable_slices,
+                    );
                 }
-            } else {
-                super::post_opt::run_speed_post_opts_with_mode(
-                    &mut decl,
-                    super::post_opt::PostOptMode::Probe,
-                    immutable_slices,
-                );
+                LoweringPhase::InlineSizingProbe => {
+                    if sroa_changed {
+                        super::post_opt::run_inline_probe_fold_const(&mut decl);
+                    }
+                }
+                LoweringPhase::CostTrial { .. } => {
+                    super::post_opt::run_speed_post_opts_with_mode(
+                        &mut decl,
+                        super::post_opt::PostOptMode::Probe,
+                        immutable_slices,
+                    );
+                }
             }
         }
-        if input.final_lowering && run_fn_opt {
+        if input.phase.is_final() && run_fn_opt {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_speed_cleanup(params, body);
             }
         }
-        if run_post_opt && input.final_lowering && input.opts.is_optimized() && !is_size_profile {
+        if run_post_opt && input.phase.is_final() && input.opts.is_optimized() && !is_size_profile {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms(
                     &mut decl,
@@ -1659,21 +1652,27 @@ fn finish(
     }
     if crate::opt::witness::enabled() {
         let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
-        for spill in input.spills {
+        let spills = input.phase.spills();
+        for spill in spills {
             known_globals.insert(spill.as_str());
         }
-        if let Some(sentinel) = input.abi.and_then(|abi| abi.sentinel_err_name()) {
+        if let Some(sentinel) = input.phase.abi().and_then(ActiveAbi::sentinel_err_name) {
             known_globals.insert(sentinel.as_str());
         }
         // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
         // to `plan.params` when testing `caller_location` forwarding; final lowering and
         // `driver::prepare_apply` still strictly require `$loc` to be declared as a parameter.
-        if !input.final_lowering && input.body.signature.abi.caller_location {
+        if !input.phase.is_final()
+            && input
+                .body
+                .as_fn()
+                .is_some_and(|f| f.signature.abi.caller_location)
+        {
             known_globals.insert(super::CALLER_LOCATION_PARAM);
         }
         let cfg = super::verify_ast::VerifyConfig {
-            spills: input.spills,
-            spills_exact: input.abi.is_some() || !input.spills.is_empty(),
+            spills,
+            spills_exact: input.phase.abi().is_some(),
             known_globals,
         };
         if let Err(errors) = super::verify_ast::verify_decl(&decl, &cfg) {
@@ -1713,7 +1712,7 @@ fn finish(
         .to_owned();
     let mut names = vec![(input.name.as_str().to_owned(), debug_path)];
     names.extend(originals);
-    let loc = if input.opts.source_map {
+    let loc = if input.opts.link.source_map {
         input
             .origins
             .and_then(|origins| origins.root)
@@ -1816,13 +1815,12 @@ mod tests {
     use rcgjs_object::jir::interns::{Interns, SigId};
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::semantic::{
-        AbiSignature, Body, CallSemantic, Callee, DefinitionId, DirectItemRef, ItemId, Signature,
+        AbiSignature, Body, CallSemantic, DefinitionId, DirectItemRef, ItemId, Signature,
         StandardOperation, TypeId,
     };
     use rcgjs_object::jir::summary::ItemSummary;
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TransparentField,
-        TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
+        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, TransparentField, TypeDescriptor, TypeKind,
     };
     use rcgjs_object::opts::Opts;
 
@@ -1853,7 +1851,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -1874,13 +1871,7 @@ mod tests {
                 id: UNIT,
                 name: None,
                 kind: TypeKind::Tuple(Vec::new()),
-                layout: LayoutFacts {
-                    sized: true,
-                    zst: true,
-                    one_zst: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::zst(),
                 js: base_js(UNIT),
             });
             interns.intern_type(TypeDescriptor {
@@ -1888,15 +1879,9 @@ mod tests {
                 name: None,
                 kind: TypeKind::Integer {
                     signed: true,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(4),
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
                 js: base_js(INNER_I32),
             });
             interns.intern_type(elem_desc);
@@ -1904,11 +1889,7 @@ mod tests {
                 id: SLICE,
                 name: None,
                 kind: TypeKind::Slice(ELEM),
-                layout: LayoutFacts {
-                    sized: false,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(false),
                 js: base_js(SLICE),
             });
             interns.intern_type(TypeDescriptor {
@@ -1918,11 +1899,7 @@ mod tests {
                     pointee: SLICE,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: base_js(MUT_SLICE),
             });
             let fn_kind = match cmp_kind {
@@ -1940,13 +1917,11 @@ mod tests {
                 id: CMP_FN,
                 name: None,
                 kind: fn_kind,
-                layout: LayoutFacts {
-                    sized: true,
-                    zst: cmp_zst,
-                    one_zst: cmp_zst,
-                    ..LayoutFacts::default()
+                layout: if cmp_zst {
+                    LayoutFacts::zst()
+                } else {
+                    LayoutFacts::unknown(true)
                 },
-                meta: TypeMeta::default(),
                 js: base_js(CMP_FN),
             });
             interns.intern_type(TypeDescriptor {
@@ -1956,11 +1931,7 @@ mod tests {
                     pointee: CMP_FN,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: base_js(MUT_CMP_FN),
             });
 
@@ -1993,15 +1964,13 @@ mod tests {
             b.effect(
                 entry,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: crate::jir::repr::RCallee::Direct {
                         item: sort_cmp_item,
                         link_name: sort_cmp_str,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
-                    host: None,
                 },
                 OriginId(0),
             );
@@ -2013,8 +1982,7 @@ mod tests {
                 cmp_item,
                 ItemEntry {
                     name: cmp_link.to_owned(),
-                    params: 2,
-                    abi_known: true,
+                    params: Some(2),
                     result: None,
                     arguments: Vec::new(),
                     caller_location: false,
@@ -2025,40 +1993,15 @@ mod tests {
                 },
             );
             let name = JsName::new("test_sort".to_owned());
-            let summary = ItemSummary {
-                key: rcgjs_object::jir::summary::SemanticKey {
-                    link_name: name.as_str().to_owned(),
-                    item: Some(sort_item),
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: rcgjs_object::jir::summary::Availability::Available,
-                deps: Vec::new(),
-                abi: Some(sig.abi),
-                physical: None,
-                kind: rcgjs_object::object::ItemKind::Fn,
-                linkage: rcgjs_object::item::Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: rcgjs_object::object::BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: rcgjs_object::jir::summary::ItemClass::default(),
-            };
-            let body = Body {
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sig.abi));
+            let body = Body::Function(rcgjs_object::jir::semantic::FnBody {
                 item: sort_item,
                 signature: sig,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Standard(StandardOperation::SliceSort),
-            };
+            });
             let opts = Opts::default();
             let drop_glue = DropGlueIndex::default();
             let vtables = VtableIndex::default();
@@ -2074,15 +2017,15 @@ mod tests {
                 items: &items,
                 drop_glue: &drop_glue,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: true,
+                phase: LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
                 call_retargets: &call_retargets,
-                bigints: None,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
@@ -2103,18 +2046,18 @@ mod tests {
             sig: SigId(0),
             instance: None,
         };
-        let int_desc = |signed, bits| TypeDescriptor {
-            id: ELEM,
-            name: None,
-            kind: TypeKind::Integer { signed, bits },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(u64::from(bits / 8)),
-                align: Some(u64::from(bits / 8)),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
-            js: base_js(ELEM),
+        let int_desc = |signed, bits: u32| {
+            let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+            TypeDescriptor {
+                id: ELEM,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(
+                    u64::from(width.bytes()),
+                    std::num::NonZeroU64::new(u64::from(width.bytes())).unwrap(),
+                ),
+                js: base_js(ELEM),
+            }
         };
 
         // Positive: all 8/16/32-bit signed and unsigned integer slices with core PartialOrd::lt.
@@ -2177,14 +2120,8 @@ mod tests {
         let f64_desc = TypeDescriptor {
             id: ELEM,
             name: None,
-            kind: TypeKind::Float { bits: 64 },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(8),
-                align: Some(8),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            kind: TypeKind::Float(rcgjs_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
             js: base_js(ELEM),
         };
         let js_f64 = run_case(
@@ -2224,28 +2161,17 @@ mod tests {
                     local_hash: 77,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
                     name: rcgjs_object::jir::interns::StrId(0),
-                    logical_discr: 0,
-                    physical_tag: None,
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Index(0),
                         ty: INNER_I32,
                         offset: 0,
                     }],
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(4),
-                align: Some(4),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 transparent: Some(TransparentField {
                     field: 0,
@@ -2345,7 +2271,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2372,24 +2297,14 @@ mod tests {
                 id: UNIT,
                 name: None,
                 kind: TypeKind::Tuple(Vec::new()),
-                layout: LayoutFacts {
-                    sized: true,
-                    zst: true,
-                    one_zst: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::zst(),
                 js: base_js(UNIT, false),
             });
             interns.intern_type(TypeDescriptor {
                 id: STR_TY,
                 name: None,
                 kind: TypeKind::Str,
-                layout: LayoutFacts {
-                    sized: false,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(false),
                 js: base_js(STR_TY, false),
             });
             interns.intern_type(TypeDescriptor {
@@ -2401,26 +2316,17 @@ mod tests {
                         local_hash: 91,
                     },
                     args: Vec::new(),
-                    form: NominalForm::Struct,
-                    variants: vec![VariantDescriptor {
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
                         name: rcgjs_object::jir::interns::StrId(0),
-                        logical_discr: 0,
-                        physical_tag: None,
                         fields: vec![FieldDescriptor {
                             key: FieldKey::Index(0),
                             ty: STR_TY,
                             offset: 0,
                         }],
-                        result_ok: false,
-                        saved_local_keys: Vec::new(),
-                    }],
-                    niche: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
                 },
-                layout: LayoutFacts {
-                    sized: false,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(false),
                 js: JsFacts {
                     transparent: Some(TransparentField {
                         field: 0,
@@ -2439,20 +2345,16 @@ mod tests {
                         local_hash: 92,
                     },
                     args: Vec::new(),
-                    form: NominalForm::Struct,
-                    variants: Vec::new(),
-                    niche: None,
+                    kind: rcgjs_object::jir::types::AdtKind::Struct {
+                        name: rcgjs_object::jir::StrId(0),
+                        fields: Vec::new(),
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta {
+                        candidate: RepresentationCandidate::String,
+                        ..Default::default()
+                    },
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(24),
-                    align: Some(8),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta {
-                    candidate: RepresentationCandidate::String,
-                    ..TypeMeta::default()
-                },
+                layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
                 js: base_js(INNER_STRING, true),
             });
             interns.intern_type(elem_desc);
@@ -2460,11 +2362,7 @@ mod tests {
                 id: SLICE,
                 name: None,
                 kind: TypeKind::Slice(ELEM),
-                layout: LayoutFacts {
-                    sized: false,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(false),
                 js: base_js(SLICE, false),
             });
             interns.intern_type(TypeDescriptor {
@@ -2474,11 +2372,7 @@ mod tests {
                     pointee: SLICE,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: base_js(MUT_SLICE, false),
             });
 
@@ -2509,13 +2403,7 @@ mod tests {
                 id: CMP_FN,
                 name: None,
                 kind: cmp_kind,
-                layout: LayoutFacts {
-                    sized: true,
-                    zst: true,
-                    one_zst: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::zst(),
                 js: base_js(CMP_FN, false),
             });
             interns.intern_type(TypeDescriptor {
@@ -2525,11 +2413,7 @@ mod tests {
                     pointee: CMP_FN,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: base_js(MUT_CMP_FN, false),
             });
 
@@ -2562,15 +2446,13 @@ mod tests {
             b.effect(
                 entry,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: crate::jir::repr::RCallee::Direct {
                         item: sort_cmp_item,
                         link_name: sort_cmp_str,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
-                    host: None,
                 },
                 OriginId(0),
             );
@@ -2582,8 +2464,7 @@ mod tests {
                 cmp_item,
                 ItemEntry {
                     name: cmp_link.to_owned(),
-                    params: 2,
-                    abi_known: true,
+                    params: Some(2),
                     result: None,
                     arguments: Vec::new(),
                     caller_location: false,
@@ -2594,44 +2475,19 @@ mod tests {
                 },
             );
             let name = JsName::new("test_sort".to_owned());
-            let summary = ItemSummary {
-                key: rcgjs_object::jir::summary::SemanticKey {
-                    link_name: name.as_str().to_owned(),
-                    item: Some(sort_item),
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: rcgjs_object::jir::summary::Availability::Available,
-                deps: Vec::new(),
-                abi: Some(sig.abi),
-                physical: None,
-                kind: rcgjs_object::object::ItemKind::Fn,
-                linkage: rcgjs_object::item::Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: rcgjs_object::object::BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: rcgjs_object::jir::summary::ItemClass::default(),
-            };
-            let body = Body {
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sig.abi));
+            let body = Body::Function(rcgjs_object::jir::semantic::FnBody {
                 item: sort_item,
                 signature: sig,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Standard(StandardOperation::SliceSort),
-            };
-            let opts = Opts {
+            });
+            let opts = Opts::from_link(crate::opts::LinkOpts {
                 str_repr: cfg.str_repr,
-                ..Opts::default()
-            };
+                ..crate::opts::LinkOpts::default()
+            });
             let mut heap_plan = crate::analysis::heap::DEFAULT_HEAP_PLAN.clone();
             heap_plan.native_string_enabled = cfg.native_string;
             let drop_glue = DropGlueIndex::default();
@@ -2648,15 +2504,15 @@ mod tests {
                 items: &items,
                 drop_glue: &drop_glue,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: true,
+                phase: LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
                 call_retargets: &call_retargets,
-                bigints: None,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: Some(&heap_plan),
                 nested_clone: NestedClone::default(),
-                fat_str: cfg.fat_str,
+                str_repr: crate::lower::StrWireRepr::from_opts_and_fat(&opts, cfg.fat_str),
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)
@@ -2672,13 +2528,7 @@ mod tests {
                 pointee,
                 mutable: false,
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(16),
-                align: Some(8),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
             js: base_js(ELEM, false),
         };
         let string_desc = |candidate| TypeDescriptor {
@@ -2690,20 +2540,16 @@ mod tests {
                     local_hash: 93,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: Vec::new(),
-                niche: None,
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    candidate,
+                    ..Default::default()
+                },
             },
-            layout: LayoutFacts {
-                sized: true,
-                size: Some(24),
-                align: Some(8),
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta {
-                candidate,
-                ..TypeMeta::default()
-            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
             js: base_js(ELEM, true),
         };
 
@@ -2858,7 +2704,7 @@ mod tests {
     )]
     fn monomorphized_direct_slice_sort_respects_opt_mode_and_indirect() {
         use crate::lower::NestedClone;
-        use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta};
+        use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
         use rcgjs_object::opts::{OptimizerMode, Opts};
 
         let base_js = |id| JsFacts {
@@ -2870,7 +2716,6 @@ mod tests {
             peeled: id,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -2891,15 +2736,7 @@ mod tests {
                 id: UNIT,
                 name: None,
                 kind: TypeKind::Tuple(Vec::new()),
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(0),
-                    align: Some(1),
-                    zst: true,
-                    one_zst: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::zst(),
                 js: base_js(UNIT),
             });
             interns.intern_type(TypeDescriptor {
@@ -2907,15 +2744,9 @@ mod tests {
                 name: None,
                 kind: TypeKind::Integer {
                     signed: false,
-                    bits: 32,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(4),
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
                 js: JsFacts {
                     is_indirect,
                     ..base_js(ELEM)
@@ -2925,13 +2756,7 @@ mod tests {
                 id: SLICE,
                 name: None,
                 kind: TypeKind::Slice(ELEM),
-                layout: LayoutFacts {
-                    sized: false,
-                    size: None,
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
                 js: base_js(SLICE),
             });
             interns.intern_type(TypeDescriptor {
@@ -2941,13 +2766,7 @@ mod tests {
                     pointee: SLICE,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(8),
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
                 js: base_js(MUT_SLICE),
             });
             interns.intern_type(TypeDescriptor {
@@ -2961,13 +2780,7 @@ mod tests {
                     upvars: Vec::new(),
                     fn_pointer_shim: None,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(4),
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
                 js: base_js(CMP_FN),
             });
             interns.intern_type(TypeDescriptor {
@@ -2977,13 +2790,7 @@ mod tests {
                     pointee: CMP_FN,
                     mutable: true,
                 },
-                layout: LayoutFacts {
-                    sized: true,
-                    size: Some(4),
-                    align: Some(4),
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
                 js: base_js(MUT_CMP_FN),
             });
 
@@ -3016,15 +2823,13 @@ mod tests {
             b.effect(
                 entry,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: crate::jir::repr::RCallee::Direct {
                         item: sort_cmp_item,
                         link_name: sort_cmp_str,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
-                    host: None,
                 },
                 OriginId(0),
             );
@@ -3036,8 +2841,7 @@ mod tests {
                 sort_cmp_item,
                 ItemEntry {
                     name: "custom_direct_cmp".to_owned(),
-                    params: 3,
-                    abi_known: true,
+                    params: Some(3),
                     result: None,
                     arguments: Vec::new(),
                     caller_location: false,
@@ -3048,44 +2852,23 @@ mod tests {
                 },
             );
             let name = JsName::new("test_direct_sort".to_owned());
-            let summary = ItemSummary {
-                key: rcgjs_object::jir::summary::SemanticKey {
-                    link_name: name.as_str().to_owned(),
-                    item: Some(sort_item),
-                },
-                body_hash: None,
-                semantic_hash: None,
-                availability: rcgjs_object::jir::summary::Availability::Available,
-                deps: Vec::new(),
-                abi: Some(sig.abi),
-                physical: None,
-                kind: rcgjs_object::object::ItemKind::Fn,
-                linkage: rcgjs_object::item::Linkage::internal(),
-                order: None,
-                dts: false,
-                fallback: rcgjs_object::object::BlobRef {
-                    offset: 0,
-                    clen: 0,
-                    ulen: 0,
-                },
-                body: None,
-                origin: None,
-                estimated_bytes: 0,
-                class: rcgjs_object::jir::summary::ItemClass::default(),
-            };
-            let body = Body {
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sig.abi));
+            let body = Body::Function(rcgjs_object::jir::semantic::FnBody {
                 item: sort_item,
                 signature: sig,
-                kind: BodyKind::Function {
-                    locals: IndexVec::new(),
-                    blocks: IndexVec::new(),
-                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
                 semantic: BodySemantic::Standard(StandardOperation::SliceSort),
-            };
-            let opts = Opts {
-                optimizer,
-                ..Opts::default()
-            };
+            });
+            let opts = Opts::from_link(crate::opts::LinkOpts {
+                optimizer: if optimizer == OptimizerMode::On {
+                    crate::opts::OptimizerConfig::on()
+                } else {
+                    crate::opts::OptimizerConfig::default()
+                },
+                ..crate::opts::LinkOpts::default()
+            });
             let drop_glue = DropGlueIndex::default();
             let vtables = VtableIndex::default();
             let call_retargets = CallRetargets::default();
@@ -3100,15 +2883,15 @@ mod tests {
                 items: &items,
                 drop_glue: &drop_glue,
                 vtables: &vtables,
-                spills: &[],
-                abi: None,
-                final_lowering: true,
+                phase: LoweringPhase::Final {
+                    abi: None,
+                    bigints: None,
+                },
                 call_retargets: &call_retargets,
-                bigints: None,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                 heap: None,
                 nested_clone: NestedClone::default(),
-                fat_str: false,
+                str_repr: crate::lower::StrWireRepr::from_opts(&opts),
                 track_panic_unwind: false,
             };
             let lowered = try_lower_slice_sort(&input, &func, None)

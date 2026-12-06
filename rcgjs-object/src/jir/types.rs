@@ -12,9 +12,12 @@
 //! `Body::verify` the body's.
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroU64;
 
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::index_vec::{Idx, IndexVec};
 
 use super::interns::{InternPool, SigId, StrId};
 use super::semantic::DefinitionId;
@@ -24,8 +27,9 @@ use super::verify::VerifyError;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct TypeId(pub u128);
 
-/// One type: its structure, its layout, the facts the v1 optimizer keyed on, and the JavaScript
-/// representation facts the lowering keys on.
+/// One type: its structure, its layout, and the JavaScript representation facts the lowering keys
+/// on. Nominal ADT metadata lives strictly inside [`TypeKind::Adt`] so primitives, slices, arrays,
+/// pointers, tuples, closures, and coroutines never carry dead ADT-only metadata.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TypeDescriptor {
     pub id: TypeId,
@@ -38,8 +42,337 @@ pub struct TypeDescriptor {
     pub name: Option<StrId>,
     pub kind: TypeKind,
     pub layout: LayoutFacts,
-    pub meta: TypeMeta,
     pub js: JsFacts,
+}
+
+impl TypeDescriptor {
+    /// Nominal ADT metadata when this descriptor is a [`TypeKind::Adt`].
+    #[must_use]
+    pub const fn adt_meta(&self) -> Option<&AdtMeta> {
+        match &self.kind {
+            TypeKind::Adt { meta, .. } => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// Mutable nominal ADT metadata when this descriptor is a [`TypeKind::Adt`].
+    pub fn adt_meta_mut(&mut self) -> Option<&mut AdtMeta> {
+        match &mut self.kind {
+            TypeKind::Adt { meta, .. } => Some(meta),
+            _ => None,
+        }
+    }
+
+    /// The representation candidate tag (`None` for non-ADT types).
+    #[must_use]
+    pub const fn candidate(&self) -> RepresentationCandidate {
+        match self.adt_meta() {
+            Some(meta) => meta.candidate,
+            None => RepresentationCandidate::None,
+        }
+    }
+
+    /// The nominal ABI (`NominalAbi::Rust` for non-ADT types).
+    #[must_use]
+    pub const fn abi(&self) -> NominalAbi {
+        match self.adt_meta() {
+            Some(meta) => meta.abi,
+            None => NominalAbi::Rust,
+        }
+    }
+
+    /// The pinned host boundary classification (`PinnedBoundary::None` for non-ADT types).
+    #[must_use]
+    pub const fn boundary(&self) -> PinnedBoundary {
+        match self.adt_meta() {
+            Some(meta) => meta.boundary,
+            None => PinnedBoundary::None,
+        }
+    }
+
+    /// The allocator identity (`AllocatorIdentity::NotApplicable` for non-ADT types).
+    #[must_use]
+    pub const fn allocator(&self) -> AllocatorIdentity {
+        match self.adt_meta() {
+            Some(meta) => meta.allocator,
+            None => AllocatorIdentity::NotApplicable,
+        }
+    }
+
+    /// The standard iterator identity (`IteratorIdentity::None` for non-ADT types).
+    #[must_use]
+    pub const fn iterator(&self) -> IteratorIdentity {
+        match self.adt_meta() {
+            Some(meta) => meta.iterator,
+            None => IteratorIdentity::None,
+        }
+    }
+
+    /// The canonical JS↔Rust boundary kind (`BoundaryKind::None` for non-ADT types).
+    #[must_use]
+    pub const fn boundary_kind(&self) -> BoundaryKind {
+        match self.adt_meta() {
+            Some(meta) => meta.boundary_kind,
+            None => BoundaryKind::None,
+        }
+    }
+
+    /// Optional custom JavaScript discriminant property name for tagged enums
+    /// (`#[js_export(tag = "kind")]` / `EXPORT_TAG_CONST_NAME`). Always `None` for non-enums.
+    #[must_use]
+    pub const fn tag_key(&self) -> Option<StrId> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Enum { tag_key, .. },
+                ..
+            } => *tag_key,
+            _ => None,
+        }
+    }
+
+    /// The short Rust name of a struct or union ADT, if this descriptor is one.
+    #[must_use]
+    pub const fn adt_name(&self) -> Option<StrId> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { name, .. } | AdtKind::Union { name, .. },
+                ..
+            } => Some(*name),
+            _ => None,
+        }
+    }
+
+    /// Declared fields of a struct ADT, if this descriptor is one.
+    #[must_use]
+    pub fn struct_fields(&self) -> Option<&[FieldDescriptor]> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// Declared fields of a struct or union ADT, if this descriptor is one.
+    #[must_use]
+    pub fn adt_fields(&self) -> Option<&[FieldDescriptor]> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+                ..
+            } => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// Enum variants if this descriptor is an [`AdtKind::Enum`].
+    #[must_use]
+    pub fn enum_variants(&self) -> Option<&[VariantDescriptor]> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => Some(variants),
+            _ => None,
+        }
+    }
+
+    /// Physical tag layout if this descriptor is an [`AdtKind::Enum`].
+    #[must_use]
+    pub const fn enum_tag_layout(&self) -> Option<&EnumTagLayout> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Enum { tag_layout, .. },
+                ..
+            } => Some(tag_layout),
+            _ => None,
+        }
+    }
+
+    /// Index of the canonical `Result::Ok` lang-item variant if this descriptor is `Result`.
+    #[must_use]
+    pub const fn result_ok_variant(&self) -> Option<u32> {
+        match &self.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Enum {
+                    result_ok_variant, ..
+                },
+                ..
+            } => *result_ok_variant,
+            _ => None,
+        }
+    }
+}
+
+/// Width of a Rust integer type or direct physical enum tag.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum IntWidth {
+    /// Append-only: postcard serializes this enum by index.
+    W8,
+    W16,
+    W32,
+    W64,
+    W128,
+}
+
+impl IntWidth {
+    /// Converts a bit width (`8`, `16`, `32`, `64`, or `128`) into an [`IntWidth`].
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        match bits {
+            8 => Some(Self::W8),
+            16 => Some(Self::W16),
+            32 => Some(Self::W32),
+            64 => Some(Self::W64),
+            128 => Some(Self::W128),
+            _ => None,
+        }
+    }
+
+    /// Converts a byte width (`1`, `2`, `4`, `8`, or `16`) into an [`IntWidth`].
+    #[must_use]
+    pub const fn from_bytes(bytes: u8) -> Option<Self> {
+        match bytes {
+            1 => Some(Self::W8),
+            2 => Some(Self::W16),
+            4 => Some(Self::W32),
+            8 => Some(Self::W64),
+            16 => Some(Self::W128),
+            _ => None,
+        }
+    }
+
+    /// Bit width (`8`, `16`, `32`, `64`, or `128`).
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::W8 => 8,
+            Self::W16 => 16,
+            Self::W32 => 32,
+            Self::W64 => 64,
+            Self::W128 => 128,
+        }
+    }
+
+    /// Byte width (`1`, `2`, `4`, `8`, or `16`).
+    #[must_use]
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::W8 => 1,
+            Self::W16 => 2,
+            Self::W32 => 4,
+            Self::W64 => 8,
+            Self::W128 => 16,
+        }
+    }
+
+    /// JavaScript representation of integers of this width: [`IntRepr::Number`] for `<= 32` bits
+    /// and [`IntRepr::BigInt`] for `64`/`128` bits.
+    #[must_use]
+    pub const fn int_repr(self) -> IntRepr {
+        match self {
+            Self::W8 | Self::W16 | Self::W32 => IntRepr::Number,
+            Self::W64 | Self::W128 => IntRepr::BigInt,
+        }
+    }
+
+    /// Truncates `raw` to the low `self.bits()` bits.
+    #[must_use]
+    pub const fn truncate(self, raw: u128) -> u128 {
+        match self {
+            Self::W8 => raw & 0xff,
+            Self::W16 => raw & 0xffff,
+            Self::W32 => raw & 0xffff_ffff,
+            Self::W64 => raw & 0xffff_ffff_ffff_ffff,
+            Self::W128 => raw,
+        }
+    }
+
+    /// Wraps `value` into the signed or unsigned range of `self`.
+    #[must_use]
+    pub const fn normalize(self, value: i128, signed: bool) -> i128 {
+        if matches!(self, Self::W128) {
+            return value;
+        }
+        let bits = self.bits();
+        let truncated = self.truncate(value as u128);
+        if signed && truncated & (1_u128 << (bits - 1)) != 0 {
+            (truncated | !((1_u128 << bits) - 1)) as i128
+        } else {
+            truncated as i128
+        }
+    }
+
+    /// Exact inclusive range of an integer of width `self` and signedness `signed`.
+    #[must_use]
+    pub const fn range(self, signed: bool) -> IntRange {
+        match (signed, self) {
+            (true, Self::W8) => IntRange::Signed(i8::MIN as i128, i8::MAX as i128),
+            (true, Self::W16) => IntRange::Signed(i16::MIN as i128, i16::MAX as i128),
+            (true, Self::W32) => IntRange::Signed(i32::MIN as i128, i32::MAX as i128),
+            (true, Self::W64) => IntRange::Signed(i64::MIN as i128, i64::MAX as i128),
+            (true, Self::W128) => IntRange::Signed(i128::MIN, i128::MAX),
+            (false, Self::W8) => IntRange::Unsigned(0, u8::MAX as u128),
+            (false, Self::W16) => IntRange::Unsigned(0, u16::MAX as u128),
+            (false, Self::W32) => IntRange::Unsigned(0, u32::MAX as u128),
+            (false, Self::W64) => IntRange::Unsigned(0, u64::MAX as u128),
+            (false, Self::W128) => IntRange::Unsigned(0, u128::MAX),
+        }
+    }
+}
+
+/// Exact inclusive value range of a fixed-width Rust integer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntRange {
+    Signed(i128, i128),
+    Unsigned(u128, u128),
+}
+
+/// Width of a Rust floating-point type.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum FloatWidth {
+    /// Append-only: postcard serializes this enum by index.
+    F16,
+    F32,
+    F64,
+    F128,
+}
+
+impl FloatWidth {
+    /// Converts a bit width (`16`, `32`, `64`, or `128`) into a [`FloatWidth`].
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        match bits {
+            16 => Some(Self::F16),
+            32 => Some(Self::F32),
+            64 => Some(Self::F64),
+            128 => Some(Self::F128),
+            _ => None,
+        }
+    }
+
+    /// Bit width (`16`, `32`, `64`, or `128`).
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::F16 => 16,
+            Self::F32 => 32,
+            Self::F64 => 64,
+            Self::F128 => 128,
+        }
+    }
+
+    /// Byte width (`2`, `4`, `8`, or `16`).
+    #[must_use]
+    pub const fn bytes(self) -> u8 {
+        match self {
+            Self::F16 => 2,
+            Self::F32 => 4,
+            Self::F64 => 8,
+            Self::F128 => 16,
+        }
+    }
 }
 
 /// The structure of a type. Mirrors `ty::TyKind` after monomorphization and normalization.
@@ -50,12 +383,11 @@ pub enum TypeKind {
     Char,
     Integer {
         signed: bool,
-        /// `isize`/`usize` report the target's pointer width (32 on `wasm32-unknown-unknown`).
-        bits: u32,
+        /// `isize`/`usize` report the target's pointer width ([`IntWidth::W32`] on
+        /// `wasm32-unknown-unknown`).
+        width: IntWidth,
     },
-    Float {
-        bits: u32,
-    },
+    Float(FloatWidth),
     Str,
     Never,
     Tuple(Vec<TypeId>),
@@ -72,17 +404,13 @@ pub enum TypeKind {
         pointee: TypeId,
         mutable: bool,
     },
-    /// A struct, enum, or union. Replaces v1's `Nominal { kind: Adt, .. }`.
+    /// A struct, enum, union, or opaque nominal ADT.
     Adt {
         def: DefinitionId,
         /// Type arguments only, in declaration order (lifetimes and consts are dropped).
         args: Vec<TypeId>,
-        form: NominalForm,
-        /// One per variant in declaration order; exactly one for a struct or union.
-        variants: Vec<VariantDescriptor>,
-        /// The niche encoding of an enum whose layout has one; `None` for direct-tag,
-        /// single-variant, uninhabited, and non-enum layouts.
-        niche: Option<Niche>,
+        kind: AdtKind,
+        meta: AdtMeta,
     },
     /// The pattern is representationally its base type (`value::peel_pattern`).
     Pattern(TypeId),
@@ -122,25 +450,8 @@ pub enum TypeKind {
         fn_pointer_shim: Option<super::semantic::DirectItemRef>,
     },
     /// A coroutine after `StateTransform`, which is an enum in everything but `TyKind`: its
-    /// states are variants and its saved locals are per-variant fields (`EnumRepr::State`).
-    Coroutine {
-        def: DefinitionId,
-        /// The layout prefix: captured values, exactly a closure's, keyed by index.
-        upvars: Vec<TypeId>,
-        /// Every `CoroutineSavedLocal` the layout names, `(saved local index, type)`, sorted by
-        /// index. Storage of a saved local is SHARED between the states that hold it, so its
-        /// identity is this index and never a per-state field position.
-        saved_locals: Vec<(u32, TypeId)>,
-        /// Per state (variant), the saved locals it holds, by index into `saved_locals`, in the
-        /// state's field order. `states.len()` is the number of variants; the three fixed states
-        /// (unresumed, returned, poisoned) are included.
-        states: Vec<Vec<u32>>,
-        /// The same states as variant descriptors, one per entry of `states`, with each field
-        /// keyed `$s{saved local index}` (`FieldKey::Name`) and `saved_local_keys` holding those
-        /// keys. Redundant with `states` by construction (verified) and kept so a field
-        /// projection resolves without formatting a key at lowering time.
-        variants: Vec<VariantDescriptor>,
-    },
+    /// states are variants and its saved locals are per-variant fields ([`WireEnumRepr::State`]).
+    Coroutine(CoroutineDesc),
     CoroutineClosure {
         def: DefinitionId,
         upvars: Vec<TypeId>,
@@ -149,39 +460,154 @@ pub enum TypeKind {
     Foreign(DefinitionId),
 }
 
-/// The Rust nominal form of an [`TypeKind::Adt`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum NominalForm {
+/// The Rust nominal structure of a [`TypeKind::Adt`].
+///
+/// Separates struct, union, enum, and opaque ADTs at the type level so enum-only metadata
+/// (`variants`, `tag_layout`, `result_ok_variant`, `tag_key`) can never attach to a struct/union
+/// and structs/unions can never hold multiple variants.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum AdtKind {
     /// Append-only: postcard serializes this enum by index.
+    Struct {
+        /// The struct's short Rust name (what rustc names its single variant).
+        name: StrId,
+        /// Fields in declaration order, each with the key the JavaScript object holds it under.
+        fields: Vec<FieldDescriptor>,
+    },
+    Union {
+        /// The union's short Rust name.
+        name: StrId,
+        /// Fields in declaration order, each with the key the JavaScript object holds it under.
+        fields: Vec<FieldDescriptor>,
+    },
+    Enum {
+        /// Variants in declaration order.
+        variants: Vec<VariantDescriptor>,
+        /// Physical tag encoding in Rust memory layout (`None`, `Direct`, or `Niche`).
+        tag_layout: EnumTagLayout,
+        /// Index of the canonical `Result::Ok` lang-item variant, if this enum is `Result`.
+        result_ok_variant: Option<u32>,
+        /// Optional custom JavaScript discriminant property name for tagged enums
+        /// (`#[js_export(tag = "kind")]` / `EXPORT_TAG_CONST_NAME`). `None` uses the default
+        /// `"TAG"`.
+        tag_key: Option<StrId>,
+    },
+    /// An opaque nominal ADT whose fields/variants are not described further.
     Opaque,
-    Struct,
-    Enum,
-    Union,
 }
 
-/// One variant of an ADT, or one state of a coroutine.
+/// Physical tag layout of an [`AdtKind::Enum`] from `tcx.layout_of`.
+///
+/// Makes mixed physical direct-tag facts across variants, out-of-range tag byte widths, and
+/// simultaneous direct + niche tags unrepresentable at compile time.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EnumTagLayout {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// Single-variant, uninhabited, or no computable layout: no physical tag is stored.
+    #[default]
+    None,
+    /// Direct physical tag of uniform width stored in memory. Each variant's physical tag bits
+    /// are `width.truncate(variant.logical_discr as u128)`.
+    Direct(IntWidth),
+    /// Niche tag encoding inside an untagged variant's scalar field.
+    Niche(Niche),
+}
+
+impl EnumTagLayout {
+    /// Returns the uniform direct tag width, if this enum uses a direct physical tag.
+    #[must_use]
+    pub const fn direct_width(&self) -> Option<IntWidth> {
+        match self {
+            Self::Direct(width) => Some(*width),
+            Self::None | Self::Niche(_) => None,
+        }
+    }
+
+    /// Returns the truncated physical direct-tag bit pattern for a variant with `logical_discr`,
+    /// or `None` for untagged/niche layouts.
+    #[must_use]
+    pub const fn direct_bits(&self, logical_discr: i128) -> Option<u128> {
+        match self {
+            Self::Direct(width) => Some(width.truncate(logical_discr as u128)),
+            Self::None | Self::Niche(_) => None,
+        }
+    }
+
+    /// Returns the niche facts when this enum uses a niche encoding.
+    #[must_use]
+    pub const fn niche(&self) -> Option<&Niche> {
+        match self {
+            Self::Niche(niche) => Some(niche),
+            Self::None | Self::Direct(_) => None,
+        }
+    }
+
+    /// Whether this enum has neither a physical direct tag nor a niche encoding (`Variants::Single`,
+    /// uninhabited, or no layout).
+    #[must_use]
+    pub const fn is_untagged(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+/// One variant of an [`AdtKind::Enum`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VariantDescriptor {
-    /// The variant's Rust name; the JavaScript tag literal of an [`EnumRepr::Tag`] enum. For a
-    /// struct or union's one variant it is what rustc names that variant (the type's own name);
-    /// empty for a coroutine state (states have no names).
+    /// The variant's Rust name; the JavaScript tag literal of a tagged enum.
     pub name: StrId,
     /// Fields in declaration order, each with the key the JavaScript object holds it under.
     pub fields: Vec<FieldDescriptor>,
     /// The discriminant `discriminant_for_variant` reports, re-signed through the enum's repr
-    /// type: what `E::A as i32` and `mem::discriminant` observe. `0` for non-enums.
+    /// type: what `E::A as i32` and `mem::discriminant` observe.
     pub logical_discr: i128,
-    /// The exact bit pattern in this variant's physical direct tag, when the layout stores one.
-    ///
-    /// All variants are `None` for niche, single-variant, and uninhabited layouts.
-    pub physical_tag: Option<NominalDiscriminant>,
-    /// Whether rustc identifies this variant as the canonical `Result::Ok` language item.
-    pub result_ok: bool,
-    /// For a coroutine state, the `$s{n}` key of each field, in field order; empty otherwise.
-    pub saved_local_keys: Vec<StrId>,
 }
 
-/// One field of a variant, tuple, array, or closure environment.
+/// Dense index into [`CoroutineDesc::saved_locals`].
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SavedLocalId(pub u32);
+
+impl Idx for SavedLocalId {
+    fn new(idx: usize) -> Self {
+        Self(u32::try_from(idx).expect("SavedLocalId overflows u32"))
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// One saved local slot shared across states of a [`CoroutineDesc`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SavedLocal {
+    /// Interned JavaScript property key (`"$s{id}"`) under which this saved local is stored on
+    /// the coroutine object, stored once per saved local so projections never format keys at
+    /// lowering time.
+    pub key: StrId,
+    /// Monomorphic Rust type of the saved local.
+    pub ty: TypeId,
+}
+
+/// Single-source descriptor of a coroutine after `StateTransform`.
+///
+/// Replaces the 4 redundant parallel arrays (`saved_locals`, `states`, `variants`,
+/// `saved_local_keys`), making state/variant/field-type disagreement unrepresentable by
+/// construction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CoroutineDesc {
+    pub def: DefinitionId,
+    /// The layout prefix: captured values, exactly a closure's, keyed by index.
+    pub upvars: Vec<TypeId>,
+    /// Every `CoroutineSavedLocal` the layout names, indexed by [`SavedLocalId`]. Storage of a
+    /// saved local is SHARED between the states that hold it, so its identity is this index and
+    /// never a per-state field position.
+    pub saved_locals: IndexVec<SavedLocalId, SavedLocal>,
+    /// Per state (variant), the saved locals it holds in state field order. `states.len()` is the
+    /// number of states; the three fixed states (unresumed, returned, poisoned) are included.
+    pub states: Vec<Vec<SavedLocalId>>,
+}
+
+/// One field of a struct, union, enum variant, tuple, array, or closure environment.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FieldDescriptor {
     pub key: FieldKey,
@@ -209,24 +635,6 @@ pub enum FieldKey {
     Transparent,
 }
 
-/// The exact bits of a physical direct tag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct NominalDiscriminant {
-    pub bits: u128,
-    pub bytes: u8,
-}
-
-impl NominalDiscriminant {
-    /// Whether the bits fit the tag's width.
-    pub fn is_valid(self) -> bool {
-        match self.bytes {
-            1..=15 => self.bits < (1_u128 << (u32::from(self.bytes) * 8)),
-            16 => true,
-            _ => false,
-        }
-    }
-}
-
 /// A niche tag encoding: `untagged_variant` is the variant whose payload occupies the niche
 /// field, every other variant is spelled as an invalid bit pattern of that field.
 ///
@@ -245,50 +653,196 @@ pub struct Niche {
     pub valid_range: (u128, u128),
 }
 
+/// Sizedness, byte size/prefix, and non-zero alignment from `tcx.layout_of`.
+///
+/// Makes contradictory combinations (`Sized` + `Unsized`, `align: 0`, `zst && size != 0`,
+/// `one_zst && align != 1`) unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LayoutShape {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// A sized type with a computable layout. Zero-sized iff `size == 0`; 1-ZST iff
+    /// `size == 0 && align.get() == 1`.
+    Sized { size: u64, align: NonZeroU64 },
+    /// An unsized type with a computable layout. `prefix_size` is the unpadded byte offset where
+    /// the unsized tail begins (`0` for slices, `str`, and `dyn Trait`; the tail field's offset
+    /// for a struct with an unsized tail).
+    Unsized { prefix_size: u64, align: NonZeroU64 },
+    /// A type whose layout could not be computed (`tcx.layout_of` failed), preserving whether
+    /// `ty.is_sized` reported it as sized.
+    Unknown { sized: bool },
+}
+
+impl Default for LayoutShape {
+    fn default() -> Self {
+        Self::Unknown { sized: false }
+    }
+}
+
+/// Destructor requirements for a type, making `has_own_drop && !needs_drop` unrepresentable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DropKind {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// Dropping values of this type is a no-op.
+    #[default]
+    None,
+    /// No `Drop`/`AsyncDrop` impl on this type itself, but at least one field/element needs drop.
+    Structural,
+    /// This ADT directly defines a synchronous or asynchronous destructor (`has_dtor` /
+    /// `async_destructor`), which implies [`Self::needs_drop`] is `true`.
+    Own,
+}
+
+impl DropKind {
+    /// Whether dropping a value runs any destructor, its own or inherited through fields.
+    #[must_use]
+    pub const fn needs_drop(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether this ADT directly defines a synchronous or asynchronous destructor.
+    #[must_use]
+    pub const fn has_own_drop(self) -> bool {
+        matches!(self, Self::Own)
+    }
+}
+
 /// Layout facts, from `tcx.layout_of` where a layout exists.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LayoutFacts {
-    /// `None` when the type is unsized or has no computable layout.
-    pub size: Option<u64>,
-    /// The size in bytes `tcx.layout_of` reports for an **unsized** type: where its tail begins,
-    /// which is the sized prefix's size. `None` for a sized type ([`LayoutFacts::size`] answers
-    /// for those) and for a type with no computable layout.
-    ///
-    /// `size_of_val` of a struct with a slice tail is this plus the tail the metadata measures
-    /// (v1 `intrinsics.rs::size_of_tail`), and nothing else reads it.
-    pub unsized_prefix: Option<u64>,
-    pub align: Option<u64>,
-    pub sized: bool,
-    /// Whether values of the type occupy no space, and so are `undefined` in JavaScript.
-    pub zst: bool,
-    /// Whether the type is a 1-ZST (zero size, alignment 1): the fields a `repr(transparent)`
-    /// wrapper is allowed to carry beside its one real field.
-    pub one_zst: bool,
-    /// Whether dropping a value runs any destructor, its own or one inherited through fields.
-    pub needs_drop: bool,
-    /// Whether this ADT directly defines a synchronous or asynchronous destructor.
-    ///
-    /// Together with `needs_drop` this distinguishes compiler structural drop from an own
-    /// destructor without naming source items.
-    pub has_own_drop: bool,
+    pub shape: LayoutShape,
+    pub drop: DropKind,
 }
 
-/// The facts v1's `representation_plan.rs` keyed native representation analysis on
-/// (`TypeMetadata` in schema 11), plus canonical JS↔Rust boundary classification (schema 26).
+impl LayoutFacts {
+    /// Constructs sized layout facts with `size`, `align`, and [`DropKind::None`].
+    #[must_use]
+    pub const fn sized(size: u64, align: NonZeroU64) -> Self {
+        Self {
+            shape: LayoutShape::Sized { size, align },
+            drop: DropKind::None,
+        }
+    }
+
+    /// Constructs 1-aligned zero-sized layout facts (`size = 0, align = 1`, [`DropKind::None`]).
+    #[must_use]
+    pub const fn zst() -> Self {
+        Self::sized(0, NonZeroU64::MIN)
+    }
+
+    /// Constructs unsized layout facts with `prefix_size`, `align`, and [`DropKind::None`].
+    #[must_use]
+    pub const fn unsized_layout(prefix_size: u64, align: NonZeroU64) -> Self {
+        Self {
+            shape: LayoutShape::Unsized { prefix_size, align },
+            drop: DropKind::None,
+        }
+    }
+
+    /// Constructs unknown-layout facts preserving whether the type is sized.
+    #[must_use]
+    pub const fn unknown(sized: bool) -> Self {
+        Self {
+            shape: LayoutShape::Unknown { sized },
+            drop: DropKind::None,
+        }
+    }
+
+    /// Returns a copy with `drop` set to the given [`DropKind`].
+    #[must_use]
+    pub const fn with_drop(mut self, drop: DropKind) -> Self {
+        self.drop = drop;
+        self
+    }
+
+    /// Size in bytes for a sized type with a computable layout.
+    #[must_use]
+    pub const fn size(&self) -> Option<u64> {
+        match self.shape {
+            LayoutShape::Sized { size, .. } => Some(size),
+            LayoutShape::Unsized { .. } | LayoutShape::Unknown { .. } => None,
+        }
+    }
+
+    /// Sized-prefix byte offset for an unsized type with a computable layout.
+    #[must_use]
+    pub const fn unsized_prefix(&self) -> Option<u64> {
+        match self.shape {
+            LayoutShape::Unsized { prefix_size, .. } => Some(prefix_size),
+            LayoutShape::Sized { .. } | LayoutShape::Unknown { .. } => None,
+        }
+    }
+
+    /// ABI alignment in bytes when a layout exists (always `>= 1`).
+    #[must_use]
+    pub const fn align(&self) -> Option<u64> {
+        match self.shape {
+            LayoutShape::Sized { align, .. } | LayoutShape::Unsized { align, .. } => {
+                Some(align.get())
+            }
+            LayoutShape::Unknown { .. } => None,
+        }
+    }
+
+    /// Non-zero ABI alignment when a layout exists.
+    #[must_use]
+    pub const fn align_nz(&self) -> Option<NonZeroU64> {
+        match self.shape {
+            LayoutShape::Sized { align, .. } | LayoutShape::Unsized { align, .. } => Some(align),
+            LayoutShape::Unknown { .. } => None,
+        }
+    }
+
+    /// Whether the type is statically sized.
+    #[must_use]
+    pub const fn is_sized(&self) -> bool {
+        match self.shape {
+            LayoutShape::Sized { .. } => true,
+            LayoutShape::Unsized { .. } => false,
+            LayoutShape::Unknown { sized } => sized,
+        }
+    }
+
+    /// Whether values of the type occupy no space, and so are `undefined` in JavaScript.
+    #[must_use]
+    pub const fn is_zst(&self) -> bool {
+        matches!(self.shape, LayoutShape::Sized { size: 0, .. })
+    }
+
+    /// Whether the type is a 1-ZST (zero size, alignment 1).
+    #[must_use]
+    pub const fn is_1zst(&self) -> bool {
+        matches!(self.shape, LayoutShape::Sized { size: 0, align } if align.get() == 1)
+    }
+
+    /// Whether dropping a value runs any destructor, its own or inherited through fields.
+    #[must_use]
+    pub const fn needs_drop(&self) -> bool {
+        self.drop.needs_drop()
+    }
+
+    /// Whether this ADT directly defines a synchronous or asynchronous destructor.
+    #[must_use]
+    pub const fn has_own_drop(&self) -> bool {
+        self.drop.has_own_drop()
+    }
+}
+
+/// Nominal metadata attached strictly to [`TypeKind::Adt`] descriptors: representation candidate,
+/// nominal ABI, host boundary pinning, allocator identity, standard iterator identity, and
+/// canonical JS↔Rust boundary classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TypeMeta {
+pub struct AdtMeta {
     pub candidate: RepresentationCandidate,
     pub abi: NominalAbi,
     pub boundary: PinnedBoundary,
     pub allocator: AllocatorIdentity,
     pub iterator: IteratorIdentity,
     pub boundary_kind: BoundaryKind,
-    /// Optional custom JavaScript discriminant property name for tagged enums
-    /// (`#[js_export(tag = "kind")]` / `EXPORT_TAG_CONST_NAME`). `None` uses the default `"TAG"`.
-    pub tag_key: Option<StrId>,
 }
 
-impl Default for TypeMeta {
+impl Default for AdtMeta {
     fn default() -> Self {
         Self {
             candidate: RepresentationCandidate::None,
@@ -297,7 +851,6 @@ impl Default for TypeMeta {
             allocator: AllocatorIdentity::NotApplicable,
             iterator: IteratorIdentity::None,
             boundary_kind: BoundaryKind::None,
-            tag_key: None,
         }
     }
 }
@@ -366,48 +919,188 @@ pub enum BoundaryKind {
     DisposableCallback,
 }
 
-/// Per-field export/codec metadata stored in [`super::interns::Interns::export_schemas`] for ADTs
-/// carrying `#[js(...)]` / `#[js_export(...)]` field directives.
+/// Default-value fallback policy for an included wire field (`#[js(default)]`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ExportFieldSchema {
-    /// Explicit JavaScript wire property name override when it differs from the internal JS object
-    /// property key (for example `kebab-case` `"user-name"` or `"TAG"`).
-    pub js_name: Option<StrId>,
-    /// `#[js(skip)]`: omit from JS output and construct via `default_fn` on JS input.
-    pub skip: bool,
-    /// `#[js(default)]`: construct via `default_fn` when absent/`undefined`/`null` on JS input.
-    pub default: bool,
-    /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is `Option::None`.
-    pub skip_if_none: bool,
-    /// Resolved monomorphic `<FieldTy as core::default::Default>::default` item for `skip` or
-    /// `default` fields, when `Default` is implemented for the monomorphic field type.
-    pub default_fn: Option<super::semantic::DirectItemRef>,
+pub enum ExportFieldDefault {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// Required on JS input (no fallback).
+    #[default]
+    Required,
+    /// `#[js(default)]`: construct via the resolved monomorphic `<FieldTy as Default>::default`
+    /// item when absent/`undefined`/`null` on JS input (`None` if `Default` could not be resolved).
+    Default(Option<super::semantic::DirectItemRef>),
 }
 
-impl ExportFieldSchema {
-    /// Whether this entry carries no overrides at all.
+/// Per-field export/codec policy stored in [`ExportSchema::fields`] for ADTs carrying
+/// `#[js(...)]` / `#[js_export(...)]` field directives.
+///
+/// Makes contradictory combinations (`skip && skip_if_none`, `skip && rename`, and an orphan
+/// `default_fn` without `Omit` or `Default`) unrepresentable at compile time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ExportFieldPolicy {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// `#[js(skip)]`: omit from JS output and construct via `default_fn` on JS input.
+    Omit {
+        default_fn: Option<super::semantic::DirectItemRef>,
+    },
+    /// Present on the JS wire with optional rename, `#[js(default)]` fallback, and
+    /// `#[js(skip_serializing_if_none)]` omission.
+    Wire {
+        /// Explicit JavaScript wire property name override when it differs from the internal JS
+        /// object property key (for example `kebab-case` `"user-name"` or `"TAG"`).
+        rename: Option<StrId>,
+        /// Optional `#[js(default)]` input fallback.
+        default: ExportFieldDefault,
+        /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is
+        /// `Option::None`.
+        skip_if_none: bool,
+    },
+}
+
+impl Default for ExportFieldPolicy {
+    fn default() -> Self {
+        Self::Wire {
+            rename: None,
+            default: ExportFieldDefault::Required,
+            skip_if_none: false,
+        }
+    }
+}
+
+impl ExportFieldPolicy {
+    /// Whether this policy carries no overrides at all (included, unrenamed, required, never
+    /// omitted on `None`).
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.js_name.is_none()
-            && !self.skip
-            && !self.default
-            && !self.skip_if_none
-            && self.default_fn.is_none()
+    pub const fn is_default_policy(&self) -> bool {
+        matches!(
+            self,
+            Self::Wire {
+                rename: None,
+                default: ExportFieldDefault::Required,
+                skip_if_none: false,
+            }
+        )
+    }
+
+    /// Whether this field is omitted from JS output (`#[js(skip)]`).
+    #[must_use]
+    pub const fn is_omit(&self) -> bool {
+        matches!(self, Self::Omit { .. })
+    }
+
+    /// Explicit JS wire property name override, if included and renamed.
+    #[must_use]
+    pub const fn rename(&self) -> Option<StrId> {
+        match self {
+            Self::Wire { rename, .. } => *rename,
+            Self::Omit { .. } => None,
+        }
+    }
+
+    /// Whether this wire field falls back to `Default::default` when absent/nullish on JS input.
+    #[must_use]
+    pub const fn is_default(&self) -> bool {
+        matches!(
+            self,
+            Self::Wire {
+                default: ExportFieldDefault::Default(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether this wire field is omitted from JS output when its value is `Option::None`.
+    #[must_use]
+    pub const fn skip_if_none(&self) -> bool {
+        matches!(
+            self,
+            Self::Wire {
+                skip_if_none: true,
+                ..
+            }
+        )
+    }
+
+    /// Resolved monomorphic `<FieldTy as Default>::default` item reference, if present.
+    #[must_use]
+    pub const fn default_fn(&self) -> Option<super::semantic::DirectItemRef> {
+        match self {
+            Self::Omit { default_fn }
+            | Self::Wire {
+                default: ExportFieldDefault::Default(default_fn),
+                ..
+            } => *default_fn,
+            Self::Wire {
+                default: ExportFieldDefault::Required,
+                ..
+            } => None,
+        }
     }
 }
 
 /// Per-ADT export/codec metadata stored out-of-line in
 /// [`super::interns::Interns::export_schemas`] beside [`TypeTable`].
+///
+/// Preserves declaration order for JS/TS emission while rejecting duplicate variant indices,
+/// duplicate `(variant, field)` entries, and duplicate wire property renames within a variant.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExportSchema {
     /// Per-variant JavaScript tag name overrides keyed by variant index (`0..variants.len()`).
     /// Variants absent from this list use `VariantDescriptor::name`.
     pub variant_names: Vec<(u32, StrId)>,
-    /// Per-field schema overrides keyed by `(variant_index, field_index)` (structs use `0`).
-    pub fields: Vec<(u32, u32, ExportFieldSchema)>,
+    /// Per-field policy overrides keyed by `(variant_index, field_index)` (structs use `0`),
+    /// preserving declaration order.
+    pub fields: Vec<(u32, u32, ExportFieldPolicy)>,
 }
 
 impl ExportSchema {
+    /// Constructs an [`ExportSchema`] preserving declaration order after verifying that all
+    /// variant indices, `(variant, field)` keys, and per-variant wire renames are unique.
+    pub fn try_new(
+        variant_names: Vec<(u32, StrId)>,
+        fields: Vec<(u32, u32, ExportFieldPolicy)>,
+    ) -> Result<Self, VerifyError> {
+        let schema = Self {
+            variant_names,
+            fields,
+        };
+        schema.verify_keys()?;
+        Ok(schema)
+    }
+
+    /// Verifies that no variant index, `(variant, field)` key, or per-variant wire property
+    /// rename is duplicated.
+    pub fn verify_keys(&self) -> Result<(), VerifyError> {
+        let mut seen_variants = BTreeSet::new();
+        for &(v_idx, _) in &self.variant_names {
+            if !seen_variants.insert(v_idx) {
+                return Err(VerifyError::new(format!(
+                    "late-IR export schema has duplicate variant rename for variant {v_idx}"
+                )));
+            }
+        }
+        let mut seen_fields = BTreeSet::new();
+        let mut seen_renames = BTreeSet::new();
+        for &(v_idx, f_idx, policy) in &self.fields {
+            if !seen_fields.insert((v_idx, f_idx)) {
+                return Err(VerifyError::new(format!(
+                    "late-IR export schema has duplicate field policy for ({v_idx}, {f_idx})"
+                )));
+            }
+            if let Some(rename) = policy.rename() {
+                if !seen_renames.insert((v_idx, rename)) {
+                    return Err(VerifyError::new(format!(
+                        "late-IR export schema has duplicate wire rename string {} in variant {v_idx}",
+                        rename.0
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this schema has no variant renames or field overrides.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -422,12 +1115,12 @@ impl ExportSchema {
             .find_map(|&(idx, name)| (idx == variant).then_some(name))
     }
 
-    /// Returns the field schema override for `(variant, field)`, if any.
+    /// Returns the field policy override for `(variant, field)`, if any.
     #[must_use]
-    pub fn field(&self, variant: u32, field: u32) -> Option<&ExportFieldSchema> {
+    pub fn field(&self, variant: u32, field: u32) -> Option<&ExportFieldPolicy> {
         self.fields
             .iter()
-            .find_map(|(v, f, schema)| (*v == variant && *f == field).then_some(schema))
+            .find_map(|(v, f, policy)| (*v == variant && *f == field).then_some(policy))
     }
 }
 
@@ -536,12 +1229,10 @@ pub struct JsFacts {
     /// pointer to such a struct is a `{ ptr, meta }` fat pointer of its own
     /// ([`PointerForm::FatTail`]). `None` for sized types, slices, `str`, `dyn`, and enums.
     pub unsized_tail: Option<TransparentField>,
-    /// How the variants are told apart, or `None` for a non-enum.
-    pub enum_repr: Option<EnumRepr>,
-    /// Whether the value is an enum whose JavaScript value is a **primitive** (a number or a
-    /// string): `enum_repr` is `Number` or `Tag { fieldless: true }` and the type is not
-    /// zero-sized.
-    pub is_primitive_enum: bool,
+    /// Baseline wire-encoded enum representation (`Number`, `Tag`, or `State`), or `None` for a
+    /// non-enum. Link-time specializations ([`SpecializedEnumRepr`]) live in [`TypeTable`]'s
+    /// non-serialized overlay and are queried through [`TypeTable::enum_repr`].
+    pub enum_repr: Option<WireEnumRepr>,
     /// The JavaScript shape of a pointer type (`Reference`, `RawPointer`, `FnPtr` are `None`;
     /// only reference/raw-pointer types carry one).
     pub pointer_form: Option<PointerForm>,
@@ -549,10 +1240,9 @@ pub struct JsFacts {
     /// integer `repr`), so a buffer of them is a buffer of bytes and `len` in elements is `len`
     /// in bytes.
     pub byte_element: bool,
-    /// The fields of a struct/union (its one variant's, also listed under `variants[0]`), tuple,
-    /// array (one entry, the element, keyed `Index(0)`), closure or coroutine upvars — in field
-    /// order with their JavaScript keys. Empty for enums (whose fields are per variant) and for
-    /// non-aggregates.
+    /// The fields of a struct/union, tuple, array (one entry, the element, keyed `Index(0)`),
+    /// closure or coroutine upvars — in field order with their JavaScript keys. Empty for enums
+    /// (whose fields are per variant) and for non-aggregates.
     pub fields: Vec<FieldDescriptor>,
 }
 
@@ -563,12 +1253,33 @@ pub struct TransparentField {
     pub ty: TypeId,
 }
 
-/// The signedness, width, and JavaScript representation of an integer type.
+/// The signedness and width of an integer type. Its [`IntRepr`] is derived from [`Self::width`]
+/// so width and representation can never contradict each other.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IntFacts {
     pub signed: bool,
-    pub bits: u32,
-    pub repr: IntRepr,
+    pub width: IntWidth,
+}
+
+impl IntFacts {
+    /// Bit width (`8`, `16`, `32`, `64`, or `128`).
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.width.bits()
+    }
+
+    /// Byte width (`1`, `2`, `4`, `8`, or `16`).
+    #[must_use]
+    pub const fn bytes(self) -> u8 {
+        self.width.bytes()
+    }
+
+    /// JavaScript representation of this integer type (`Number` for `<= 32` bits, `BigInt` for
+    /// `64`/`128` bits).
+    #[must_use]
+    pub const fn repr(self) -> IntRepr {
+        self.width.int_repr()
+    }
 }
 
 /// Which JavaScript numeric type holds a Rust integer.
@@ -587,66 +1298,67 @@ pub enum IntRepr {
     BigInt,
 }
 
-/// How the variants of an enum are told apart in JavaScript.
+/// Wire-encoded enum representation emitted by `backend` and serialized in `.o` object files.
 ///
-/// The shape follows from the enum's own declaration, never from how a value of it is used, so
-/// every part of the lowering can ask this question of a type and get the same answer.
+/// Link-time specializations ([`SpecializedEnumRepr`]) live exclusively outside the wire schema in
+/// [`TypeTable`]'s non-serialized overlay, so `backend` can never construct or emit link-only
+/// representations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum EnumRepr {
+pub enum WireEnumRepr {
     /// Append-only: postcard serializes this enum by index.
     ///
     /// **The discriminant, as a plain JavaScript number.** A fieldless enum with an integer
-    /// `repr` whose layout stores the discriminant directly (a niche is excluded: the number
-    /// standing for a variant is then not the discriminant) is nothing but its discriminant. That
-    /// is what makes a `transmute` between such an enum and that integer a move with no shape
-    /// change, and what lets a buffer of one-byte ones be read as text. `Ordering`, `AsciiChar`
-    /// and the enum inside `mem::Alignment` are all this shape.
+    /// `repr` whose layout stores the discriminant directly (a niche is excluded).
     Number {
         /// The width of the discriminant's repr type.
-        bits: u32,
+        width: IntWidth,
         signed: bool,
     },
     /// **The variant's name, as a JavaScript string.** `fieldless` says where that string sits:
-    /// a value of an enum whose every variant carries nothing *is* the string, and a value of one
-    /// with a payload-carrying variant is an object holding it under `TAG`, beside the fields of
-    /// the active variant.
-    ///
-    /// A mixed enum keeps the object form for its *fieldless* variants too, and deliberately:
-    /// `Option<T>` is `{ TAG: "None" }` rather than `"None"`. An enum with a payload is indirect,
-    /// so a reference to one is the object itself and `*p = v` overwrites that object in place; a
-    /// bare string has no identity to overwrite, and `Option::take` — every `&mut Option<T>` in
-    /// `core` — writes exactly that value through exactly such a reference. The encoding stays
-    /// **total** either way: the empty variant is a value, never an absent one.
+    /// a bare string when every variant is fieldless, or an object `{ TAG, .. }` when any variant
+    /// carries fields.
     Tag {
         /// Whether every variant of the enum carries no fields.
         fieldless: bool,
     },
-    /// **The state's index, as a plain JavaScript number under `TAG`.** A coroutine after
-    /// `StateTransform` is an enum in everything but `TyKind`: its layout is `Variants::Multiple`,
-    /// its states are variants and its saved locals are per-variant fields. What it does not have
-    /// is variant *names*, so its tag is the state's index.
-    ///
-    /// Always an object, never the bare number: a coroutine holds its upvars beside the tag from
-    /// the moment it is built, and it is only ever reached through a `&mut` (`Future::poll` takes
-    /// `Pin<&mut Self>`), so a value with no identity to write through would be wrong.
+    /// **The state's index, as a plain JavaScript number under `TAG`.** Used for coroutines after
+    /// `StateTransform`.
     State,
-    /// Link-time specialized 2-variant null-niche representation (append-only, never serialized by
-    /// the backend): `none_variant` lowers directly to JS `null` and `some_variant` lowers
-    /// directly to its single non-ZST payload value whenever `null` is not a valid inhabitant of
-    /// that payload.
+}
+
+impl WireEnumRepr {
+    /// Whether values with this baseline wire representation are JS primitives (number or string)
+    /// when non-ZST.
+    #[must_use]
+    pub const fn is_primitive(self) -> bool {
+        matches!(self, Self::Number { .. } | Self::Tag { fieldless: true })
+    }
+}
+
+/// Link-time specialized enum representations installed by `jsc-link`'s `enum_repr` pass.
+///
+/// Deliberately does NOT implement [`Serialize`] or [`Deserialize`] so link-only specializations
+/// can never enter the `.o` wire schema:
+///
+/// ```compile_fail
+/// fn assert_serializable<T: serde::Serialize>() {}
+/// assert_serializable::<rcgjs_object::jir::types::SpecializedEnumRepr>();
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecializedEnumRepr {
+    /// 2-variant null-niche representation: `none_variant` lowers directly to JS `null` and
+    /// `some_variant` lowers directly to its single non-ZST payload value whenever `null` is not
+    /// a valid inhabitant of that payload.
     NullNiche {
         none_variant: u32,
         some_variant: u32,
     },
-    /// Link-time specialized dense integer discriminant representation (append-only, never
-    /// serialized by the backend): variant `i` uses integer `i` (`0, 1, 2, ...`) directly when
-    /// `fieldless` is true or under `TAG` when `fieldless` is false.
+    /// Dense integer discriminant representation: variant `i` uses integer `i` (`0, 1, 2, ...`)
+    /// directly when `fieldless` is true or under `TAG` when `fieldless` is false.
     IntTag { fieldless: bool },
-    /// Link-time specialized 2-variant private-sentinel-niche representation (append-only, never
-    /// serialized by the backend): `none_variant` lowers directly to a private module-scope
-    /// sentinel object (`const $sn = {};`) and `some_variant` lowers directly to its single
-    /// non-ZST payload field (`some_field`) whenever the payload may inhabit `null` (such as
-    /// `Option<JsValue>` or `Option<Option<T>>`) but cannot inhabit the private sentinel.
+    /// 2-variant private-sentinel-niche representation: `none_variant` lowers directly to a
+    /// private module-scope sentinel object (`const $sn = {};`) and `some_variant` lowers
+    /// directly to its single non-ZST payload field (`some_field`).
     SentinelNiche {
         none_variant: u32,
         some_variant: u32,
@@ -654,27 +1366,132 @@ pub enum EnumRepr {
     },
 }
 
-impl EnumRepr {
-    /// Returns `(none_variant, some_variant, some_field)` for a 2-variant niche encoding
-    /// (`NullNiche` or `SentinelNiche`).
+impl SpecializedEnumRepr {
+    /// Returns `(none_variant, some_variant, some_field)` for a 2-variant niche encoding.
+    #[must_use]
     pub const fn niche_variants(self) -> Option<(u32, u32, u32)> {
         match self {
-            EnumRepr::NullNiche {
+            Self::NullNiche {
                 none_variant,
                 some_variant,
             } => Some((none_variant, some_variant, 0)),
-            EnumRepr::SentinelNiche {
+            Self::SentinelNiche {
                 none_variant,
                 some_variant,
                 some_field,
             } => Some((none_variant, some_variant, some_field)),
-            _ => None,
+            Self::IntTag { .. } => None,
+        }
+    }
+}
+
+/// Effective link-time enum representation observed by `jsc-link` and `rcgjs-interp`: either a
+/// baseline [`WireEnumRepr`] or a link-time [`SpecializedEnumRepr`].
+///
+/// Deliberately does NOT implement [`Serialize`] or [`Deserialize`] so link-only variants can
+/// never be serialized into `.o` object files:
+///
+/// ```compile_fail
+/// fn assert_serializable<T: serde::Serialize>() {}
+/// assert_serializable::<rcgjs_object::jir::types::EnumRepr>();
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnumRepr {
+    /// **The discriminant, as a plain JavaScript number.**
+    Number {
+        /// The width of the discriminant's repr type.
+        width: IntWidth,
+        signed: bool,
+    },
+    /// **The variant's name, as a JavaScript string.**
+    Tag {
+        /// Whether every variant of the enum carries no fields.
+        fieldless: bool,
+    },
+    /// **The state's index, as a plain JavaScript number under `TAG`.**
+    State,
+    /// Link-time specialized 2-variant null-niche representation.
+    NullNiche {
+        none_variant: u32,
+        some_variant: u32,
+    },
+    /// Link-time specialized dense integer discriminant representation.
+    IntTag { fieldless: bool },
+    /// Link-time specialized 2-variant private-sentinel-niche representation.
+    SentinelNiche {
+        none_variant: u32,
+        some_variant: u32,
+        some_field: u32,
+    },
+}
+
+impl From<WireEnumRepr> for EnumRepr {
+    fn from(wire: WireEnumRepr) -> Self {
+        match wire {
+            WireEnumRepr::Number { width, signed } => Self::Number { width, signed },
+            WireEnumRepr::Tag { fieldless } => Self::Tag { fieldless },
+            WireEnumRepr::State => Self::State,
+        }
+    }
+}
+
+impl From<SpecializedEnumRepr> for EnumRepr {
+    fn from(spec: SpecializedEnumRepr) -> Self {
+        match spec {
+            SpecializedEnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            } => Self::NullNiche {
+                none_variant,
+                some_variant,
+            },
+            SpecializedEnumRepr::IntTag { fieldless } => Self::IntTag { fieldless },
+            SpecializedEnumRepr::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => Self::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            },
+        }
+    }
+}
+
+impl EnumRepr {
+    /// Returns `(none_variant, some_variant, some_field)` for a 2-variant niche encoding
+    /// (`NullNiche` or `SentinelNiche`).
+    #[must_use]
+    pub const fn niche_variants(self) -> Option<(u32, u32, u32)> {
+        match self {
+            Self::NullNiche {
+                none_variant,
+                some_variant,
+            } => Some((none_variant, some_variant, 0)),
+            Self::SentinelNiche {
+                none_variant,
+                some_variant,
+                some_field,
+            } => Some((none_variant, some_variant, some_field)),
+            Self::Number { .. } | Self::Tag { .. } | Self::State | Self::IntTag { .. } => None,
         }
     }
 
     /// Whether this enum uses a 2-variant niche encoding (`NullNiche` or `SentinelNiche`).
+    #[must_use]
     pub const fn is_null_or_sentinel_niche(self) -> bool {
         self.niche_variants().is_some()
+    }
+
+    /// Whether a non-ZST enum with this representation lowers to a JS primitive (number or
+    /// string) with no object identity.
+    #[must_use]
+    pub const fn is_primitive(self) -> bool {
+        matches!(
+            self,
+            Self::Number { .. } | Self::Tag { fieldless: true } | Self::IntTag { fieldless: true }
+        )
     }
 }
 
@@ -705,21 +1522,47 @@ pub struct SigDescriptor {
     pub inputs: Vec<TypeId>,
     pub output: TypeId,
     pub abi: SigAbi,
-    /// For `extern "rust-call"`: the arity of the tuple the last input is spread into.
-    pub spread_arity: Option<u16>,
     /// Whether the callee takes a trailing caller `Location` parameter.
     pub track_caller: bool,
     /// Whether the signature may unwind (`fn` and not `-C panic=abort`-declared nounwind).
     pub unwind: bool,
 }
 
+impl SigDescriptor {
+    /// For `extern "rust-call"`, the arity of the tuple the trailing input spreads into. Always
+    /// `None` for non-`RustCall` signatures.
+    #[must_use]
+    pub const fn spread_arity(&self) -> Option<u16> {
+        self.abi.spread_arity()
+    }
+}
+
+/// Calling convention of a [`SigDescriptor`].
+///
+/// `spread_arity` is carried exclusively on [`Self::RustCall`] so non-`rust-call` signatures can
+/// never attach tuple-spread metadata.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum SigAbi {
     /// Append-only: postcard serializes this enum by index.
     Rust,
-    RustCall,
+    /// `extern "rust-call"`: `spread_arity` is the arity of the trailing tuple input spread into
+    /// individual arguments (`None` when the trailing input is not a tuple).
+    RustCall {
+        spread_arity: Option<u16>,
+    },
     C,
     Other(StrId),
+}
+
+impl SigAbi {
+    /// For `extern "rust-call"`, the arity of the trailing tuple input spread into arguments.
+    #[must_use]
+    pub const fn spread_arity(self) -> Option<u16> {
+        match self {
+            Self::RustCall { spread_arity } => spread_arity,
+            Self::Rust | Self::C | Self::Other(_) => None,
+        }
+    }
 }
 
 /// The signature table, indexed by [`SigId`].
@@ -759,12 +1602,18 @@ impl SigTable {
 /// Entries are stored append-only in memory with an O(1) hash lookup (`by_id`) and sorted by
 /// [`TypeId`] on serialization so object files remain canonical without paying O(N) shifts per
 /// insert/remove or cloning descriptors during serialization.
+///
+/// Link-time enum representation specializations (`specialized_enum_reprs` and `sentinel_none`)
+/// live in non-serialized overlay fields populated by `jsc-link`'s `enum_repr` pass.
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
     entries: Vec<TypeDescriptor>,
     by_id: HashMap<TypeId, usize>,
+    /// Link-time specialized enum representations (`NullNiche`, `IntTag`, `SentinelNiche`),
+    /// never serialized in `.o` files.
+    specialized_enum_reprs: HashMap<TypeId, SpecializedEnumRepr>,
     /// Link-time private module-scope sentinel binding (`const $sn = {};`) used by
-    /// [`EnumRepr::SentinelNiche`], never serialized in `.o` files.
+    /// [`SpecializedEnumRepr::SentinelNiche`], never serialized in `.o` files.
     sentinel_none: Option<String>,
 }
 
@@ -772,6 +1621,7 @@ impl PartialEq for TypeTable {
     fn eq(&self, other: &Self) -> bool {
         self.entries.len() == other.entries.len()
             && self.by_id.len() == other.by_id.len()
+            && self.specialized_enum_reprs == other.specialized_enum_reprs
             && self.sentinel_none == other.sentinel_none
             && self
                 .by_id
@@ -851,6 +1701,7 @@ impl TypeTable {
         Self {
             entries,
             by_id,
+            specialized_enum_reprs: HashMap::new(),
             sentinel_none: None,
         }
     }
@@ -890,6 +1741,7 @@ impl TypeTable {
         let Some(index) = self.by_id.remove(&id) else {
             return false;
         };
+        self.specialized_enum_reprs.remove(&id);
         self.entries.swap_remove(index);
         if let Some(moved) = self.entries.get(index) {
             self.by_id.insert(moved.id, index);
@@ -959,7 +1811,8 @@ impl TypeTable {
 
     /// Whether the type occupies no space (`undefined` in JavaScript).
     pub fn is_zst(&self, id: TypeId) -> bool {
-        self.get(id).is_some_and(|descriptor| descriptor.layout.zst)
+        self.get(id)
+            .is_some_and(|descriptor| descriptor.layout.is_zst())
     }
 
     /// The type with every transparent wrapper peeled off. See [`JsFacts::peeled`].
@@ -979,40 +1832,68 @@ impl TypeTable {
             .is_some_and(|descriptor| descriptor.js.crosses_transparent_union)
     }
 
-    /// How the type's variants are told apart, or `None` for a non-enum.
+    /// Effective link-time enum representation for `id` (checking the link-time specialization
+    /// overlay first, then falling back to the wire representation), or `None` for a non-enum.
     pub fn enum_repr(&self, id: TypeId) -> Option<EnumRepr> {
-        self.get(id).and_then(|descriptor| descriptor.js.enum_repr)
+        if let Some(&spec) = self.specialized_enum_reprs.get(&id) {
+            return Some(spec.into());
+        }
+        self.get(id)
+            .and_then(|descriptor| descriptor.js.enum_repr)
+            .map(Into::into)
     }
 
-    /// Link-time module-scope sentinel identifier for [`EnumRepr::SentinelNiche`], if active.
+    /// Returns the link-time specialized enum representation installed for `id`, if any.
+    pub fn specialized_enum_repr(&self, id: TypeId) -> Option<SpecializedEnumRepr> {
+        self.specialized_enum_reprs.get(&id).copied()
+    }
+
+    /// Installs a link-time specialized enum representation for `id` in the non-serialized
+    /// overlay.
+    pub fn set_specialized_enum_repr(&mut self, id: TypeId, repr: SpecializedEnumRepr) {
+        self.specialized_enum_reprs.insert(id, repr);
+    }
+
+    /// Clears any link-time specialized enum representation for `id`.
+    pub fn clear_specialized_enum_repr(&mut self, id: TypeId) {
+        self.specialized_enum_reprs.remove(&id);
+    }
+
+    /// Link-time module-scope sentinel identifier for [`SpecializedEnumRepr::SentinelNiche`], if
+    /// active.
     pub fn sentinel_none(&self) -> Option<&str> {
         self.sentinel_none.as_deref()
     }
 
-    /// Sets the link-time module-scope sentinel identifier for [`EnumRepr::SentinelNiche`].
+    /// Sets the link-time module-scope sentinel identifier for
+    /// [`SpecializedEnumRepr::SentinelNiche`].
     pub fn set_sentinel_none(&mut self, name: Option<String>) {
         self.sentinel_none = name;
     }
 
-    /// Whether the type is an enum whose JavaScript value is a primitive.
+    /// Whether the type is an enum whose JavaScript value is a primitive (a number or a string),
+    /// derived from [`Self::enum_repr`] and `!layout.is_zst()`.
     pub fn is_primitive_enum(&self, id: TypeId) -> bool {
-        self.get(id)
-            .is_some_and(|descriptor| descriptor.js.is_primitive_enum)
+        let Some(descriptor) = self.get(id) else {
+            return false;
+        };
+        !descriptor.layout.is_zst() && self.enum_repr(id).is_some_and(EnumRepr::is_primitive)
     }
 
-    /// The signedness and width of an integer type (`(signed, bits)`), or `None`.
+    /// The integer facts (`signed`, `width`) of an integer type, or `None`.
+    pub fn int_facts(&self, id: TypeId) -> Option<IntFacts> {
+        self.get(id).and_then(|descriptor| descriptor.js.int)
+    }
+
+    /// The signedness and bit width of an integer type (`(signed, bits)`), or `None`.
     pub fn int_info(&self, id: TypeId) -> Option<(bool, u32)> {
-        self.get(id)
-            .and_then(|descriptor| descriptor.js.int)
-            .map(|int| (int.signed, int.bits))
+        self.int_facts(id).map(|int| (int.signed, int.bits()))
     }
 
     /// The JavaScript representation of an integer type. Non-integers report
     /// [`IntRepr::Number`], which is what `bool`, `char` and the floats all are.
     pub fn int_repr(&self, id: TypeId) -> IntRepr {
-        self.get(id)
-            .and_then(|descriptor| descriptor.js.int)
-            .map_or(IntRepr::Number, |int| int.repr)
+        self.int_facts(id).map_or(IntRepr::Number, IntFacts::repr)
     }
 
     /// The unsized tail of a struct that has one.
@@ -1078,11 +1959,21 @@ impl TypeTable {
                         stack.push(*pointee);
                     }
                 }
-                TypeKind::Adt { args, variants, .. } => {
-                    for variant in variants.iter().rev() {
-                        for field in variant.fields.iter().rev() {
-                            stack.push(field.ty);
+                TypeKind::Adt { args, kind, .. } => {
+                    match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            for field in fields.iter().rev() {
+                                stack.push(field.ty);
+                            }
                         }
+                        AdtKind::Enum { variants, .. } => {
+                            for variant in variants.iter().rev() {
+                                for field in variant.fields.iter().rev() {
+                                    stack.push(field.ty);
+                                }
+                            }
+                        }
+                        AdtKind::Opaque => {}
                     }
                     if follow_adt_args {
                         for &arg in args.iter().rev() {
@@ -1095,28 +1986,18 @@ impl TypeTable {
                         stack.push(upvar);
                     }
                 }
-                TypeKind::Coroutine {
-                    upvars,
-                    saved_locals,
-                    variants,
-                    ..
-                } => {
-                    for variant in variants.iter().rev() {
-                        for field in variant.fields.iter().rev() {
-                            stack.push(field.ty);
-                        }
+                TypeKind::Coroutine(coro) => {
+                    for saved in coro.saved_locals.iter().rev() {
+                        stack.push(saved.ty);
                     }
-                    for &(_, saved) in saved_locals.iter().rev() {
-                        stack.push(saved);
-                    }
-                    for &upvar in upvars.iter().rev() {
+                    for &upvar in coro.upvars.iter().rev() {
                         stack.push(upvar);
                     }
                 }
                 TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Integer { .. }
-                | TypeKind::Float { .. }
+                | TypeKind::Float(_)
                 | TypeKind::Str
                 | TypeKind::Never
                 | TypeKind::Opaque
@@ -1128,14 +2009,52 @@ impl TypeTable {
         }
     }
 
-    /// The variants of an ADT or the states of a coroutine; empty for anything else.
+    /// The variants of an [`AdtKind::Enum`]; empty for structs, unions, coroutines, and
+    /// non-ADTs.
     pub fn variants(&self, id: TypeId) -> &[VariantDescriptor] {
         match self.get(id).map(|descriptor| &descriptor.kind) {
-            Some(TypeKind::Adt { variants, .. }) | Some(TypeKind::Coroutine { variants, .. }) => {
-                variants
-            }
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) => variants,
             _ => &[],
         }
+    }
+
+    /// Number of variants of an enum or states of a coroutine (`0` for non-sum types).
+    pub fn variant_count(&self, id: TypeId) -> usize {
+        match self.get(id).map(|descriptor| &descriptor.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) => variants.len(),
+            Some(TypeKind::Coroutine(coro)) => coro.states.len(),
+            _ => 0,
+        }
+    }
+
+    /// Logical discriminant of `variant` on an enum or coroutine state (`state as i128`).
+    pub fn logical_discriminant(&self, id: TypeId, variant: u32) -> Option<i128> {
+        match self.get(id).map(|descriptor| &descriptor.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            }) => variants.get(variant as usize).map(|v| v.logical_discr),
+            Some(TypeKind::Coroutine(coro)) => {
+                ((variant as usize) < coro.states.len()).then_some(i128::from(variant))
+            }
+            _ => None,
+        }
+    }
+
+    /// Declared fields of a struct ADT, if `id` is one.
+    pub fn struct_fields(&self, id: TypeId) -> Option<&[FieldDescriptor]> {
+        self.get(id).and_then(TypeDescriptor::struct_fields)
+    }
+
+    /// Declared fields of a struct or union ADT, if `id` is one.
+    pub fn adt_fields(&self, id: TypeId) -> Option<&[FieldDescriptor]> {
+        self.get(id).and_then(TypeDescriptor::adt_fields)
     }
 
     /// Where to find field `field` of a place of type `id`, downcast to `variant` when given.
@@ -1154,7 +2073,7 @@ impl TypeTable {
                 offset: 0,
             })
         };
-        if descriptor.layout.zst {
+        if descriptor.layout.is_zst() {
             let ty = Self::declared_field_type(descriptor, variant, field).unwrap_or(id);
             return transparent(ty);
         }
@@ -1163,35 +2082,39 @@ impl TypeTable {
             return transparent(ty);
         }
         match &descriptor.kind {
-            TypeKind::Adt { variants, form, .. } => {
-                let index = if *form == NominalForm::Enum {
-                    variant.unwrap_or(0)
-                } else {
-                    0
-                };
-                if *form == NominalForm::Enum {
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    fields.get(field as usize).cloned()
+                }
+                AdtKind::Enum { variants, .. } => {
+                    let index = variant.unwrap_or(0);
                     if let Some((_, some_variant, some_field)) =
-                        descriptor.js.enum_repr.and_then(EnumRepr::niche_variants)
+                        self.enum_repr(id).and_then(EnumRepr::niche_variants)
                     {
                         if index == some_variant && field == some_field {
                             let ty = variants.get(index as usize)?.fields.get(field as usize)?.ty;
                             return transparent(ty);
                         }
                     }
+                    variants
+                        .get(index as usize)?
+                        .fields
+                        .get(field as usize)
+                        .cloned()
                 }
-                variants
-                    .get(index as usize)?
-                    .fields
-                    .get(field as usize)
-                    .cloned()
-            }
-            TypeKind::Coroutine { variants, .. } => match variant {
+                AdtKind::Opaque => None,
+            },
+            TypeKind::Coroutine(coro) => match variant {
                 None => descriptor.js.fields.get(field as usize).cloned(),
-                Some(state) => variants
-                    .get(state as usize)?
-                    .fields
-                    .get(field as usize)
-                    .cloned(),
+                Some(state) => {
+                    let saved_id = *coro.states.get(state as usize)?.get(field as usize)?;
+                    let saved = coro.saved_locals.get(saved_id)?;
+                    Some(FieldDescriptor {
+                        key: FieldKey::Name(saved.key),
+                        ty: saved.ty,
+                        offset: 0,
+                    })
+                }
             },
             TypeKind::Tuple(_)
             | TypeKind::Closure { .. }
@@ -1208,29 +2131,30 @@ impl TypeTable {
         field: u32,
     ) -> Option<TypeId> {
         match &descriptor.kind {
-            TypeKind::Adt { variants, form, .. } => {
-                let index = if *form == NominalForm::Enum {
-                    variant.unwrap_or(0)
-                } else {
-                    0
-                };
-                variants
-                    .get(index as usize)?
-                    .fields
-                    .get(field as usize)
-                    .map(|field| field.ty)
-            }
-            TypeKind::Coroutine { variants, .. } => match variant {
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    fields.get(field as usize).map(|field| field.ty)
+                }
+                AdtKind::Enum { variants, .. } => {
+                    let index = variant.unwrap_or(0);
+                    variants
+                        .get(index as usize)?
+                        .fields
+                        .get(field as usize)
+                        .map(|field| field.ty)
+                }
+                AdtKind::Opaque => None,
+            },
+            TypeKind::Coroutine(coro) => match variant {
                 None => descriptor
                     .js
                     .fields
                     .get(field as usize)
                     .map(|field| field.ty),
-                Some(state) => variants
-                    .get(state as usize)?
-                    .fields
-                    .get(field as usize)
-                    .map(|field| field.ty),
+                Some(state) => {
+                    let saved_id = *coro.states.get(state as usize)?.get(field as usize)?;
+                    coro.saved_locals.get(saved_id).map(|saved| saved.ty)
+                }
             },
             _ => descriptor
                 .js
@@ -1249,7 +2173,11 @@ impl TypeTable {
     pub fn variant_with_discriminant(&self, id: TypeId, discriminant: u128) -> Option<u32> {
         let descriptor = self.get(id)?;
         let peeled = self.get(descriptor.js.peeled).unwrap_or(descriptor);
-        let TypeKind::Adt { variants, .. } = &peeled.kind else {
+        let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &peeled.kind
+        else {
             return None;
         };
         variants
@@ -1262,7 +2190,8 @@ impl TypeTable {
     }
 
     /// Checks the table's own invariants: unique ids consistent with the lookup index, every
-    /// referenced type present, coroutine `states`/`variants` agreement, and enum tag consistency.
+    /// referenced type present, coroutine state saved-local indices in range, and ADT metadata
+    /// matching struct vs enum kind.
     pub fn verify(&self) -> Result<(), VerifyError> {
         if self.by_id.len() != self.entries.len() {
             return Err(VerifyError::new(
@@ -1277,6 +2206,14 @@ impl TypeTable {
                 )));
             }
             self.verify_descriptor(descriptor)?;
+        }
+        for &id in self.specialized_enum_reprs.keys() {
+            if !self.by_id.contains_key(&id) {
+                return Err(VerifyError::missing_type(
+                    id,
+                    "specialized enum representation",
+                ));
+            }
         }
         Ok(())
     }
@@ -1297,87 +2234,113 @@ impl TypeTable {
             }
             | TypeKind::Pattern(element) => check(*element)?,
             TypeKind::Adt {
-                args,
-                form,
-                variants,
-                ..
+                args, kind, meta, ..
             } => {
                 args.iter().try_for_each(|id| check(*id))?;
-                for variant in variants {
-                    check_fields(&variant.fields)?;
+                match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        check_fields(fields)?;
+                    }
+                    AdtKind::Enum {
+                        variants,
+                        tag_layout,
+                        result_ok_variant,
+                        ..
+                    } => {
+                        for variant in variants {
+                            check_fields(&variant.fields)?;
+                        }
+                        if let Some(ok_idx) = *result_ok_variant {
+                            if (ok_idx as usize) >= variants.len() {
+                                return Err(VerifyError::new(
+                                    "late-IR enum Result::Ok variant index is out of range",
+                                ));
+                            }
+                        }
+                        if let EnumTagLayout::Niche(niche) = tag_layout {
+                            if (niche.untagged_variant as usize) >= variants.len() {
+                                return Err(VerifyError::new(
+                                    "late-IR enum niche untagged_variant index is out of range",
+                                ));
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
                 }
-                let tagged = variants
-                    .iter()
-                    .filter(|variant| variant.physical_tag.is_some())
-                    .count();
-                let result_ok = variants.iter().filter(|variant| variant.result_ok).count();
-                if *form == NominalForm::Enum {
-                    if tagged != 0 && tagged != variants.len() {
-                        return Err(VerifyError::new(
-                            "late-IR enum variants have mixed physical direct-tag facts",
-                        ));
+                match meta.boundary_kind {
+                    BoundaryKind::None
+                    | BoundaryKind::HostAny
+                    | BoundaryKind::JsString
+                    | BoundaryKind::JsArray
+                    | BoundaryKind::JsUint8Array
+                    | BoundaryKind::JsFn
+                    | BoundaryKind::Promise
+                    | BoundaryKind::TypedPromise
+                    | BoundaryKind::Opaque
+                    | BoundaryKind::JsObject
+                    | BoundaryKind::HostBox
+                    | BoundaryKind::DisposableCallback => {}
+                    BoundaryKind::Option | BoundaryKind::Result => {
+                        if !matches!(kind, AdtKind::Enum { .. }) {
+                            return Err(VerifyError::new(
+                                "late-IR enum boundary kind attached to a non-enum type",
+                            ));
+                        }
                     }
-                    if variants
-                        .iter()
-                        .filter_map(|variant| variant.physical_tag)
-                        .any(|discriminant| !discriminant.is_valid())
-                    {
-                        return Err(VerifyError::new(
-                            "late-IR enum variant has an invalid physical direct tag",
-                        ));
+                    BoundaryKind::String
+                    | BoundaryKind::Vec
+                    | BoundaryKind::Box
+                    | BoundaryKind::StdHashMap
+                    | BoundaryKind::HostHashMap
+                    | BoundaryKind::BTreeMap
+                    | BoundaryKind::StdHashSet
+                    | BoundaryKind::HostHashSet
+                    | BoundaryKind::BTreeSet
+                    | BoundaryKind::JsMapEntries
+                    | BoundaryKind::JsBTreeMapEntries
+                    | BoundaryKind::JsSetEntries
+                    | BoundaryKind::JsBTreeSetEntries => {
+                        if !matches!(kind, AdtKind::Struct { .. }) {
+                            return Err(VerifyError::new(
+                                "late-IR struct boundary kind attached to a non-struct type",
+                            ));
+                        }
                     }
-                    if result_ok > 1 {
-                        return Err(VerifyError::new(
-                            "late-IR enum has more than one canonical Result::Ok variant",
-                        ));
+                }
+                match meta.candidate {
+                    RepresentationCandidate::None => {}
+                    RepresentationCandidate::Box
+                    | RepresentationCandidate::Vec
+                    | RepresentationCandidate::String
+                    | RepresentationCandidate::BTreeMap => {
+                        if !matches!(kind, AdtKind::Struct { .. }) {
+                            return Err(VerifyError::new(
+                                "late-IR struct representation candidate attached to a non-struct type",
+                            ));
+                        }
                     }
-                } else {
-                    if tagged != 0 || result_ok != 0 {
-                        return Err(VerifyError::new(
-                            "late-IR non-enum variant has enum-only semantic metadata",
-                        ));
-                    }
-                    if variants.len() > 1 {
-                        return Err(VerifyError::new(
-                            "late-IR struct or union has more than one variant",
-                        ));
+                    RepresentationCandidate::StructuralEqEnum => {
+                        if !matches!(kind, AdtKind::Enum { .. }) {
+                            return Err(VerifyError::new(
+                                "late-IR StructuralEqEnum candidate attached to a non-enum type",
+                            ));
+                        }
                     }
                 }
             }
             TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
                 upvars.iter().try_for_each(|id| check(*id))?;
             }
-            TypeKind::Coroutine {
-                upvars,
-                saved_locals,
-                states,
-                variants,
-                ..
-            } => {
-                upvars.iter().try_for_each(|id| check(*id))?;
-                saved_locals.iter().try_for_each(|(_, id)| check(*id))?;
-                if states.len() != variants.len() {
-                    return Err(VerifyError::new(
-                        "late-IR coroutine states and variants disagree in count",
-                    ));
-                }
-                for (state, variant) in states.iter().zip(variants) {
-                    if state.len() != variant.fields.len()
-                        || variant.saved_local_keys.len() != variant.fields.len()
-                    {
-                        return Err(VerifyError::new(
-                            "late-IR coroutine state fields and saved locals disagree in count",
-                        ));
-                    }
-                    for (saved, field) in state.iter().zip(&variant.fields) {
-                        let Some((_, ty)) = saved_locals.get(*saved as usize) else {
+            TypeKind::Coroutine(coro) => {
+                coro.upvars.iter().try_for_each(|id| check(*id))?;
+                coro.saved_locals
+                    .iter()
+                    .try_for_each(|saved| check(saved.ty))?;
+                for state in &coro.states {
+                    for &saved_id in state {
+                        if coro.saved_locals.get(saved_id).is_none() {
                             return Err(VerifyError::new(
                                 "late-IR coroutine state names a missing saved local",
-                            ));
-                        };
-                        if *ty != field.ty {
-                            return Err(VerifyError::new(
-                                "late-IR coroutine state field type differs from its saved local",
                             ));
                         }
                     }
@@ -1386,7 +2349,7 @@ impl TypeTable {
             TypeKind::Bool
             | TypeKind::Char
             | TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
+            | TypeKind::Float(_)
             | TypeKind::Str
             | TypeKind::Never
             | TypeKind::Opaque
@@ -1403,98 +2366,6 @@ impl TypeTable {
             check(tail.ty)?;
         }
         check_fields(&descriptor.js.fields)?;
-        if descriptor.js.is_primitive_enum
-            && !matches!(
-                descriptor.js.enum_repr,
-                Some(
-                    EnumRepr::Number { .. }
-                        | EnumRepr::Tag { fieldless: true }
-                        | EnumRepr::IntTag { fieldless: true }
-                )
-            )
-        {
-            return Err(VerifyError::new(
-                "late-IR primitive enum fact contradicts its enum representation",
-            ));
-        }
-        match descriptor.meta.boundary_kind {
-            BoundaryKind::None => {}
-            BoundaryKind::Option | BoundaryKind::Result => {
-                if !matches!(
-                    descriptor.kind,
-                    TypeKind::Adt {
-                        form: NominalForm::Enum,
-                        ..
-                    }
-                ) {
-                    return Err(VerifyError::new(
-                        "late-IR enum boundary kind attached to a non-enum type",
-                    ));
-                }
-            }
-            BoundaryKind::String
-            | BoundaryKind::Vec
-            | BoundaryKind::Box
-            | BoundaryKind::StdHashMap
-            | BoundaryKind::HostHashMap
-            | BoundaryKind::BTreeMap
-            | BoundaryKind::StdHashSet
-            | BoundaryKind::HostHashSet
-            | BoundaryKind::BTreeSet
-            | BoundaryKind::JsMapEntries
-            | BoundaryKind::JsBTreeMapEntries
-            | BoundaryKind::JsSetEntries
-            | BoundaryKind::JsBTreeSetEntries => {
-                if !matches!(
-                    descriptor.kind,
-                    TypeKind::Adt {
-                        form: NominalForm::Struct,
-                        ..
-                    }
-                ) {
-                    return Err(VerifyError::new(
-                        "late-IR struct boundary kind attached to a non-struct type",
-                    ));
-                }
-            }
-            BoundaryKind::HostAny
-            | BoundaryKind::JsString
-            | BoundaryKind::JsArray
-            | BoundaryKind::JsUint8Array
-            | BoundaryKind::JsFn
-            | BoundaryKind::Promise
-            | BoundaryKind::TypedPromise
-            | BoundaryKind::Opaque
-            | BoundaryKind::JsObject
-            | BoundaryKind::HostBox
-            | BoundaryKind::DisposableCallback => {
-                if !matches!(descriptor.kind, TypeKind::Adt { .. }) {
-                    return Err(VerifyError::new(
-                        "late-IR host/opaque boundary kind attached to a non-ADT type",
-                    ));
-                }
-            }
-        }
-        match descriptor.meta.candidate {
-            RepresentationCandidate::None
-            | RepresentationCandidate::Box
-            | RepresentationCandidate::Vec
-            | RepresentationCandidate::String
-            | RepresentationCandidate::BTreeMap => {}
-            RepresentationCandidate::StructuralEqEnum => {
-                if !matches!(
-                    descriptor.kind,
-                    TypeKind::Adt {
-                        form: NominalForm::Enum,
-                        ..
-                    }
-                ) {
-                    return Err(VerifyError::new(
-                        "late-IR StructuralEqEnum candidate attached to a non-enum type",
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -1503,6 +2374,7 @@ impl TypeTable {
 mod tests {
     use super::*;
     use crate::jir::interns::StrId;
+    use crate::jir::semantic::{DirectItemRef, ItemId};
 
     fn descriptor(id: u128, kind: TypeKind, peeled: u128) -> TypeDescriptor {
         TypeDescriptor {
@@ -1510,7 +2382,6 @@ mod tests {
             name: None,
             kind,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1520,7 +2391,6 @@ mod tests {
                 peeled: TypeId(peeled),
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1536,7 +2406,7 @@ mod tests {
             1,
             TypeKind::Integer {
                 signed: true,
-                bits: 32,
+                width: IntWidth::W32,
             },
             1,
         ));
@@ -1558,20 +2428,15 @@ mod tests {
                     local_hash: 1,
                 },
                 args: vec![TypeId(5)],
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: AdtKind::Struct {
                     name: StrId(0),
                     fields: vec![FieldDescriptor {
                         key: FieldKey::Transparent,
                         ty: TypeId(4),
                         offset: 0,
                     }],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: AdtMeta::default(),
             },
             4,
         ));
@@ -1593,8 +2458,7 @@ mod tests {
                     local_hash: 2,
                 },
                 args: Vec::new(),
-                form: NominalForm::Struct,
-                variants: vec![VariantDescriptor {
+                kind: AdtKind::Struct {
                     name: StrId(1),
                     fields: vec![
                         FieldDescriptor {
@@ -1608,12 +2472,8 @@ mod tests {
                             offset: 4,
                         },
                     ],
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                },
+                meta: AdtMeta::default(),
             },
             5,
         ));
@@ -1656,10 +2516,12 @@ mod tests {
                     crate_id: 1,
                     local_hash: 6,
                 },
-                form: NominalForm::Struct,
                 args: vec![TypeId(2)],
-                variants: Vec::new(),
-                niche: None,
+                kind: AdtKind::Struct {
+                    name: StrId(4),
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
             },
             6,
         ));
@@ -1735,5 +2597,208 @@ mod tests {
         assert_eq!(deduped.get(TypeId(3)), Some(&d3));
         assert_eq!(deduped.get(TypeId(1)), Some(&d1));
         deduped.verify().expect("deduped verifies");
+    }
+
+    #[test]
+    fn layout_shape_and_drop_kind_derive_queries_consistently() {
+        let zst = LayoutFacts::zst();
+        assert_eq!(zst.size(), Some(0));
+        assert_eq!(zst.unsized_prefix(), None);
+        assert_eq!(zst.align(), Some(1));
+        assert!(zst.is_sized());
+        assert!(zst.is_zst());
+        assert!(zst.is_1zst());
+        assert!(!zst.needs_drop());
+        assert!(!zst.has_own_drop());
+
+        let aligned_zst = LayoutFacts::sized(0, NonZeroU64::new(8).unwrap());
+        assert!(aligned_zst.is_zst());
+        assert!(!aligned_zst.is_1zst());
+
+        let unsized_tail =
+            LayoutFacts::unsized_layout(12, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Own);
+        assert_eq!(unsized_tail.size(), None);
+        assert_eq!(unsized_tail.unsized_prefix(), Some(12));
+        assert_eq!(unsized_tail.align(), Some(4));
+        assert!(!unsized_tail.is_sized());
+        assert!(!unsized_tail.is_zst());
+        assert!(unsized_tail.needs_drop());
+        assert!(unsized_tail.has_own_drop());
+
+        let unknown_sized = LayoutFacts::unknown(true).with_drop(DropKind::Structural);
+        assert_eq!(unknown_sized.size(), None);
+        assert_eq!(unknown_sized.align(), None);
+        assert!(unknown_sized.is_sized());
+        assert!(!unknown_sized.is_zst());
+        assert!(unknown_sized.needs_drop());
+        assert!(!unknown_sized.has_own_drop());
+    }
+
+    #[test]
+    fn specialized_enum_repr_overlay_never_serializes_and_derives_primitive_enum() {
+        let mut table = TypeTable::new();
+        let mut opt = descriptor(
+            1,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Enum {
+                    variants: vec![
+                        VariantDescriptor {
+                            name: StrId(0),
+                            fields: Vec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: StrId(1),
+                            fields: Vec::new(),
+                            logical_discr: 1,
+                        },
+                    ],
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
+            },
+            1,
+        );
+        opt.layout = LayoutFacts::sized(1, NonZeroU64::MIN);
+        opt.js.enum_repr = Some(WireEnumRepr::Tag { fieldless: false });
+        table.insert(opt);
+
+        assert_eq!(
+            table.enum_repr(TypeId(1)),
+            Some(EnumRepr::Tag { fieldless: false })
+        );
+        assert!(!table.is_primitive_enum(TypeId(1)));
+
+        // Install link-time specialization in the non-serialized overlay.
+        table.set_specialized_enum_repr(TypeId(1), SpecializedEnumRepr::IntTag { fieldless: true });
+        table.set_sentinel_none(Some("$sn".to_owned()));
+        assert_eq!(
+            table.enum_repr(TypeId(1)),
+            Some(EnumRepr::IntTag { fieldless: true })
+        );
+        assert!(table.is_primitive_enum(TypeId(1)));
+
+        // Round-tripping through postcard strips the link-time overlay cleanly.
+        let bytes = postcard::to_allocvec(&table).expect("serialize type table");
+        let decoded: TypeTable = postcard::from_bytes(&bytes).expect("deserialize type table");
+        assert_eq!(
+            decoded.enum_repr(TypeId(1)),
+            Some(EnumRepr::Tag { fieldless: false })
+        );
+        assert!(!decoded.is_primitive_enum(TypeId(1)));
+        assert_eq!(decoded.sentinel_none(), None);
+        assert_eq!(decoded.specialized_enum_repr(TypeId(1)), None);
+    }
+
+    #[test]
+    fn export_schema_rejects_duplicate_keys_and_preserves_order() {
+        let def_ref = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(9),
+        };
+        let schema = ExportSchema::try_new(
+            vec![(1, StrId(10)), (0, StrId(11))],
+            vec![
+                (
+                    0,
+                    0,
+                    ExportFieldPolicy::Wire {
+                        rename: Some(StrId(2)),
+                        default: ExportFieldDefault::Default(Some(def_ref)),
+                        skip_if_none: true,
+                    },
+                ),
+                (
+                    0,
+                    1,
+                    ExportFieldPolicy::Omit {
+                        default_fn: Some(def_ref),
+                    },
+                ),
+            ],
+        )
+        .expect("unique keys verify");
+        assert_eq!(schema.variant_names, vec![(1, StrId(10)), (0, StrId(11))]);
+        assert_eq!(
+            schema.field(0, 0).and_then(ExportFieldPolicy::rename),
+            Some(StrId(2))
+        );
+        assert!(schema.field(0, 1).is_some_and(ExportFieldPolicy::is_omit));
+
+        // Duplicate variant rename fails.
+        assert!(ExportSchema::try_new(vec![(0, StrId(1)), (0, StrId(2))], Vec::new()).is_err());
+        // Duplicate (variant, field) entry fails.
+        assert!(ExportSchema::try_new(
+            Vec::new(),
+            vec![
+                (0, 0, ExportFieldPolicy::Omit { default_fn: None }),
+                (0, 0, ExportFieldPolicy::Omit { default_fn: None }),
+            ],
+        )
+        .is_err());
+        // Duplicate wire rename within the same variant fails.
+        assert!(ExportSchema::try_new(
+            Vec::new(),
+            vec![
+                (
+                    0,
+                    0,
+                    ExportFieldPolicy::Wire {
+                        rename: Some(StrId(5)),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
+                    },
+                ),
+                (
+                    0,
+                    1,
+                    ExportFieldPolicy::Wire {
+                        rename: Some(StrId(5)),
+                        default: ExportFieldDefault::Required,
+                        skip_if_none: false,
+                    },
+                ),
+            ],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sig_abi_rust_call_carries_spread_arity() {
+        let rust_sig = SigDescriptor {
+            inputs: vec![TypeId(1)],
+            output: TypeId(2),
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: true,
+        };
+        assert_eq!(rust_sig.spread_arity(), None);
+
+        let call_sig = SigDescriptor {
+            inputs: vec![TypeId(1), TypeId(2)],
+            output: TypeId(3),
+            abi: SigAbi::RustCall {
+                spread_arity: Some(2),
+            },
+            track_caller: false,
+            unwind: true,
+        };
+        assert_eq!(call_sig.spread_arity(), Some(2));
+        let encoded = postcard::to_allocvec(&call_sig).expect("encode sig");
+        let decoded: SigDescriptor = postcard::from_bytes(&encoded).expect("decode sig");
+        assert_eq!(decoded, call_sig);
     }
 }

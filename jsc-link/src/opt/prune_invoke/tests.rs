@@ -7,9 +7,11 @@ use super::*;
 use crate::item::{LinkJir, Linkage};
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{FuncBuilder, PreAbi, VerifiedFunc};
-use crate::jir::semantic::{AbiSignature, DefinitionId, Signature, TypeId};
-use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+use crate::jir::repr::{
+    BlockTarget, FuncBuilder, PreAbi, RCallee, SwitchCase, ThrowingOpKind, VerifiedFunc,
+};
+use crate::jir::semantic::{AbiSignature, DefinitionId, DirectItemRef, Signature, TypeId};
+use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor};
 use crate::jir::OriginId;
 use crate::sourcemap::item_map;
 
@@ -71,8 +73,10 @@ fn item_id(n: u64) -> ItemId {
 }
 
 fn test_item(name: &str, interns: Interns) -> LinkItem {
-    let mut jir = LinkJir::default();
-    jir.use_interns(interns);
+    let jir = LinkJir::from_summary_with_interns(
+        crate::jir::summary::ItemSummary::synthetic_available(JsName::from(name), None),
+        std::sync::Arc::new(interns),
+    );
     LinkItem {
         name: JsName::new(name.to_owned()),
         kind: ItemKind::Fn,
@@ -96,12 +100,7 @@ fn unit_types(interns: &mut Interns) -> TypeId {
         id: UNIT,
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
-        layout: LayoutFacts {
-            sized: true,
-            zst: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::zst(),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -111,7 +110,6 @@ fn unit_types(interns: &mut Interns) -> TypeId {
             peeled: UNIT,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -147,20 +145,18 @@ fn prunes_non_throwing_direct_invoke_and_sweeps_cleanup() {
     let b_unw = b.block();
     b.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(1),
                 link_name: target_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     b.terminate(b_norm, RTerm::Return(None));
     b.terminate(b_unw, RTerm::Throw(None));
@@ -194,7 +190,7 @@ fn prunes_non_throwing_direct_invoke_and_sweeps_cleanup() {
         .unwrap();
     assert!(!updated.has_invoke(), "non-throwing invoke must be pruned");
     assert!(
-        matches!(updated.blocks[RBlockId(0)].term, RTerm::Goto(_, _)),
+        matches!(updated.blocks[RBlockId(0)].term, RTerm::Goto(_)),
         "pruned invoke becomes Goto"
     );
 }
@@ -244,57 +240,51 @@ fn preserves_invoke_reaching_throwing_host_op_and_foreign_import() {
     let c_unw = cb.block();
     cb.invoke_effect(
         c0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(10),
                 link_name: host_target,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (c_mid, Vec::new()),
-        (c_unw, Vec::new()),
+        BlockTarget::bare(c_mid),
+        BlockTarget::bare(c_unw),
     );
     cb.invoke_effect(
         c_mid,
-        OpKind::Call {
-            callee: Callee::Foreign {
+        ThrowingOpKind::Call {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 12,
                 },
                 symbol: foreign_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (c_norm, Vec::new()),
-        (c_unw, Vec::new()),
+        BlockTarget::bare(c_norm),
+        BlockTarget::bare(c_unw),
     );
     cb.terminate(c_norm, RTerm::Return(None));
     cb.effect(
         c_unw,
         OpKind::Call {
-            callee: Callee::Foreign {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 13,
                 },
                 symbol: foreign_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -366,20 +356,18 @@ fn prunes_two_hop_invoke_chain_with_throw_none_cleanup_pads() {
     let i_unw = ib.block();
     ib.invoke_effect(
         i0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(10),
                 link_name: leaf_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (i_norm, Vec::new()),
-        (i_unw, Vec::new()),
+        BlockTarget::bare(i_norm),
+        BlockTarget::bare(i_unw),
     );
     ib.terminate(i_norm, RTerm::Return(None));
     ib.terminate(i_unw, RTerm::Throw(None));
@@ -401,20 +389,18 @@ fn prunes_two_hop_invoke_chain_with_throw_none_cleanup_pads() {
     let o_unw = ob.block();
     ob.invoke_effect(
         o0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(11),
                 link_name: inner_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (o_norm, Vec::new()),
-        (o_unw, Vec::new()),
+        BlockTarget::bare(o_norm),
+        BlockTarget::bare(o_unw),
     );
     ob.terminate(o_norm, RTerm::Return(None));
     ob.terminate(o_unw, RTerm::Throw(None));
@@ -501,37 +487,33 @@ fn preserves_standard_op_invoke_when_direct_callee_throws() {
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(20),
                 link_name: fmt_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.effect(
         b_unw,
         OpKind::Call {
-            callee: Callee::Foreign {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 22,
                 },
                 symbol: cleanup_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -558,7 +540,7 @@ fn preserves_standard_op_invoke_when_direct_callee_throws() {
     let modified = run(&table, &mut funcs, &live);
     assert_eq!(
         modified, 0,
-        "Standard op with throwing Callee::Direct body must not be pruned"
+        "Standard op with throwing RCallee::Direct body must not be pruned"
     );
     assert!(funcs[&JsName::new("caller".to_owned())]
         .as_ref()
@@ -583,33 +565,29 @@ fn prunes_v0_mangled_alloc_shim_and_passthrough_rethrow_invoke() {
     lb.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Foreign {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 31,
                 },
                 symbol: rust_alloc_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
     lb.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: rt_sym,
                 sysroot: true,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -665,37 +643,33 @@ fn prunes_v0_mangled_alloc_shim_and_passthrough_rethrow_invoke() {
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(30),
                 link_name: alloc_fn_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_mid, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_mid),
+        BlockTarget::bare(b_unw),
     );
     cb.invoke_effect(
         b_mid,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(32),
                 link_name: throw_fn_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.terminate(b_unw, RTerm::Throw(None));
@@ -793,40 +767,36 @@ fn preserves_invoke_to_throwing_custom_global_allocator_and_rust_prefixed_import
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(40),
                 link_name: alloc_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_mid, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_mid),
+        BlockTarget::bare(b_unw),
     );
     cb.invoke_effect(
         b_mid,
-        OpKind::Call {
-            callee: Callee::Foreign {
+        ThrowingOpKind::Call {
+            callee: RCallee::Foreign {
                 definition: DefinitionId {
                     crate_id: 0,
                     local_hash: 42,
                 },
                 symbol: import_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.effect(
@@ -926,13 +896,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
         id: UNIT,
         name: None,
         kind: TypeKind::Tuple(Vec::new()),
-        layout: LayoutFacts {
-            size: Some(0),
-            zst: true,
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::zst(),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -942,7 +906,6 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
             peeled: UNIT,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -982,13 +945,13 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     let u1_d = cb.block();
     cb.invoke_effect(
         FuncBuilder::ENTRY,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host.clone(),
             args: Vec::new(),
         },
         O,
-        (b1, Vec::new()),
-        (u1_a, Vec::new()),
+        BlockTarget::bare(b1),
+        BlockTarget::bare(u1_a),
     );
     let copied = cb.op(u1_a, OpKind::Copy(unit_val), UNIT, O);
     let _moved = cb.op(u1_a, OpKind::Move(copied), UNIT, O);
@@ -1001,32 +964,30 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
         },
         O,
     );
-    cb.terminate(u1_a, RTerm::Goto(u1_b, Vec::new()));
+    cb.terminate(u1_a, RTerm::Goto(BlockTarget::bare(u1_b)));
     cb.effect(
         u1_b,
         OpKind::Drop {
             root: Root::Cell(unit_cell),
             path: Vec::new(),
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item_id(10),
                 link_name: noop_str,
-            },
+            }),
         },
         O,
     );
-    cb.terminate(u1_b, RTerm::Goto(u1_c, Vec::new()));
+    cb.terminate(u1_b, RTerm::Goto(BlockTarget::bare(u1_c)));
     let _unused_res = cb.op(
         u1_c,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(10),
                 link_name: noop_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         UNIT,
         O,
@@ -1034,19 +995,17 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     cb.effect(
         u1_c,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(10),
                 link_name: noop_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
-    cb.terminate(u1_c, RTerm::Goto(u1_d, Vec::new()));
+    cb.terminate(u1_c, RTerm::Goto(BlockTarget::bare(u1_d)));
     cb.terminate(u1_d, RTerm::Throw(None));
 
     // Invoke #2 (b1): unwinds via 65 blocks (> 64-block cap) -> Throw(None) => preserved.
@@ -1056,16 +1015,16 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     }
     cb.invoke_effect(
         b1,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host.clone(),
             args: Vec::new(),
         },
         O,
-        (b2, Vec::new()),
-        (long_chain[0], Vec::new()),
+        BlockTarget::bare(b2),
+        BlockTarget::bare(long_chain[0]),
     );
     for w in long_chain.windows(2) {
-        cb.terminate(w[0], RTerm::Goto(w[1], Vec::new()));
+        cb.terminate(w[0], RTerm::Goto(BlockTarget::bare(w[1])));
     }
     cb.terminate(long_chain[64], RTerm::Throw(None));
 
@@ -1073,26 +1032,24 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
     let u3 = cb.block();
     cb.invoke_effect(
         b2,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host,
             args: Vec::new(),
         },
         O,
-        (b_done, Vec::new()),
-        (u3, Vec::new()),
+        BlockTarget::bare(b_done),
+        BlockTarget::bare(u3),
     );
     cb.effect(
         u3,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(11),
                 link_name: non_noop_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -1137,7 +1094,7 @@ fn prunes_invoke_with_noop_unwind_chain_and_preserves_exceeding_hop_limit() {
 fn build_caller_with_cleanup_drop(
     caller_interns: &mut Interns,
     unit: TypeId,
-    callee: Callee,
+    callee: RCallee,
     drop_name: &str,
 ) -> Func {
     use crate::jir::repr::Root;
@@ -1158,17 +1115,15 @@ fn build_caller_with_cleanup_drop(
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
+        ThrowingOpKind::Call {
             callee,
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.effect(
@@ -1176,10 +1131,10 @@ fn build_caller_with_cleanup_drop(
         OpKind::Drop {
             root: Root::Cell(drop_cell),
             path: Vec::new(),
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item_id(102),
                 link_name: drop_str,
-            },
+            }),
         },
         O,
     );
@@ -1200,15 +1155,13 @@ fn build_non_empty_drop(drop_interns: &mut Interns, unit: TypeId) -> Func {
     db.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: host_throw,
                 sysroot: false,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -1232,15 +1185,13 @@ fn preserves_invoke_calling_user_rust_begin_unwind_and_drop() {
     ub.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: host_throw,
                 sysroot: false,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -1257,7 +1208,7 @@ fn preserves_invoke_calling_user_rust_begin_unwind_and_drop() {
     let caller = build_caller_with_cleanup_drop(
         &mut caller_interns,
         unit_c,
-        Callee::Direct {
+        RCallee::Direct {
             item: item_id(100),
             link_name: unwind_str,
         },
@@ -1307,7 +1258,7 @@ fn preserves_non_sysroot_runtime_imports_and_unresolved_foreign() {
         let caller = build_caller_with_cleanup_drop(
             &mut caller_interns,
             unit_c,
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: sym_id,
                 sysroot: false,
             },
@@ -1331,7 +1282,7 @@ fn preserves_non_sysroot_runtime_imports_and_unresolved_foreign() {
         let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(
             stats.modified, 0,
-            "non-sysroot Callee::Runtime `{sym}` must not be pruned"
+            "non-sysroot RCallee::Runtime `{sym}` must not be pruned"
         );
         assert!(funcs[&JsName::new("caller".to_owned())]
             .as_ref()
@@ -1339,7 +1290,7 @@ fn preserves_non_sysroot_runtime_imports_and_unresolved_foreign() {
             .has_invoke());
     }
 
-    // Unresolved Callee::Foreign not in `table` must also not be pruned even if named `clone`.
+    // Unresolved RCallee::Foreign not in `table` must also not be pruned even if named `clone`.
     let mut drop_interns = Interns::new();
     let unit_d = unit_types(&mut drop_interns);
     let real_drop = build_non_empty_drop(&mut drop_interns, unit_d);
@@ -1350,7 +1301,7 @@ fn preserves_non_sysroot_runtime_imports_and_unresolved_foreign() {
     let caller = build_caller_with_cleanup_drop(
         &mut caller_interns,
         unit_c,
-        Callee::Foreign {
+        RCallee::Foreign {
             definition: DefinitionId {
                 crate_id: 0,
                 local_hash: 109,
@@ -1398,15 +1349,13 @@ fn preserves_spoofed_core_crate_fn_calling_throwing_host() {
     sb.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: host_throw,
                 sysroot: false,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -1427,7 +1376,7 @@ fn preserves_spoofed_core_crate_fn_calling_throwing_host() {
     let caller = build_caller_with_cleanup_drop(
         &mut caller_interns,
         unit_c,
-        Callee::Direct {
+        RCallee::Direct {
             item: item_id(110),
             link_name: spoof_str,
         },
@@ -1482,15 +1431,13 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         ub.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: host_throw,
                     sysroot: false,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -1507,7 +1454,7 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         let caller = build_caller_with_cleanup_drop(
             &mut caller_interns,
             unit_c,
-            Callee::Direct {
+            RCallee::Direct {
                 item: item_id(120),
                 link_name: unwind_str,
             },
@@ -1573,7 +1520,7 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         );
     }
 
-    // 2) False ProtectedOpCannotThrow: direct non-sysroot `Callee::Runtime { member: "clone", sysroot: false }`.
+    // 2) False ProtectedOpCannotThrow: direct non-sysroot `RCallee::Runtime { member: "clone", sysroot: false }`.
     {
         let mut drop_interns = Interns::new();
         let unit_d = unit_types(&mut drop_interns);
@@ -1585,7 +1532,7 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         let caller = build_caller_with_cleanup_drop(
             &mut caller_interns,
             unit_c,
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: clone_str,
                 sysroot: false,
             },
@@ -1656,20 +1603,18 @@ fn negative_witness_rejects_false_claims_and_fault_injection_rolls_back() {
         let b_unw = b.block();
         b.invoke_effect(
             b0,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(130),
                     link_name: target_str,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
-            (b_norm, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_norm),
+            BlockTarget::bare(b_unw),
         );
         b.terminate(b_norm, RTerm::Return(None));
         b.terminate(b_unw, RTerm::Throw(None));
@@ -1734,20 +1679,18 @@ fn preserves_raw_parts_semantic_when_callee_throws_and_witness_rejects() {
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Runtime {
+        ThrowingOpKind::Call {
+            callee: RCallee::Runtime {
                 member: copy_sym,
                 sysroot: false,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::RawParts,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.effect(
@@ -1755,10 +1698,10 @@ fn preserves_raw_parts_semantic_when_callee_throws_and_witness_rejects() {
         OpKind::Drop {
             root: Root::Cell(drop_cell),
             path: Vec::new(),
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item_id(102),
                 link_name: drop_str,
-            },
+            }),
         },
         O,
     );
@@ -1820,11 +1763,7 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
                 id,
                 name: None,
                 kind,
-                layout: LayoutFacts {
-                    sized: true,
-                    ..LayoutFacts::default()
-                },
-                meta: TypeMeta::default(),
+                layout: LayoutFacts::unknown(true),
                 js: JsFacts {
                     int: None,
                     is_indirect: false,
@@ -1834,7 +1773,6 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
                     peeled: id,
                     unsized_tail: None,
                     enum_repr: None,
-                    is_primitive_enum: false,
                     pointer_form: None,
                     byte_element: false,
                     fields: Vec::new(),
@@ -1903,15 +1841,13 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         tb.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: host_throw,
                     sysroot: false,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -1952,10 +1888,10 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         let const_throw_ptr = cb.op(
             b0,
             OpKind::Const(ConstTree::Global {
-                target: GlobalReference::Function {
+                target: GlobalReference::Function(DirectItemRef {
                     item: item_id(151),
                     link_name: throw_link,
-                },
+                }),
                 offset: 0,
             }),
             fn_ptr,
@@ -1965,17 +1901,18 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         cb.effect(b0, OpKind::CellAlloc(drop_cell), O);
         cb.invoke_effect(
             b0,
-            OpKind::Call {
-                callee: Callee::Indirect { signature: fn_ptr },
-                function: Some(const_throw_ptr),
+            ThrowingOpKind::Call {
+                callee: RCallee::Indirect {
+                    function: const_throw_ptr,
+                    signature: fn_ptr,
+                },
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
-            (b_norm, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_norm),
+            BlockTarget::bare(b_unw),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -1983,10 +1920,10 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
             OpKind::Drop {
                 root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
-                glue: DropGlue::Direct {
+                glue: DropGlue::Direct(DirectItemRef {
                     item: item_id(102),
                     link_name: drop_str,
-                },
+                }),
             },
             O,
         );
@@ -2040,7 +1977,7 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         );
     }
 
-    // Case B: Non-sysroot `Callee::Runtime { sysroot: false }` returns a `FnPtr`.
+    // Case B: Non-sysroot `RCallee::Runtime { sysroot: false }` returns a `FnPtr`.
     {
         let mut pure_interns = Interns::new();
         let (unit_p, _, _, _) = intern_fn_types(&mut pure_interns);
@@ -2090,35 +2027,34 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
         let ext_ptr = cb.op(
             b0,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: get_cb,
                     sysroot: false,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             fn_ptr,
             O,
         );
         let drop_cell = cb.cell(pure_fndef, false, O);
         cb.effect(b0, OpKind::CellAlloc(drop_cell), O);
-        cb.terminate(b0, RTerm::Goto(b1, Vec::new()));
+        cb.terminate(b0, RTerm::Goto(BlockTarget::bare(b1)));
         cb.invoke_effect(
             b1,
-            OpKind::Call {
-                callee: Callee::Indirect { signature: fn_ptr },
-                function: Some(ext_ptr),
+            ThrowingOpKind::Call {
+                callee: RCallee::Indirect {
+                    function: ext_ptr,
+                    signature: fn_ptr,
+                },
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
-            (b_norm, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_norm),
+            BlockTarget::bare(b_unw),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -2126,10 +2062,10 @@ fn preserves_indirect_call_with_const_global_fn_or_external_fn_ptr_and_witness_r
             OpKind::Drop {
                 root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
-                glue: DropGlue::Direct {
+                glue: DropGlue::Direct(DirectItemRef {
                     item: item_id(102),
                     link_name: drop_str,
-                },
+                }),
             },
             O,
         );
@@ -2184,7 +2120,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
     use crate::jir::semantic::ConstTree;
 
     // 1) `catch_unwind` (fallback: None), `const_eval_select` (throwing runtime arm), and
-    //    marker-named `Callee::Direct` (host: None) are NOT pruned and rejected by witness.
+    //    marker-named `RCallee::Direct` (host: None) are NOT pruned and rejected by witness.
     {
         let mut throw_interns = Interns::new();
         let unit_t = unit_types(&mut throw_interns);
@@ -2200,15 +2136,13 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
         tb.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: host_throw,
                     sysroot: false,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -2237,12 +2171,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                     link_name: throw_str,
                 }),
             },
-            layout: LayoutFacts {
-                sized: true,
-                zst: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::zst(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2252,7 +2181,6 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                 peeled: throw_fndef,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2280,7 +2208,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
         let fn_val = cb.op(b0, OpKind::Const(ConstTree::Unit), throw_fndef, O);
         cb.invoke_effect(
             b0,
-            OpKind::Intrinsic {
+            ThrowingOpKind::Intrinsic {
                 name: catch_name,
                 types: Vec::new(),
                 fallback: None,
@@ -2288,12 +2216,12 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                 track_caller: CallerLocation::None,
             },
             O,
-            (b1, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b1),
+            BlockTarget::bare(b_unw),
         );
         cb.invoke_effect(
             b1,
-            OpKind::Intrinsic {
+            ThrowingOpKind::Intrinsic {
                 name: ces_name,
                 types: Vec::new(),
                 fallback: None,
@@ -2301,25 +2229,23 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                 track_caller: CallerLocation::None,
             },
             O,
-            (b2, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b2),
+            BlockTarget::bare(b_unw),
         );
         cb.invoke_effect(
             b2,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(162),
                     link_name: marker_name,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
-            (b_done, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_done),
+            BlockTarget::bare(b_unw),
         );
         cb.terminate(b_done, RTerm::Return(None));
         let drop_cell = cb.cell(unit_c, false, O);
@@ -2329,10 +2255,10 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
             OpKind::Drop {
                 root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
-                glue: DropGlue::Direct {
+                glue: DropGlue::Direct(DirectItemRef {
                     item: item_id(102),
                     link_name: drop_str,
-                },
+                }),
             },
             O,
         );
@@ -2401,7 +2327,7 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
         let s_unw = sb.block();
         sb.invoke_effect(
             s0,
-            OpKind::Host {
+            ThrowingOpKind::Host {
                 payload: HostPayload::Marker {
                     section: sec_id,
                     def: DefinitionId {
@@ -2413,8 +2339,8 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
                 args: Vec::new(),
             },
             O,
-            (s_norm, Vec::new()),
-            (s_unw, Vec::new()),
+            BlockTarget::bare(s_norm),
+            BlockTarget::bare(s_unw),
         );
         sb.terminate(s_norm, RTerm::Return(None));
         sb.terminate(s_unw, RTerm::Return(None));
@@ -2436,20 +2362,18 @@ fn preserves_throwing_intrinsics_marker_direct_and_allows_swallowing_callee() {
         let c_unw = cb.block();
         cb.invoke_effect(
             c0,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(170),
                     link_name: sw_str,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
-            (c_norm, Vec::new()),
-            (c_unw, Vec::new()),
+            BlockTarget::bare(c_norm),
+            BlockTarget::bare(c_unw),
         );
         cb.terminate(c_norm, RTerm::Return(None));
         cb.terminate(c_unw, RTerm::Throw(None));
@@ -2507,18 +2431,16 @@ fn alloc_shim_invoke_with_non_noop_drop_prunes_default_and_preserves_custom_and_
             lb.effect(
                 FuncBuilder::ENTRY,
                 OpKind::Call {
-                    callee: Callee::Foreign {
+                    callee: RCallee::Foreign {
                         definition: DefinitionId {
                             crate_id: 0,
                             local_hash: 181,
                         },
                         symbol: rust_alloc_leaf_sym,
                     },
-                    function: None,
                     args: Vec::new(),
                     track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 O,
             );
@@ -2529,7 +2451,7 @@ fn alloc_shim_invoke_with_non_noop_drop_prunes_default_and_preserves_custom_and_
             let unit_c = unit_types(&mut caller_interns);
             let callee = if direct_to_alloc {
                 let alloc_sym = caller_interns.intern_str(rust_alloc_name);
-                Callee::Foreign {
+                RCallee::Foreign {
                     definition: DefinitionId {
                         crate_id: 0,
                         local_hash: 181,
@@ -2538,7 +2460,7 @@ fn alloc_shim_invoke_with_non_noop_drop_prunes_default_and_preserves_custom_and_
                 }
             } else {
                 let wrapper_sym = caller_interns.intern_str("non_throwing_alloc_fn");
-                Callee::Direct {
+                RCallee::Direct {
                     item: item_id(180),
                     link_name: wrapper_sym,
                 }
@@ -2619,19 +2541,17 @@ fn alloc_shim_invoke_with_non_noop_drop_prunes_default_and_preserves_custom_and_
 }
 
 fn semantic_body(item: ItemId, unit: TypeId, semantic: BodySemantic) -> crate::jir::Body {
-    crate::jir::Body {
+    crate::jir::Body::Function(crate::jir::semantic::FnBody {
         item,
-        kind: BodyKind::Function {
-            locals: Default::default(),
-            blocks: Default::default(),
-        },
+        locals: Default::default(),
+        blocks: Default::default(),
         semantic,
         signature: Signature {
             arguments: Vec::new(),
             result: unit,
             abi: AbiSignature::default(),
         },
-    }
+    })
 }
 
 #[test]
@@ -2653,15 +2573,13 @@ fn prunes_invoke_calling_semantic_panic_impl_even_when_it_throws_host_value() {
     pb.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(201),
                 link_name: host_throw,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
-            semantic: CallSemantic::Host,
-            host: Some(HostPayload::Marker {
+            semantic: CallSemantic::Host(HostPayload::Marker {
                 section: host_throw,
                 def: DefinitionId {
                     crate_id: 0,
@@ -2685,7 +2603,7 @@ fn prunes_invoke_calling_semantic_panic_impl_even_when_it_throws_host_value() {
     let caller = build_caller_with_cleanup_drop(
         &mut caller_interns,
         unit_c,
-        Callee::Foreign {
+        RCallee::Foreign {
             definition: DefinitionId {
                 crate_id: 0,
                 local_hash: 200,
@@ -2695,8 +2613,18 @@ fn prunes_invoke_calling_semantic_panic_impl_even_when_it_throws_host_value() {
         "real_drop",
     );
 
-    let mut panic_item = test_item("custom_panic_handler_symbol", panic_interns);
-    panic_item.jir.body = Some(semantic_body(item_id(200), unit_p, BodySemantic::PanicImpl));
+    let mut panic_item = test_item("custom_panic_handler_symbol", panic_interns.clone());
+    let panic_body = semantic_body(item_id(200), unit_p, BodySemantic::PanicImpl);
+    panic_item.jir = LinkJir::from_decoded(
+        crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::from("custom_panic_handler_symbol"),
+            Some(panic_body.item()),
+        ),
+        panic_body,
+        crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+        std::sync::Arc::new(panic_interns),
+        crate::opts::StrRepr::Bytes,
+    );
 
     let mut table = BTreeMap::new();
     table.insert(
@@ -2766,20 +2694,18 @@ fn prunes_map_markers_and_abort_host_op_and_rejects_unknown_map_marker() {
         let unwind = cb.block();
         cb.invoke_effect(
             entry,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(211),
                     link_name: marker_str,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host,
-                host: Some(HostPayload::Map { marker: marker_str }),
+                semantic: CallSemantic::Host(HostPayload::Map { marker: marker_str }),
             },
             O,
-            (normal, Vec::new()),
-            (unwind, Vec::new()),
+            BlockTarget::bare(normal),
+            BlockTarget::bare(unwind),
         );
         cb.terminate(normal, RTerm::Return(None));
         let drop_cell = cb.cell(unit_c, false, O);
@@ -2789,10 +2715,10 @@ fn prunes_map_markers_and_abort_host_op_and_rejects_unknown_map_marker() {
             OpKind::Drop {
                 root: crate::jir::repr::Root::Cell(drop_cell),
                 path: Vec::new(),
-                glue: DropGlue::Direct {
+                glue: DropGlue::Direct(DirectItemRef {
                     item: item_id(212),
                     link_name: drop_str,
-                },
+                }),
             },
             O,
         );
@@ -2901,7 +2827,7 @@ fn audited_sysroot_bstr_and_ptr_helpers_prune_while_throwing_bstr_helpers_stay_p
         let caller = build_caller_with_cleanup_drop(
             &mut caller_interns,
             unit_c,
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: sym_id,
                 sysroot: true,
             },
@@ -2958,7 +2884,7 @@ fn audited_sysroot_bstr_and_ptr_helpers_prune_while_throwing_bstr_helpers_stay_p
 #[test]
 fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     use crate::jir::semantic::ConstTree;
-    use crate::jir::types::{IntFacts, IntRepr};
+    use crate::jir::types::IntFacts;
 
     let sig = |result| Signature {
         arguments: Vec::new(),
@@ -2979,12 +2905,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         id: bool_ty,
         name: None,
         kind: TypeKind::Bool,
-        layout: LayoutFacts {
-            size: Some(1),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -2994,7 +2915,6 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             peeled: bool_ty,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3005,19 +2925,13 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 8,
+            width: rcgjs_object::jir::types::IntWidth::W8,
         },
-        layout: LayoutFacts {
-            size: Some(1),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 8,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W8,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -3026,7 +2940,6 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             peeled: u8_ty,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3037,19 +2950,13 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: Some(IntFacts {
                 signed: false,
-                bits: 32,
-                repr: IntRepr::Number,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             }),
             is_indirect: false,
             needs_clone: false,
@@ -3058,7 +2965,6 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             peeled: u32_ty,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3071,12 +2977,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             pointee: unit_ty,
             mutable: false,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -3086,7 +2987,6 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
             peeled: ref_unit_ty,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3135,13 +3035,13 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     let u_merge = cb.block();
     cb.invoke_effect(
         FuncBuilder::ENTRY,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host,
             args: Vec::new(),
         },
         O,
-        (b_done, Vec::new()),
-        (u_entry, Vec::new()),
+        BlockTarget::bare(b_done),
+        BlockTarget::bare(u_entry),
     );
     cb.terminate(b_done, RTerm::Return(None));
 
@@ -3226,12 +3126,12 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         RTerm::Switch {
             scrut: masked,
             scrut_ty: u8_ty,
-            cases: vec![(1, u_left, Vec::new())],
-            default: (u_right, Vec::new()),
+            cases: vec![SwitchCase::bare(1, u_left)],
+            default: BlockTarget::bare(u_right),
         },
     );
 
-    // Left arm: DropGlue::None + Callee::Nop -> Goto(u_merge).
+    // Left arm: DropGlue::None + RCallee::Nop -> Goto(u_merge).
     cb.effect(
         u_left,
         OpKind::Drop {
@@ -3244,16 +3144,14 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
     cb.effect(
         u_left,
         OpKind::Call {
-            callee: Callee::Nop,
-            function: None,
+            callee: RCallee::Nop,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
-    cb.terminate(u_left, RTerm::Goto(u_merge, Vec::new()));
+    cb.terminate(u_left, RTerm::Goto(BlockTarget::bare(u_merge)));
 
     // Right arm: direct noop drop -> Goto(u_merge).
     cb.effect(
@@ -3261,14 +3159,14 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
         OpKind::Drop {
             root: Root::Cell(unit_cell),
             path: Vec::new(),
-            glue: DropGlue::Direct {
+            glue: DropGlue::Direct(DirectItemRef {
                 item: item_id(20),
                 link_name: noop_str,
-            },
+            }),
         },
         O,
     );
-    cb.terminate(u_right, RTerm::Goto(u_merge, Vec::new()));
+    cb.terminate(u_right, RTerm::Goto(BlockTarget::bare(u_merge)));
 
     // Diamond merge block -> Throw(None).
     cb.terminate(u_merge, RTerm::Throw(None));
@@ -3301,7 +3199,7 @@ fn prunes_branching_cleanup_dag_with_switch_cell_ops_and_diamond_merge() {
 #[test]
 fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_div() {
     use crate::jir::semantic::ConstTree;
-    use crate::jir::types::{IntFacts, IntRepr};
+    use crate::jir::types::IntFacts;
 
     #[derive(Clone, Copy, Debug)]
     enum BadCase {
@@ -3334,19 +3232,13 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: rcgjs_object::jir::types::IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: Some(IntFacts {
                     signed: false,
-                    bits: 32,
-                    repr: IntRepr::Number,
+                    width: rcgjs_object::jir::types::IntWidth::W32,
                 }),
                 is_indirect: false,
                 needs_clone: false,
@@ -3355,7 +3247,6 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                 peeled: u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -3368,12 +3259,7 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                 pointee: u32_ty,
                 mutable: true,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -3383,7 +3269,6 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                 peeled: ref_u32_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -3440,13 +3325,13 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
         let u2 = cb.block();
         cb.invoke_effect(
             FuncBuilder::ENTRY,
-            OpKind::Host {
+            ThrowingOpKind::Host {
                 payload: throwing_host,
                 args: Vec::new(),
             },
             O,
-            (b_done, Vec::new()),
-            (u0, Vec::new()),
+            BlockTarget::bare(b_done),
+            BlockTarget::bare(u0),
         );
         cb.terminate(b_done, RTerm::Return(None));
 
@@ -3457,11 +3342,11 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                     RTerm::Switch {
                         scrut: one,
                         scrut_ty: u32_ty,
-                        cases: vec![(1, u1, Vec::new())],
-                        default: (u2, Vec::new()),
+                        cases: vec![SwitchCase::bare(1, u1)],
+                        default: BlockTarget::bare(u2),
                     },
                 );
-                cb.terminate(u1, RTerm::Goto(u0, Vec::new()));
+                cb.terminate(u1, RTerm::Goto(BlockTarget::bare(u0)));
                 cb.terminate(u2, RTerm::Throw(None));
             }
             BadCase::EscapedCellStore => {
@@ -3483,8 +3368,8 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                     RTerm::Switch {
                         scrut: one,
                         scrut_ty: u32_ty,
-                        cases: vec![(1, u1, Vec::new())],
-                        default: (u2, Vec::new()),
+                        cases: vec![SwitchCase::bare(1, u1)],
+                        default: BlockTarget::bare(u2),
                     },
                 );
                 let drop_cell = cb.cell(unit_ty, false, O);
@@ -3494,10 +3379,10 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                     OpKind::Drop {
                         root: Root::Cell(drop_cell),
                         path: Vec::new(),
-                        glue: DropGlue::Direct {
+                        glue: DropGlue::Direct(DirectItemRef {
                             item: item_id(99),
                             link_name: real_drop_str,
-                        },
+                        }),
                     },
                     O,
                 );
@@ -3510,8 +3395,8 @@ fn preserves_cleanup_dag_with_cycle_escaped_cell_store_non_noop_drop_return_or_d
                     RTerm::Switch {
                         scrut: one,
                         scrut_ty: u32_ty,
-                        cases: vec![(1, u1, Vec::new())],
-                        default: (u2, Vec::new()),
+                        cases: vec![SwitchCase::bare(1, u1)],
+                        default: BlockTarget::bare(u2),
                     },
                 );
                 cb.terminate(u1, RTerm::Return(None));
@@ -3625,7 +3510,7 @@ fn monomorphic_typed_array_nv_helpers_prune_with_witness_parity() {
         let caller = build_caller_with_cleanup_drop(
             &mut caller_interns,
             unit_c,
-            Callee::Runtime {
+            RCallee::Runtime {
                 member: sym_id,
                 sysroot: true,
             },
@@ -3674,15 +3559,13 @@ fn preserves_invoke_calling_panic_impl_that_reaches_js_panic_error() {
     pb.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: js_panic,
                 sysroot: true,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -3699,15 +3582,25 @@ fn preserves_invoke_calling_panic_impl_that_reaches_js_panic_error() {
     let caller = build_caller_with_cleanup_drop(
         &mut caller_interns,
         unit_c,
-        Callee::Direct {
+        RCallee::Direct {
             item: item_id(210),
             link_name: panic_sym,
         },
         "real_drop",
     );
 
-    let mut panic_item = test_item("std_panic_handler", panic_interns);
-    panic_item.jir.body = Some(semantic_body(item_id(210), unit_p, BodySemantic::PanicImpl));
+    let mut panic_item = test_item("std_panic_handler", panic_interns.clone());
+    let panic_body = semantic_body(item_id(210), unit_p, BodySemantic::PanicImpl);
+    panic_item.jir = LinkJir::from_decoded(
+        crate::jir::summary::ItemSummary::synthetic_available(
+            JsName::from("std_panic_handler"),
+            Some(panic_body.item()),
+        ),
+        panic_body,
+        crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+        std::sync::Arc::new(panic_interns),
+        crate::opts::StrRepr::Bytes,
+    );
     let caller_item = test_item("caller", caller_interns);
     let caller_interns_ref = caller_item.jir.interns().unwrap().clone();
 
@@ -3761,10 +3654,9 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
         name: None,
         kind: TypeKind::Integer {
             signed: false,
-            bits: 32,
+            width: rcgjs_object::jir::types::IntWidth::W32,
         },
         layout: LayoutFacts::default(),
-        meta: TypeMeta::default(),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -3774,7 +3666,6 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
             peeled: u32_ty,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -3812,13 +3703,13 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
 
     cb.invoke_effect(
         FuncBuilder::ENTRY,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host,
             args: Vec::new(),
         },
         O,
-        (b_done, Vec::new()),
-        (u_invoke_drop, Vec::new()),
+        BlockTarget::bare(b_done),
+        BlockTarget::bare(u_invoke_drop),
     );
     cb.terminate(b_done, RTerm::Return(None));
 
@@ -3836,14 +3727,14 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
     );
     cb.invoke_effect(
         u_invoke_drop,
-        OpKind::Drop {
+        ThrowingOpKind::Drop {
             root: Root::Cell(drop_cell),
             path: Vec::new(),
             glue: DropGlue::None,
         },
         O,
-        (u_switch, Vec::new()),
-        (u_dead_abort, Vec::new()),
+        BlockTarget::bare(u_switch),
+        BlockTarget::bare(u_dead_abort),
     );
     cb.terminate(u_dead_abort, RTerm::Throw(None));
 
@@ -3853,8 +3744,8 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
         RTerm::Switch {
             scrut: discr,
             scrut_ty: u32_ty,
-            cases: vec![(0, u_arm0, Vec::new()), (1, u_resume, Vec::new())],
-            default: (u_unreach, Vec::new()),
+            cases: vec![SwitchCase::bare(0, u_arm0), SwitchCase::bare(1, u_resume)],
+            default: BlockTarget::bare(u_unreach),
         },
     );
     let _agg = cb.op(
@@ -3868,7 +3759,7 @@ fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witn
         unit_ty,
         O,
     );
-    cb.terminate(u_arm0, RTerm::Goto(u_resume, Vec::new()));
+    cb.terminate(u_arm0, RTerm::Goto(BlockTarget::bare(u_resume)));
     cb.terminate(u_unreach, RTerm::Unreachable);
     cb.terminate(u_resume, RTerm::Throw(None));
 
@@ -3935,13 +3826,13 @@ fn unwind_chain_ending_only_in_unreachable_never_prunes() {
     let u_unreach = cb.block();
     cb.invoke_effect(
         FuncBuilder::ENTRY,
-        OpKind::Host {
+        ThrowingOpKind::Host {
             payload: throwing_host,
             args: Vec::new(),
         },
         O,
-        (b_done, Vec::new()),
-        (u_unreach, Vec::new()),
+        BlockTarget::bare(b_done),
+        BlockTarget::bare(u_unreach),
     );
     cb.terminate(b_done, RTerm::Return(None));
     cb.terminate(u_unreach, RTerm::Unreachable);
@@ -4004,15 +3895,13 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
         fb.effect(
             FuncBuilder::ENTRY,
             OpKind::Call {
-                callee: Callee::Runtime {
+                callee: RCallee::Runtime {
                     member: host_throw,
                     sysroot: false,
                 },
-                function: None,
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
-                host: None,
             },
             O,
         );
@@ -4047,20 +3936,18 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
         let b_unw = cb.block();
         cb.invoke_effect(
             FuncBuilder::ENTRY,
-            OpKind::Call {
-                callee: Callee::Direct {
+            ThrowingOpKind::Call {
+                callee: RCallee::Direct {
                     item: item_id(302),
                     link_name: fmt_sym,
                 },
-                function: None,
                 args: vec![recv, args_val],
                 track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringFmtWriteFmt),
-                host: None,
             },
             O,
-            (b_done, Vec::new()),
-            (b_unw, Vec::new()),
+            BlockTarget::bare(b_done),
+            BlockTarget::bare(b_unw),
         );
         cb.terminate(b_done, RTerm::Return(None));
         cb.effect(
@@ -4068,10 +3955,10 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
             OpKind::Drop {
                 root: Root::Cell(drop_cell),
                 path: Vec::new(),
-                glue: DropGlue::Direct {
+                glue: DropGlue::Direct(DirectItemRef {
                     item: item_id(99),
                     link_name: drop_sym,
-                },
+                }),
             },
             O,
         );
@@ -4172,15 +4059,13 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
     nv_b.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: nv_clear_sym,
                 sysroot: true,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -4202,15 +4087,13 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
     th_b.effect(
         FuncBuilder::ENTRY,
         OpKind::Call {
-            callee: Callee::Runtime {
+            callee: RCallee::Runtime {
                 member: nv_grow_sym,
                 sysroot: true,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -4231,12 +4114,7 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
             pointee: unit_c,
             mutable: false,
         },
-        layout: LayoutFacts {
-            size: Some(4),
-            sized: true,
-            ..LayoutFacts::default()
-        },
-        meta: TypeMeta::default(),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::MIN),
         js: JsFacts {
             int: None,
             is_indirect: false,
@@ -4246,7 +4124,6 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
             peeled: REF_UNIT,
             unsized_tail: None,
             enum_repr: None,
-            is_primitive_enum: false,
             pointer_form: None,
             byte_element: false,
             fields: Vec::new(),
@@ -4275,37 +4152,33 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
     let p_ref = cb.param(REF_UNIT, O);
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(402),
                 link_name: nv_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b1, Vec::new()),
-        (b_unw_real, Vec::new()),
+        BlockTarget::bare(b1),
+        BlockTarget::bare(b_unw_real),
     );
     cb.invoke_effect(
         b1,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(403),
                 link_name: grow_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_done, Vec::new()),
-        (b_unw_noop, Vec::new()),
+        BlockTarget::bare(b_done),
+        BlockTarget::bare(b_unw_noop),
     );
     cb.terminate(b_done, RTerm::Return(None));
 
@@ -4313,15 +4186,13 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
     cb.effect(
         b_unw_real,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(403),
                 link_name: grow_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -4332,15 +4203,13 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
     cb.effect(
         b_unw_noop,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(401),
                 link_name: noop_sym,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::BTreeMapDrop),
-            host: None,
         },
         O,
     );
@@ -4443,20 +4312,18 @@ fn translation_validation_prune_invoke_preserves_normal_and_unwind_semantics() {
     let a_unw = ca.block();
     ca.invoke_effect(
         a0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(10),
                 link_name: safe_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (a_norm, Vec::new()),
-        (a_unw, Vec::new()),
+        BlockTarget::bare(a_norm),
+        BlockTarget::bare(a_unw),
     );
     ca.terminate(a_norm, RTerm::Return(None));
     ca.terminate(a_unw, RTerm::Throw(None));
@@ -4470,34 +4337,30 @@ fn translation_validation_prune_invoke_preserves_normal_and_unwind_semantics() {
     let b_unw = cb.block();
     cb.invoke_effect(
         b0,
-        OpKind::Call {
-            callee: Callee::Direct {
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
                 item: item_id(12),
                 link_name: throw_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
-        (b_norm, Vec::new()),
-        (b_unw, Vec::new()),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
     );
     cb.terminate(b_norm, RTerm::Return(None));
     cb.effect(
         b_unw,
         OpKind::Call {
-            callee: Callee::Direct {
+            callee: RCallee::Direct {
                 item: item_id(11),
                 link_name: noop_drop_str,
             },
-            function: None,
             args: Vec::new(),
             track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
-            host: None,
         },
         O,
     );
@@ -4564,30 +4427,34 @@ fn translation_validation_prune_invoke_preserves_normal_and_unwind_semantics() {
     let hooks = rcgjs_interp::Hooks::new(&hook);
     let cases: Vec<rcgjs_interp::InputCase> = vec![Box::new(|_| Vec::new())];
 
-    rcgjs_interp::compare_funcs_with_callees(
+    rcgjs_interp::compare_funcs_resolved(
         &caller_a_before,
         &caller_a_after,
         &interns.types,
         &interns,
         &hooks,
-        Some(&callees),
-        Some(&callees),
-        false,
+        rcgjs_interp::CalleeResolution::WithMaps {
+            before: Some(&callees),
+            after: Some(&callees),
+            trace: rcgjs_interp::ResolvedCallTrace::Keep,
+        },
         &cases,
     )
     .expect("pruning non-throwing invoke must preserve semantics");
 
     // For caller_b, `empty_drop` was an empty call inside the pruned noop unwind chain; ignoring
     // resolved calls lets us verify the exact Trap::Unwind outcome & trace match!
-    rcgjs_interp::compare_funcs_with_callees(
+    rcgjs_interp::compare_funcs_resolved(
         &caller_b_before,
         &caller_b_after,
         &interns.types,
         &interns,
         &hooks,
-        Some(&callees),
-        Some(&callees),
-        true,
+        rcgjs_interp::CalleeResolution::WithMaps {
+            before: Some(&callees),
+            after: Some(&callees),
+            trace: rcgjs_interp::ResolvedCallTrace::Ignore,
+        },
         &cases,
     )
     .expect("pruning noop unwind chain must preserve unwind outcome");

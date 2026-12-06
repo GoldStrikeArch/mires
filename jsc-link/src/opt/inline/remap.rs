@@ -5,20 +5,53 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
 use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFactId};
-use crate::jir::repr::{Func, OpKind, Proj, RTerm};
+use crate::jir::repr::{Func, OpKind, OpMut, Proj, RCallee, RTerm, ThrowingOpMut};
 use crate::jir::semantic::{
-    Callee, ConstTree, DirectItemRef, DropGlue, GlobalReference, HostPayload, StaticStep,
+    ConstTree, DirectItemRef, DropGlue, GlobalReference, HostPayload, StaticStep,
 };
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{
-    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, SigAbi, TypeDescriptor, TypeId,
-    TypeKind, VariantDescriptor,
+    AdtKind, ExportFieldDefault, ExportFieldPolicy, ExportSchema, FieldDescriptor, FieldKey,
+    SigAbi, SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
 };
 use rcgjs_object::object::Header;
 
 use super::InlineDecline;
 
 type Res<T> = Result<T, InlineDecline>;
+
+/// Opaque identity of one object's `Interns` universe (pointer-backed).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct UniverseKey(usize);
+
+impl UniverseKey {
+    pub(crate) fn of_meta(meta: &Metadata<'_>) -> Self {
+        Self(std::ptr::from_ref(meta.universe) as usize)
+    }
+
+    fn of_interns(interns: &Interns) -> Self {
+        Self(std::ptr::from_ref(interns) as usize)
+    }
+
+    pub(crate) const fn as_raw(self) -> usize {
+        self.0
+    }
+}
+
+/// Snapshot of a `TypeTable`'s descriptor count used to invalidate reachability/remap caches
+/// whenever cross-universe interning appends new descriptors.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct TypeTableLen(usize);
+
+impl TypeTableLen {
+    fn of(interns: &Interns) -> Self {
+        Self(interns.types.descriptors().len())
+    }
+
+    const fn is_under_budget(self) -> bool {
+        self.0 <= 4096
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Metadata<'a> {
@@ -233,9 +266,9 @@ impl SameUnivIndex {
 /// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
 /// clone and index each caller universe at most once per inliner run instead of once per site.
 pub(crate) struct InternsPool {
-    universes: BTreeMap<usize, Interns>,
-    same_univ_cache: BTreeMap<(usize, usize), SameUnivIndex>,
-    cross_univ_verified: BTreeMap<(usize, usize, usize), HashSet<TypeId>>,
+    universes: BTreeMap<UniverseKey, Interns>,
+    same_univ_cache: BTreeMap<(UniverseKey, TypeTableLen), SameUnivIndex>,
+    cross_univ_verified: BTreeMap<(UniverseKey, UniverseKey, TypeTableLen), HashSet<TypeId>>,
 }
 
 impl InternsPool {
@@ -248,7 +281,7 @@ impl InternsPool {
     }
 
     fn interns_from<'a>(
-        universes: &'a BTreeMap<usize, Interns>,
+        universes: &'a BTreeMap<UniverseKey, Interns>,
         meta: &'a Metadata<'_>,
     ) -> &'a Interns {
         if matches!(meta.interns, Cow::Borrowed(_)) {
@@ -259,8 +292,8 @@ impl InternsPool {
         meta.interns.as_ref()
     }
 
-    pub(crate) fn universe_key(meta: &Metadata<'_>) -> usize {
-        std::ptr::from_ref(meta.universe) as usize
+    pub(crate) fn universe_key(meta: &Metadata<'_>) -> UniverseKey {
+        UniverseKey::of_meta(meta)
     }
 
     /// Returns the active `Interns` for `meta` (its pooled mutable universe if promoted, else its
@@ -270,7 +303,7 @@ impl InternsPool {
     }
 
     /// Removes and returns a finalized committed universe table (its indices are kept synced).
-    pub(crate) fn finalize_universe(&mut self, uk: usize) -> Option<Interns> {
+    pub(crate) fn finalize_universe(&mut self, uk: UniverseKey) -> Option<Interns> {
         self.universes.remove(&uk)
     }
 
@@ -293,8 +326,8 @@ impl InternsPool {
         let provider_interns = Self::interns_from(&self.universes, provider);
         if std::ptr::eq(caller_interns, provider_interns) {
             let key = (
-                std::ptr::from_ref(caller_interns) as usize,
-                caller_interns.types.descriptors().len(),
+                UniverseKey::of_interns(caller_interns),
+                TypeTableLen::of(caller_interns),
             );
             let idx = self
                 .same_univ_cache
@@ -311,13 +344,12 @@ impl InternsPool {
             caller.interns.as_ref().clone()
         };
         let mark = target.checkpoint();
-        let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
-        let source_len = Self::interns_from(&self.universes, provider)
-            .types
-            .descriptors()
-            .len();
-        let cross_key = (caller_uk, source_ptr, source_len);
-        let skip_verified = source_len <= 4096;
+        let source_interns = Self::interns_from(&self.universes, provider);
+        let source_uk = UniverseKey::of_interns(source_interns);
+        let source_len = TypeTableLen::of(source_interns);
+        let cross_key = (caller_uk, source_uk, source_len);
+        let skip_verified = source_len.is_under_budget();
+        let source_sentinel = source_interns.types.sentinel_none().map(str::to_owned);
         let result = {
             let source = Self::interns_from(&self.universes, provider);
             let already_verified = self.cross_univ_verified.get(&cross_key);
@@ -329,6 +361,7 @@ impl InternsPool {
                 already_verified,
                 skip_verified,
                 new_types: Vec::new(),
+                new_specialized_enum_reprs: Vec::new(),
                 new_export_schemas: Vec::new(),
             };
             let mut body = body.clone();
@@ -336,15 +369,41 @@ impl InternsPool {
                 remap.types()?;
                 let origins = pre_remap_origins(provider.origins.as_deref(), &mut remap)?;
                 let new_types = std::mem::take(&mut remap.new_types);
+                let new_specialized_enum_reprs =
+                    std::mem::take(&mut remap.new_specialized_enum_reprs);
                 let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
                 let verified_ids = std::mem::take(&mut remap.seen);
-                Ok((body, origins, new_types, new_export_schemas, verified_ids))
+                Ok((
+                    body,
+                    origins,
+                    new_types,
+                    new_specialized_enum_reprs,
+                    new_export_schemas,
+                    verified_ids,
+                ))
             })
         };
         match result {
-            Ok((func, origins, new_types, new_export_schemas, verified_ids)) => {
+            Ok((
+                func,
+                origins,
+                new_types,
+                new_specialized_enum_reprs,
+                new_export_schemas,
+                verified_ids,
+            )) => {
                 for ty in new_types {
                     target.intern_type(ty);
+                }
+                for (id, spec) in new_specialized_enum_reprs {
+                    if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
+                        if let Some(sentinel) = source_sentinel.as_deref() {
+                            if target.types.sentinel_none().is_none() {
+                                target.types.set_sentinel_none(Some(sentinel.to_owned()));
+                            }
+                        }
+                    }
+                    target.types.set_specialized_enum_repr(id, spec);
                 }
                 for (id, schema) in new_export_schemas {
                     target.intern_export_schema(id, schema);
@@ -451,8 +510,8 @@ impl InternsPool {
         let provider_interns = Self::interns_from(&self.universes, provider);
         if std::ptr::eq(caller_interns, provider_interns) {
             let key = (
-                std::ptr::from_ref(caller_interns) as usize,
-                caller_interns.types.descriptors().len(),
+                UniverseKey::of_interns(caller_interns),
+                TypeTableLen::of(caller_interns),
             );
             let idx = self
                 .same_univ_cache
@@ -476,13 +535,12 @@ impl InternsPool {
             caller.interns.as_ref().clone()
         };
         let mark = target.checkpoint();
-        let source_ptr = std::ptr::from_ref(Self::interns_from(&self.universes, provider)) as usize;
-        let source_len = Self::interns_from(&self.universes, provider)
-            .types
-            .descriptors()
-            .len();
-        let cross_key = (caller_uk, source_ptr, source_len);
-        let skip_verified = source_len <= 4096;
+        let source_interns = Self::interns_from(&self.universes, provider);
+        let source_uk = UniverseKey::of_interns(source_interns);
+        let source_len = TypeTableLen::of(source_interns);
+        let cross_key = (caller_uk, source_uk, source_len);
+        let skip_verified = source_len.is_under_budget();
+        let source_sentinel = source_interns.types.sentinel_none().map(str::to_owned);
         let result = {
             let source = Self::interns_from(&self.universes, provider);
             let already_verified = self.cross_univ_verified.get(&cross_key);
@@ -494,6 +552,7 @@ impl InternsPool {
                 already_verified,
                 skip_verified,
                 new_types: Vec::new(),
+                new_specialized_enum_reprs: Vec::new(),
                 new_export_schemas: Vec::new(),
             };
             let mut body = body.clone();
@@ -507,15 +566,41 @@ impl InternsPool {
                     &mut remap,
                 )?;
                 let new_types = std::mem::take(&mut remap.new_types);
+                let new_specialized_enum_reprs =
+                    std::mem::take(&mut remap.new_specialized_enum_reprs);
                 let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
                 let verified_ids = std::mem::take(&mut remap.seen);
-                Ok((body, origins, new_types, new_export_schemas, verified_ids))
+                Ok((
+                    body,
+                    origins,
+                    new_types,
+                    new_specialized_enum_reprs,
+                    new_export_schemas,
+                    verified_ids,
+                ))
             })
         };
         match result {
-            Ok((body, origins, new_types, new_export_schemas, verified_ids)) => {
+            Ok((
+                body,
+                origins,
+                new_types,
+                new_specialized_enum_reprs,
+                new_export_schemas,
+                verified_ids,
+            )) => {
                 for ty in new_types {
                     target.intern_type(ty);
+                }
+                for (id, spec) in new_specialized_enum_reprs {
+                    if matches!(spec, SpecializedEnumRepr::SentinelNiche { .. }) {
+                        if let Some(sentinel) = source_sentinel.as_deref() {
+                            if target.types.sentinel_none().is_none() {
+                                target.types.set_sentinel_none(Some(sentinel.to_owned()));
+                            }
+                        }
+                    }
+                    target.types.set_specialized_enum_repr(id, spec);
                 }
                 for (id, schema) in new_export_schemas {
                     target.intern_export_schema(id, schema);
@@ -599,13 +684,8 @@ fn visit_body_types(body: &Func, mut push: impl FnMut(TypeId)) -> Res<()> {
                     }
                 }
                 OpKind::Call { callee, .. } => match callee {
-                    Callee::Indirect { signature } => push(*signature),
-                    Callee::Virtual { receiver, .. } => push(*receiver),
-                    Callee::Intrinsic { types, .. } => {
-                        for &ty in types {
-                            push(ty);
-                        }
-                    }
+                    RCallee::Indirect { signature, .. } => push(*signature),
+                    RCallee::Virtual { receiver, .. } => push(*receiver),
                     _ => {}
                 },
                 OpKind::Intrinsic { types, .. } => {
@@ -646,14 +726,24 @@ fn for_each_type_child(
         | TypeKind::RawPointer {
             pointee: element, ..
         } => push(*element),
-        TypeKind::Adt { args, variants, .. } => {
+        TypeKind::Adt { args, kind, .. } => {
             for &a in args {
                 push(a);
             }
-            for v in variants {
-                for f in &v.fields {
-                    push(f.ty);
+            match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        push(f.ty);
+                    }
                 }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            push(f.ty);
+                        }
+                    }
+                }
+                AdtKind::Opaque => {}
             }
         }
         TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
@@ -668,29 +758,19 @@ fn for_each_type_child(
                 push(u);
             }
         }
-        TypeKind::Coroutine {
-            upvars,
-            saved_locals,
-            variants,
-            ..
-        } => {
-            for &u in upvars {
+        TypeKind::Coroutine(coro) => {
+            for &u in &coro.upvars {
                 push(u);
             }
-            for &(_, t) in saved_locals {
-                push(t);
-            }
-            for v in variants {
-                for f in &v.fields {
-                    push(f.ty);
-                }
+            for saved in &coro.saved_locals {
+                push(saved.ty);
             }
         }
         TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }
-        | TypeKind::Float { .. }
+        | TypeKind::Float(_)
         | TypeKind::Str
         | TypeKind::Never
         | TypeKind::Dynamic { .. }
@@ -780,8 +860,8 @@ fn remap_body_origin_ids(
     for cell in &mut body.cells {
         cell.origin = map(cell.origin)?;
     }
-    for op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
-        op.origin = map(op.origin)?;
+    for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
+        *op.origin_mut() = map(op.origin())?;
     }
     Ok(())
 }
@@ -793,8 +873,8 @@ fn set_body_origin_id(body: &mut Func, call: OriginId) {
     for cell in &mut body.cells {
         cell.origin = call;
     }
-    for op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
-        op.origin = call;
+    for mut op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
+        *op.origin_mut() = call;
     }
 }
 
@@ -856,7 +936,7 @@ fn pre_remap_origins(
     let Some(callee) = callee else {
         return Ok(None);
     };
-    let mut origins = Vec::with_capacity(callee.origins.len());
+    let mut origins = rcgjs_object::index_vec::IndexVec::with_capacity(callee.origins.len());
     for origin in &callee.origins {
         let mut origin: Origin = origin.clone();
         origin.source = origin.source.map(|id| remap.fact(id)).transpose()?;
@@ -869,8 +949,8 @@ fn pre_remap_origins(
     Ok(Some(OriginTable {
         origins,
         statements: Vec::new(),
-        terminators: Vec::new(),
-        locals: Vec::new(),
+        terminators: rcgjs_object::index_vec::IndexVec::new(),
+        locals: rcgjs_object::index_vec::IndexVec::new(),
         item_path: callee.item_path,
         root: callee.root,
     }))
@@ -941,6 +1021,7 @@ struct Remap<'a> {
     already_verified: Option<&'a HashSet<TypeId>>,
     skip_verified: bool,
     new_types: Vec<TypeDescriptor>,
+    new_specialized_enum_reprs: Vec<(TypeId, SpecializedEnumRepr)>,
     new_export_schemas: Vec<(TypeId, ExportSchema)>,
 }
 
@@ -976,8 +1057,8 @@ impl Remap<'_> {
 
     fn global(&mut self, value: &mut GlobalReference) -> Res<()> {
         match value {
-            GlobalReference::Function { link_name, .. }
-            | GlobalReference::Static { link_name, .. } => *link_name = self.string(*link_name)?,
+            GlobalReference::Function(item) => item.link_name = self.string(item.link_name)?,
+            GlobalReference::Static(target) => target.link_name = self.string(target.link_name)?,
             GlobalReference::Type(ty) => self.need(*ty),
         }
         Ok(())
@@ -988,7 +1069,10 @@ impl Remap<'_> {
             ConstTree::Str(id) => *id = self.string(*id)?,
             ConstTree::Aggregate(fields)
             | ConstTree::Variant { fields, .. }
-            | ConstTree::Slice(fields) => {
+            | ConstTree::Slice(fields)
+            | ConstTree::ConstSlot {
+                elements: fields, ..
+            } => {
                 for field in fields {
                     self.constant(field)?;
                 }
@@ -1004,9 +1088,16 @@ impl Remap<'_> {
                 *vtable = self.string(*vtable)?;
             }
             ConstTree::Global { target, .. } => self.global(target)?,
-            ConstTree::StaticField { target, path }
-            | ConstTree::StaticSlice { target, path, .. } => {
-                self.global(target)?;
+            ConstTree::StaticField { target, path } => {
+                target.link_name = self.string(target.link_name)?;
+                for step in path {
+                    if let StaticStep::Field(name) = step {
+                        *name = self.string(*name)?;
+                    }
+                }
+            }
+            ConstTree::StaticSlice { target, path, .. } => {
+                target.link_name = self.string(target.link_name)?;
                 for step in path {
                     if let StaticStep::Field(name) = step {
                         *name = self.string(*name)?;
@@ -1021,27 +1112,14 @@ impl Remap<'_> {
         Ok(())
     }
 
-    fn callee(&mut self, callee: &mut Callee) -> Res<()> {
+    fn callee(&mut self, callee: &mut RCallee) -> Res<()> {
         match callee {
-            Callee::Direct { link_name, .. } => *link_name = self.string(*link_name)?,
-            Callee::Foreign { symbol, .. } => *symbol = self.string(*symbol)?,
-            Callee::Indirect { signature } => self.need(*signature),
-            Callee::Virtual { receiver, .. } => self.need(*receiver),
-            Callee::Runtime { member, .. } => *member = self.string(*member)?,
-            Callee::Intrinsic {
-                name,
-                types,
-                fallback,
-            } => {
-                *name = self.string(*name)?;
-                for ty in types {
-                    self.need(*ty);
-                }
-                if let Some(item) = fallback {
-                    self.direct(item)?;
-                }
-            }
-            Callee::Nop => {}
+            RCallee::Direct { link_name, .. } => *link_name = self.string(*link_name)?,
+            RCallee::Foreign { symbol, .. } => *symbol = self.string(*symbol)?,
+            RCallee::Indirect { signature, .. } => self.need(*signature),
+            RCallee::Virtual { receiver, .. } => self.need(*receiver),
+            RCallee::Runtime { member, .. } => *member = self.string(*member)?,
+            RCallee::Nop => {}
         }
         Ok(())
     }
@@ -1070,75 +1148,97 @@ impl Remap<'_> {
                 self.need(scrut_ty);
             }
             for op in block.all_ops_mut() {
-                match &mut op.kind {
-                    OpKind::Const(value) => self.constant(value)?,
-                    OpKind::Aggregate { ty, .. }
-                    | OpKind::Binary { ty, .. }
-                    | OpKind::Unary { ty, .. } => self.need(*ty),
-                    OpKind::Cast { from, to, .. } => {
-                        self.need(*from);
-                        self.need(*to);
-                    }
-                    OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
-                        self.path(path)
-                    }
-                    OpKind::Drop { path, glue, .. } => {
-                        self.path(path);
-                        if let DropGlue::Direct { link_name, .. } = glue {
-                            *link_name = self.string(*link_name)?;
+                match op {
+                    OpMut::Invoke(invoke) => self.remap_throwing(invoke.as_throwing_mut())?,
+                    OpMut::Plain(op) => {
+                        if let Some(throwing) = op.kind.as_throwing_mut() {
+                            self.remap_throwing(throwing)?;
+                        } else {
+                            match &mut op.kind {
+                                OpKind::Const(value) => self.constant(value)?,
+                                OpKind::Aggregate { ty, .. }
+                                | OpKind::Binary { ty, .. }
+                                | OpKind::Unary { ty, .. } => self.need(*ty),
+                                OpKind::Cast { from, to, .. } => {
+                                    self.need(*from);
+                                    self.need(*to);
+                                }
+                                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                                    self.path(path)
+                                }
+                                OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
+                                OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
+                                    return Err(InlineDecline::CarrierBoundary);
+                                }
+                                OpKind::Copy(_)
+                                | OpKind::Move(_)
+                                | OpKind::Repeat { .. }
+                                | OpKind::Field { .. }
+                                | OpKind::SetField { .. }
+                                | OpKind::Discriminant(_)
+                                | OpKind::SetDiscriminant { .. }
+                                | OpKind::CellAlloc(_)
+                                | OpKind::CellLoad(_)
+                                | OpKind::CellStore { .. }
+                                | OpKind::SliceView { .. }
+                                | OpKind::Deref(_)
+                                | OpKind::StoreThrough { .. } => {}
+                                OpKind::Call { .. }
+                                | OpKind::Intrinsic { .. }
+                                | OpKind::Host { .. }
+                                | OpKind::Drop { .. }
+                                | OpKind::Assert { .. } => {
+                                    unreachable!("handled via as_throwing_mut")
+                                }
+                            }
                         }
                     }
-                    OpKind::Call {
-                        callee,
-                        track_caller,
-                        host,
-                        ..
-                    } => {
-                        if let Some(payload) = host {
-                            self.host(payload)?;
-                        }
-                        self.callee(callee)?;
-                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
-                    }
-                    OpKind::Intrinsic {
-                        name,
-                        types,
-                        fallback,
-                        track_caller,
-                        ..
-                    } => {
-                        *name = self.string(*name)?;
-                        for ty in types {
-                            self.need(*ty);
-                        }
-                        if let Some(item) = fallback {
-                            self.direct(item)?;
-                        }
-                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
-                    }
-                    OpKind::Assert { track_caller, .. } => {
-                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
-                    }
-                    OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
-                    OpKind::Host { payload, .. } => self.host(payload)?,
-                    OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
-                        return Err(InlineDecline::CarrierBoundary)
-                    }
-                    OpKind::Copy(_)
-                    | OpKind::Move(_)
-                    | OpKind::Repeat { .. }
-                    | OpKind::Field { .. }
-                    | OpKind::SetField { .. }
-                    | OpKind::Discriminant(_)
-                    | OpKind::SetDiscriminant { .. }
-                    | OpKind::CellAlloc(_)
-                    | OpKind::CellLoad(_)
-                    | OpKind::CellStore { .. }
-                    | OpKind::SliceView { .. }
-                    | OpKind::Deref(_)
-                    | OpKind::StoreThrough { .. } => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn remap_throwing(&mut self, throwing: ThrowingOpMut<'_>) -> Res<()> {
+        match throwing {
+            ThrowingOpMut::Drop { path, glue, .. } => {
+                self.path(path);
+                if let DropGlue::Direct(target) = glue {
+                    target.link_name = self.string(target.link_name)?;
+                }
+            }
+            ThrowingOpMut::Call {
+                callee,
+                track_caller,
+                semantic,
+                ..
+            } => {
+                if let Some(payload) = semantic.host_payload_mut() {
+                    self.host(payload)?;
+                }
+                self.callee(callee)?;
+                *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
+            }
+            ThrowingOpMut::Intrinsic {
+                name,
+                types,
+                fallback,
+                track_caller,
+                ..
+            } => {
+                *name = self.string(*name)?;
+                for ty in types {
+                    self.need(*ty);
+                }
+                if let Some(item) = fallback {
+                    self.direct(item)?;
+                }
+                *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
+            }
+            ThrowingOpMut::Assert { track_caller, .. } => {
+                *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
+            }
+            ThrowingOpMut::Host { payload, .. } => self.host(payload)?,
         }
         Ok(())
     }
@@ -1198,9 +1298,6 @@ impl Remap<'_> {
     fn variants(&mut self, variants: &mut [VariantDescriptor]) -> Res<()> {
         for variant in variants {
             variant.name = self.string(variant.name)?;
-            for name in &mut variant.saved_local_keys {
-                *name = self.string(*name)?;
-            }
             self.fields(&mut variant.fields)?;
         }
         Ok(())
@@ -1215,26 +1312,37 @@ impl Remap<'_> {
         let fields = schema
             .fields
             .iter()
-            .map(|&(v_idx, f_idx, field)| {
-                let js_name = field.js_name.map(|s| self.string(s)).transpose()?;
-                let default_fn = field
-                    .default_fn
-                    .map(|mut d| {
-                        self.direct(&mut d)?;
-                        Ok(d)
-                    })
-                    .transpose()?;
-                Ok((
-                    v_idx,
-                    f_idx,
-                    ExportFieldSchema {
-                        js_name,
-                        skip: field.skip,
-                        default: field.default,
-                        skip_if_none: field.skip_if_none,
-                        default_fn,
+            .map(|&(v_idx, f_idx, policy)| {
+                let remapped = match policy {
+                    ExportFieldPolicy::Omit { default_fn } => ExportFieldPolicy::Omit {
+                        default_fn: default_fn
+                            .map(|mut d| {
+                                self.direct(&mut d)?;
+                                Ok(d)
+                            })
+                            .transpose()?,
                     },
-                ))
+                    ExportFieldPolicy::Wire {
+                        rename,
+                        default,
+                        skip_if_none,
+                    } => ExportFieldPolicy::Wire {
+                        rename: rename.map(|s| self.string(s)).transpose()?,
+                        default: match default {
+                            ExportFieldDefault::Required => ExportFieldDefault::Required,
+                            ExportFieldDefault::Default(default_fn) => ExportFieldDefault::Default(
+                                default_fn
+                                    .map(|mut d| {
+                                        self.direct(&mut d)?;
+                                        Ok(d)
+                                    })
+                                    .transpose()?,
+                            ),
+                        },
+                        skip_if_none,
+                    },
+                };
+                Ok((v_idx, f_idx, remapped))
             })
             .collect::<Res<Vec<_>>>()?;
         Ok(ExportSchema {
@@ -1266,7 +1374,6 @@ impl Remap<'_> {
                 .ok_or(InlineDecline::TypeUnavailable)?
                 .clone();
             ty.name = ty.name.map(|id| self.string(id)).transpose()?;
-            ty.meta.tag_key = ty.meta.tag_key.map(|id| self.string(id)).transpose()?;
             match &mut ty.kind {
                 TypeKind::Tuple(fields) | TypeKind::CoroutineClosure { upvars: fields, .. } => {
                     for ty in fields {
@@ -1282,11 +1389,23 @@ impl Remap<'_> {
                 | TypeKind::RawPointer {
                     pointee: element, ..
                 } => self.need(*element),
-                TypeKind::Adt { args, variants, .. } => {
+                TypeKind::Adt { args, kind, .. } => {
                     for ty in args {
                         self.need(*ty);
                     }
-                    self.variants(variants)?;
+                    match kind {
+                        AdtKind::Struct { name, fields } | AdtKind::Union { name, fields } => {
+                            *name = self.string(*name)?;
+                            self.fields(fields)?;
+                        }
+                        AdtKind::Enum {
+                            variants, tag_key, ..
+                        } => {
+                            self.variants(variants)?;
+                            *tag_key = tag_key.map(|id| self.string(id)).transpose()?;
+                        }
+                        AdtKind::Opaque => {}
+                    }
                 }
                 TypeKind::FnDef { sig, instance, .. } => {
                     *sig = self.sig(*sig)?;
@@ -1307,25 +1426,20 @@ impl Remap<'_> {
                         self.direct(item)?;
                     }
                 }
-                TypeKind::Coroutine {
-                    upvars,
-                    saved_locals,
-                    variants,
-                    ..
-                } => {
-                    for ty in upvars {
+                TypeKind::Coroutine(coro) => {
+                    for ty in &coro.upvars {
                         self.need(*ty);
                     }
-                    for (_, ty) in saved_locals {
-                        self.need(*ty);
+                    for saved in &mut coro.saved_locals {
+                        saved.key = self.string(saved.key)?;
+                        self.need(saved.ty);
                     }
-                    self.variants(variants)?;
                 }
                 TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
                 TypeKind::Bool
                 | TypeKind::Char
                 | TypeKind::Integer { .. }
-                | TypeKind::Float { .. }
+                | TypeKind::Float(_)
                 | TypeKind::Str
                 | TypeKind::Never
                 | TypeKind::Dynamic { .. }
@@ -1339,15 +1453,28 @@ impl Remap<'_> {
                 self.need(field.ty);
             }
             self.fields(&mut ty.js.fields)?;
+            let source_spec = self.source.types.specialized_enum_repr(id);
+            if matches!(source_spec, Some(SpecializedEnumRepr::SentinelNiche { .. })) {
+                match (
+                    self.source.types.sentinel_none(),
+                    self.target.types.sentinel_none(),
+                ) {
+                    (Some(a), Some(b)) if a != b => return Err(InlineDecline::TypeConflict),
+                    _ => {}
+                }
+            }
             if let Some(existing) = self.target.ty(id) {
                 // Diagnostic type names may be absent in one producer. Every semantic and
                 // representation field must agree under the same stable TypeId.
                 ty.name = existing.name;
-                if &ty != existing {
+                if &ty != existing || source_spec != self.target.types.specialized_enum_repr(id) {
                     return Err(InlineDecline::TypeConflict);
                 }
             } else {
                 self.new_types.push(ty);
+                if let Some(spec) = source_spec {
+                    self.new_specialized_enum_reprs.push((id, spec));
+                }
             }
             if let Some(schema) = self.source.export_schema(id) {
                 let remapped = self.export_schema(schema)?;
@@ -1364,7 +1491,7 @@ impl Remap<'_> {
 mod tests {
     use super::*;
     use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
-    use crate::jir::types::{JsFacts, LayoutFacts, NominalForm, TypeMeta};
+    use crate::jir::types::{AdtMeta, EnumTagLayout, IntWidth, JsFacts, LayoutFacts};
     use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::object::Header;
 
@@ -1387,15 +1514,9 @@ mod tests {
             name: None,
             kind: TypeKind::Integer {
                 signed: false,
-                bits: 32,
+                width: IntWidth::W32,
             },
-            layout: LayoutFacts {
-                size: Some(4),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1405,7 +1526,6 @@ mod tests {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1449,24 +1569,19 @@ mod tests {
                     local_hash: id as u64,
                 },
                 args: Vec::new(),
-                form: NominalForm::Enum,
-                variants: vec![VariantDescriptor {
-                    name: v_name,
-                    fields,
-                    logical_discr: 0,
-                    physical_tag: None,
-                    result_ok: false,
-                    saved_local_keys: Vec::new(),
-                }],
-                niche: None,
+                kind: AdtKind::Enum {
+                    variants: vec![VariantDescriptor {
+                        name: v_name,
+                        fields,
+                        logical_discr: 0,
+                    }],
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                },
+                meta: AdtMeta::default(),
             },
-            layout: LayoutFacts {
-                size: Some(8),
-                align: Some(4),
-                sized: true,
-                ..LayoutFacts::default()
-            },
-            meta: TypeMeta::default(),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
             js: JsFacts {
                 int: None,
                 is_indirect: true,
@@ -1476,7 +1591,6 @@ mod tests {
                 peeled: ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1489,12 +1603,10 @@ mod tests {
                 fields: vec![(
                     0,
                     0,
-                    ExportFieldSchema {
-                        js_name: Some(js_f),
-                        skip: false,
-                        default: true,
+                    ExportFieldPolicy::Wire {
+                        rename: Some(js_f),
+                        default: ExportFieldDefault::Default(Some(default_fn)),
                         skip_if_none: false,
-                        default_fn: Some(default_fn),
                     },
                 )],
             },
@@ -1516,7 +1628,6 @@ mod tests {
                 result: result_ty,
                 abi: AbiSignature::default(),
             },
-            params: Vec::new(),
             values: IndexVec::new(),
             cells: IndexVec::new(),
             blocks: IndexVec::new(),
@@ -1541,7 +1652,6 @@ mod tests {
             name: None,
             kind: TypeKind::Opaque,
             layout: LayoutFacts::default(),
-            meta: TypeMeta::default(),
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -1551,7 +1661,6 @@ mod tests {
                 peeled: opaque_ty,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -1610,11 +1719,11 @@ mod tests {
         let v_id = remapped.variant_name(0).expect("variant 0 renamed");
         assert_eq!(finalized.str(v_id), Some("resize-view"));
         let field = remapped.field(0, 0).expect("field (0, 0) schema");
-        assert_eq!(finalized.str(field.js_name.unwrap()), Some("viewWidth"));
-        assert!(field.default);
-        assert!(!field.skip);
-        assert!(!field.skip_if_none);
-        let d = field.default_fn.expect("default_fn remapped");
+        assert_eq!(finalized.str(field.rename().unwrap()), Some("viewWidth"));
+        assert!(field.is_default());
+        assert!(!field.is_omit());
+        assert!(!field.skip_if_none());
+        let d = field.default_fn().expect("default_fn remapped");
         assert_eq!(d.item, orig_default_fn.item);
         assert_ne!(d.link_name, orig_default_fn.link_name);
         assert_eq!(

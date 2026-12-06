@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 use super::normalize::reverse_postorder;
 use crate::jir::hash::Hash128;
 use crate::jir::semantic::{
-    AssertMessage, BinaryOp, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee,
-    CastKind, ItemId, Local, LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Statement,
-    StatementKind, Terminator, TypeId,
+    AssertMessage, BinaryOp, BlockId, Body, BodySemantic, Call, Callee, CastKind, FnBody, ItemId,
+    Local, LocalId, LocalRole, Operand, OperandKind, Place, Rvalue, Statement, StatementKind,
+    Terminator, TypeId,
 };
 use crate::jir::types::{TypeKind, TypeTable};
 
 /// The independent schema of [`PhysicalSummary`].
-pub const PHYSICAL_SUMMARY_FORMAT: u16 = 1;
+pub const PHYSICAL_SUMMARY_FORMAT: u16 = 2;
 
 /// Stable physical-call facts available before a body is decoded.
 ///
@@ -37,42 +37,43 @@ pub struct PhysicalSummary {
 impl PhysicalSummary {
     /// Builds representation-neutral facts for a function body.
     pub fn of(body: &Body, types: &TypeTable, semantic_hash: Hash128) -> Option<PhysicalSummary> {
-        let BodyKind::Function { locals, .. } = &body.kind else {
+        let Body::Function(func) = body else {
             return None;
         };
 
-        let arguments: Vec<&Local> = locals
-            .iter()
-            .filter(|local| local.role == LocalRole::Argument)
+        let arguments: Vec<(LocalId, &Local)> = func
+            .locals
+            .iter_enumerated()
+            .filter(|(_, local)| local.role == LocalRole::Argument)
             .collect();
         let by_local: BTreeMap<LocalId, usize> = arguments
             .iter()
             .enumerate()
-            .map(|(index, local)| (local.id, index))
+            .map(|(index, (id, _))| (*id, index))
             .collect();
         let parameters = arguments
             .iter()
-            .map(|local| PhysicalValueFacts::of_type(local.ty, types))
+            .map(|(_, local)| PhysicalValueFacts::of_type(local.ty, types))
             .collect();
-        let result = PhysicalValueFacts::of_type(body.signature.result, types);
+        let result = PhysicalValueFacts::of_type(func.signature.result, types);
         let mut scan = PhysicalScan {
             by_local,
             parameters,
             calls: Vec::new(),
             boundary: PhysicalBoundaryFacts {
-                canonical_wrapper_eligible: body.signature.abi.spread.is_none()
-                    && !body.signature.abi.caller_location
-                    && !matches!(body.semantic, BodySemantic::DropGlue(_)),
+                canonical_wrapper_eligible: func.signature.abi.spread.is_none()
+                    && !func.signature.abi.caller_location
+                    && !matches!(func.semantic, BodySemantic::DropGlue { .. }),
                 ..PhysicalBoundaryFacts::default()
             },
             types,
         };
-        scan.body(body);
+        scan.body(body, func);
         scan.calls.sort();
 
         Some(PhysicalSummary {
             format: PHYSICAL_SUMMARY_FORMAT,
-            item: body.item,
+            item: func.item,
             semantic_hash,
             parameters: scan.parameters,
             result,
@@ -81,17 +82,18 @@ impl PhysicalSummary {
         })
     }
 
-    /// Checks the summary schema, identity, body hash, and every derived fact.
+    /// Checks the summary schema, identity, body hash, and every derived fact, returning an
+    /// unforgeable [`ValidatedPhysicalSummary`] proof token on success.
     pub fn validate(
         &self,
         body: &Body,
         types: &TypeTable,
         semantic_hash: Hash128,
-    ) -> Result<(), PhysicalSummaryValidation> {
+    ) -> Result<ValidatedPhysicalSummary<'_>, PhysicalSummaryValidation> {
         if self.format != PHYSICAL_SUMMARY_FORMAT {
             return Err(PhysicalSummaryValidation::Format);
         }
-        if self.item != body.item {
+        if self.item != body.item() {
             return Err(PhysicalSummaryValidation::Item);
         }
         if self.semantic_hash != semantic_hash {
@@ -100,7 +102,109 @@ impl PhysicalSummary {
         if Some(self) != PhysicalSummary::of(body, types, semantic_hash).as_ref() {
             return Err(PhysicalSummaryValidation::Facts);
         }
-        Ok(())
+        Ok(ValidatedPhysicalSummary(self))
+    }
+}
+
+/// Unforgeable proof token witnessing that a [`PhysicalSummary`] passed
+/// [`PhysicalSummary::validate`] against a decoded [`Body`], [`TypeTable`], and normalized
+/// semantic hash.
+///
+/// The inner reference is private, so ABI planners that take `ValidatedPhysicalSummary<'_>`
+/// cannot accidentally consume an unvalidated or stale summary:
+///
+/// ```compile_fail
+/// use rcgjs_object::jir::summary::{PhysicalSummary, ValidatedPhysicalSummary};
+/// fn forge<'a>(raw: &'a PhysicalSummary) -> ValidatedPhysicalSummary<'a> {
+///     ValidatedPhysicalSummary(raw)
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ValidatedPhysicalSummary<'a>(&'a PhysicalSummary);
+
+impl<'a> ValidatedPhysicalSummary<'a> {
+    /// Borrows the validated [`PhysicalSummary`].
+    pub const fn summary(self) -> &'a PhysicalSummary {
+        self.0
+    }
+}
+
+/// Sequence shape of a value's peeled pointee type.
+///
+/// Replaces the `(slice: bool, exact_length: Option<u64>)` pair so a dynamically-sized slice
+/// cannot simultaneously carry a fixed array length.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SequenceShape {
+    /// Neither a dynamically-sized slice nor a fixed-length array.
+    #[default]
+    None,
+    /// Dynamically-sized slice (`[T]`, `&[T]`, `&mut [T]`, `*const [T]`, `*mut [T]`).
+    Slice,
+    /// Fixed-length array (`[T; len]`, `&[T; len]`, `&mut [T; len]`, ...).
+    FixedArray { len: u64 },
+}
+
+impl SequenceShape {
+    pub const fn is_slice(self) -> bool {
+        matches!(self, Self::Slice)
+    }
+
+    pub const fn exact_length(self) -> Option<u64> {
+        match self {
+            Self::FixedArray { len } => Some(len),
+            Self::None | Self::Slice => None,
+        }
+    }
+}
+
+/// Mutability and copy-back behavior for a parameter or result value.
+///
+/// Replaces `(mutable: bool, copy_back: bool)` so an immutable value cannot require copy-back.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum MutabilityFacts {
+    /// Immutable value or shared reference.
+    #[default]
+    Immutable,
+    /// Mutable reference or pointer without field writes requiring copy-back.
+    MutableReadOnly,
+    /// Mutable reference or pointer with field writes that require copy-back.
+    MutableCopyBack,
+}
+
+impl MutabilityFacts {
+    pub const fn is_mutable(self) -> bool {
+        matches!(self, Self::MutableReadOnly | Self::MutableCopyBack)
+    }
+
+    pub const fn needs_copy_back(self) -> bool {
+        matches!(self, Self::MutableCopyBack)
+    }
+}
+
+/// Where a direct-call argument value came from inside the caller.
+///
+/// Replaces `(parameter: Option<u16>, constant: bool)` so an argument cannot simultaneously be a
+/// forwarded caller parameter and a compile-time constant.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum ArgOrigin {
+    /// Whole-value forward of caller parameter at index `0`.
+    Parameter(u16),
+    /// Compile-time constant or runtime-check operand.
+    Constant,
+    /// Any other computed, local, or projected operand.
+    Computed,
+}
+
+impl ArgOrigin {
+    pub const fn parameter(self) -> Option<u16> {
+        match self {
+            Self::Parameter(index) => Some(index),
+            Self::Constant | Self::Computed => None,
+        }
+    }
+
+    pub const fn is_constant(self) -> bool {
+        matches!(self, Self::Constant)
     }
 }
 
@@ -135,10 +239,8 @@ pub struct PhysicalValueFacts {
     pub retained: bool,
     pub identity_observed: bool,
     pub address_observed: bool,
-    pub mutable: bool,
-    pub copy_back: bool,
-    pub slice: bool,
-    pub exact_length: Option<u64>,
+    pub mutability: MutabilityFacts,
+    pub sequence: SequenceShape,
 }
 
 impl PhysicalValueFacts {
@@ -153,10 +255,12 @@ impl PhysicalValueFacts {
             retained: false,
             identity_observed: false,
             address_observed: false,
-            mutable: shape.mutable,
-            copy_back: false,
-            slice: shape.slice,
-            exact_length: shape.exact_length,
+            mutability: if shape.mutable {
+                MutabilityFacts::MutableReadOnly
+            } else {
+                MutabilityFacts::Immutable
+            },
+            sequence: shape.sequence,
         }
     }
 }
@@ -173,11 +277,8 @@ pub struct PhysicalCallFacts {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct PhysicalArgumentFacts {
     pub ty: TypeId,
-    /// The source parameter position when this is a whole-value forward.
-    pub parameter: Option<u16>,
-    pub constant: bool,
-    pub slice: bool,
-    pub exact_length: Option<u64>,
+    pub origin: ArgOrigin,
+    pub sequence: SequenceShape,
 }
 
 /// Boundaries that can pin a function or require a canonical wrapper.
@@ -193,8 +294,7 @@ pub struct PhysicalBoundaryFacts {
 #[derive(Clone, Copy, Default)]
 struct PhysicalTypeFacts {
     mutable: bool,
-    slice: bool,
-    exact_length: Option<u64>,
+    sequence: SequenceShape,
 }
 
 impl PhysicalTypeFacts {
@@ -213,12 +313,12 @@ impl PhysicalTypeFacts {
                 facts
             }
             TypeKind::Slice(_) => PhysicalTypeFacts {
-                slice: true,
-                ..PhysicalTypeFacts::default()
+                mutable: false,
+                sequence: SequenceShape::Slice,
             },
             TypeKind::Array { length, .. } => PhysicalTypeFacts {
-                exact_length: Some(length),
-                ..PhysicalTypeFacts::default()
+                mutable: false,
+                sequence: SequenceShape::FixedArray { len: length },
             },
             _ => PhysicalTypeFacts::default(),
         }
@@ -245,10 +345,10 @@ struct PhysicalScan<'a> {
 }
 
 impl PhysicalScan<'_> {
-    fn body(&mut self, body: &Body) {
+    fn body(&mut self, body: &Body, func: &FnBody) {
         let reachable: BTreeSet<BlockId> = reverse_postorder(body).into_iter().collect();
-        for block in body.function_blocks() {
-            if !reachable.contains(&block.id) {
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            if !reachable.contains(&block_id) {
                 continue;
             }
             for statement in &block.statements {
@@ -257,7 +357,9 @@ impl PhysicalScan<'_> {
             self.terminator(&block.terminator);
         }
         for facts in &mut self.parameters {
-            facts.copy_back = facts.mutable && facts.field_writes > 0;
+            if facts.mutability.is_mutable() && facts.field_writes > 0 {
+                facts.mutability = MutabilityFacts::MutableCopyBack;
+            }
         }
     }
 
@@ -350,11 +452,11 @@ impl PhysicalScan<'_> {
     }
 
     fn call(&mut self, call: &Call) {
-        self.operand(&call.function, PhysicalUse::Identity);
         self.place(&call.destination, PhysicalUse::Write);
-        let direct = match call.callee {
-            Callee::Direct { item, .. } => Some(item),
-            Callee::Indirect { .. } => {
+        let direct = match &call.callee {
+            Callee::Direct(target) => Some(target.item),
+            Callee::Indirect { function, .. } => {
+                self.operand(function, PhysicalUse::Identity);
                 self.boundary.indirect = true;
                 None
             }
@@ -367,13 +469,9 @@ impl PhysicalScan<'_> {
             | Callee::Runtime { .. }
             | Callee::Nop => None,
         };
-        let escaping = direct.is_none() || call.host.is_some();
-        if call.host.is_some()
-            || matches!(
-                call.semantic,
-                CallSemantic::Host | CallSemantic::RawJavaScript
-            )
-        {
+        let is_host = call.semantic.is_host();
+        let escaping = direct.is_none() || is_host;
+        if is_host {
             self.boundary.host = true;
         }
         for argument in &call.arguments {
@@ -392,15 +490,20 @@ impl PhysicalScan<'_> {
             .iter()
             .map(|argument| {
                 let shape = PhysicalTypeFacts::of(argument.ty, self.types, 0);
+                let origin = if let Some(param) = self.whole_parameter(argument) {
+                    ArgOrigin::Parameter(param)
+                } else if matches!(
+                    argument.kind,
+                    OperandKind::Constant(_) | OperandKind::RuntimeCheck(_)
+                ) {
+                    ArgOrigin::Constant
+                } else {
+                    ArgOrigin::Computed
+                };
                 PhysicalArgumentFacts {
                     ty: argument.ty,
-                    parameter: self.whole_parameter(argument),
-                    constant: matches!(
-                        argument.kind,
-                        OperandKind::Constant(_) | OperandKind::RuntimeCheck(_)
-                    ),
-                    slice: shape.slice,
-                    exact_length: shape.exact_length,
+                    origin,
+                    sequence: shape.sequence,
                 }
             })
             .collect();

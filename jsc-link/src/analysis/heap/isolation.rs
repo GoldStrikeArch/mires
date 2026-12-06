@@ -7,17 +7,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::ControlFlow;
 
-use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use mires_jir_ssa::repr::{CellId, Func, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, DefinitionId, DropGlue, StandardOperation,
+    BinaryOp, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
 };
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::byte_views::{reachable_blocks, ByteViewPlan};
 use crate::analysis::dataflow::SsaFlowGraph;
 use crate::analysis::graph::Lattice;
+use crate::analysis::reach::InterceptedOpPolicy;
 use crate::analysis::std_index::{visit_const_fn_names, StdCrateIndex};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
@@ -25,122 +26,116 @@ use crate::opts::Opts;
 
 use super::boxes::target_is_dynamic;
 use super::{
-    is_raw_alloc_shim_name, item_std_op, peel_ptr_pointee, walk_place_fields, ReachMode,
-    ReachOutcome,
+    is_raw_alloc_shim_name, item_std_op, peel_ptr_pointee, walk_place_fields, ReachOutcome,
 };
 
 type AdtField = (DefinitionId, u32);
 
 const MAX_TRACKED_FIELDS: usize = 8;
 
-/// Abstract pointer provenance for verifying Tier-A isolation of raw allocations and
+/// Finite set of tracked pointer provenance sources (`KnownProv::default()` is canonical bottom).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct KnownProv {
+    raw_alloc: bool,
+    const_or_dangling: bool,
+    scaled: bool,
+    fields: BTreeSet<AdtField>,
+    params: u64,
+}
+
+impl KnownProv {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.raw_alloc
+            && !self.const_or_dangling
+            && !self.scaled
+            && self.fields.is_empty()
+            && self.params == 0
+    }
+}
+
+/// Canonical abstract pointer provenance for verifying Tier-A isolation of raw allocations and
 /// byte-to-non-scalar retype casts (`unscale` / `unscale_uninit` / `unscale_1_ind` / `retype`).
+///
+/// Bottom is uniquely represented by `PtrProv::Finite(KnownProv::default())`, making an empty
+/// `Known` duplicating a separate `Bot` variant unrepresentable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PtrProv {
-    Bot,
-    Known {
-        raw_alloc: bool,
-        const_or_dangling: bool,
-        scaled: bool,
-        fields: BTreeSet<AdtField>,
-        params: u64,
-    },
+    Finite(KnownProv),
     Top,
 }
 
 impl PtrProv {
     fn raw_alloc() -> Self {
-        Self::Known {
+        Self::Finite(KnownProv {
             raw_alloc: true,
-            const_or_dangling: false,
-            scaled: false,
-            fields: BTreeSet::new(),
-            params: 0,
-        }
+            ..KnownProv::default()
+        })
     }
 
     fn const_or_dangling() -> Self {
-        Self::Known {
-            raw_alloc: false,
+        Self::Finite(KnownProv {
             const_or_dangling: true,
-            scaled: false,
-            fields: BTreeSet::new(),
-            params: 0,
-        }
+            ..KnownProv::default()
+        })
     }
 
     fn scaled() -> Self {
-        Self::Known {
-            raw_alloc: false,
-            const_or_dangling: false,
+        Self::Finite(KnownProv {
             scaled: true,
-            fields: BTreeSet::new(),
-            params: 0,
-        }
+            ..KnownProv::default()
+        })
     }
 
     fn field(af: AdtField) -> Self {
         let mut fields = BTreeSet::new();
         fields.insert(af);
-        Self::Known {
-            raw_alloc: false,
-            const_or_dangling: false,
-            scaled: false,
+        Self::Finite(KnownProv {
             fields,
-            params: 0,
-        }
+            ..KnownProv::default()
+        })
     }
 
     fn param(idx: usize) -> Self {
         if idx < 64 {
-            Self::Known {
-                raw_alloc: false,
-                const_or_dangling: false,
-                scaled: false,
-                fields: BTreeSet::new(),
+            Self::Finite(KnownProv {
                 params: 1u64 << idx,
-            }
+                ..KnownProv::default()
+            })
         } else {
             Self::Top
         }
     }
 
+    fn is_non_empty_finite(&self) -> bool {
+        matches!(self, Self::Finite(known) if !known.is_empty())
+    }
+
     fn is_pure_const(&self) -> bool {
         matches!(
             self,
-            Self::Known {
+            Self::Finite(KnownProv {
                 raw_alloc: false,
                 const_or_dangling: true,
                 scaled: false,
                 fields,
                 params: 0,
-            } if fields.is_empty()
+            }) if fields.is_empty()
         )
     }
 
     fn substitute_params(&self, args: &[ValueId], caller_prov: &[PtrProv]) -> Self {
         match self {
-            Self::Bot => Self::Bot,
             Self::Top => Self::Top,
-            Self::Known {
-                raw_alloc,
-                const_or_dangling,
-                scaled,
-                fields,
-                params,
-            } => {
-                let mut out = if *raw_alloc || *const_or_dangling || *scaled || !fields.is_empty() {
-                    Self::Known {
-                        raw_alloc: *raw_alloc,
-                        const_or_dangling: *const_or_dangling,
-                        scaled: *scaled,
-                        fields: fields.clone(),
-                        params: 0,
-                    }
-                } else {
-                    Self::Bot
-                };
-                let mut mask = *params;
+            Self::Finite(known) => {
+                let mut out = Self::Finite(KnownProv {
+                    raw_alloc: known.raw_alloc,
+                    const_or_dangling: known.const_or_dangling,
+                    scaled: known.scaled,
+                    fields: known.fields.clone(),
+                    params: 0,
+                });
+                let mut mask = known.params;
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
@@ -158,59 +153,43 @@ impl PtrProv {
 
 impl Lattice for PtrProv {
     fn bottom() -> Self {
-        Self::Bot
+        Self::Finite(KnownProv::default())
     }
 
     fn join(&mut self, other: &Self) -> bool {
         match (&mut *self, other) {
-            (_, Self::Bot) | (Self::Top, _) => false,
-            (Self::Bot, _) => {
-                *self = other.clone();
-                true
-            }
+            (Self::Top, _) => false,
             (_, Self::Top) => {
                 *self = Self::Top;
                 true
             }
-            (
-                Self::Known {
-                    raw_alloc: ra1,
-                    const_or_dangling: cd1,
-                    scaled: sc1,
-                    fields: f1,
-                    params: p1,
-                },
-                Self::Known {
-                    raw_alloc: ra2,
-                    const_or_dangling: cd2,
-                    scaled: sc2,
-                    fields: f2,
-                    params: p2,
-                },
-            ) => {
+            (Self::Finite(dst), Self::Finite(src)) => {
+                if src.is_empty() {
+                    return false;
+                }
                 let mut changed = false;
-                if *ra2 && !*ra1 {
-                    *ra1 = true;
+                if src.raw_alloc && !dst.raw_alloc {
+                    dst.raw_alloc = true;
                     changed = true;
                 }
-                if *cd2 && !*cd1 {
-                    *cd1 = true;
+                if src.const_or_dangling && !dst.const_or_dangling {
+                    dst.const_or_dangling = true;
                     changed = true;
                 }
-                if *sc2 && !*sc1 {
-                    *sc1 = true;
+                if src.scaled && !dst.scaled {
+                    dst.scaled = true;
                     changed = true;
                 }
-                if (*p1 | *p2) != *p1 {
-                    *p1 |= *p2;
+                if (dst.params | src.params) != dst.params {
+                    dst.params |= src.params;
                     changed = true;
                 }
-                for af in f2 {
-                    if f1.insert(*af) {
+                for af in &src.fields {
+                    if dst.fields.insert(*af) {
                         changed = true;
                     }
                 }
-                if f1.len() > MAX_TRACKED_FIELDS {
+                if dst.fields.len() > MAX_TRACKED_FIELDS {
                     *self = Self::Top;
                     return true;
                 }
@@ -247,7 +226,7 @@ pub(super) fn scan_func_for_conversion_hooks_and_addr_taken(
                     let std_op = match semantic {
                         CallSemantic::Standard(std_op) => Some(*std_op),
                         _ => match callee {
-                            Callee::Direct { link_name, .. } => {
+                            RCallee::Direct { link_name, .. } => {
                                 item_std_op(interns.str(*link_name).and_then(|s| table.get(s)))
                             }
                             _ => None,
@@ -292,8 +271,8 @@ fn is_raw_dealloc_or_realloc_shim(name: &str) -> bool {
 /// lowers to `__rt.unscale_scalar`, which works natively on unregistered Tier-A buffers.
 fn is_scalar_view_ty(table: &TypeTable, ty: TypeId) -> bool {
     match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Integer { bits, .. }) if *bits > 8 => true,
-        Some(TypeKind::Float { bits: 32 | 64 } | TypeKind::Char) => true,
+        Some(TypeKind::Integer { width, .. }) if *width != IntWidth::W8 => true,
+        Some(TypeKind::Float(FloatWidth::F32 | FloatWidth::F64) | TypeKind::Char) => true,
         _ => false,
     }
 }
@@ -310,17 +289,16 @@ fn ty_is_all_byte_fields(table: &TypeTable, ty: TypeId) -> bool {
             return true;
         }
         match value::kind(table, peeled) {
-            Some(TypeKind::Integer { bits: 8, .. }) => true,
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            }) => true,
             Some(TypeKind::Array { element, .. }) => go(table, *element, depth + 1),
             Some(TypeKind::Tuple(elems)) => elems.iter().all(|e| go(table, *e, depth + 1)),
             Some(TypeKind::Adt {
-                form: NominalForm::Struct,
-                variants,
+                kind: AdtKind::Struct { fields, .. },
                 ..
-            }) if variants.len() == 1 => variants[0]
-                .fields
-                .iter()
-                .all(|f| go(table, f.ty, depth + 1)),
+            }) => fields.iter().all(|f| go(table, f.ty, depth + 1)),
             _ => false,
         }
     }
@@ -390,8 +368,14 @@ fn is_tier_a_byte_retype_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
                 value::kind(table, target_peeled)
             ),
             (
-                Some(TypeKind::Integer { bits: 8, .. }),
-                Some(TypeKind::Integer { bits: 8, .. })
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }),
+                Some(TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }),
             )
         );
         return !both_byte_int;
@@ -425,26 +409,18 @@ fn is_wide_to_byte_scale_cast(table: &TypeTable, kind: CastKind, from: TypeId, t
         && !ty_is_all_byte_fields(table, from_peeled)
 }
 
-/// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a single-variant struct.
+/// Returns `(def, is_single_non_zst_field_wrapper)` if `peeled(ty)` is a struct.
 fn struct_def_and_single_field(table: &TypeTable, ty: TypeId) -> Option<(DefinitionId, bool)> {
     let peeled = table.peeled(ty);
     let TypeKind::Adt {
         def,
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     } = value::kind(table, peeled)?
     else {
         return None;
     };
-    let [variant] = variants.as_slice() else {
-        return None;
-    };
-    let non_zst_count = variant
-        .fields
-        .iter()
-        .filter(|f| !table.is_zst(f.ty))
-        .count();
+    let non_zst_count = fields.iter().filter(|f| !table.is_zst(f.ty)).count();
     Some((*def, non_zst_count == 1))
 }
 
@@ -569,18 +545,17 @@ fn is_mut_ptr_or_ref(table: &TypeTable, ty: TypeId) -> bool {
 
 fn is_intercepted_tier_a_call(
     semantic: &CallSemantic,
-    callee: &Callee,
+    callee: &RCallee,
     interns: &Interns,
     link_table: &BTreeMap<JsName, LinkItem>,
-    mode: ReachMode,
+    policy: InterceptedOpPolicy,
 ) -> bool {
-    let policy = mode.op_policy();
     if let CallSemantic::Standard(op) = semantic {
         if policy.is_dead_hook_item(*op) {
             return true;
         }
     }
-    if let Callee::Direct { link_name, .. } = callee {
+    if let RCallee::Direct { link_name, .. } = callee {
         if let Some(target_item) = interns.str(*link_name).and_then(|s| link_table.get(s)) {
             if item_std_op(Some(target_item)).is_some_and(|op| policy.is_dead_hook_item(op)) {
                 return true;
@@ -684,7 +659,7 @@ fn compute_func_ptr_prov(
     interns: &Interns,
     info: &FnProvInfo,
     link_table: &BTreeMap<JsName, LinkItem>,
-    mode: ReachMode,
+    policy: InterceptedOpPolicy,
     func_ret_prov: &BTreeMap<JsName, PtrProv>,
 ) -> (Vec<PtrProv>, PtrProv) {
     let table = &interns.types;
@@ -695,7 +670,7 @@ fn compute_func_ptr_prov(
     let mut val_prov = vec![PtrProv::bottom(); func.values.len()];
     let mut cell_prov = vec![PtrProv::bottom(); func.cells.len()];
 
-    for (idx, param) in func.params.iter().enumerate() {
+    for (idx, param) in func.params().iter().enumerate() {
         val_prov[param.0 as usize] = PtrProv::param(idx);
     }
 
@@ -765,7 +740,7 @@ fn compute_func_ptr_prov(
                                 struct_def_and_single_field(table, base_ty)
                             {
                                 if is_single_wrapper {
-                                    if matches!(val_prov[base.0 as usize], PtrProv::Known { .. }) {
+                                    if val_prov[base.0 as usize].is_non_empty_finite() {
                                         val_prov[base.0 as usize].clone()
                                     } else {
                                         PtrProv::field((def, *field))
@@ -831,7 +806,7 @@ fn compute_func_ptr_prov(
                         if non_zst.is_empty() {
                             PtrProv::const_or_dangling()
                         } else {
-                            let mut acc = PtrProv::Bot;
+                            let mut acc = PtrProv::bottom();
                             for f in non_zst {
                                 acc.join(&val_prov[f.0 as usize]);
                             }
@@ -883,11 +858,12 @@ fn compute_func_ptr_prov(
                         semantic,
                         ..
                     } => {
-                        if is_intercepted_tier_a_call(semantic, callee, interns, link_table, mode) {
+                        if is_intercepted_tier_a_call(semantic, callee, interns, link_table, policy)
+                        {
                             PtrProv::Top
                         } else {
                             match callee {
-                                Callee::Direct { link_name, .. } => {
+                                RCallee::Direct { link_name, .. } => {
                                     if let Some(s) = interns.str(*link_name) {
                                         if is_raw_alloc_producer_shim(s) {
                                             PtrProv::raw_alloc()
@@ -900,7 +876,7 @@ fn compute_func_ptr_prov(
                                         PtrProv::Top
                                     }
                                 }
-                                Callee::Foreign { symbol, .. } => {
+                                RCallee::Foreign { symbol, .. } => {
                                     if interns.str(*symbol).is_some_and(is_raw_alloc_producer_shim)
                                     {
                                         PtrProv::raw_alloc()
@@ -935,7 +911,7 @@ fn compute_func_ptr_prov(
         }
     }
 
-    let mut ret_prov = PtrProv::Bot;
+    let mut ret_prov = PtrProv::bottom();
     for &b_id in reached {
         let Some(block) = func.blocks.get(b_id) else {
             continue;
@@ -954,12 +930,12 @@ fn compute_func_ptr_prov(
     (val_prov, ret_prov)
 }
 
-fn callee_is_raw_dealloc_or_realloc(callee: &Callee, interns: &Interns) -> bool {
+fn callee_is_raw_dealloc_or_realloc(callee: &RCallee, interns: &Interns) -> bool {
     match callee {
-        Callee::Direct { link_name, .. } => interns
+        RCallee::Direct { link_name, .. } => interns
             .str(*link_name)
             .is_some_and(is_raw_dealloc_or_realloc_shim),
-        Callee::Foreign { symbol, .. } => interns
+        RCallee::Foreign { symbol, .. } => interns
             .str(*symbol)
             .is_some_and(is_raw_dealloc_or_realloc_shim),
         _ => false,
@@ -979,22 +955,16 @@ fn check_prov_at_sink(
     context: &str,
 ) -> Result<(), String> {
     match prov {
-        PtrProv::Bot => Ok(()),
         PtrProv::Top => Err(format!("{context}: Top provenance")),
-        PtrProv::Known {
-            scaled,
-            fields,
-            params,
-            ..
-        } => {
-            if *scaled && !allow_scaled {
+        PtrProv::Finite(known) => {
+            if known.scaled && !allow_scaled {
                 return Err(format!("{context}: scaled non-raw pointer"));
             }
-            if *params != 0 && caller_external {
+            if known.params != 0 && caller_external {
                 return Err(format!("{context}: param on external/addr-taken fn"));
             }
-            required_fields.extend(fields.iter().copied());
-            *param_mask_out |= *params;
+            required_fields.extend(known.fields.iter().copied());
+            *param_mask_out |= known.params;
             Ok(())
         }
     }
@@ -1033,39 +1003,32 @@ fn is_structural_same_element_cast(
     }
     // Offset-0 struct prefix (`InternalNode { data: LeafNode, .. } <-> LeafNode`).
     if let Some(TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     }) = value::kind(table, f)
     {
-        if let [v] = variants.as_slice() {
-            if v.fields
-                .iter()
-                .any(|fld| fld.offset == 0 && table.peeled(fld.ty) == t)
-            {
-                return true;
-            }
+        if fields
+            .iter()
+            .any(|fld| fld.offset == 0 && table.peeled(fld.ty) == t)
+        {
+            return true;
         }
     }
     if let Some(TypeKind::Adt {
-        form: NominalForm::Struct,
-        variants,
+        kind: AdtKind::Struct { fields, .. },
         ..
     }) = value::kind(table, t)
     {
-        if let [v] = variants.as_slice() {
-            let has_offset0 = v
-                .fields
+        let has_offset0 = fields
+            .iter()
+            .any(|fld| fld.offset == 0 && table.peeled(fld.ty) == f);
+        if has_offset0
+            && fields
                 .iter()
-                .any(|fld| fld.offset == 0 && table.peeled(fld.ty) == f);
-            if has_offset0
-                && v.fields
-                    .iter()
-                    .filter(|fld| !(fld.offset == 0 && table.peeled(fld.ty) == f))
-                    .all(|fld| !ty_contains_adt_by_value(table, fld.ty, def))
-            {
-                return true;
-            }
+                .filter(|fld| !(fld.offset == 0 && table.peeled(fld.ty) == f))
+                .all(|fld| !ty_contains_adt_by_value(table, fld.ty, def))
+        {
+            return true;
         }
     }
     false
@@ -1079,7 +1042,7 @@ fn cast_result_only_non_mutating_dealloc(
     reached: &[RBlockId],
     interns: &Interns,
     link_table: &BTreeMap<JsName, LinkItem>,
-    mode: ReachMode,
+    policy: InterceptedOpPolicy,
     start: ValueId,
 ) -> bool {
     let table = &interns.types;
@@ -1203,13 +1166,13 @@ fn cast_result_only_non_mutating_dealloc(
                         let std_op = match semantic {
                             CallSemantic::Standard(op) => Some(*op),
                             _ => match callee {
-                                Callee::Direct { link_name, .. } => item_std_op(
+                                RCallee::Direct { link_name, .. } => item_std_op(
                                     interns.str(*link_name).and_then(|s| link_table.get(s)),
                                 ),
                                 _ => None,
                             },
                         };
-                        mode.typed_heap_enabled
+                        policy.typed_heap
                             && matches!(
                                 std_op,
                                 Some(
@@ -1243,7 +1206,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
     initial_fields: &BTreeSet<AdtField>,
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    mode: ReachMode,
+    policy: InterceptedOpPolicy,
     prov_info_map: &BTreeMap<JsName, FnProvInfo>,
     val_prov_map: &BTreeMap<JsName, Vec<PtrProv>>,
     is_external: &impl Fn(&JsName) -> bool,
@@ -1262,14 +1225,14 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
             let Some(item) = table.get(name) else {
                 continue;
             };
-            if !(item.linkage.root || item.linkage.exported) {
+            if !(item.linkage.is_root() || item.linkage.is_exported()) {
                 continue;
             }
             let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
                 continue;
             };
             let func: &Func = func.borrow();
-            for &p in &func.params {
+            for &p in func.params() {
                 if let Some(ty) = func.ty(p) {
                     for &def in &required_defs {
                         if ty_mentions_adt(&interns.types, ty, def) {
@@ -1419,9 +1382,9 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                         let is_core_same_type_swap =
                                             table.get(name).is_some_and(|item| {
                                                 let is_std_def = item.crate_name == "core"
-                                                    || item.jir.body.as_ref().is_some_and(|b| {
+                                                    || item.jir.body().is_some_and(|b| {
                                                         std_crate_ids
-                                                            .contains(&b.item.definition.crate_id)
+                                                            .contains(&b.item().definition.crate_id)
                                                     });
                                                 is_std_def
                                                     && (item.debug_path.starts_with(
@@ -1438,7 +1401,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                             && is_mut_ptr_or_ref(types, *from)
                                             && !op.result.is_some_and(|res| {
                                                 cast_result_only_non_mutating_dealloc(
-                                                    func, reached, interns, table, mode, res,
+                                                    func, reached, interns, table, policy, res,
                                                 )
                                             });
                                         if to_hits || from_mut_hits {
@@ -1526,7 +1489,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                         },
                         OpKind::Call { callee, args, .. } => {
                             // Propagate caller args for helpers whose parameter writes an isolated field.
-                            if let Callee::Direct { link_name, .. } = callee {
+                            if let RCallee::Direct { link_name, .. } = callee {
                                 if let Some(cname) = interns.str(*link_name) {
                                     if let Some(&pmask) = prev_pw.get(cname) {
                                         let mut m = pmask;
@@ -1555,10 +1518,10 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                             // Foreign / runtime calls (other than raw alloc shims) must not touch
                             // isolated ADTs.
                             let is_opaque_extern = match callee {
-                                Callee::Foreign { symbol, .. } => {
+                                RCallee::Foreign { symbol, .. } => {
                                     !interns.str(*symbol).is_some_and(is_raw_alloc_shim_name)
                                 }
-                                Callee::Runtime { .. } => true,
+                                RCallee::Runtime { .. } => true,
                                 _ => false,
                             };
                             if is_opaque_extern {
@@ -1655,7 +1618,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
     opts: &Opts,
     byte_views: ByteViewPlan,
-    mode: ReachMode,
+    policy: InterceptedOpPolicy,
     reach: &ReachOutcome,
 ) -> TierAIsolation {
     let mut eff_non_rc_raw_alloc = false;
@@ -1663,8 +1626,8 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     let mut debug_reason: Option<String> = None;
 
     // Hard fail-closed preconditions for isolating non-RC raw allocations.
-    if reach.raw_non_rc_raw_alloc_reachable {
-        if !byte_views.raw_byte_derefs {
+    if reach.raw_alloc_reach.non_rc() {
+        if !byte_views.raw_byte_derefs() {
             // Keep `needs_byte_slice_ref` / `try_inline_read_array` conservatively guarded when
             // any non-RC raw allocation exists without `raw_byte_derefs = true`.
             eff_non_rc_raw_alloc = true;
@@ -1719,7 +1682,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    if !reach.raw_non_rc_raw_alloc_reachable && !has_any_byte_retype_cast {
+    if !reach.raw_alloc_reach.non_rc() && !has_any_byte_retype_cast {
         return TierAIsolation {
             non_rc_raw_alloc_reachable: false,
             byte_buf_retyped_on_tier_a: byte_buf_retyped,
@@ -1754,7 +1717,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             };
             let func: &Func = func.borrow();
             let (vprov, rprov) =
-                compute_func_ptr_prov(func, interns, prov_info, table, mode, &func_ret_prov);
+                compute_func_ptr_prov(func, interns, prov_info, table, policy, &func_ret_prov);
             val_prov_map.insert(name.clone(), vprov);
             let entry = func_ret_prov
                 .entry(name.clone())
@@ -1771,10 +1734,10 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
     let is_external = |name: &JsName| -> bool {
         reach.has_fallback_fn
             || reach.addr_taken_items.contains(name)
-            || opts.roots.iter().any(|r| r == name.as_str())
+            || opts.link.roots.iter().any(|r| r == name.as_str())
             || table
                 .get(name)
-                .is_some_and(|item| item.linkage.root || item.linkage.exported)
+                .is_some_and(|item| item.linkage.is_root() || item.linkage.is_exported())
     };
 
     // Collect direct dealloc/realloc and byte-retype sink demands.
@@ -1807,9 +1770,11 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                         args,
                         semantic,
                         ..
-                    } if reach.raw_non_rc_raw_alloc_reachable
+                    } if reach.raw_alloc_reach.non_rc()
                         && !eff_non_rc_raw_alloc
-                        && !is_intercepted_tier_a_call(semantic, callee, interns, table, mode)
+                        && !is_intercepted_tier_a_call(
+                            semantic, callee, interns, table, policy,
+                        )
                         && callee_is_raw_dealloc_or_realloc(callee, interns) =>
                     {
                         if let Some(&ptr_arg) = args.first() {
@@ -1889,10 +1854,10 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                     else {
                         continue;
                     };
-                    let Callee::Direct { link_name, .. } = callee else {
+                    let RCallee::Direct { link_name, .. } = callee else {
                         continue;
                     };
-                    if is_intercepted_tier_a_call(semantic, callee, interns, table, mode) {
+                    if is_intercepted_tier_a_call(semantic, callee, interns, table, policy) {
                         continue;
                     }
                     let Some(cname) = interns.str(*link_name) else {
@@ -1982,7 +1947,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             &dealloc_fields,
             table,
             funcs,
-            mode,
+            policy,
             &prov_info_map,
             &val_prov_map,
             &is_external,
@@ -1996,7 +1961,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             &retype_fields,
             table,
             funcs,
-            mode,
+            policy,
             &prov_info_map,
             &val_prov_map,
             &is_external,

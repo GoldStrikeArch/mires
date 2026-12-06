@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueId};
+use rcgjs_object::index_vec::IndexVec;
+
+use crate::jir::repr::{BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueId};
 use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
-use super::super::witness::Witness;
-use super::{built_unpinned, pinned_values, CfgCache};
+use super::super::witness::{IntBytes, Witness};
+use super::{built_unpinned, pinned_values, CfgCache, CfgMutation};
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own
 /// parameter has each incoming edge with a statically known variant retargeted to its arm.
@@ -72,7 +74,7 @@ pub(super) fn thread_one_merge(
         };
         // The threadable edges: (predecessor block, edge index, known logical discriminant).
         let mut threadable: Vec<(RBlockId, usize, i128)> = Vec::new();
-        for pred in &func.blocks {
+        for (pred_id, pred) in func.blocks.iter_enumerated() {
             // Invoke's normal successor is private and dominates its result uses. Threading
             // either edge requires preserving that boundary as a separate rewrite.
             if matches!(pred.term, RTerm::Invoke { .. }) {
@@ -89,14 +91,13 @@ pub(super) fn thread_one_merge(
                     continue;
                 };
                 if table.transparent_field(ty).is_some() {
-                    threadable.push((pred.id, edge, 0));
+                    threadable.push((pred_id, edge, 0));
                     continue;
                 }
-                let variants = table.variants(table.peeled(ty));
-                let Some(discr) = variants.get(variant as usize).map(|v| v.logical_discr) else {
+                let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
                     continue;
                 };
-                threadable.push((pred.id, edge, discr));
+                threadable.push((pred_id, edge, discr));
             }
         }
         if threadable.is_empty() {
@@ -114,12 +115,12 @@ pub(super) fn thread_one_merge(
             let RTerm::Switch { cases, default, .. } = &merge.term else {
                 break;
             };
-            let value = mask(discr as u128, width);
+            let value = mask(discr as u128, width.as_u8());
             let (taken, taken_args) = cases
                 .iter()
-                .find(|(case, _, _)| mask(*case, width) == value)
-                .map(|(_, t, a)| (*t, a))
-                .unwrap_or((default.0, &default.1));
+                .find(|case| mask(case.value, width.as_u8()) == value)
+                .map(|case| (case.target.block, &case.target.args))
+                .unwrap_or((default.block, &default.args));
             if taken == merge_id {
                 continue;
             }
@@ -140,8 +141,11 @@ pub(super) fn thread_one_merge(
             witnesses.push(Witness::BranchFold {
                 scrut: discr as u128,
                 bytes: width,
-                cases: cases.iter().map(|(case, t, _)| (*case, *t)).collect(),
-                default: default.0,
+                cases: cases
+                    .iter()
+                    .map(|case| (case.value, case.target.block))
+                    .collect(),
+                default: default.block,
                 taken,
             });
             retargets.push((pred, edge, taken, mapped));
@@ -162,8 +166,7 @@ pub(super) fn thread_one_merge(
                 idx += 1;
             });
         }
-        cfg.invalidate();
-        return true;
+        return cfg.record(CfgMutation::CfgChanged);
     }
     false
 }
@@ -171,7 +174,7 @@ pub(super) fn thread_one_merge(
 /// Whether `block` is a merge-then-switch candidate: exactly one op, a `Discriminant` of one of
 /// the block's own parameters, switched on. Returns the parameter position and the switch's
 /// mask width.
-fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(usize, u8)> {
+fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(usize, IntBytes)> {
     let merge = &func.blocks[block];
     let [op] = merge.plain_ops.as_slice() else {
         return None;
@@ -191,7 +194,8 @@ fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(u
     }
     let width = table
         .int_info(*scrut_ty)
-        .map_or(16, |(_, bits)| (bits / 8) as u8);
+        .and_then(|(_, bits)| IntBytes::from_bits(bits))
+        .unwrap_or(IntBytes::B16);
     Some((position, width))
 }
 
@@ -216,9 +220,9 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
         .collect();
 
     // Every outside use, by using block.
-    let mut use_blocks: BTreeMap<u32, BTreeSet<ValueId>> = BTreeMap::new();
-    for block in &func.blocks {
-        if block.id == merge_id {
+    let mut use_blocks: BTreeMap<RBlockId, BTreeSet<ValueId>> = BTreeMap::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if block_id == merge_id {
             continue;
         }
         let mut used: BTreeSet<ValueId> = BTreeSet::new();
@@ -228,7 +232,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
             }
         });
         if !used.is_empty() {
-            use_blocks.insert(block.id.0, used);
+            use_blocks.insert(block_id, used);
         }
     }
     if use_blocks.is_empty() {
@@ -242,22 +246,21 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
     // Reuse the cached dominators and predecessor/successor adjacency lists to hold arms to
     // "only the merge" and locate each use block's nearest covering arm.
     let doms = cfg.doms(func);
-    let arm_targets: BTreeSet<u32> = doms.succs[merge_id]
+    let arm_targets: BTreeSet<RBlockId> = doms.succs[merge_id]
         .iter()
         .copied()
         .filter(|&target| target != merge_id && doms.preds[target].as_slice() == [merge_id])
-        .map(|target| target.0)
         .collect();
 
-    let mut covering: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut covering: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
     for &use_block in use_blocks.keys() {
         let mut at = use_block;
         let arm = loop {
             if arm_targets.contains(&at) {
                 break Some(at);
             }
-            match doms.idom.get(RBlockId(at)).copied().flatten() {
-                Some(up) if up.0 != at => at = up.0,
+            match doms.idom.get(at).copied().flatten() {
+                Some(up) if up != at => at = up,
                 _ => break None,
             }
         };
@@ -268,7 +271,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
     }
 
     // One fresh parameter per (arm, value) pair, in deterministic order.
-    let mut needed: BTreeMap<(u32, ValueId), ValueId> = BTreeMap::new();
+    let mut needed: BTreeMap<(RBlockId, ValueId), ValueId> = BTreeMap::new();
     for (use_block, used) in &use_blocks {
         let arm = covering[use_block];
         for &v in used {
@@ -279,19 +282,19 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
         }
     }
     for (&(arm, v), &fresh) in &needed {
-        func.blocks[RBlockId(arm)].params.push(fresh);
+        func.blocks[arm].params.push(fresh);
         func.blocks[merge_id].term.edges_mut(|target, args| {
-            if target.0 == arm {
+            if *target == arm {
                 args.push(v);
             }
         });
     }
-    for (use_block, used) in &use_blocks {
-        let arm = covering[use_block];
+    for (&use_block, used) in &use_blocks {
+        let arm = covering[&use_block];
         let map: BTreeMap<ValueId, ValueId> =
             used.iter().map(|&v| (v, needed[&(arm, v)])).collect();
         let rewrite = |v: ValueId| map.get(&v).copied().unwrap_or(v);
-        func.blocks[RBlockId(*use_block)].visit_values_mut(|v| *v = rewrite(*v));
+        func.blocks[use_block].visit_values_mut(|v| *v = rewrite(*v));
     }
     true
 }
@@ -330,17 +333,24 @@ pub(super) fn split_payload_merges(func: &mut Func, table: &TypeTable, cfg: &mut
     changed
 }
 
-type PayloadProj = (usize, usize, u32, ValueId, crate::jir::origin::OriginId);
+#[derive(Clone, Copy)]
+struct PayloadProj {
+    block: RBlockId,
+    op: usize,
+    field: u32,
+    result: ValueId,
+    origin: crate::jir::origin::OriginId,
+}
 
 struct PayloadMergeIndex {
-    pinned: Vec<bool>,
+    pinned: IndexVec<ValueId, bool>,
     agg_fields: BTreeMap<ValueId, (u32, Vec<ValueId>)>,
     discr_base: BTreeMap<ValueId, ValueId>,
-    is_merge_param: Vec<bool>,
-    invalid: Vec<bool>,
-    param_variant: Vec<Option<u32>>,
+    is_merge_param: IndexVec<ValueId, bool>,
+    invalid: IndexVec<ValueId, bool>,
+    param_variant: IndexVec<ValueId, Option<u32>>,
     param_projs: BTreeMap<ValueId, Vec<PayloadProj>>,
-    incoming: Vec<Vec<(usize, usize)>>,
+    incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>>,
 }
 
 enum PayloadEdgePlan {
@@ -349,11 +359,11 @@ enum PayloadEdgePlan {
 }
 
 struct PayloadSplitPlan {
-    merge_index: usize,
+    merge_id: RBlockId,
     position: usize,
     variant: u32,
     projections: Vec<PayloadProj>,
-    edges: Vec<(usize, usize, PayloadEdgePlan)>,
+    edges: Vec<(RBlockId, usize, PayloadEdgePlan)>,
 }
 
 fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIndex> {
@@ -392,19 +402,20 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
     // Pre-index all merge-block parameters, their uses, and incoming block edges in one linear
     // pass over `func.blocks` instead of scanning every op in the function per parameter.
     let n_values = func.values.len();
-    let mut is_merge_param = vec![false; n_values];
+    let mut is_merge_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     for block in func.blocks.iter().skip(1) {
         for &param in &block.params {
             if func.values[param].carrier == Carrier::Baseline {
-                is_merge_param[param.0 as usize] = true;
+                is_merge_param[param] = true;
             }
         }
     }
-    let mut invalid = vec![false; n_values];
-    let mut param_variant: Vec<Option<u32>> = vec![None; n_values];
+    let mut invalid: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let mut param_variant: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
     let mut param_projs: BTreeMap<ValueId, Vec<PayloadProj>> = BTreeMap::new();
-    let mut incoming: Vec<Vec<(usize, usize)>> = vec![Vec::new(); func.blocks.len()];
-    for (block_index, block) in func.blocks.iter().enumerate() {
+    let mut incoming: IndexVec<RBlockId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for (op_index, op) in block.all_ops().enumerate() {
             if let OpKind::Field {
                 base,
@@ -412,52 +423,49 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
                 field,
             } = &op.kind
             {
-                let idx = base.0 as usize;
-                if is_merge_param[idx] {
-                    if !invalid[idx] {
-                        if *param_variant[idx].get_or_insert(*k) != *k {
-                            invalid[idx] = true;
+                if is_merge_param[*base] {
+                    if !invalid[*base] {
+                        if *param_variant[*base].get_or_insert(*k) != *k {
+                            invalid[*base] = true;
                         } else if let Some(result) = op.result {
                             if func.values[result].carrier != Carrier::Baseline {
-                                invalid[idx] = true;
+                                invalid[*base] = true;
                             } else {
-                                param_projs.entry(*base).or_default().push((
-                                    block_index,
-                                    op_index,
-                                    *field,
+                                param_projs.entry(*base).or_default().push(PayloadProj {
+                                    block: block_id,
+                                    op: op_index,
+                                    field: *field,
                                     result,
-                                    op.origin,
-                                ));
+                                    origin: op.origin,
+                                });
                             }
                         } else {
-                            invalid[idx] = true;
+                            invalid[*base] = true;
                         }
                     }
                     continue;
                 }
             }
             op.kind.for_each_use(|used| {
-                let idx = used.0 as usize;
-                if is_merge_param[idx] {
-                    invalid[idx] = true;
+                if is_merge_param[used] {
+                    invalid[used] = true;
                 }
             });
         }
         for (edge, (target, args)) in block.term.edges().into_iter().enumerate() {
-            incoming[target.0 as usize].push((block_index, edge));
+            incoming[target].push((block_id, edge));
             for &arg in args {
-                let idx = arg.0 as usize;
-                if is_merge_param[idx] {
-                    invalid[idx] = true;
+                if is_merge_param[arg] {
+                    invalid[arg] = true;
                 }
             }
         }
         match &block.term {
-            RTerm::Switch { scrut, .. } if is_merge_param[scrut.0 as usize] => {
-                invalid[scrut.0 as usize] = true;
+            RTerm::Switch { scrut, .. } if is_merge_param[*scrut] => {
+                invalid[*scrut] = true;
             }
-            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if is_merge_param[v.0 as usize] => {
-                invalid[v.0 as usize] = true;
+            RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if is_merge_param[*v] => {
+                invalid[*v] = true;
             }
             _ => {}
         }
@@ -480,18 +488,18 @@ fn plan_payload_merge_edges(
     func: &Func,
     table: &TypeTable,
     index: &PayloadMergeIndex,
-    merge_incoming: &[(usize, usize)],
+    merge_incoming: &[(RBlockId, usize)],
     position: usize,
     variant: u32,
     projections: &[PayloadProj],
-) -> Option<Vec<(usize, usize, PayloadEdgePlan)>> {
+) -> Option<Vec<(RBlockId, usize, PayloadEdgePlan)>> {
     if projections.is_empty() {
         return None;
     }
-    let mut plans: Vec<(usize, usize, PayloadEdgePlan)> = Vec::new();
+    let mut plans: Vec<(RBlockId, usize, PayloadEdgePlan)> = Vec::new();
     let mut direct = false;
-    for &(pred_index, edge) in merge_incoming {
-        let pred = &func.blocks[RBlockId(pred_index as u32)];
+    for &(pred_id, edge) in merge_incoming {
+        let pred = &func.blocks[pred_id];
         let (_, args) = pred.term.edges()[edge];
         let &arg = args.get(position)?;
         if let Some((built_variant, fields)) = index.agg_fields.get(&arg) {
@@ -500,15 +508,15 @@ fn plan_payload_merge_edges(
             }
             let values = projections
                 .iter()
-                .map(|&(_, _, field, _, _)| fields.get(field as usize).copied())
+                .map(|proj| fields.get(proj.field as usize).copied())
                 .collect::<Option<Vec<ValueId>>>()?;
-            plans.push((pred_index, edge, PayloadEdgePlan::Direct(values)));
+            plans.push((pred_id, edge, PayloadEdgePlan::Direct(values)));
             direct = true;
             continue;
         }
         // A switch proves only the discriminant. It does not prove that storage
         // reachable through the opaque value stayed unchanged before this edge.
-        if index.pinned[arg.0 as usize] {
+        if index.pinned[arg] {
             return None;
         }
         // A `Switch` case over the argument's own discriminant proves the variant on
@@ -529,15 +537,14 @@ fn plan_payload_merge_edges(
         if table.transparent_field(arg_ty).is_some() {
             return None;
         }
-        let variants = table.variants(table.peeled(arg_ty));
-        let discr = variants.get(variant as usize)?.logical_discr;
+        let discr = table.logical_discriminant(table.peeled(arg_ty), variant)?;
         let width = table
             .int_info(*scrut_ty)
             .map_or(16, |(_, bits)| (bits / 8) as u8);
-        if mask(cases[edge].0, width) != mask(discr as u128, width) {
+        if mask(cases[edge].value, width) != mask(discr as u128, width) {
             return None;
         }
-        plans.push((pred_index, edge, PayloadEdgePlan::Split { arg }));
+        plans.push((pred_id, edge, PayloadEdgePlan::Split { arg }));
     }
     direct.then_some(plans)
 }
@@ -547,17 +554,15 @@ fn find_splittable_payload_merge(
     table: &TypeTable,
     index: &PayloadMergeIndex,
 ) -> Option<PayloadSplitPlan> {
-    for (merge_index, merge_incoming) in index.incoming.iter().enumerate().skip(1) {
-        let merge_id = RBlockId(merge_index as u32);
+    for (merge_id, merge_incoming) in index.incoming.iter_enumerated().skip(1) {
         for position in 0..func.blocks[merge_id].params.len() {
             let param = func.blocks[merge_id].params[position];
-            let p_idx = param.0 as usize;
-            if !index.is_merge_param[p_idx] || index.invalid[p_idx] {
+            if !index.is_merge_param[param] || index.invalid[param] {
                 continue;
             }
             // Every use must be a `Field` of one same downcast variant; anything else — another
             // op, an edge argument, a scrutinee, a return — keeps the object whole.
-            let Some(variant) = index.param_variant[p_idx] else {
+            let Some(variant) = index.param_variant[param] else {
                 continue;
             };
             let Some(projections) = index.param_projs.get(&param) else {
@@ -578,7 +583,7 @@ fn find_splittable_payload_merge(
                 continue;
             };
             return Some(PayloadSplitPlan {
-                merge_index,
+                merge_id,
                 position,
                 variant,
                 projections: projections.clone(),
@@ -589,42 +594,36 @@ fn find_splittable_payload_merge(
     None
 }
 
-fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan, cfg: &mut CfgCache) {
+fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) -> CfgMutation {
     let PayloadSplitPlan {
-        merge_index,
+        merge_id,
         position,
         variant,
         projections,
         edges,
     } = plan;
-    let merge_id = RBlockId(merge_index as u32);
 
     // Params first: every projection result becomes a parameter, in projection order, and the
     // projection ops are deleted (descending op order keeps the indices valid within a block).
-    let new_params: Vec<ValueId> = projections
-        .iter()
-        .map(|&(_, _, _, result, _)| result)
-        .collect();
+    let new_params: Vec<ValueId> = projections.iter().map(|proj| proj.result).collect();
     func.blocks[merge_id]
         .params
         .splice(position..=position, new_params);
-    let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &(block_index, op_index, _, _, _) in &projections {
-        by_block.entry(block_index).or_default().push(op_index);
+    let mut by_block: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+    for proj in &projections {
+        by_block.entry(proj.block).or_default().push(proj.op);
     }
-    for (block_index, mut ops) in by_block {
+    for (block_id, mut ops) in by_block {
         ops.sort_unstable_by(|a, b| b.cmp(a));
         for op_index in ops {
-            func.blocks[RBlockId(block_index as u32)]
-                .plain_ops
-                .remove(op_index);
+            func.blocks[block_id].plain_ops.remove(op_index);
         }
     }
 
     // Rewrite each incoming edge according to its plan.
-    let origin = projections[0].4;
-    for (pred_index, edge, edge_plan) in edges {
-        let pred_id = RBlockId(pred_index as u32);
+    let origin = projections[0].origin;
+    let mut mutation = CfgMutation::OpsOnly;
+    for (pred_id, edge, edge_plan) in edges {
         match edge_plan {
             PayloadEdgePlan::Direct(values) => {
                 let mut values = Some(values);
@@ -646,26 +645,25 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan, cfg: &mut 
                 let mut args: Vec<ValueId> = func.blocks[pred_id].term.edges()[edge].1.to_vec();
                 let mut values = Vec::with_capacity(projections.len());
                 let mut ops = Vec::with_capacity(projections.len());
-                for &(_, _, field, result, _) in &projections {
-                    let value = func.push_value(func.values[result].ty, Carrier::Baseline, origin);
+                for proj in &projections {
+                    let value =
+                        func.push_value(func.values[proj.result].ty, Carrier::Baseline, origin);
                     ops.push(Op {
                         result: Some(value),
                         origin,
                         kind: OpKind::Field {
                             base: arg,
                             variant: Some(variant),
-                            field,
+                            field: proj.field,
                         },
                     });
                     values.push(value);
                 }
                 args.splice(position..=position, values);
-                let split_id = func.blocks.next_idx();
-                func.blocks.push(RBlock {
-                    id: split_id,
+                let split_id = func.blocks.push(RBlock {
                     params: Vec::new(),
                     plain_ops: ops,
-                    term: RTerm::Goto(merge_id, args),
+                    term: RTerm::Goto(BlockTarget::new(merge_id, args)),
                 });
                 let mut idx = 0usize;
                 func.blocks[pred_id].term.edges_mut(|target, edge_args| {
@@ -675,10 +673,11 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan, cfg: &mut 
                     }
                     idx += 1;
                 });
-                cfg.invalidate();
+                mutation = CfgMutation::CfgChanged;
             }
         }
     }
+    mutation
 }
 
 /// One splitting step: finds the first splittable merge parameter and rewrites it. Reports
@@ -690,8 +689,7 @@ fn split_one_payload_merge(func: &mut Func, table: &TypeTable, cfg: &mut CfgCach
     let Some(plan) = find_splittable_payload_merge(func, table, &index) else {
         return false;
     };
-    apply_payload_merge_split(func, plan, cfg);
-    true
+    cfg.record(apply_payload_merge_split(func, plan))
 }
 
 /// Deletes the blocks the entry does not reach and renumbers the rest densely.
@@ -699,56 +697,55 @@ fn split_one_payload_merge(func: &mut Func, table: &TypeTable, cfg: &mut CfgCach
 /// Dense, index-equal block ids are a verifier rule, so the renumber is not optional. Values
 /// defined only in a deleted block keep their slot in `Func::values`: an SSA value with no
 /// definition site is only an error where it is used, and nothing uses these.
-pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> bool {
+pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> CfgMutation {
     let n_blocks = func.blocks.len();
     if n_blocks == 0 {
-        return false;
+        return CfgMutation::Unchanged;
     }
-    let seen = if let Some(cached) = cfg.get_cached() {
+    let seen: IndexVec<RBlockId, bool> = if let Some(cached) = cfg.get_cached() {
         if cached.doms.rpo.len() == n_blocks {
-            return false;
+            return CfgMutation::Unchanged;
         }
-        (0..n_blocks)
-            .map(|i| cached.doms.is_reachable(RBlockId(i as u32)))
-            .collect::<Vec<bool>>()
+        IndexVec::from_fn(n_blocks, |b| cached.doms.is_reachable(b))
     } else {
-        let mut seen = vec![false; n_blocks];
-        seen[0] = true;
+        let mut seen: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        seen[RBlockId(0)] = true;
         let mut stack = vec![RBlockId(0)];
         while let Some(block) = stack.pop() {
             func.blocks[block].term.for_each_succ(|successor| {
-                let index = successor.0 as usize;
-                if index < n_blocks && !seen[index] {
-                    seen[index] = true;
-                    stack.push(successor);
+                if let Some(slot) = seen.get_mut(successor) {
+                    if !*slot {
+                        *slot = true;
+                        stack.push(successor);
+                    }
                 }
             });
         }
-        if seen.iter().all(|reached| *reached) {
-            return false;
+        if seen.iter().all(|&reached| reached) {
+            return CfgMutation::Unchanged;
         }
         seen
     };
-    let mut remap: Vec<Option<RBlockId>> = vec![None; n_blocks];
+    let mut remap: IndexVec<RBlockId, Option<RBlockId>> = IndexVec::from_elem(None, n_blocks);
     let mut next = 0u32;
-    for (index, reached) in seen.iter().enumerate() {
-        if *reached {
-            remap[index] = Some(RBlockId(next));
+    for (block_id, &reached) in seen.iter_enumerated() {
+        if reached {
+            remap[block_id] = Some(RBlockId(next));
             next += 1;
         }
     }
     let mut kept = Vec::with_capacity(next as usize);
     for (index, mut block) in std::mem::take(&mut func.blocks).into_iter().enumerate() {
-        if !seen[index] {
+        let block_id = RBlockId(index as u32);
+        if !seen[block_id] {
             continue;
         }
-        block.id = remap[index].expect("a kept block has a new id");
         block.term.targets_mut(|target| {
             // A successor of a reachable block is reachable, so the remap always has it.
-            *target = remap[target.0 as usize].expect("a successor of a reachable block is kept");
+            *target = remap[*target].expect("a successor of a reachable block is kept");
         });
         kept.push(block);
     }
     func.blocks = kept.into();
-    true
+    CfgMutation::CfgChanged
 }

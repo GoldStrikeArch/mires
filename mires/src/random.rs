@@ -9,6 +9,7 @@
 
 use alloc::string::ToString;
 use core::fmt;
+use core::num::NonZeroU32;
 
 use crate::JsError;
 
@@ -16,13 +17,19 @@ use crate::JsError;
 /// secure random bytes (for example, when `globalThis.crypto.getRandomValues` is unavailable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RandomError {
-    code: u32,
+    code: NonZeroU32,
 }
 
 impl RandomError {
     /// Returns the non-zero numeric error code reported by the runtime primitive.
     #[must_use]
     pub const fn code(self) -> u32 {
+        self.code.get()
+    }
+
+    /// Returns the non-zero numeric error code as a [`NonZeroU32`].
+    #[must_use]
+    pub const fn non_zero_code(self) -> NonZeroU32 {
         self.code
     }
 }
@@ -32,7 +39,7 @@ impl fmt::Display for RandomError {
         write!(
             f,
             "cryptographically secure random bytes unavailable (code 0x{:08x})",
-            self.code
+            self.code.get()
         )
     }
 }
@@ -55,11 +62,9 @@ impl From<RandomError> for JsError {
 /// Returns [`RandomError`] if `globalThis.crypto.getRandomValues` is unavailable or fails in the
 /// host JavaScript environment.
 pub fn fill_bytes(dest: &mut [u8]) -> Result<(), RandomError> {
-    let code = mires_js::fill_random_bytes(dest);
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(RandomError { code })
+    match NonZeroU32::new(mires_js::fill_random_bytes(dest)) {
+        None => Ok(()),
+        Some(code) => Err(RandomError { code }),
     }
 }
 
@@ -91,8 +96,14 @@ mod tests {
 
     #[test]
     fn random_error_implements_display_error_and_js_error_conversion() {
-        let err = RandomError { code: 0x0002_0001 };
+        let code = NonZeroU32::new(0x0002_0001).expect("non-zero");
+        let err = RandomError { code };
         assert_eq!(err.code(), 0x0002_0001);
+        assert_eq!(err.non_zero_code(), code);
+        assert_eq!(
+            core::mem::size_of::<Result<(), RandomError>>(),
+            core::mem::size_of::<u32>()
+        );
         let rendered = format!("{err}");
         assert!(rendered.contains("0x00020001"), "{rendered}");
         let dyn_err: &dyn core::error::Error = &err;

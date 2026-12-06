@@ -6,13 +6,13 @@ use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::interns::SigId;
 use crate::jir::semantic::{CallSemantic, Callee, Terminator};
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, NominalAbi, NominalForm, PinnedBoundary, TypeId, TypeKind, TypeWalk,
+    AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, TypeId, TypeKind, TypeWalk,
 };
 use crate::jir::{DefinitionId, Interns, ItemId};
 use crate::jsast::{self, BinOp, Expr, Stmt, Visit, VisitMut};
 
 use super::exclusions::ProgramExclusions;
-use super::{par_chunks, par_for_each_mut, LoweredRow};
+use super::{par_chunks, par_for_each_lowered_mut, LoweredEntry, LoweredRow};
 
 struct BoundaryWalkCtx<'a> {
     items_by_id: BTreeMap<ItemId, &'a LinkItem>,
@@ -30,10 +30,9 @@ impl<'a> BoundaryWalkCtx<'a> {
         for item in table.values() {
             if let Some(id) = item
                 .jir
-                .summary
-                .as_ref()
+                .summary()
                 .and_then(|s| s.key.item)
-                .or_else(|| item.jir.body.as_ref().map(|b| b.item))
+                .or_else(|| item.jir.body().map(crate::jir::Body::item))
             {
                 items_by_id.entry(id).or_insert(item);
                 items_by_def.entry(id.definition).or_default().push(item);
@@ -53,13 +52,23 @@ impl<'a> BoundaryWalkCtx<'a> {
         if !self.visited_items.insert(item.name.clone()) {
             return;
         }
-        let (Some(interns), Some(body)) = (item.jir.interns(), &item.jir.body) else {
+        let (Some(interns), Some(body)) = (item.jir.interns(), item.jir.body()) else {
             return;
         };
-        for &arg_ty in &body.signature.arguments {
-            self.walk_type(arg_ty, interns);
+        match body {
+            crate::jir::Body::Function(fn_body) => {
+                for &arg_ty in &fn_body.signature.arguments {
+                    self.walk_type(arg_ty, interns);
+                }
+                self.walk_type(fn_body.signature.result, interns);
+            }
+            crate::jir::Body::Static(static_body) => {
+                self.walk_type(static_body.ty, interns);
+            }
+            crate::jir::Body::Vtable(vtable) => {
+                self.walk_type(vtable.concrete, interns);
+            }
         }
-        self.walk_type(body.signature.result, interns);
     }
 
     fn walk_item_id(&mut self, id: ItemId) {
@@ -103,19 +112,25 @@ impl<'a> BoundaryWalkCtx<'a> {
                         return;
                     };
                     match &desc.kind {
-                        TypeKind::Adt { form, variants, .. } => {
-                            for v in variants {
-                                if *form == NominalForm::Enum {
+                        TypeKind::Adt { kind, .. } => match kind {
+                            AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                                self.record_field_names(fields, interns);
+                            }
+                            AdtKind::Enum { variants, .. } => {
+                                for v in variants {
                                     if let Some(name) = interns.str(v.name) {
                                         self.variants.insert(name.to_owned());
                                     }
+                                    self.record_field_names(&v.fields, interns);
                                 }
-                                self.record_field_names(&v.fields, interns);
                             }
-                        }
-                        TypeKind::Coroutine { variants, .. } => {
-                            for v in variants {
-                                self.record_field_names(&v.fields, interns);
+                            AdtKind::Opaque => {}
+                        },
+                        TypeKind::Coroutine(coro) => {
+                            for saved in coro.saved_locals.iter() {
+                                if let Some(name) = interns.str(saved.key) {
+                                    self.fields.insert(name.to_owned());
+                                }
                             }
                         }
                         TypeKind::FnPtr { sig } => {
@@ -185,15 +200,15 @@ pub(super) fn collect_boundary_exclusions(
         };
         if seen_interns.insert(interns as *const Interns as usize) {
             for desc in interns.types.descriptors() {
-                if desc.meta.boundary != PinnedBoundary::None || desc.meta.abi == NominalAbi::C {
+                if desc.boundary() != PinnedBoundary::None || desc.abi() == NominalAbi::C {
                     ctx.walk_type(desc.id, interns);
                 }
             }
         }
-        let Some(body) = &item.jir.body else {
+        let Some(body) = item.jir.body() else {
             continue;
         };
-        if item.linkage.exported
+        if item.linkage.is_exported()
             || item.kind == ItemKind::Import
             || item.dts.is_some()
             || lowered_dts.contains(&item.name)
@@ -205,30 +220,26 @@ pub(super) fn collect_boundary_exclusions(
             let Terminator::Call(call) = &block.terminator else {
                 continue;
             };
-            let is_boundary_call = call.host.is_some()
-                || matches!(
+            let is_boundary_call =
+                matches!(
                     call.semantic,
-                    CallSemantic::Host | CallSemantic::RawJavaScript | CallSemantic::RawParts
-                )
-                || (matches!(call.callee, Callee::Foreign { .. } | Callee::Runtime { .. })
+                    CallSemantic::Host(_) | CallSemantic::RawParts
+                ) || (matches!(call.callee, Callee::Foreign { .. } | Callee::Runtime { .. })
                     && !crate::plan::enum_repr::is_representation_opaque_runtime(
                         &call.callee,
                         interns,
                     ))
-                || match &call.callee {
-                    Callee::Direct {
-                        item: target_id,
-                        link_name,
-                    } => {
-                        let target_name = ctx
-                            .items_by_id
-                            .get(target_id)
-                            .map(|it| it.name.as_str())
-                            .or_else(|| interns.str(*link_name));
-                        !target_name.is_some_and(|n| lowered_ok_str.contains(n))
-                    }
-                    _ => false,
-                };
+                    || match &call.callee {
+                        Callee::Direct(target) => {
+                            let target_name = ctx
+                                .items_by_id
+                                .get(&target.item)
+                                .map(|it| it.name.as_str())
+                                .or_else(|| interns.str(target.link_name));
+                            !target_name.is_some_and(|n| lowered_ok_str.contains(n))
+                        }
+                        _ => false,
+                    };
             if !is_boundary_call {
                 continue;
             }
@@ -236,7 +247,7 @@ pub(super) fn collect_boundary_exclusions(
                 ctx.walk_type(arg.ty, interns);
             }
             ctx.walk_type(call.destination.ty, interns);
-            if let Some(host) = &call.host {
+            if let Some(host) = call.semantic.host_payload() {
                 for (_, helper) in host.helpers() {
                     ctx.walk_item_id(helper.item);
                 }
@@ -258,14 +269,14 @@ impl Visit for TagScanner {
             if prop == "TAG" {
                 self.visit_expr(obj);
                 for c in cases {
-                    for t in &c.tests {
+                    for t in c.tests() {
                         if let Expr::Str(s) = t {
                             self.candidates.insert(s.clone());
                         } else {
                             self.visit_expr(t);
                         }
                     }
-                    self.visit_stmts(&c.body);
+                    self.visit_stmts(c.body());
                 }
                 return;
             }
@@ -290,14 +301,14 @@ impl Visit for TagScanner {
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                if let (Expr::Member(obj, k), Expr::Str(s)) = (lhs.as_ref(), rhs.as_ref()) {
+                if let (jsast::AssignTarget::Member(obj, k), Expr::Str(s)) = (lhs, rhs.as_ref()) {
                     if k == "TAG" {
                         self.candidates.insert(s.clone());
                         self.visit_expr(obj);
                         return;
                     }
                 }
-                self.visit_expr(lhs);
+                self.visit_assign_target(lhs);
                 self.visit_expr(rhs);
             }
             Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
@@ -336,14 +347,14 @@ impl VisitMut for TagRewriter<'_> {
             if prop == "TAG" {
                 self.visit_expr_mut(obj);
                 for c in cases {
-                    for t in &mut c.tests {
+                    for t in c.tests_mut() {
                         if matches!(t, Expr::Str(_)) {
                             self.rewrite_str_if_mapped(t);
                         } else {
                             self.visit_expr_mut(t);
                         }
                     }
-                    self.visit_stmts_mut(&mut c.body);
+                    self.visit_stmts_mut(c.body_mut());
                 }
                 return;
             }
@@ -363,16 +374,14 @@ impl VisitMut for TagRewriter<'_> {
                 }
             }
             Expr::Assign(lhs, rhs) => {
-                if matches!(&**lhs, Expr::Member(_, k) if k == "TAG")
-                    && matches!(&**rhs, Expr::Str(_))
-                {
-                    self.rewrite_str_if_mapped(rhs);
-                    if let Expr::Member(obj, _) = &mut **lhs {
+                if let jsast::AssignTarget::Member(obj, k) = lhs {
+                    if k == "TAG" && matches!(rhs.as_ref(), Expr::Str(_)) {
+                        self.rewrite_str_if_mapped(rhs);
                         self.visit_expr_mut(obj);
+                        return;
                     }
-                    return;
                 }
-                self.visit_expr_mut(lhs);
+                self.visit_assign_target_mut(lhs);
                 self.visit_expr_mut(rhs);
             }
             Expr::Binary(BinOp::StrictEq | BinOp::StrictNe, l, r) => {
@@ -430,8 +439,8 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
             candidates: BTreeSet::new(),
             bad: BTreeSet::new(),
         };
-        for (_, res, _, _) in &lowered[range.clone()] {
-            if let Ok(item) = res {
+        for row in &lowered[range.clone()] {
+            if let Some(item) = LoweredEntry::from_row(row).item() {
                 scanner.visit_stmt(&item.decl);
             }
         }
@@ -452,8 +461,7 @@ pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &Prog
         return;
     }
 
-    par_for_each_mut(lowered, |(item_name, res, _, _)| {
-        let Ok(item) = res else { return };
+    par_for_each_lowered_mut(lowered, |item_name, item| {
         let mut rewriter = TagRewriter {
             tag_map: &tag_map,
             changed: false,

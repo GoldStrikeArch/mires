@@ -3,17 +3,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mires_jir_ssa::repr::{Carrier, Func, OpKind, Proj, RBlockId, Root, ValueId};
+use mires_jir_ssa::repr::{Carrier, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, StandardOperation,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, StandardOperation,
 };
-use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::byte_views::ByteViewPlan;
+use crate::analysis::type_escape::TrackedSet;
 use crate::lower::js::value;
 
-use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, ZstKey};
+use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, RawAllocReach, ZstKey};
 
 #[derive(Default)]
 pub(super) struct BoxedSet {
@@ -71,6 +73,12 @@ impl BoxedSet {
             }
         }
     }
+    fn into_tracked(self) -> (TrackedSet<DefinitionId>, TrackedSet<NonAdtBoxKey>) {
+        (
+            TrackedSet::from_parts(self.all_adts_boxed, self.boxed_defs),
+            TrackedSet::from_parts(self.all_non_adt_boxed, self.boxed_non_adt_keys),
+        )
+    }
 }
 
 /// Returns the set of `OpKind::Cast`/`OpKind::RawView` result `ValueId`s (from `&T`/`&mut T` to
@@ -106,13 +114,13 @@ pub fn direct_ref_copy_one_casts(
         return BTreeSet::new();
     }
     let n = func.values.len();
-    let mut defs: Vec<Option<&OpKind>> = vec![None; n];
-    let mut bad_uses: Vec<bool> = vec![false; n];
-    let mut good_uses: Vec<u32> = vec![0; n];
+    let mut defs: IndexVec<ValueId, Option<&OpKind>> = IndexVec::from_elem(None, n);
+    let mut bad_uses: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n);
+    let mut good_uses: IndexVec<ValueId, u32> = IndexVec::from_elem(0, n);
     for block in &func.blocks {
         for op in block.all_ops() {
             if let Some(res) = op.result {
-                defs[res.0 as usize] = Some(&op.kind);
+                defs[res] = Some(&op.kind);
             }
         }
     }
@@ -120,67 +128,66 @@ pub fn direct_ref_copy_one_casts(
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Deref(ptr) => {
-                    good_uses[ptr.0 as usize] += 1;
+                    good_uses[*ptr] += 1;
                 }
                 OpKind::StoreThrough { ptr, v } => {
-                    good_uses[ptr.0 as usize] += 1;
-                    bad_uses[v.0 as usize] = true;
+                    good_uses[*ptr] += 1;
+                    bad_uses[*v] = true;
                 }
                 OpKind::Intrinsic { name, args, .. } => match interns.str(*name) {
                     Some("copy_nonoverlapping" | "copy") if args.len() >= 3 => {
                         let count_is_one = matches!(
-                            defs[args[2].0 as usize],
+                            defs[args[2]],
                             Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
                         );
                         if count_is_one {
-                            good_uses[args[0].0 as usize] += 1;
+                            good_uses[args[0]] += 1;
                             for &other in &args[1..] {
-                                bad_uses[other.0 as usize] = true;
+                                bad_uses[other] = true;
                             }
                         } else {
                             for &u in args {
-                                bad_uses[u.0 as usize] = true;
+                                bad_uses[u] = true;
                             }
                         }
                     }
                     Some("typed_swap_nonoverlapping") if args.len() >= 2 => {
-                        good_uses[args[0].0 as usize] += 1;
-                        good_uses[args[1].0 as usize] += 1;
+                        good_uses[args[0]] += 1;
+                        good_uses[args[1]] += 1;
                         for &other in &args[2..] {
-                            bad_uses[other.0 as usize] = true;
+                            bad_uses[other] = true;
                         }
                     }
                     Some("read_via_copy") if !args.is_empty() => {
-                        good_uses[args[0].0 as usize] += 1;
+                        good_uses[args[0]] += 1;
                         for &other in &args[1..] {
-                            bad_uses[other.0 as usize] = true;
+                            bad_uses[other] = true;
                         }
                     }
                     _ => {
                         op.kind.for_each_use(|u| {
-                            bad_uses[u.0 as usize] = true;
+                            bad_uses[u] = true;
                         });
                     }
                 },
                 _ => {
                     op.kind.for_each_use(|u| {
-                        bad_uses[u.0 as usize] = true;
+                        bad_uses[u] = true;
                     });
                 }
             }
         }
         block.term.for_each_use(|u| {
-            bad_uses[u.0 as usize] = true;
+            bad_uses[u] = true;
         });
     }
 
     let mut out = BTreeSet::new();
-    for (idx, &count) in good_uses.iter().enumerate() {
-        if count == 0 || bad_uses[idx] {
+    for (cand, &count) in good_uses.iter_enumerated() {
+        if count == 0 || bad_uses[cand] {
             continue;
         }
-        let cand = ValueId(idx as u32);
-        let (ref_val, from_ty, to_ty) = match defs[idx] {
+        let (ref_val, from_ty, to_ty) = match defs[cand] {
             Some(OpKind::Cast {
                 kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
                 v,
@@ -242,7 +249,7 @@ pub fn direct_ref_copy_one_casts(
                 Some(
                     TypeKind::Array { .. }
                         | TypeKind::Adt {
-                            form: rcgjs_object::jir::types::NominalForm::Union,
+                            kind: AdtKind::Union { .. },
                             ..
                         }
                 )
@@ -264,12 +271,17 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 return Some(table.peeled(*pointee));
             }
-            TypeKind::Adt { variants, .. } => {
-                if variants.len() != 1 {
-                    return Some(peeled);
-                }
-                let variant = variants.first()?;
-                let mut non_zst = variant.fields.iter().filter(|f| !table.is_zst(f.ty));
+            TypeKind::Adt { kind, .. } => {
+                let fields = match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        fields.as_slice()
+                    }
+                    AdtKind::Enum { variants, .. } if variants.len() == 1 => {
+                        variants[0].fields.as_slice()
+                    }
+                    AdtKind::Enum { .. } | AdtKind::Opaque => return Some(peeled),
+                };
+                let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
                 let first = non_zst.next()?;
                 if non_zst.next().is_some() {
                     return Some(peeled);
@@ -300,6 +312,21 @@ pub(super) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
     })
 }
 
+/// Abstract backing representation of a place during [`raw_view_may_box`] projection walks,
+/// replacing four interacting booleans (`has_storage`, `object`, `identity`, `raw_identity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaceBacking {
+    /// Direct value or unboxed cell with no `{ $b, $o }` backing slot.
+    DirectValue,
+    /// Bare indirect JS object reference (not yet wrapped in a `{ $b, $o }` slot).
+    BareIndirectObject,
+    /// Already backed by a `{ $b, $o }` slot (boxed cell, raw slot pointer, slice/array element,
+    /// or non-transparent sized struct field).
+    BackingSlot,
+    /// Deref of an unsized or unsized-tail pointer carrying fat-pointer identity.
+    UnsizedIdentity { is_raw: bool },
+}
+
 /// Exact abstract mirror of `lower/js/place.rs::{walk_place, raw_view}` to determine whether an
 /// `OpKind::RawView { root, path, .. }` can emit `__rt.box(...)` or `ref_to_raw(...)` on a bare
 /// indirect object (requiring `_boxes` registration), as opposed to constructing a `{ buf, off }`
@@ -308,30 +335,38 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
     let is_object_ty = |t: TypeId| {
         table.is_indirect(t) && value::is_slot_pointee(table, t) && table.unsized_tail(t).is_none()
     };
-    let (mut ty, mut has_storage, mut object) = match root {
+    let (mut ty, mut backing) = match root {
         Root::Cell(c) => {
             let Some(cell) = func.cells.get(*c) else {
                 return true;
             };
-            (cell.ty, cell.boxed, false)
+            let backing = if cell.boxed {
+                PlaceBacking::BackingSlot
+            } else {
+                PlaceBacking::DirectValue
+            };
+            (cell.ty, backing)
         }
         Root::Value(v) => {
             let Some(t) = func.ty(*v) else {
                 return true;
             };
-            (t, false, is_object_ty(t))
+            let backing = if is_object_ty(t) {
+                PlaceBacking::BareIndirectObject
+            } else {
+                PlaceBacking::DirectValue
+            };
+            (t, backing)
         }
     };
     let mut variant: Option<u32> = None;
-    let mut identity = false;
-    let mut raw_identity = false;
 
     for proj in path {
-        identity = false;
-        raw_identity = false;
-        object &= matches!(proj, Proj::Downcast { .. } | Proj::Field { .. });
         match proj {
             Proj::Downcast { variant: v } => {
+                if matches!(backing, PlaceBacking::UnsizedIdentity { .. }) {
+                    backing = PlaceBacking::DirectValue;
+                }
                 variant = Some(*v);
             }
             Proj::Deref => {
@@ -339,24 +374,17 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
                     return true;
                 };
                 let shape = table.peeled(pointee);
-                match value::kind(table, shape) {
+                backing = match value::kind(table, shape) {
                     Some(TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str) => {
-                        identity = true;
-                        has_storage = false;
+                        PlaceBacking::UnsizedIdentity { is_raw: false }
                     }
-                    _ if table.unsized_tail(shape).is_some() => {
-                        identity = true;
-                        raw_identity = value::is_raw(table, ty);
-                        has_storage = false;
-                    }
-                    _ if value::is_slot(table, ty) => {
-                        has_storage = true;
-                    }
-                    _ => {
-                        object = is_object_ty(pointee);
-                        has_storage = false;
-                    }
-                }
+                    _ if table.unsized_tail(shape).is_some() => PlaceBacking::UnsizedIdentity {
+                        is_raw: value::is_raw(table, ty),
+                    },
+                    _ if value::is_slot(table, ty) => PlaceBacking::BackingSlot,
+                    _ if is_object_ty(pointee) => PlaceBacking::BareIndirectObject,
+                    _ => PlaceBacking::DirectValue,
+                };
                 ty = pointee;
                 variant = None;
             }
@@ -369,9 +397,16 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
                 };
                 let transparent =
                     matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent);
-                object &= transparent;
-                if !transparent {
-                    has_storage = table.get(*field_ty).is_some_and(|d| d.layout.sized);
+                if transparent {
+                    if matches!(backing, PlaceBacking::UnsizedIdentity { .. }) {
+                        backing = PlaceBacking::DirectValue;
+                    }
+                } else {
+                    backing = if table.get(*field_ty).is_some_and(|d| d.layout.is_sized()) {
+                        PlaceBacking::BackingSlot
+                    } else {
+                        PlaceBacking::DirectValue
+                    };
                 }
                 ty = *field_ty;
                 variant = None;
@@ -381,13 +416,13 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
                     Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
                     _ => return true,
                 };
-                has_storage = true;
+                backing = PlaceBacking::BackingSlot;
                 ty = element;
                 variant = None;
             }
             Proj::Subslice { .. } => {
                 // Conservative: fixed-size subslice patterns may yield an array place.
-                has_storage = false;
+                backing = PlaceBacking::DirectValue;
                 variant = None;
             }
         }
@@ -396,17 +431,15 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
     if value::is_str(table, ty) {
         return false;
     }
-    if identity {
-        if raw_identity {
-            return false;
+    match backing {
+        PlaceBacking::UnsizedIdentity { is_raw: true } | PlaceBacking::BackingSlot => false,
+        PlaceBacking::UnsizedIdentity { is_raw: false } => {
+            table.unsized_tail(ty).is_some()
+                || (value::is_slot_pointee(table, ty) && table.is_indirect(ty))
         }
-        return table.unsized_tail(ty).is_some()
-            || (value::is_slot_pointee(table, ty) && table.is_indirect(ty));
+        PlaceBacking::BareIndirectObject => value::is_slot_pointee(table, ty),
+        PlaceBacking::DirectValue => value::is_slot_pointee(table, ty) && table.is_indirect(ty),
     }
-    if !value::is_slot_pointee(table, ty) {
-        return false;
-    }
-    object || (!has_storage && table.is_indirect(ty))
 }
 
 /// Returns `(zst_key, parent_ty)` when a `BorrowView` or `RawView` path projects a
@@ -457,7 +490,7 @@ fn zst_field_boxed_container(
                     let parent_ty = table.peeled(ty);
                     let parent_size = table
                         .get(parent_ty)
-                        .and_then(|d| d.layout.size)
+                        .and_then(|d| d.layout.size())
                         .unwrap_or(0);
                     if !has_storage && parent_size > 0 && table.is_indirect(parent_ty) {
                         return Some((zst_key_of(table, *field_ty), parent_ty));
@@ -465,7 +498,7 @@ fn zst_field_boxed_container(
                     return None;
                 }
                 if !transparent {
-                    has_storage = table.get(*field_ty).is_some_and(|d| d.layout.sized);
+                    has_storage = table.get(*field_ty).is_some_and(|d| d.layout.is_sized());
                 }
                 ty = *field_ty;
                 variant = None;
@@ -582,8 +615,8 @@ pub(super) fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
 /// `__rt._boxes`, so `C` must retain `_boxes` tracking (`nv_box_track_slot` / `_put`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FieldSlotKey {
-    Int(u32, bool),
-    Float(u32),
+    Int(IntWidth, bool),
+    Float(FloatWidth),
     Bool,
     Char,
     Adt(DefinitionId),
@@ -604,8 +637,8 @@ fn is_direct_slot_pointee(table: &TypeTable, ty: TypeId) -> bool {
 fn field_slot_key_of(table: &TypeTable, ty: TypeId) -> FieldSlotKey {
     let peeled = table.peeled(ty);
     match table.get(peeled).map(|d| &d.kind) {
-        Some(TypeKind::Integer { bits, signed }) => FieldSlotKey::Int(*bits, *signed),
-        Some(TypeKind::Float { bits }) => FieldSlotKey::Float(*bits),
+        Some(TypeKind::Integer { width, signed }) => FieldSlotKey::Int(*width, *signed),
+        Some(TypeKind::Float(width)) => FieldSlotKey::Float(*width),
         Some(TypeKind::Bool) => FieldSlotKey::Bool,
         Some(TypeKind::Char) => FieldSlotKey::Char,
         Some(TypeKind::Adt { def, .. }) => FieldSlotKey::Adt(*def),
@@ -885,8 +918,7 @@ pub(super) struct BoxScanAcc {
     copy_one_boxed: BoxedSet,
     tail_adts: BoxedSet,
     dyn_unsized: BoxedSet,
-    dyn_unsized_zsts: BTreeSet<ZstKey>,
-    dyn_unsized_all_zsts: bool,
+    dyn_unsized_zsts: TrackedSet<ZstKey>,
     any_dyn_unref: bool,
     zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
     zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
@@ -904,8 +936,7 @@ pub(super) struct BoxScanAcc {
 
 pub(super) struct BoxFinalizeCtx {
     pub(super) typed_heap_enabled: bool,
-    pub(super) eff_non_rc_raw_alloc: bool,
-    pub(super) raw_alloc_reachable: bool,
+    pub(super) raw_alloc_reach: RawAllocReach,
     pub(super) byte_views: ByteViewPlan,
     pub(super) has_fallback_fn: bool,
 }
@@ -921,8 +952,7 @@ impl BoxScanAcc {
         self.copy_one_boxed.merge(other.copy_one_boxed);
         self.tail_adts.merge(other.tail_adts);
         self.dyn_unsized.merge(other.dyn_unsized);
-        self.dyn_unsized_zsts.extend(other.dyn_unsized_zsts);
-        self.dyn_unsized_all_zsts |= other.dyn_unsized_all_zsts;
+        self.dyn_unsized_zsts.merge(other.dyn_unsized_zsts);
         self.any_dyn_unref |= other.any_dyn_unref;
         for (key, set) in other.zst_erased_refs {
             self.zst_erased_refs.entry(key).or_default().merge(set);
@@ -952,19 +982,16 @@ impl BoxScanAcc {
     pub(super) fn finalize(mut self, ctx: BoxFinalizeCtx) -> FinalizedBoxes {
         let BoxFinalizeCtx {
             typed_heap_enabled,
-            eff_non_rc_raw_alloc,
-            raw_alloc_reachable,
+            raw_alloc_reach,
             byte_views,
             has_fallback_fn,
         } = ctx;
+        let eff_non_rc_raw_alloc = raw_alloc_reach.non_rc();
+        let raw_alloc_reachable = raw_alloc_reach.any();
         // Lockstep with `lower/js/mod.rs::is_direct_ref_copy_cast`: whenever direct ref-copy
         // elision is inactive, merge `copy_one_boxed` back into `boxed` so `__rt.box(...)` stays
         // tracked for those types.
-        if !typed_heap_enabled
-            || eff_non_rc_raw_alloc
-            || byte_views.raw_byte_derefs
-            || !byte_views.elide_scale_scalar
-        {
+        if !typed_heap_enabled || eff_non_rc_raw_alloc || !byte_views.elide_scale_scalar() {
             self.needs_weakmap_box
                 .extend(self.copy_one_boxed.boxed_defs.iter().copied());
             self.boxed.merge(self.copy_one_boxed);
@@ -1007,18 +1034,21 @@ impl BoxScanAcc {
                 self.boxed.merge(set);
             }
         }
-        let all_zst_fields_observed =
-            has_fallback_fn || (self.any_dyn_unref && self.dyn_unsized_all_zsts);
-        let mut observed_zst_fields: BTreeSet<ZstKey> = self
-            .observed_zst_ptrs
-            .intersection(&self.ref_to_raw_zst_ptrs)
-            .copied()
-            .collect();
+        let mut observed_zst_fields = if has_fallback_fn {
+            TrackedSet::All
+        } else {
+            TrackedSet::Specific(
+                self.observed_zst_ptrs
+                    .intersection(&self.ref_to_raw_zst_ptrs)
+                    .copied()
+                    .collect(),
+            )
+        };
         if self.any_dyn_unref {
-            observed_zst_fields.extend(self.dyn_unsized_zsts.iter().copied());
+            observed_zst_fields.merge(self.dyn_unsized_zsts);
         }
         for (zkey, set) in std::mem::take(&mut self.zst_field_containers) {
-            if all_zst_fields_observed || observed_zst_fields.contains(&zkey) {
+            if observed_zst_fields.contains(&zkey) {
                 self.needs_weakmap_box
                     .extend(set.boxed_defs.iter().copied());
                 self.boxed.merge(set);
@@ -1070,8 +1100,7 @@ impl BoxScanAcc {
         let can_prune_identity_free_boxes = typed_heap_enabled
             && !eff_non_rc_raw_alloc
             && !raw_alloc_reachable
-            && !byte_views.raw_byte_derefs
-            && byte_views.elide_scale_scalar
+            && byte_views.elide_scale_scalar()
             && !has_fallback_fn
             && !self.any_dyn_unref
             && !any_observed_zst_erasure
@@ -1101,16 +1130,14 @@ impl BoxScanAcc {
                 self.needs_weakmap_box.len(),
             );
         }
+        let (boxed_defs, boxed_non_adt_keys) = self.boxed.into_tracked();
         FinalizedBoxes {
             any_boxed,
-            boxed_defs: self.boxed.boxed_defs,
-            boxed_non_adt_keys: self.boxed.boxed_non_adt_keys,
-            all_non_adt_boxed: self.boxed.all_non_adt_boxed,
-            all_adts_boxed: self.boxed.all_adts_boxed,
+            boxed_defs,
+            boxed_non_adt_keys,
             raw_field_projected_defs: self.raw_field_projected.boxed_defs,
             raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
             observed_zst_fields,
-            all_zst_fields_observed,
             plain_box_only,
         }
     }
@@ -1118,14 +1145,11 @@ impl BoxScanAcc {
 
 pub(super) struct FinalizedBoxes {
     pub(super) any_boxed: bool,
-    pub(super) boxed_defs: BTreeSet<DefinitionId>,
-    pub(super) boxed_non_adt_keys: BTreeSet<NonAdtBoxKey>,
-    pub(super) all_non_adt_boxed: bool,
-    pub(super) all_adts_boxed: bool,
+    pub(super) boxed_defs: TrackedSet<DefinitionId>,
+    pub(super) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
     pub(super) raw_field_projected_defs: BTreeSet<DefinitionId>,
     pub(super) raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
-    pub(super) observed_zst_fields: BTreeSet<ZstKey>,
-    pub(super) all_zst_fields_observed: bool,
+    pub(super) observed_zst_fields: TrackedSet<ZstKey>,
     pub(super) plain_box_only: bool,
 }
 
@@ -1305,19 +1329,31 @@ fn mark_weakmap_adt(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<Definition
 
 fn mark_if_non_plain_struct(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<DefinitionId>) {
     let peeled = table.peeled(ty);
-    if let Some(TypeKind::Adt {
-        def,
-        form,
-        variants,
-        ..
-    }) = table.get(peeled).map(|d| &d.kind)
-    {
-        if *form != NominalForm::Struct
-            || variants.len() != 1
-            || table.unsized_tail(peeled).is_some()
-        {
+    if let Some(TypeKind::Adt { def, kind, .. }) = table.get(peeled).map(|d| &d.kind) {
+        if !matches!(kind, AdtKind::Struct { .. }) || table.unsized_tail(peeled).is_some() {
             out.insert(*def);
         }
+    }
+}
+
+fn for_each_adt_field(
+    kind: &AdtKind,
+    mut f: impl FnMut(&rcgjs_object::jir::types::FieldDescriptor),
+) {
+    match kind {
+        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+            for field in fields {
+                f(field);
+            }
+        }
+        AdtKind::Enum { variants, .. } => {
+            for variant in variants {
+                for field in &variant.fields {
+                    f(field);
+                }
+            }
+        }
+        AdtKind::Opaque => {}
     }
 }
 
@@ -1327,17 +1363,15 @@ fn mark_adt_ptr_fields_for_transmute(
     needs_weakmap_box: &mut BTreeSet<DefinitionId>,
     observed_zst_ptrs: &mut BTreeSet<ZstKey>,
 ) {
-    if let Some(TypeKind::Adt { variants, .. }) = table.get(table.peeled(ty)).map(|d| &d.kind) {
-        for variant in variants {
-            for field in &variant.fields {
-                if let Some(pt) = value::pointee_of(table, field.ty) {
-                    mark_weakmap_adt(table, pt, needs_weakmap_box);
-                    if table.is_zst(pt) {
-                        observed_zst_ptrs.insert(zst_key_of(table, pt));
-                    }
+    if let Some(TypeKind::Adt { kind, .. }) = table.get(table.peeled(ty)).map(|d| &d.kind) {
+        for_each_adt_field(kind, |field| {
+            if let Some(pt) = value::pointee_of(table, field.ty) {
+                mark_weakmap_adt(table, pt, needs_weakmap_box);
+                if table.is_zst(pt) {
+                    observed_zst_ptrs.insert(zst_key_of(table, pt));
                 }
             }
-        }
+        });
     }
 }
 
@@ -1482,7 +1516,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             } else {
                                 acc.dyn_unsized.all_adts_boxed = true;
                                 acc.dyn_unsized.all_non_adt_boxed = true;
-                                acc.dyn_unsized_all_zsts = true;
+                                acc.dyn_unsized_zsts.saturate();
                             }
                         }
                         if let Some(from_pt) = value::pointee_of(table, *from) {
@@ -1740,21 +1774,19 @@ pub(super) fn scan_func_for_boxes_with_tails(
                         } else if *kind == CastKind::Transmute {
                             // `niche_to_scalar` can unwrap `Option<&T>` and recurse into
                             // `transmute_scalar(&T, *const T / usize)` (`unsize.rs:361`).
-                            if let Some(TypeKind::Adt { variants, .. }) =
+                            if let Some(TypeKind::Adt { kind, .. }) =
                                 table.get(table.peeled(*from)).map(|d| &d.kind)
                             {
-                                for variant in variants {
-                                    for field in &variant.fields {
-                                        if !value::is_raw(table, field.ty) {
-                                            if let Some(pt) = value::pointee_of(table, field.ty) {
-                                                if is_dyn_ty(pt) {
-                                                    acc.any_dyn_unref = true;
-                                                }
-                                                mark!(pt);
+                                for_each_adt_field(kind, |field| {
+                                    if !value::is_raw(table, field.ty) {
+                                        if let Some(pt) = value::pointee_of(table, field.ty) {
+                                            if is_dyn_ty(pt) {
+                                                acc.any_dyn_unref = true;
                                             }
+                                            mark!(pt);
                                         }
                                     }
-                                }
+                                });
                             }
                             mark_adt_ptr_fields_for_transmute(
                                 table,
@@ -2054,7 +2086,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                     }
                 }
                 OpKind::Call {
-                    callee: Callee::Virtual { .. },
+                    callee: RCallee::Virtual { .. },
                     args,
                     ..
                 } => {
@@ -2068,7 +2100,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                     }
                 }
                 OpKind::Call {
-                    callee: Callee::Runtime { member, .. },
+                    callee: RCallee::Runtime { member, .. },
                     args,
                     ..
                 } => {
@@ -2102,7 +2134,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                     }
                 }
                 OpKind::Call {
-                    callee: Callee::Foreign { .. },
+                    callee: RCallee::Foreign { .. },
                     args,
                     ..
                 } => {

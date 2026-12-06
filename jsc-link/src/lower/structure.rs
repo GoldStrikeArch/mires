@@ -16,8 +16,8 @@
 //!
 //! # Fallback
 //!
-//! `structurizer::structure` handles `TooDeep` internally by falling back to a flat dispatch loop
-//! without rebuilding the CFG; any remaining error is a `Decline` (never a panic).
+//! `structurizer::structure` handles deep nesting internally by falling back to a flat dispatch
+//! loop without rebuilding the CFG; any remaining error is a `Decline` (never a panic).
 
 #![allow(
     dead_code,
@@ -75,16 +75,16 @@ fn build_cfg(
     }
     let mut blocks: Vec<Block<BlockPayload, RScrut>> = Vec::with_capacity(n);
     let mut splits: Vec<Block<BlockPayload, RScrut>> = Vec::new();
-    for block in &func.blocks {
+    for (block_id, block) in func.blocks.iter_enumerated() {
         let has_copies = |target: RBlockId| {
             plan.copies
-                .get(&(block.id, target))
+                .get(&(block_id, target))
                 .is_some_and(|copies| !copies.is_empty())
         };
         let (trailing_edge, term) = match &block.term {
-            RTerm::Goto(target, _) => (
-                has_copies(*target).then_some(*target),
-                Term::Goto(BlockId(target.0)),
+            RTerm::Goto(target) => (
+                has_copies(target.block).then_some(target.block),
+                Term::Goto(BlockId(target.block.0)),
             ),
             RTerm::Switch {
                 scrut,
@@ -94,7 +94,7 @@ fn build_cfg(
             } => {
                 let scrutinee = plan
                     .scrutinees
-                    .get(&block.id)
+                    .get(&block_id)
                     .copied()
                     .unwrap_or(RScrut::Value {
                         value: *scrut,
@@ -115,7 +115,7 @@ fn build_cfg(
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
                             stmts: BlockPayload::EdgeSplit {
-                                from: block.id,
+                                from: block_id,
                                 to: target,
                             },
                             term: Term::Goto(BlockId(target.0)),
@@ -130,8 +130,8 @@ fn build_cfg(
                     let target_for = |wanted: u128| {
                         cases
                             .iter()
-                            .find(|(value, _, _)| *value == wanted)
-                            .map_or(default.0, |(_, target, _)| *target)
+                            .find(|case| case.value == wanted)
+                            .map_or(default.block, |case| case.target.block)
                     };
                     let then_ = edge_block(target_for(1), &mut splits);
                     let else_ = edge_block(target_for(0), &mut splits);
@@ -145,11 +145,11 @@ fn build_cfg(
                     )
                 } else {
                     let mut encoded = Vec::with_capacity(cases.len());
-                    for (value, target, _) in cases {
-                        let id = edge_block(*target, &mut splits);
-                        encoded.push((encode(table, *scrut_ty, *value), id));
+                    for case in cases {
+                        let id = edge_block(case.target.block, &mut splits);
+                        encoded.push((encode(table, *scrut_ty, case.value), id));
                     }
-                    let default = edge_block(default.0, &mut splits);
+                    let default = edge_block(default.block, &mut splits);
                     (
                         None,
                         Term::Switch {
@@ -162,25 +162,25 @@ fn build_cfg(
             }
             RTerm::Invoke { normal, unwind, .. } => {
                 let mut targets = Vec::with_capacity(2);
-                for (target, _) in [normal, unwind] {
-                    if has_copies(*target) {
+                for edge in [normal, unwind] {
+                    if has_copies(edge.block) {
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
                             stmts: BlockPayload::EdgeSplit {
-                                from: block.id,
-                                to: *target,
+                                from: block_id,
+                                to: edge.block,
                             },
-                            term: Term::Goto(BlockId(target.0)),
+                            term: Term::Goto(BlockId(edge.block.0)),
                         });
                         targets.push(id);
                     } else {
-                        targets.push(BlockId(target.0));
+                        targets.push(BlockId(edge.block.0));
                     }
                 }
                 (
                     None,
                     Term::Cond {
-                        on: RScrut::Invoke(block.id),
+                        on: RScrut::Invoke(block_id),
                         then_: targets[0],
                         else_: targets[1],
                     },
@@ -192,7 +192,7 @@ fn build_cfg(
         };
         blocks.push(Block {
             stmts: BlockPayload::Block {
-                id: block.id,
+                id: block_id,
                 op_count: block.op_count() as u32,
                 trailing_edge,
             },

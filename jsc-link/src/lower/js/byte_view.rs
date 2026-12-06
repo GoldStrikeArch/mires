@@ -8,13 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
-use rcgjs_object::jir::types::{EnumRepr, NominalForm, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{AdtKind, EnumRepr, TypeId, TypeKind, TypeTable};
 
 use super::value;
 use crate::lower::plan::Plan;
@@ -28,20 +28,139 @@ pub enum ByteViewMode {
     /// `&[u8]` / `*const [u8]` holding a `(buf, off, len)` subslice.
     VarSlice,
     /// Thin byte pointer (`*const u8` / `&u8` / `*const ()`), held as a plain JS `number`
-    /// byte offset into `base_str`.
+    /// byte offset into its backing [`ThinPtrSource`].
     ThinPtr,
 }
 
+/// Dominating string value backing a byte view.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ByteView {
-    pub mode: ByteViewMode,
-    /// Single dominating `&str` (or `&String` for StringBuilder/HostString `as_bytes`)
-    /// when unique in the connected component; `None` for multi-root `FullSlice`.
-    pub base_str: Option<ValueId>,
-    /// True if base is `StringBuilder` (`{ text, cap, len }`) rather than `&str` / `HostString`.
-    pub base_is_string_obj: bool,
-    /// Slice `ValueId` from which a `[Deref, Index | ConstantIndex]` borrow originates.
-    pub borrow_slice: Option<ValueId>,
+pub struct ByteViewBase {
+    /// Single dominating `&str` (or `&String` when `is_string_obj`) in the connected component.
+    pub value: ValueId,
+    /// True if `value` is `StringBuilder` (`{ text, cap, len }`) rather than `&str` / `HostString`.
+    pub is_string_obj: bool,
+}
+
+/// Guaranteed non-empty backing source for a [`ByteView::ThinPtr`].
+///
+/// Makes `(ThinPtr, base_str: None, borrow_slice: None)` unrepresentable by construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ThinPtrSource {
+    /// Backed by a unique dominating base string.
+    Base(ByteViewBase),
+    /// Backed by a dominating borrowed byte slice (multi-root component without a single base).
+    BorrowSlice(ValueId),
+    /// Backed by both a unique dominating base string and a specific borrowed slice.
+    BaseAndSlice {
+        base: ByteViewBase,
+        borrow_slice: ValueId,
+    },
+}
+
+impl ThinPtrSource {
+    /// Dominating base string when present.
+    #[must_use]
+    pub const fn base(self) -> Option<ByteViewBase> {
+        match self {
+            Self::Base(base) | Self::BaseAndSlice { base, .. } => Some(base),
+            Self::BorrowSlice(_) => None,
+        }
+    }
+
+    /// Dominating borrowed byte slice when present.
+    #[must_use]
+    pub const fn borrow_slice(self) -> Option<ValueId> {
+        match self {
+            Self::BorrowSlice(slice)
+            | Self::BaseAndSlice {
+                borrow_slice: slice,
+                ..
+            } => Some(slice),
+            Self::Base(_) => None,
+        }
+    }
+}
+
+/// Validated algebraic byte-string view descriptor (`js-str=bytes`).
+///
+/// Carries only the fields valid for each representation mode:
+/// - `FullSlice` / `VarSlice` carry an optional unique dominating [`ByteViewBase`].
+/// - `ThinPtr` always carries a guaranteed non-empty [`ThinPtrSource`], making
+///   `(ThinPtr, base_str: None, borrow_slice: None)` unrepresentable by construction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ByteView {
+    FullSlice { base: Option<ByteViewBase> },
+    VarSlice { base: Option<ByteViewBase> },
+    ThinPtr { source: ThinPtrSource },
+}
+
+impl ByteView {
+    /// Constructs a `FullSlice` byte view.
+    #[must_use]
+    pub const fn full_slice(base: Option<ByteViewBase>) -> Self {
+        Self::FullSlice { base }
+    }
+
+    /// Constructs a `VarSlice` byte view.
+    #[must_use]
+    pub const fn var_slice(base: Option<ByteViewBase>) -> Self {
+        Self::VarSlice { base }
+    }
+
+    /// Constructs a `ThinPtr` byte view backed by a guaranteed [`ThinPtrSource`].
+    #[must_use]
+    pub const fn thin_ptr(source: ThinPtrSource) -> Self {
+        Self::ThinPtr { source }
+    }
+
+    /// Projects this view onto its coarse [`ByteViewMode`] tag.
+    #[must_use]
+    pub const fn mode(self) -> ByteViewMode {
+        match self {
+            Self::FullSlice { .. } => ByteViewMode::FullSlice,
+            Self::VarSlice { .. } => ByteViewMode::VarSlice,
+            Self::ThinPtr { .. } => ByteViewMode::ThinPtr,
+        }
+    }
+
+    /// Returns the unique dominating [`ByteViewBase`], if one exists.
+    #[must_use]
+    pub const fn base(self) -> Option<ByteViewBase> {
+        match self {
+            Self::FullSlice { base } | Self::VarSlice { base } => base,
+            Self::ThinPtr { source } => source.base(),
+        }
+    }
+
+    /// Returns the unique dominating base string `ValueId`, if one exists.
+    #[must_use]
+    pub const fn base_str(self) -> Option<ValueId> {
+        match self.base() {
+            Some(base) => Some(base.value),
+            None => None,
+        }
+    }
+
+    /// Returns the borrowed slice `ValueId` for a `ThinPtr` view, if present.
+    #[must_use]
+    pub const fn borrow_slice(self) -> Option<ValueId> {
+        match self {
+            Self::ThinPtr { source } => source.borrow_slice(),
+            Self::FullSlice { .. } | Self::VarSlice { .. } => None,
+        }
+    }
+
+    /// Returns `true` iff this view is a thin byte pointer (`ThinPtr`).
+    #[must_use]
+    pub const fn is_thin_ptr(self) -> bool {
+        matches!(self, Self::ThinPtr { .. })
+    }
+
+    /// Returns `true` iff this view is a slice (`FullSlice` or `VarSlice`).
+    #[must_use]
+    pub const fn is_slice(self) -> bool {
+        matches!(self, Self::FullSlice { .. } | Self::VarSlice { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -276,13 +395,12 @@ fn null_niche_byte_payload_inner(
     let EnumRepr::NullNiche {
         none_variant,
         some_variant,
-    } = descriptor.js.enum_repr?
+    } = table.enum_repr(ty)?
     else {
         return None;
     };
     let TypeKind::Adt {
-        form: NominalForm::Enum,
-        variants,
+        kind: AdtKind::Enum { variants, .. },
         ..
     } = &descriptor.kind
     else {
@@ -384,7 +502,7 @@ fn transparent_aggregate_field(
     let is_union = matches!(
         d.kind,
         TypeKind::Adt {
-            form: NominalForm::Union,
+            kind: AdtKind::Union { .. },
             ..
         }
     );
@@ -594,11 +712,7 @@ impl<'a> ByteViewAnalyzer<'a> {
     ) -> Self {
         let n = func.values.len();
         let cells = func.cells.len();
-        let block_index = func
-            .blocks
-            .iter_enumerated()
-            .map(|(idx, block)| (block.id, idx))
-            .collect();
+        let block_index = func.blocks.indices().map(|idx| (idx, idx)).collect();
         Self {
             func,
             plan,
@@ -1205,11 +1319,11 @@ impl<'a> ByteViewAnalyzer<'a> {
     }
 
     fn seed_params_and_roots(&mut self, param_roots: &[(usize, ByteStrParam)]) {
-        for (bi, block) in self.func.blocks.iter().enumerate() {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for &param in &block.params {
                 let idx = param.0 as usize;
-                self.def_block[idx] = Some(block.id);
-                if bi > 0 && is_byte_view_candidate(self.func, self.table, param) {
+                self.def_block[idx] = Some(block_id);
+                if block_id.0 > 0 && is_byte_view_candidate(self.func, self.table, param) {
                     self.is_block_param[idx] = true;
                     if self.treat_slice_phi_as_var_slice
                         && self
@@ -1224,19 +1338,19 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
             for op in block.all_ops() {
                 if let Some(res) = op.result {
-                    self.def_block[res.0 as usize] = Some(block.id);
+                    self.def_block[res.0 as usize] = Some(block_id);
                 }
                 for u in op.kind.uses() {
-                    self.use_blocks[u.0 as usize].push(block.id);
+                    self.use_blocks[u.0 as usize].push(block_id);
                 }
             }
             for u in block.term.uses() {
-                self.use_blocks[u.0 as usize].push(block.id);
+                self.use_blocks[u.0 as usize].push(block_id);
             }
         }
 
         for &(pos, bs_mode) in param_roots {
-            if let Some(&param) = self.func.params.get(pos) {
+            if let Some(&param) = self.func.params().get(pos) {
                 let idx = param.0 as usize;
                 if self
                     .func
@@ -1312,25 +1426,27 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
         }
         if let OpKind::Call {
-            callee: Callee::Direct { .. },
-            host: None,
+            callee: RCallee::Direct { .. },
+            semantic,
             args,
             ..
         } = &op.kind
         {
-            for (arg_idx, &arg) in args.iter().enumerate() {
-                if is_byte_view_candidate(self.func, self.table, arg) {
-                    let accepted = (self.call_accepts)(op, arg_idx).is_some()
-                        && self
-                            .func
-                            .ty(arg)
-                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
-                    if !accepted {
-                        self.poisoned[arg.0 as usize] = true;
+            if !semantic.is_host() {
+                for (arg_idx, &arg) in args.iter().enumerate() {
+                    if is_byte_view_candidate(self.func, self.table, arg) {
+                        let accepted = (self.call_accepts)(op, arg_idx).is_some()
+                            && self
+                                .func
+                                .ty(arg)
+                                .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
+                        if !accepted {
+                            self.poisoned[arg.0 as usize] = true;
+                        }
                     }
                 }
+                return;
             }
-            return;
         }
         if let OpKind::Intrinsic {
             name, types, args, ..
@@ -2004,14 +2120,17 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
         }
         let OpKind::Call {
-            callee: Callee::Direct { .. },
-            host: None,
+            callee: RCallee::Direct { .. },
+            semantic,
             args,
             ..
         } = &op.kind
         else {
             return false;
         };
+        if semantic.is_host() {
+            return false;
+        }
         let any_accepted = args.iter().enumerate().any(|(arg_idx, &arg)| {
             (self.call_accepts)(op, arg_idx).is_some()
                 && self
@@ -2481,7 +2600,12 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
             }
 
-            let single_base = self.find_single_base(&doms, &members, &comp_roots);
+            let single_base = self.find_single_base(&doms, &members, &comp_roots).map(
+                |(value, is_string_obj)| ByteViewBase {
+                    value,
+                    is_string_obj,
+                },
+            );
             if needs_single_base && single_base.is_none() {
                 continue;
             }
@@ -2492,25 +2616,29 @@ impl<'a> ByteViewAnalyzer<'a> {
                     .ty(ValueId(v as u32))
                     .and_then(|ty| classify_ty(self.table, ty))
                     .unwrap();
-                let mode = match kind {
+                let view = match kind {
                     ByteKind::Slice => {
                         if var_slice_roots.contains(&self.slice_uf.find(v)) {
-                            ByteViewMode::VarSlice
+                            ByteView::var_slice(single_base)
                         } else {
-                            ByteViewMode::FullSlice
+                            ByteView::full_slice(single_base)
                         }
                     }
-                    ByteKind::ThinPtr => ByteViewMode::ThinPtr,
+                    ByteKind::ThinPtr => {
+                        let source = match (single_base, self.borrow_slice[v]) {
+                            (Some(base), Some(borrow_slice)) => {
+                                ThinPtrSource::BaseAndSlice { base, borrow_slice }
+                            }
+                            (Some(base), None) => ThinPtrSource::Base(base),
+                            (None, Some(borrow_slice)) => ThinPtrSource::BorrowSlice(borrow_slice),
+                            (None, None) => unreachable!(
+                                "ThinPtr without dominating slice requires single_base above"
+                            ),
+                        };
+                        ByteView::thin_ptr(source)
+                    }
                 };
-                out.insert(
-                    ValueId(v as u32),
-                    ByteView {
-                        mode,
-                        base_str: single_base.map(|(b, _)| b),
-                        base_is_string_obj: single_base.is_some_and(|(_, obj)| obj),
-                        borrow_slice: self.borrow_slice[v],
-                    },
-                );
+                out.insert(ValueId(v as u32), view);
             }
         }
 
@@ -2561,15 +2689,14 @@ impl<'a> ByteViewAnalyzer<'a> {
 mod tests {
     use super::*;
     use crate::lower::plan::NO_ORIGIN;
-    use mires_jir_ssa::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, Proj, RTerm, Root, SwitchCase};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::semantic::{
-        AbiSignature, BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId,
-        Signature, UnaryOp,
+        AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, ItemId, Signature,
+        UnaryOp,
     };
     use rcgjs_object::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind,
-        TypeMeta,
+        IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeKind,
     };
     use rcgjs_object::opts::Opts;
 
@@ -2590,22 +2717,17 @@ mod tests {
 
     fn desc(id: TypeId, kind: TypeKind, size: u64) -> TypeDescriptor {
         let sized = size > 0 || !matches!(kind, TypeKind::Str | TypeKind::Slice(_));
-        let zst = size == 0 && !matches!(kind, TypeKind::Str | TypeKind::Slice(_));
+        let align = std::num::NonZeroU64::new(size.clamp(1, 4)).unwrap();
+        let layout = if sized {
+            LayoutFacts::sized(size, align)
+        } else {
+            LayoutFacts::unsized_layout(0, align)
+        };
         TypeDescriptor {
             id,
             name: None,
             kind,
-            layout: LayoutFacts {
-                size: Some(size),
-                unsized_prefix: None,
-                align: Some(size.clamp(1, 4)),
-                sized,
-                zst,
-                one_zst: zst,
-                needs_drop: false,
-                has_own_drop: false,
-            },
-            meta: TypeMeta::default(),
+            layout,
             js: JsFacts {
                 int: None,
                 is_indirect: false,
@@ -2615,7 +2737,6 @@ mod tests {
                 peeled: id,
                 unsized_tail: None,
                 enum_repr: None,
-                is_primitive_enum: false,
                 pointer_form: None,
                 byte_element: false,
                 fields: Vec::new(),
@@ -2624,13 +2745,14 @@ mod tests {
     }
 
     fn int_desc(id: TypeId, signed: bool, bits: u32) -> TypeDescriptor {
-        let mut d = desc(id, TypeKind::Integer { signed, bits }, u64::from(bits / 8));
-        d.js.int = Some(IntFacts {
-            signed,
-            bits,
-            repr: IntRepr::Number,
-        });
-        d.js.byte_element = bits == 8;
+        let width = rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap();
+        let mut d = desc(
+            id,
+            TypeKind::Integer { signed, width },
+            u64::from(width.bytes()),
+        );
+        d.js.int = Some(IntFacts { signed, width });
+        d.js.byte_element = width == rcgjs_object::jir::types::IntWidth::W8;
         d
     }
 
@@ -2740,7 +2862,7 @@ mod tests {
         );
         let hdr = b.block();
         let lp = b.block_param(hdr, REF_SLICE_U8, NO_ORIGIN);
-        b.terminate(e, RTerm::Goto(hdr, vec![sub]));
+        b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![sub])));
         let elem_ref = b.op(
             hdr,
             OpKind::BorrowView {
@@ -2756,12 +2878,12 @@ mod tests {
         let func = b.finish();
 
         let map = run_analyze(&interns, &func);
-        assert_eq!(map[&bytes].mode, ByteViewMode::FullSlice);
-        assert_eq!(map[&sub].mode, ByteViewMode::VarSlice);
-        assert_eq!(map[&lp].mode, ByteViewMode::VarSlice);
-        assert_eq!(map[&elem_ref].mode, ByteViewMode::ThinPtr);
-        assert_eq!(map[&elem_ref].borrow_slice, Some(lp));
-        assert_eq!(map[&bytes].base_str, Some(s));
+        assert_eq!(map[&bytes].mode(), ByteViewMode::FullSlice);
+        assert_eq!(map[&sub].mode(), ByteViewMode::VarSlice);
+        assert_eq!(map[&lp].mode(), ByteViewMode::VarSlice);
+        assert_eq!(map[&elem_ref].mode(), ByteViewMode::ThinPtr);
+        assert_eq!(map[&elem_ref].borrow_slice(), Some(lp));
+        assert_eq!(map[&bytes].base_str(), Some(s));
 
         // Merging full-slice and subslice into the same block param promotes all to VarSlice.
         let mut bm = FuncBuilder::new(dummy_item(10), sig(vec![STR_REF, BOOL, USIZE], U8));
@@ -2804,8 +2926,8 @@ mod tests {
             RTerm::Switch {
                 scrut: flag,
                 scrut_ty: BOOL,
-                cases: vec![(0, hdrm, vec![fullm])],
-                default: (hdrm, vec![subm]),
+                cases: vec![SwitchCase::new(0, BlockTarget::new(hdrm, vec![fullm]))],
+                default: BlockTarget::new(hdrm, vec![subm]),
             },
         );
         let eref = bm.op(
@@ -2822,9 +2944,9 @@ mod tests {
         bm.terminate(hdrm, RTerm::Return(Some(chm)));
         let mfunc = bm.finish();
         let mmap = run_analyze(&interns, &mfunc);
-        assert_eq!(mmap[&fullm].mode, ByteViewMode::VarSlice);
-        assert_eq!(mmap[&subm].mode, ByteViewMode::VarSlice);
-        assert_eq!(mmap[&lpm].mode, ByteViewMode::VarSlice);
+        assert_eq!(mmap[&fullm].mode(), ByteViewMode::VarSlice);
+        assert_eq!(mmap[&subm].mode(), ByteViewMode::VarSlice);
+        assert_eq!(mmap[&lpm].mode(), ByteViewMode::VarSlice);
     }
 
     #[test]
@@ -2879,7 +3001,7 @@ mod tests {
         );
         let hdr = b.block();
         let cur = b.block_param(hdr, PTR_U8, NO_ORIGIN);
-        b.terminate(e, RTerm::Goto(hdr, vec![start]));
+        b.terminate(e, RTerm::Goto(BlockTarget::new(hdr, vec![start])));
         let cond = b.op(
             hdr,
             OpKind::Binary {
@@ -2898,8 +3020,8 @@ mod tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: BOOL,
-                cases: vec![(0, exit_blk, Vec::new())],
-                default: (step_blk, Vec::new()),
+                cases: vec![SwitchCase::bare(0, exit_blk)],
+                default: BlockTarget::bare(step_blk),
             },
         );
         let _val = b.op(step_blk, OpKind::Deref(cur), U8, NO_ORIGIN);
@@ -2920,7 +3042,7 @@ mod tests {
             PTR_U8,
             NO_ORIGIN,
         );
-        b.terminate(step_blk, RTerm::Goto(hdr, vec![next]));
+        b.terminate(step_blk, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
         let diff = b.op(
             exit_blk,
             OpKind::Intrinsic {
@@ -2938,10 +3060,10 @@ mod tests {
 
         let map = run_analyze(&interns, &func);
         for v in [bytes, start, end, cur, next] {
-            assert_eq!(map[&v].base_str, Some(s), "missing base_str for {v:?}");
+            assert_eq!(map[&v].base_str(), Some(s), "missing base_str for {v:?}");
         }
-        assert_eq!(map[&bytes].mode, ByteViewMode::FullSlice);
-        assert_eq!(map[&cur].mode, ByteViewMode::ThinPtr);
+        assert_eq!(map[&bytes].mode(), ByteViewMode::FullSlice);
+        assert_eq!(map[&cur].mode(), ByteViewMode::ThinPtr);
     }
 
     #[test]
@@ -2980,15 +3102,13 @@ mod tests {
             let _ = b.op(
                 e,
                 OpKind::Call {
-                    callee: Callee::Direct {
+                    callee: RCallee::Direct {
                         item: dummy_item(99),
                         link_name: unknown_fn,
                     },
-                    function: None,
                     args: vec![bytes],
                     track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
-                    host: None,
                 },
                 UNIT,
                 NO_ORIGIN,
@@ -3091,10 +3211,13 @@ mod tests {
             let func = b.finish();
             let views = run_analyze(&interns, &func);
             assert_eq!(
-                views.get(&bytes).map(|v| v.mode),
+                views.get(&bytes).map(|v| v.mode()),
                 Some(ByteViewMode::FullSlice)
             );
-            assert_eq!(views.get(&ptr).map(|v| v.mode), Some(ByteViewMode::ThinPtr));
+            assert_eq!(
+                views.get(&ptr).map(|v| v.mode()),
+                Some(ByteViewMode::ThinPtr)
+            );
         }
 
         // 4. Comparing thin pointers from different `base_str`s poisons both.

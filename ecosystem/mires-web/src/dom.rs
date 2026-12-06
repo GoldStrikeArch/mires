@@ -250,10 +250,8 @@ js_bindings! {
         #[js(method = "appendChild")]
         pub fn append_element(self, child: Self);
 
-        /// Inserts parsed HTML relative to this element (`"beforebegin"`, `"afterbegin"`,
-        /// `"beforeend"`, `"afterend"`).
         #[js(method = "insertAdjacentHTML")]
-        pub fn insert_adjacent_html(self, position: &str, html: &str);
+        fn raw_insert_adjacent_html(self, position: &str, html: &str);
 
         /// Removes this element from its parent (`element.remove()`).
         pub fn remove(self);
@@ -556,6 +554,89 @@ js_bindings! {
     }
 }
 
+/// Position argument for [`Element::insert_adjacent_html`] (`element.insertAdjacentHTML`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertPosition {
+    /// Before the element itself (`"beforebegin"`).
+    BeforeBegin,
+    /// Just inside the element, before its first child (`"afterbegin"`).
+    AfterBegin,
+    /// Just inside the element, after its last child (`"beforeend"`).
+    BeforeEnd,
+    /// After the element itself (`"afterend"`).
+    AfterEnd,
+}
+
+impl InsertPosition {
+    /// Returns the standard DOM `insertAdjacentHTML` position string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeBegin => "beforebegin",
+            Self::AfterBegin => "afterbegin",
+            Self::BeforeEnd => "beforeend",
+            Self::AfterEnd => "afterend",
+        }
+    }
+}
+
+/// Typed classification of a DOM [`Node::node_type`] (`node.nodeType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    /// `Node.ELEMENT_NODE` (`1`).
+    Element,
+    /// `Node.TEXT_NODE` (`3`).
+    Text,
+    /// `Node.CDATA_SECTION_NODE` (`4`).
+    CdataSection,
+    /// `Node.PROCESSING_INSTRUCTION_NODE` (`7`).
+    ProcessingInstruction,
+    /// `Node.COMMENT_NODE` (`8`).
+    Comment,
+    /// `Node.DOCUMENT_NODE` (`9`).
+    Document,
+    /// `Node.DOCUMENT_TYPE_NODE` (`10`).
+    DocumentType,
+    /// `Node.DOCUMENT_FRAGMENT_NODE` (`11`).
+    DocumentFragment,
+    /// Any other or legacy numeric `nodeType` code.
+    Other(u32),
+}
+
+impl NodeKind {
+    /// Converts a raw DOM `node.nodeType` integer into a typed [`NodeKind`].
+    #[must_use]
+    pub const fn from_node_type(node_type: u32) -> Self {
+        match node_type {
+            1 => Self::Element,
+            3 => Self::Text,
+            4 => Self::CdataSection,
+            7 => Self::ProcessingInstruction,
+            8 => Self::Comment,
+            9 => Self::Document,
+            10 => Self::DocumentType,
+            11 => Self::DocumentFragment,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns the numeric DOM `nodeType` code.
+    #[must_use]
+    pub const fn as_node_type(self) -> u32 {
+        match self {
+            Self::Element => 1,
+            Self::Text => 3,
+            Self::CdataSection => 4,
+            Self::ProcessingInstruction => 7,
+            Self::Comment => 8,
+            Self::Document => 9,
+            Self::DocumentType => 10,
+            Self::DocumentFragment => 11,
+            Self::Other(code) => code,
+        }
+    }
+}
+
 /// Shorthand for `document().create_element(tag)`.
 #[must_use]
 pub fn create_element(tag: &str) -> Element {
@@ -588,17 +669,23 @@ impl Document {
 
     /// Attaches a typed [`JsFn`] event listener on `document`.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
-        EventListener::attach(self.as_value(), event_type, listener)
+        EventListener::attach(self, event_type, listener)
     }
 }
 
 impl Node {
     /// `Node.ELEMENT_NODE` constant (`1`).
-    pub const ELEMENT_NODE: u32 = 1;
+    pub const ELEMENT_NODE: u32 = NodeKind::Element.as_node_type();
     /// `Node.TEXT_NODE` constant (`3`).
-    pub const TEXT_NODE: u32 = 3;
+    pub const TEXT_NODE: u32 = NodeKind::Text.as_node_type();
     /// `Node.COMMENT_NODE` constant (`8`).
-    pub const COMMENT_NODE: u32 = 8;
+    pub const COMMENT_NODE: u32 = NodeKind::Comment.as_node_type();
+
+    /// Returns the typed [`NodeKind`] classification of `node.nodeType`.
+    #[must_use]
+    pub fn kind(self) -> NodeKind {
+        NodeKind::from_node_type(self.node_type())
+    }
 
     /// Returns `node.nodeName`.
     #[must_use]
@@ -624,24 +711,23 @@ impl Node {
         self.raw_insert_before(new_node, ref_val)
     }
 
-    /// Reinterprets this node as an [`Element`] when `node_type() == ELEMENT_NODE`.
+    /// Reinterprets this node as an [`Element`] when [`kind`](Self::kind) is [`NodeKind::Element`].
     #[must_use]
     pub fn as_element(self) -> Option<Element> {
-        (self.node_type() == Self::ELEMENT_NODE)
-            .then(|| Element::from_value_unchecked(self.as_value()))
+        (self.kind() == NodeKind::Element).then(|| Element::from_value_unchecked(self.as_value()))
     }
 
-    /// Reinterprets this node as a [`Text`] node when `node_type() == TEXT_NODE`.
+    /// Reinterprets this node as a [`Text`] node when [`kind`](Self::kind) is [`NodeKind::Text`].
     #[must_use]
     pub fn as_text(self) -> Option<Text> {
-        (self.node_type() == Self::TEXT_NODE).then(|| Text::from_value_unchecked(self.as_value()))
+        (self.kind() == NodeKind::Text).then(|| Text::from_value_unchecked(self.as_value()))
     }
 
-    /// Reinterprets this node as a [`Comment`] node when `node_type() == COMMENT_NODE`.
+    /// Reinterprets this node as a [`Comment`] node when [`kind`](Self::kind) is
+    /// [`NodeKind::Comment`].
     #[must_use]
     pub fn as_comment(self) -> Option<Comment> {
-        (self.node_type() == Self::COMMENT_NODE)
-            .then(|| Comment::from_value_unchecked(self.as_value()))
+        (self.kind() == NodeKind::Comment).then(|| Comment::from_value_unchecked(self.as_value()))
     }
 }
 
@@ -784,6 +870,11 @@ impl Element {
         self.raw_get_attribute(name).map(str::to_string)
     }
 
+    /// Inserts parsed HTML relative to this element (`element.insertAdjacentHTML`).
+    pub fn insert_adjacent_html(self, position: InsertPosition, html: &str) {
+        self.raw_insert_adjacent_html(position.as_str(), html);
+    }
+
     /// Attaches a DOM event listener (`element.addEventListener`) and returns a removable handle.
     pub fn on(self, event_type: &str, handler: impl FnMut(Event) + 'static) -> EventListener {
         self.on_fn(event_type, JsFn::new_mut(handler))
@@ -791,7 +882,7 @@ impl Element {
 
     /// Attaches a typed [`JsFn`] DOM event listener and returns a removable handle.
     pub fn on_fn(self, event_type: &str, listener: JsFn<(Event,), ()>) -> EventListener {
-        EventListener::attach(self.as_value(), event_type, listener)
+        EventListener::attach(self, event_type, listener)
     }
 }
 
