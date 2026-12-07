@@ -55,6 +55,47 @@ pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
         {
             Some(s.clone())
         }
+        (ShimHelper::BstrSlice, [jsast::ArgOrElem::Value(s), jsast::ArgOrElem::Value(start)]) => {
+            if is_zero_num(start) {
+                return Some(s.clone());
+            }
+            if let (Expr::Str(lit), Some(a)) = (s, exact_u32(start)) {
+                if lit.chars().all(|c| (c as u32) <= 0xff) {
+                    let a = a as usize;
+                    let len = lit.chars().count();
+                    if a <= len {
+                        let sub: String = lit.chars().skip(a).collect();
+                        return Some(ByteStrExpr::from_encoded_literal(sub).into_expr());
+                    }
+                }
+            }
+            None
+        }
+        (
+            ShimHelper::BstrSlice,
+            [jsast::ArgOrElem::Value(s), jsast::ArgOrElem::Value(start), jsast::ArgOrElem::Value(end)],
+        ) => {
+            if start == end && !expr_has_side_effect(s) && !expr_has_side_effect(start) {
+                return Some(ByteStrExpr::empty().into_expr());
+            }
+            if is_zero_num(start)
+                && is_simple_atom(s)
+                && matches!(end, Expr::Member(obj, prop) if prop == "length" && obj.as_ref() == s)
+            {
+                return Some(s.clone());
+            }
+            if let (Expr::Str(lit), Some(a), Some(b)) = (s, exact_u32(start), exact_u32(end)) {
+                if lit.chars().all(|c| (c as u32) <= 0xff) {
+                    let (a, b) = (a as usize, b as usize);
+                    let len = lit.chars().count();
+                    if a <= b && b <= len {
+                        let sub: String = lit.chars().skip(a).take(b - a).collect();
+                        return Some(ByteStrExpr::from_encoded_literal(sub).into_expr());
+                    }
+                }
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -141,11 +182,39 @@ fn match_bstr_sfp_parts(expr: &Expr) -> Option<BstrSfpParts<'_>> {
     }
 }
 
+/// Maximum slice length for which `__rt.bstr_slice` never propagates `_bsub_prop`, so bare
+/// `s.slice(...)` is strictly equivalent and faster.
+const BSTR_SLICE_PROPAGATE_MIN: u32 = 64;
+
+fn slice_statically_short(len_expr: &Expr, start_val: &Expr, end_val: &Expr) -> bool {
+    if let Some(len) = exact_u32(strip_u32_wrap(len_expr)) {
+        return len <= BSTR_SLICE_PROPAGATE_MIN;
+    }
+    if let (Some(start), Some(end)) = (
+        exact_u32(strip_u32_wrap(start_val)),
+        exact_u32(strip_u32_wrap(end_val)),
+    ) {
+        return end.saturating_sub(start) <= BSTR_SLICE_PROPAGATE_MIN;
+    }
+    false
+}
+
 /// Folds `(h = __rt.{sfp,slice_from_parts}(offset(bstr_bytes(S), D), L), __rt.bstr_of(h.$b, h.$o, h.$l))`
 /// (and its `RawByteDerefs` 3-arg `PodFieldByte` twin produced by `core::str::traits::SliceIndex::get_unchecked`,
-/// `str::split`, `str::lines`, etc.) directly into `S.slice(D, E)` / `S.slice(D, D + L)` with zero
-/// byte-array allocation.
+/// `str::split`, `str::lines`, etc.) directly into `__rt.bstr_slice(S, D, E)` (or bare
+/// `S.slice(D, E)` when the slice is statically known `<= 64` bytes) with zero byte-array
+/// allocation.
 pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
+    try_fold_bstr_slice_roundtrip_with(expr, true)
+}
+
+/// Parameterized entry point for [`try_fold_bstr_slice_roundtrip`] that emits `__rt.bstr_slice`
+/// (propagating parent `_bstr_memo` byte views for slices not statically known `<= 64` bytes) when
+/// `use_bstr_slice` is `true`, or bare `.slice(...)` when `false` or statically short (`<= 64`).
+pub(super) fn try_fold_bstr_slice_roundtrip_with(
+    expr: &Expr,
+    use_bstr_slice: bool,
+) -> Option<Expr> {
     let (h_name, sfp_rhs, bstr_of_expr) = match_temp_seq(expr)?;
     let (
         ShimHelper::BstrOf,
@@ -201,7 +270,15 @@ pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
             (start_val, end_val)
         }
     };
-    let call = jsast::method_call(recv, "slice", vec![start_val, end_val]);
+    let emit_bstr_slice = use_bstr_slice && !slice_statically_short(len_expr, &start_val, &end_val);
+    let call = if emit_bstr_slice {
+        jsast::call(
+            super::rt_member_expr(ShimHelper::BstrSlice),
+            vec![recv, start_val, end_val],
+        )
+    } else {
+        jsast::method_call(recv, "slice", vec![start_val, end_val])
+    };
     if seq.is_empty() {
         Some(call)
     } else {
@@ -372,7 +449,10 @@ mod tests {
         );
         let folded = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_direct))
             .expect("3-arg PodFieldByte roundtrip must fold");
-        assert_eq!(jsast::expr_to_string(&folded), "s.slice(d, d + n)");
+        assert_eq!(
+            jsast::expr_to_string(&folded),
+            "__rt.bstr_slice(s, d, d + n)"
+        );
 
         // Hoisted len temp `($t1 = (e - d) >>> 0, slice_from_parts(pod_field_byte(ptr, $t1), $t1, 1))`.
         let len_rhs = jsast::binary(
@@ -396,7 +476,24 @@ mod tests {
         ]);
         let folded_hoisted = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_hoisted))
             .expect("hoisted-len PodFieldByte roundtrip must fold");
-        assert_eq!(jsast::expr_to_string(&folded_hoisted), "s.slice(d, e)");
+        assert_eq!(
+            jsast::expr_to_string(&folded_hoisted),
+            "__rt.bstr_slice(s, d, e)"
+        );
+
+        // Statically short slice (`<= 64` bytes) keeps bare `.slice(...)`; `> 64` uses `__rt.bstr_slice`.
+        let sfp_short = call_rt(ShimHelper::Sfp, vec![ptr_expr.clone(), jsast::num(64.0)]);
+        let folded_short = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_short))
+            .expect("const 64-byte slice must fold");
+        assert_eq!(jsast::expr_to_string(&folded_short), "s.slice(d, d + 64)");
+
+        let sfp_long = call_rt(ShimHelper::Sfp, vec![ptr_expr.clone(), jsast::num(65.0)]);
+        let folded_long = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_long))
+            .expect("const 65-byte slice must fold");
+        assert_eq!(
+            jsast::expr_to_string(&folded_long),
+            "__rt.bstr_slice(s, d, d + 65)"
+        );
 
         // Negative: signed byte tag (-1) must not fold.
         let sfp_signed = call_rt(
@@ -410,6 +507,55 @@ mod tests {
         assert!(
             try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_signed)).is_none(),
             "signed byte tag -1 must not fold to str.slice"
+        );
+    }
+
+    #[test]
+    fn folds_bstr_slice_roundtrip_with_helper_and_const_bstr_slice() {
+        let ptr_expr = offset_bstr_bytes(jsast::id("s"), jsast::id("d"));
+        let sfp = call_rt(ShimHelper::Sfp, vec![ptr_expr, jsast::id("n")]);
+        let folded = try_fold_bstr_slice_roundtrip_with(&wrap_bstr_of(sfp), true)
+            .expect("roundtrip with use_bstr_slice=true must fold");
+        assert_eq!(
+            jsast::expr_to_string(&folded),
+            "__rt.bstr_slice(s, d, d + n)"
+        );
+
+        let lit_sub = call_rt(
+            ShimHelper::BstrSlice,
+            vec![jsast::string("abcdef"), jsast::num(1.0), jsast::num(4.0)],
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&lit_sub).map(|e| jsast::expr_to_string(&e)),
+            Some("\"bcd\"".to_owned())
+        );
+
+        let zero_from = call_rt(ShimHelper::BstrSlice, vec![jsast::id("s"), jsast::num(0.0)]);
+        assert_eq!(
+            try_fold_bstr_const_expr(&zero_from).map(|e| jsast::expr_to_string(&e)),
+            Some("s".to_owned())
+        );
+
+        let full_len = call_rt(
+            ShimHelper::BstrSlice,
+            vec![
+                jsast::id("s"),
+                jsast::num(0.0),
+                jsast::member(jsast::id("s"), "length"),
+            ],
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&full_len).map(|e| jsast::expr_to_string(&e)),
+            Some("s".to_owned())
+        );
+
+        let empty_same = call_rt(
+            ShimHelper::BstrSlice,
+            vec![jsast::id("s"), jsast::id("i"), jsast::id("i")],
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&empty_same).map(|e| jsast::expr_to_string(&e)),
+            Some("\"\"".to_owned())
         );
     }
 }

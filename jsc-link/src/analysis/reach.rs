@@ -633,6 +633,25 @@ mod tests {
         assert!(fat_bstr.skips_hook_in_reachability(StandardOperation::BstrEq));
         assert!(!fat_bstr.is_intercepted_call_site(StandardOperation::BstrEq));
         assert!(!fat_bstr.is_dead_hook_item(StandardOperation::BstrEq));
+
+        // Under `BlkRegistered` (`typed_heap_enabled == false`, `typed_heap_mode == BlkRegistered`),
+        // fallback typed-heap hooks and raw allocator shims must stay live in reachability.
+        let blk_heap = HeapPlan {
+            typed_heap_enabled: false,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+            raw_alloc_reachable: true,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+        assert!(blk_heap.has_typed_heap());
+        assert!(blk_heap.is_blk_registered_typed_heap());
+        assert!(!blk_heap.is_unregistered_typed_heap());
+        let blk_policy = InterceptedOpPolicy::from_heap(&blk_heap, false);
+        assert!(!blk_policy.typed_heap);
+        assert!(!blk_policy.is_dead_hook_item(StandardOperation::TypedAlloc));
+        assert!(!blk_policy.is_dead_hook_item(StandardOperation::TypedDealloc));
+        assert!(!blk_policy.is_dead_hook_item(StandardOperation::RcAllocSlice));
+        assert!(!blk_policy.skips_hook_in_reachability(StandardOperation::TypedAlloc));
     }
 
     #[test]

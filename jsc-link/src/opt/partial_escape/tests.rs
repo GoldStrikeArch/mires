@@ -5018,4 +5018,820 @@ mod unit {
             "Copy of loop-invariant owned param inside a loop must NOT be promoted to Move"
         );
     }
+
+    #[test]
+    fn rewrite4_array_ref_pointer_coercion_and_offset_scalarizes_byte_loads() {
+        use crate::jir::semantic::{BinaryOp, CastKind, ConstTree};
+        use rcgjs_object::jir::types::IntWidth;
+
+        const U8: TypeId = TypeId(90);
+        const U32: TypeId = TypeId(91);
+        const SLICE_U8: TypeId = TypeId(92);
+        const REF_SLICE_U8: TypeId = TypeId(93);
+        const RAW_SLICE_U8: TypeId = TypeId(94);
+        const RAW_U8: TypeId = TypeId(95);
+        const REF_U8: TypeId = TypeId(96);
+        const ARR128_U8: TypeId = TypeId(97);
+        const REF_ARR128: TypeId = TypeId(98);
+        const MUT_ARR128: TypeId = TypeId(99);
+        const MUT_SLICE_U8: TypeId = TypeId(100);
+        const ARR8_U8: TypeId = TypeId(101);
+        const RAW_ARR8: TypeId = TypeId(102);
+        const REF_ARR8: TypeId = TypeId(103);
+
+        let mut tbl = table();
+        let make_int = |id: TypeId, signed: bool, width: IntWidth| {
+            let mut d = descriptor(
+                id,
+                TypeKind::Integer { signed, width },
+                js(id, Vec::new(), false),
+            );
+            let bytes = u64::from(width.bytes());
+            d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
+            d.js.int = Some(crate::jir::types::IntFacts { signed, width });
+            d
+        };
+        tbl.insert(make_int(U8, false, IntWidth::W8));
+        tbl.insert(make_int(U32, false, IntWidth::W32));
+        tbl.insert(descriptor(
+            SLICE_U8,
+            TypeKind::Slice(U8),
+            js(SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(REF_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            MUT_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: true,
+            },
+            js(MUT_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_SLICE_U8,
+            TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(RAW_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            js(RAW_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_U8,
+            TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            js(REF_U8, Vec::new(), false),
+        ));
+        let mut arr128_d = descriptor(
+            ARR128_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 128,
+            },
+            js(ARR128_U8, Vec::new(), true),
+        );
+        arr128_d.layout = LayoutFacts::sized(128, std::num::NonZeroU64::MIN);
+        tbl.insert(arr128_d);
+        tbl.insert(descriptor(
+            REF_ARR128,
+            TypeKind::Reference {
+                pointee: ARR128_U8,
+                mutable: false,
+            },
+            js(REF_ARR128, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            MUT_ARR128,
+            TypeKind::Reference {
+                pointee: ARR128_U8,
+                mutable: true,
+            },
+            js(MUT_ARR128, Vec::new(), false),
+        ));
+        let mut arr8_d = descriptor(
+            ARR8_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 8,
+            },
+            js(ARR8_U8, Vec::new(), true),
+        );
+        arr8_d.layout = LayoutFacts::sized(8, std::num::NonZeroU64::MIN);
+        tbl.insert(arr8_d);
+        tbl.insert(descriptor(
+            RAW_ARR8,
+            TypeKind::RawPointer {
+                pointee: ARR8_U8,
+                mutable: false,
+            },
+            js(RAW_ARR8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_ARR8,
+            TypeKind::Reference {
+                pointee: ARR8_U8,
+                mutable: false,
+            },
+            js(REF_ARR8, Vec::new(), false),
+        ));
+
+        // 1. Positive case: `&[u8; 128]` -> `Cast(PointerCoercion)` -> `&[u8]` -> `RawView([Deref])`
+        // -> `*const u8` -> `Binary(Offset, dyn_off)` -> `*const [u8; 8]` -> `&[u8; 8]` -> `Deref([u8; 8])`
+        // -> read byte 3. Note: ZERO `SliceView` ops in the function!
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 79,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_ARR128, U32],
+                result: U8,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let arr_param = b.param(REF_ARR128, NO_ORIGIN);
+        let dyn_off = b.param(U32, NO_ORIGIN);
+        let slice_coerced = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: arr_param,
+                from: REF_ARR128,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let raw_s = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(slice_coerced),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let base_p = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_s,
+                from: RAW_SLICE_U8,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let off_p = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: base_p,
+                r: dyn_off,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let raw_arr8 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: off_p,
+                from: RAW_U8,
+                to: RAW_ARR8,
+            },
+            RAW_ARR8,
+            NO_ORIGIN,
+        );
+        let arr8_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(raw_arr8),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_ARR8,
+            NO_ORIGIN,
+        );
+        let arr8_val = b.op(entry, OpKind::Deref(arr8_ref), ARR8_U8, NO_ORIGIN);
+        let elem3_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arr8_val),
+                path: vec![Proj::ConstantIndex {
+                    offset: 3,
+                    min_length: 8,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_U8,
+            NO_ORIGIN,
+        );
+        let out = b.op(entry, OpKind::Deref(elem3_ref), U8, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(out)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre array-ref rewrite4 verify");
+
+        run(&mut func, &tbl);
+        func.verify(&tbl).expect("post array-ref rewrite4 verify");
+        assert!(
+            func.blocks[entry].plain_ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BorrowView {
+                    root: Root::Value(r),
+                    path,
+                    mutable: false,
+                } if *r == arr_param && matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)])
+            )),
+            "Rewrite 4 must load directly from immutable `&[u8; 128]` via `Proj::Index`"
+        );
+        assert!(
+            func.blocks[entry]
+                .plain_ops
+                .iter()
+                .all(|op| !matches!(op.kind, OpKind::Deref(p) if p == arr8_ref)),
+            "`Deref(&[u8; 8])` must be decomposed into byte loads"
+        );
+
+        // 2. Negative case: `&mut [u8; 128]` must NOT be treated as immutable backing storage.
+        let mut mb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 80,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![MUT_ARR128, U32],
+                result: ARR8_U8,
+            },
+        );
+        let m_arr = mb.param(MUT_ARR128, NO_ORIGIN);
+        let m_off = mb.param(U32, NO_ORIGIN);
+        let m_slice = mb.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: m_arr,
+                from: MUT_ARR128,
+                to: MUT_SLICE_U8,
+            },
+            MUT_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let m_raw_s = mb.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(m_slice),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let m_base = mb.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: m_raw_s,
+                from: RAW_SLICE_U8,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let m_off_p = mb.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: m_base,
+                r: m_off,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let m_raw8 = mb.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: m_off_p,
+                from: RAW_U8,
+                to: RAW_ARR8,
+            },
+            RAW_ARR8,
+            NO_ORIGIN,
+        );
+        let m_ref8 = mb.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(m_raw8),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_ARR8,
+            NO_ORIGIN,
+        );
+        let m_val8 = mb.op(entry, OpKind::Deref(m_ref8), ARR8_U8, NO_ORIGIN);
+        mb.terminate(entry, RTerm::Return(Some(m_val8)));
+        let mut mfunc = mb.finish();
+        mfunc.verify(&tbl).expect("pre mut array verify");
+        run(&mut mfunc, &tbl);
+        mfunc.verify(&tbl).expect("post mut array verify");
+        assert!(
+            mfunc.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Deref(p) if p == m_ref8)),
+            "`&mut [u8; 128]` must NOT trigger immutable Rewrite 4"
+        );
+
+        // 3. Negative case: constant offset `124 + 8 > 128` exceeds static array length.
+        let mut ob = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 81,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_ARR128],
+                result: ARR8_U8,
+            },
+        );
+        let o_arr = ob.param(REF_ARR128, NO_ORIGIN);
+        let o_slice = ob.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: o_arr,
+                from: REF_ARR128,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let o_raw_s = ob.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(o_slice),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            RAW_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let o_base = ob.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: o_raw_s,
+                from: RAW_SLICE_U8,
+                to: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let o_c124 = ob.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 124,
+                bytes: 4,
+            }),
+            U32,
+            NO_ORIGIN,
+        );
+        let o_off_p = ob.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: o_base,
+                r: o_c124,
+                ty: RAW_U8,
+            },
+            RAW_U8,
+            NO_ORIGIN,
+        );
+        let o_raw8 = ob.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: o_off_p,
+                from: RAW_U8,
+                to: RAW_ARR8,
+            },
+            RAW_ARR8,
+            NO_ORIGIN,
+        );
+        let o_ref8 = ob.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(o_raw8),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_ARR8,
+            NO_ORIGIN,
+        );
+        let o_val8 = ob.op(entry, OpKind::Deref(o_ref8), ARR8_U8, NO_ORIGIN);
+        ob.terminate(entry, RTerm::Return(Some(o_val8)));
+        let mut ofunc = ob.finish();
+        ofunc.verify(&tbl).expect("pre oob array verify");
+        run(&mut ofunc, &tbl);
+        ofunc.verify(&tbl).expect("post oob array verify");
+        assert!(
+            ofunc.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Deref(p) if p == o_ref8)),
+            "out-of-bounds constant offset on `&[u8; 128]` must NOT rewrite"
+        );
+
+        // 4. Negative case: plain `Deref(p: &[u8; 8])` without cast/offset must not be churned.
+        let mut pb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 82,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_ARR8],
+                result: ARR8_U8,
+            },
+        );
+        let p_arr8 = pb.param(REF_ARR8, NO_ORIGIN);
+        let p_val = pb.op(entry, OpKind::Deref(p_arr8), ARR8_U8, NO_ORIGIN);
+        pb.terminate(entry, RTerm::Return(Some(p_val)));
+        let mut pfunc = pb.finish();
+        pfunc.verify(&tbl).expect("pre plain deref verify");
+        run(&mut pfunc, &tbl);
+        pfunc.verify(&tbl).expect("post plain deref verify");
+        assert_eq!(
+            pfunc.blocks[entry].plain_ops.len(),
+            1,
+            "plain `Deref(&[u8; 8])` must not be churned into 8 loads + Aggregate"
+        );
+    }
+
+    #[test]
+    fn rewrite4_traces_intrinsic_offset_and_arith_offset_and_rejects_unknown_intrinsics() {
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::CallerLocation;
+        use crate::jir::semantic::{CastKind, ConstTree};
+        use crate::opt::cfg::Cfg;
+        use rcgjs_object::jir::types::IntWidth;
+
+        const U8: TypeId = TypeId(110);
+        const U32: TypeId = TypeId(111);
+        const I32: TypeId = TypeId(112);
+        const SLICE_U8: TypeId = TypeId(113);
+        const REF_SLICE_U8: TypeId = TypeId(114);
+        const RAW_U8: TypeId = TypeId(115);
+        const REF_U8: TypeId = TypeId(116);
+        const ARR128_U8: TypeId = TypeId(117);
+        const REF_ARR128: TypeId = TypeId(118);
+        const ARR8_U8: TypeId = TypeId(119);
+        const RAW_ARR8: TypeId = TypeId(120);
+        const REF_ARR8: TypeId = TypeId(121);
+
+        let mut tbl = table();
+        let make_int = |id: TypeId, signed: bool, width: IntWidth| {
+            let mut d = descriptor(
+                id,
+                TypeKind::Integer { signed, width },
+                js(id, Vec::new(), false),
+            );
+            let bytes = u64::from(width.bytes());
+            d.layout = LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap());
+            d.js.int = Some(crate::jir::types::IntFacts { signed, width });
+            d
+        };
+        tbl.insert(make_int(U8, false, IntWidth::W8));
+        tbl.insert(make_int(U32, false, IntWidth::W32));
+        tbl.insert(make_int(I32, true, IntWidth::W32));
+        tbl.insert(descriptor(
+            SLICE_U8,
+            TypeKind::Slice(U8),
+            js(SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(REF_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            js(RAW_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_U8,
+            TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            js(REF_U8, Vec::new(), false),
+        ));
+        let mut arr128_d = descriptor(
+            ARR128_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 128,
+            },
+            js(ARR128_U8, Vec::new(), true),
+        );
+        arr128_d.layout = LayoutFacts::sized(128, std::num::NonZeroU64::MIN);
+        tbl.insert(arr128_d);
+        tbl.insert(descriptor(
+            REF_ARR128,
+            TypeKind::Reference {
+                pointee: ARR128_U8,
+                mutable: false,
+            },
+            js(REF_ARR128, Vec::new(), false),
+        ));
+        let mut arr8_d = descriptor(
+            ARR8_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 8,
+            },
+            js(ARR8_U8, Vec::new(), true),
+        );
+        arr8_d.layout = LayoutFacts::sized(8, std::num::NonZeroU64::MIN);
+        tbl.insert(arr8_d);
+        tbl.insert(descriptor(
+            RAW_ARR8,
+            TypeKind::RawPointer {
+                pointee: ARR8_U8,
+                mutable: false,
+            },
+            js(RAW_ARR8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_ARR8,
+            TypeKind::Reference {
+                pointee: ARR8_U8,
+                mutable: false,
+            },
+            js(REF_ARR8, Vec::new(), false),
+        ));
+
+        let mut interns = Interns::new();
+        let sym_offset = interns.strings.intern("offset".to_string());
+        let sym_arith_offset = interns.strings.intern("arith_offset".to_string());
+        let sym_ptr_mask = interns.strings.intern("ptr_mask".to_string());
+
+        let build_case = |hash: u64, sym: StrId, off_kind: Option<i32>| -> (Func, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![REF_ARR128, U32],
+                    result: ARR8_U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let arr_p = b.param(REF_ARR128, NO_ORIGIN);
+            let dyn_u32 = b.param(U32, NO_ORIGIN);
+            let slice_v = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: arr_p,
+                    from: REF_ARR128,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let base_p = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: slice_v,
+                    from: REF_SLICE_U8,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                NO_ORIGIN,
+            );
+            let off_val = match off_kind {
+                Some(k) => b.op(
+                    entry,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(k as u32),
+                        bytes: 4,
+                    }),
+                    I32,
+                    NO_ORIGIN,
+                ),
+                None => dyn_u32,
+            };
+            let off_p = b.op(
+                entry,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: vec![RAW_U8],
+                    fallback: None,
+                    args: vec![base_p, off_val],
+                    track_caller: CallerLocation::None,
+                },
+                RAW_U8,
+                NO_ORIGIN,
+            );
+            let raw8 = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: off_p,
+                    from: RAW_U8,
+                    to: RAW_ARR8,
+                },
+                RAW_ARR8,
+                NO_ORIGIN,
+            );
+            let ref8 = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(raw8),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                REF_ARR8,
+                NO_ORIGIN,
+            );
+            let arr8 = b.op(entry, OpKind::Deref(ref8), ARR8_U8, NO_ORIGIN);
+            b.terminate(entry, RTerm::Return(Some(arr8)));
+            (b.finish(), arr_p)
+        };
+
+        // 1. `Intrinsic("offset")` with non-negative signed const `+16i32` rewrites to ConstantIndex 16..24.
+        let (mut f_const, arr_p1) = build_case(83, sym_offset, Some(16));
+        f_const.verify(&tbl).expect("pre offset const verify");
+        let cfg1 = Cfg::of(&f_const);
+        assert!(super::super::slice_sink::forward_slice_views_with_interns(
+            &mut f_const,
+            &tbl,
+            Some(&interns),
+            &cfg1,
+            false,
+        ));
+        f_const.verify(&tbl).expect("post offset const verify");
+        let const_loads = f_const.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == arr_p1
+                        && matches!(
+                            path.as_slice(),
+                            [
+                                Proj::Deref,
+                                Proj::ConstantIndex {
+                                    offset: 16..=23,
+                                    min_length: 24,
+                                    from_end: false,
+                                }
+                            ]
+                        )
+                )
+            })
+            .count();
+        assert_eq!(
+            const_loads, 8,
+            "`offset(+16)` must emit 8 ConstantIndex loads 16..24"
+        );
+
+        // 2. `Intrinsic("arith_offset")` with dynamic `u32` rewrites to dynamic `Proj::Index`.
+        let (mut f_dyn, arr_p2) = build_case(84, sym_arith_offset, None);
+        f_dyn.verify(&tbl).expect("pre arith_offset verify");
+        let cfg2 = Cfg::of(&f_dyn);
+        assert!(super::super::slice_sink::forward_slice_views_with_interns(
+            &mut f_dyn,
+            &tbl,
+            Some(&interns),
+            &cfg2,
+            false,
+        ));
+        f_dyn.verify(&tbl).expect("post arith_offset verify");
+        let dyn_loads = f_dyn.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == arr_p2 && matches!(path.as_slice(), [Proj::Deref, Proj::Index(_)])
+                )
+            })
+            .count();
+        assert_eq!(
+            dyn_loads, 8,
+            "`arith_offset(dyn_u32)` must emit 8 indexed loads"
+        );
+
+        // 3. Negative: `Intrinsic("ptr_mask")` with identical signature MUST NOT rewrite.
+        let (mut f_mask, _) = build_case(85, sym_ptr_mask, None);
+        let cfg3 = Cfg::of(&f_mask);
+        assert!(
+            !super::super::slice_sink::forward_slice_views_with_interns(
+                &mut f_mask,
+                &tbl,
+                Some(&interns),
+                &cfg3,
+                false,
+            ),
+            "`ptr_mask` must NOT be confused with pointer offset"
+        );
+
+        // 4. Negative: `Intrinsic("offset")` with negative `-4i32` MUST NOT rewrite.
+        let (mut f_neg, _) = build_case(86, sym_offset, Some(-4));
+        let cfg4 = Cfg::of(&f_neg);
+        assert!(
+            !super::super::slice_sink::forward_slice_views_with_interns(
+                &mut f_neg,
+                &tbl,
+                Some(&interns),
+                &cfg4,
+                false,
+            ),
+            "negative signed offset `-4i32` must NOT rewrite"
+        );
+    }
 }

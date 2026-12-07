@@ -10,7 +10,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::mask;
 use super::super::witness::{IntBytes, Witness};
-use super::{built_unpinned, pinned_values, CfgCache, CfgMutation};
+use super::{CfgCache, CfgMutation, RoundCache};
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own
 /// parameter has each incoming edge with a statically known variant retargeted to its arm.
@@ -43,10 +43,11 @@ pub(super) fn thread_variant_switches(
     table: &TypeTable,
     witnesses: &mut Vec<Witness>,
     cfg: &mut CfgCache,
+    cache: &mut RoundCache,
 ) -> bool {
     let mut changed = false;
     for _ in 0..8 {
-        if !thread_one_merge(func, table, witnesses, cfg) {
+        if !thread_one_merge(func, table, witnesses, cfg, cache) {
             break;
         }
         changed = true;
@@ -61,9 +62,9 @@ pub(super) fn thread_one_merge(
     table: &TypeTable,
     witnesses: &mut Vec<Witness>,
     cfg: &mut CfgCache,
+    cache: &mut RoundCache,
 ) -> bool {
-    let built = built_unpinned(func, table);
-    if built.is_empty() {
+    if cache.built(func, table).is_empty() {
         return false;
     }
 
@@ -74,30 +75,33 @@ pub(super) fn thread_one_merge(
         };
         // The threadable edges: (predecessor block, edge index, known logical discriminant).
         let mut threadable: Vec<(RBlockId, usize, i128)> = Vec::new();
-        for (pred_id, pred) in func.blocks.iter_enumerated() {
-            // Invoke's normal successor is private and dominates its result uses. Threading
-            // either edge requires preserving that boundary as a separate rewrite.
-            if matches!(pred.term, RTerm::Invoke { .. }) {
-                continue;
-            }
-            for (edge, (target, args)) in pred.term.edges().into_iter().enumerate() {
-                if target != merge_id {
+        {
+            let built = cache.built(func, table);
+            for (pred_id, pred) in func.blocks.iter_enumerated() {
+                // Invoke's normal successor is private and dominates its result uses. Threading
+                // either edge requires preserving that boundary as a separate rewrite.
+                if matches!(pred.term, RTerm::Invoke { .. }) {
                     continue;
                 }
-                let Some(arg) = args.get(position) else {
-                    continue;
-                };
-                let Some(&(ty, variant)) = built.get(arg) else {
-                    continue;
-                };
-                if table.transparent_field(ty).is_some() {
-                    threadable.push((pred_id, edge, 0));
-                    continue;
+                for (edge, (target, args)) in pred.term.edges().into_iter().enumerate() {
+                    if target != merge_id {
+                        continue;
+                    }
+                    let Some(&arg) = args.get(position) else {
+                        continue;
+                    };
+                    let Some((ty, variant)) = built.get(arg) else {
+                        continue;
+                    };
+                    if table.transparent_field(ty).is_some() {
+                        threadable.push((pred_id, edge, 0));
+                        continue;
+                    }
+                    let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
+                        continue;
+                    };
+                    threadable.push((pred_id, edge, discr));
                 }
-                let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) else {
-                    continue;
-                };
-                threadable.push((pred_id, edge, discr));
             }
         }
         if threadable.is_empty() {
@@ -151,6 +155,7 @@ pub(super) fn thread_one_merge(
             retargets.push((pred, edge, taken, mapped));
         }
         if retargets.is_empty() {
+            cache.invalidate();
             continue;
         }
         for (pred, edge, target, args) in retargets {
@@ -166,6 +171,7 @@ pub(super) fn thread_one_merge(
                 idx += 1;
             });
         }
+        cache.invalidate();
         return cfg.record(CfgMutation::CfgChanged);
     }
     false
@@ -322,10 +328,15 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId, cfg: &mut CfgCache
 /// The rule fires only where at least one edge is a creation site (the shape whose edge
 /// materialization it exists to remove), and only on a parameter every use of which is a
 /// `Field` naming the same downcast variant.
-pub(super) fn split_payload_merges(func: &mut Func, table: &TypeTable, cfg: &mut CfgCache) -> bool {
+pub(super) fn split_payload_merges(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
     let mut changed = false;
     for _ in 0..8 {
-        if !split_one_payload_merge(func, table, cfg) {
+        if !split_one_payload_merge(func, table, cfg, cache) {
             break;
         }
         changed = true;
@@ -342,10 +353,10 @@ struct PayloadProj {
     origin: crate::jir::origin::OriginId,
 }
 
-struct PayloadMergeIndex {
-    pinned: IndexVec<ValueId, bool>,
+struct PayloadMergeIndex<'a> {
+    pinned: &'a IndexVec<ValueId, bool>,
     agg_fields: BTreeMap<ValueId, (u32, Vec<ValueId>)>,
-    discr_base: BTreeMap<ValueId, ValueId>,
+    discr_base: IndexVec<ValueId, Option<ValueId>>,
     is_merge_param: IndexVec<ValueId, bool>,
     invalid: IndexVec<ValueId, bool>,
     param_variant: IndexVec<ValueId, Option<u32>>,
@@ -366,13 +377,20 @@ struct PayloadSplitPlan {
     edges: Vec<(RBlockId, usize, PayloadEdgePlan)>,
 }
 
-fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIndex> {
+fn index_payload_merges<'a>(
+    func: &Func,
+    table: &TypeTable,
+    cache: &'a mut RoundCache,
+) -> Option<PayloadMergeIndex<'a>> {
     // The unpinned enum aggregates, with their field values: the direct-pass edges.
-    let pinned = pinned_values(func);
-    let built = built_unpinned(func, table);
+    let (pinned, built) = cache.pinned_and_built(func, table);
+    if built.is_empty() {
+        return None;
+    }
+    let n_values = func.values.len();
     let mut agg_fields: BTreeMap<ValueId, (u32, Vec<ValueId>)> = BTreeMap::new();
     // Every `Discriminant`, by its result: the switch-proven edges.
-    let mut discr_base: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut discr_base: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n_values);
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(result) = op.result else {
@@ -384,11 +402,11 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
                     active_field: None,
                     fields,
                     ..
-                } if built.contains_key(&result) => {
+                } if built.contains(result) => {
                     agg_fields.insert(result, (*variant, fields.clone()));
                 }
                 OpKind::Discriminant(base) => {
-                    discr_base.insert(result, *base);
+                    discr_base[result] = Some(*base);
                 }
                 _ => {}
             }
@@ -401,7 +419,6 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
 
     // Pre-index all merge-block parameters, their uses, and incoming block edges in one linear
     // pass over `func.blocks` instead of scanning every op in the function per parameter.
-    let n_values = func.values.len();
     let mut is_merge_param: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     for block in func.blocks.iter().skip(1) {
         for &param in &block.params {
@@ -487,7 +504,7 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
 fn plan_payload_merge_edges(
     func: &Func,
     table: &TypeTable,
-    index: &PayloadMergeIndex,
+    index: &PayloadMergeIndex<'_>,
     merge_incoming: &[(RBlockId, usize)],
     position: usize,
     variant: u32,
@@ -530,7 +547,7 @@ fn plan_payload_merge_edges(
         else {
             return None;
         };
-        if index.discr_base.get(scrut) != Some(&arg) || edge >= cases.len() {
+        if index.discr_base.get(*scrut).copied().flatten() != Some(arg) || edge >= cases.len() {
             return None;
         }
         let arg_ty = func.values[arg].ty;
@@ -552,7 +569,7 @@ fn plan_payload_merge_edges(
 fn find_splittable_payload_merge(
     func: &Func,
     table: &TypeTable,
-    index: &PayloadMergeIndex,
+    index: &PayloadMergeIndex<'_>,
 ) -> Option<PayloadSplitPlan> {
     for (merge_id, merge_incoming) in index.incoming.iter_enumerated().skip(1) {
         for position in 0..func.blocks[merge_id].params.len() {
@@ -682,14 +699,26 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) -> CfgMuta
 
 /// One splitting step: finds the first splittable merge parameter and rewrites it. Reports
 /// whether it did anything.
-fn split_one_payload_merge(func: &mut Func, table: &TypeTable, cfg: &mut CfgCache) -> bool {
-    let Some(index) = index_payload_merges(func, table) else {
-        return false;
+fn split_one_payload_merge(
+    func: &mut Func,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    cache: &mut RoundCache,
+) -> bool {
+    let plan = {
+        let Some(index) = index_payload_merges(func, table, cache) else {
+            return false;
+        };
+        let Some(plan) = find_splittable_payload_merge(func, table, &index) else {
+            return false;
+        };
+        plan
     };
-    let Some(plan) = find_splittable_payload_merge(func, table, &index) else {
-        return false;
-    };
-    cfg.record(apply_payload_merge_split(func, plan))
+    let changed = cfg.record(apply_payload_merge_split(func, plan));
+    if changed {
+        cache.invalidate();
+    }
+    changed
 }
 
 /// Deletes the blocks the entry does not reach and renumbers the rest densely.
@@ -699,7 +728,7 @@ fn split_one_payload_merge(func: &mut Func, table: &TypeTable, cfg: &mut CfgCach
 /// definition site is only an error where it is used, and nothing uses these.
 pub(crate) fn remove_unreachable_blocks(func: &mut Func, cfg: &CfgCache) -> CfgMutation {
     let n_blocks = func.blocks.len();
-    if n_blocks == 0 {
+    if n_blocks <= 1 {
         return CfgMutation::Unchanged;
     }
     let seen: IndexVec<RBlockId, bool> = if let Some(cached) = cfg.get_cached() {

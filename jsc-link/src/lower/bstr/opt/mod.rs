@@ -125,9 +125,11 @@ impl VisitMut for Rewriter<'_> {
         if rewrite_hybrid_rt_call(expr) {
             return;
         }
-        if let Some(folded) = fold_slice::try_fold_bstr_slice_roundtrip(expr)
-            .or_else(|| fold_slice::try_fold_bstr_const_expr(expr))
-        {
+        if let Some(folded) = fold_slice::try_fold_bstr_slice_roundtrip(expr) {
+            *expr = fold_slice::try_fold_bstr_const_expr(&folded).unwrap_or(folded);
+            return;
+        }
+        if let Some(folded) = fold_slice::try_fold_bstr_const_expr(expr) {
             *expr = folded;
             return;
         }

@@ -650,7 +650,7 @@ struct DemandSink<'a, 'b, 'c> {
 }
 
 impl DemandSink<'_, '_, '_> {
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "checks one demand pair with optional null-pointer guards and label"
     )]
@@ -885,7 +885,7 @@ impl ProvenanceOpSink for DemandSink<'_, '_, '_> {
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "single-op demand sink check reads the enclosing function tables directly"
 )]

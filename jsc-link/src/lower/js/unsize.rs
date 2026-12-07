@@ -2712,7 +2712,7 @@ mod type_id_tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "exercises 7 POD/niche/structural/raw_eq/cast lowering cases against one shared TypeTable"
     )]

@@ -40,10 +40,6 @@ pub struct StdCrateIndex {
     /// callees, and rustc-tagged `Vec`/`Box`/`String` ADT wrappers).
     pub core_and_alloc: BTreeSet<u64>,
     /// `std` crate IDs (`crate_name == "std"`).
-    #[allow(
-        dead_code,
-        reason = "shared std crate ID set for analyses querying std-crate items"
-    )]
     pub std: BTreeSet<u64>,
 }
 

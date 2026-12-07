@@ -994,6 +994,213 @@ fn script_manifest_versions_match_rust_constants() {
 }
 
 #[test]
+fn core_docs_stay_synced_with_schema_and_repo_paths() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("rcgjs-object sits directly under workspace root");
+
+    let claude_md = std::fs::read_to_string(repo_root.join("CLAUDE.md")).expect("read CLAUDE.md");
+    assert_eq!(
+        claude_md.trim(),
+        "@AGENTS.md",
+        "CLAUDE.md must redirect to @AGENTS.md"
+    );
+
+    let contract =
+        std::fs::read_to_string(repo_root.join("CONTRACT.md")).expect("read CONTRACT.md");
+    for expected in [
+        format!("FORMAT_VERSION = {}", crate::object::FORMAT_VERSION),
+        format!("JIR_SCHEMA = {}", super::JIR_SCHEMA),
+        format!("MANIFEST_VERSION = {}", crate::manifest::MANIFEST_VERSION),
+        format!(
+            "PHYSICAL_SUMMARY_FORMAT = {}",
+            super::summary::PHYSICAL_SUMMARY_FORMAT
+        ),
+    ] {
+        assert!(
+            contract.contains(&expected),
+            "CONTRACT.md is out of sync with Rust constant `{expected}`"
+        );
+    }
+
+    let jir_md = std::fs::read_to_string(repo_root.join("JIR.md")).expect("read JIR.md");
+    let expected_jir = format!("JIR_SCHEMA = {}", super::JIR_SCHEMA);
+    assert!(
+        jir_md.contains(&expected_jir),
+        "JIR.md is out of sync with Rust constant `{expected_jir}`"
+    );
+
+    let core_docs = [
+        "AGENTS.md",
+        "jsc-link/AGENTS.md",
+        "backend/AGENTS.md",
+        "runtime/AGENTS.md",
+        "CONTRACT.md",
+        "JIR.md",
+        "OPTIMIZER.md",
+        "README.md",
+    ];
+    let mut missing = Vec::new();
+    for doc in core_docs {
+        collect_missing_doc_paths(repo_root, doc, &mut missing);
+    }
+    assert!(
+        missing.is_empty(),
+        "stale or broken paths in core docs:\n{}",
+        missing.join("\n")
+    );
+}
+
+fn collect_missing_doc_paths(
+    repo_root: &std::path::Path,
+    rel_doc: &str,
+    missing: &mut Vec<String>,
+) {
+    let doc_path = repo_root.join(rel_doc);
+    let doc_dir = doc_path.parent().expect("doc path has parent");
+    let text = std::fs::read_to_string(&doc_path)
+        .unwrap_or_else(|e| panic!("failed to read {rel_doc}: {e}"));
+    let allow_jsc_link_relative = matches!(rel_doc, "OPTIMIZER.md" | "jsc-link/AGENTS.md");
+
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        check_markdown_links(doc_dir, rel_doc, line_no, line, missing);
+        check_backtick_paths(
+            repo_root,
+            rel_doc,
+            line_no,
+            line,
+            allow_jsc_link_relative,
+            missing,
+        );
+    }
+}
+
+fn check_markdown_links(
+    doc_dir: &std::path::Path,
+    rel_doc: &str,
+    line_no: usize,
+    line: &str,
+    missing: &mut Vec<String>,
+) {
+    let mut rest = line;
+    while let Some(pos) = rest.find("](") {
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let target = after[..end].trim();
+        rest = &after[end + 1..];
+        if target.is_empty()
+            || target.starts_with('#')
+            || target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.contains('*')
+        {
+            continue;
+        }
+        let path_part = target.split('#').next().unwrap_or(target);
+        if !path_part.is_empty() && !doc_dir.join(path_part).exists() {
+            missing.push(format!("{rel_doc}:{line_no}: broken link `({target})`"));
+        }
+    }
+}
+
+fn check_backtick_paths(
+    repo_root: &std::path::Path,
+    rel_doc: &str,
+    line_no: usize,
+    line: &str,
+    allow_jsc_link_relative: bool,
+    missing: &mut Vec<String>,
+) {
+    const REPO_PREFIXES: &[&str] = &[
+        "backend/",
+        "rcgjs-object/",
+        "mires-jir-ssa/",
+        "mires-jsast/",
+        "jsc-runtime/",
+        "rcgjs-interp/",
+        "jsc-link/",
+        "mires-build/",
+        "mires-config/",
+        "mires-marker-abi/",
+        "structurizer/",
+        "mires-js/",
+        "mires/",
+        "cargo-mires/",
+        "js-extern-macro/",
+        "js-macro/",
+        "test-node/",
+        "mires-std/",
+        "mires-test/",
+        "ecosystem/",
+        "runtime/",
+        "scripts/",
+        "targets/",
+        "patches/",
+        "contract/",
+        "oracle/",
+        "docs/",
+        "examples/",
+    ];
+    const JSC_LINK_SRC_PREFIXES: &[&str] = &["analysis/", "link/", "lower/", "opt/", "plan/"];
+
+    for span in line.split('`').skip(1).step_by(2) {
+        let token = span.trim();
+        if token.is_empty()
+            || token.contains(['<', '>', '*', '='])
+            || token.contains("..")
+            || token.contains(' ') && !token.contains('{')
+        {
+            continue;
+        }
+        let base_root = if REPO_PREFIXES.iter().any(|p| token.starts_with(p)) {
+            Some(repo_root.to_path_buf())
+        } else if allow_jsc_link_relative
+            && JSC_LINK_SRC_PREFIXES.iter().any(|p| token.starts_with(p))
+        {
+            Some(repo_root.join("jsc-link/src"))
+        } else {
+            None
+        };
+        let Some(base) = base_root else {
+            continue;
+        };
+        for expanded in expand_brace_path(token) {
+            let clean = expanded.split(':').next().unwrap_or(&expanded).trim();
+            if !clean.is_empty() && !base.join(clean).exists() {
+                missing.push(format!("{rel_doc}:{line_no}: missing path `{clean}`"));
+            }
+        }
+    }
+}
+
+fn expand_brace_path(path: &str) -> Vec<String> {
+    let Some(open) = path.find('{') else {
+        return vec![path.to_owned()];
+    };
+    let Some(close_rel) = path[open..].find('}') else {
+        return vec![path.to_owned()];
+    };
+    let close = open + close_rel;
+    let prefix = &path[..open];
+    let suffix = &path[close + 1..];
+    path[open + 1..close]
+        .split(',')
+        .map(|part| format!("{prefix}{}{suffix}", part.trim()))
+        .collect()
+}
+
+#[test]
 fn representation_candidates_linked_index_and_structural_eq_verify_and_roundtrip() {
     let mut table = TypeTable::new();
     let i32_desc = scalar(

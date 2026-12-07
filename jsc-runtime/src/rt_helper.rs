@@ -772,6 +772,7 @@ define_runtime_registry! {
         BstrGet => ("bstr_get", READ_ALLOC, true, arity!(3)),
         BstrGetFrom => ("bstr_get_from", READ_ALLOC, true, arity!(2)),
         BstrGetTo => ("bstr_get_to", READ_ALLOC, true, arity!(2)),
+        BstrSlice => ("bstr_slice", READ_ALLOC, true, arity!(2..=3)),
         BytesIsAscii => ("bytes_is_ascii", READ, true, arity!(1)),
         BstrTrim => ("bstr_trim", READ_ALLOC, true, arity!(1)),
         BstrTrimStart => ("bstr_trim_start", READ_ALLOC, true, arity!(1)),
@@ -1598,6 +1599,7 @@ mod tests {
             "bstr_bytes_const",
             "bstr_of",
             "bstr_sub",
+            "bstr_slice",
             "bstr_cmp",
             "bstr_cmp_range",
             "bstr_cmp_ptr",
@@ -1748,5 +1750,14 @@ mod tests {
             assert_eq!(helper.arity(), Some(expected_arity));
             assert!(is_non_throwing_sysroot_member(helper.js_name()));
         }
+        assert_eq!(
+            ShimHelper::BstrSlice.effects(),
+            EffectMask::READS_HEAP | EffectMask::ALLOCATES
+        );
+        assert!(!ShimHelper::BstrSlice.effects().may_throw());
+        assert!(!ShimHelper::BstrSlice.effects().writes_heap());
+        assert!(ShimHelper::BstrSlice.is_repr_opaque());
+        assert_eq!(ShimHelper::BstrSlice.arity(), Some(2..=3));
+        assert!(is_non_throwing_sysroot_member("bstr_slice"));
     }
 }

@@ -1,14 +1,10 @@
-//! `jsc-link`: the consumer half of `rustc_codegen_js`.
+//! `jsc-link`: the `rustc`-free whole-program linker, SSA optimizer, and JavaScript emitter.
 //!
-//! Everything from reading object files to writing the finished program lives here — the graph
-//! walk, deduplication, chunking, the source map, the `.d.ts`, the optimization report, and the
-//! JIR optimizer. None of it needs a compiler: an object file carries baseline JavaScript, a JIR-S
-//! body and a summary, and the schema for all three is
-//! [`rcgjs_object`], which is rustc-free by construction.
-//!
-//! That is the whole point of the split. The linker and the optimizer are a normal cargo crate
-//! with a normal `cargo test`, and the dylib is only a producer: MIR in, objects out. The seam is
-//! the [`rcgjs_object::manifest`], which the dylib writes before it execs the `jsc-link` binary.
+//! Reads JIR-S objects and rlibs ([`rcgjs_object`]), runs reachability/deduplication, whole-program
+//! analyses and representation planning, SSA optimization (`mires-jir-ssa`), CFG structurization
+//! (`structurizer`), JS AST lowering/minification (`mires-jsast`), runtime shim emission
+//! (`jsc-runtime`), chunk splitting, source maps, `.d.ts` output, and reports. The sole seam with
+//! `rustc_codegen_mires` is [`rcgjs_object::manifest`].
 
 pub mod diag;
 pub mod plan_api;

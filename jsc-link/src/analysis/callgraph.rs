@@ -84,6 +84,7 @@ impl Callgraph {
     /// Level 0 contains SCCs with no outgoing edge to a different SCC; level `k > 0` contains
     /// SCCs whose deepest cross-SCC callee sits at level `k - 1`. Within each level, [`SccId`]s
     /// stay in ascending order and have no inter-SCC dependencies on one another.
+    #[cfg(test)]
     pub fn scc_wavefronts(&self) -> Vec<Vec<SccId>> {
         if self.sccs.is_empty() {
             return Vec::new();

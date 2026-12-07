@@ -814,7 +814,7 @@ fn install_fast_str_op_bodies<S>(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "installs bridged NativeString bodies and updates heap + region retarget maps"
 )]

@@ -331,7 +331,7 @@ fn ensure_from_installed_bundle(
 /// Discover the active Mires root (source checkout or installed bundle).
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
         reason = "kept as public discovery helper for tests and callers"
     )

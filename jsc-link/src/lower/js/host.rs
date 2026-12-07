@@ -58,19 +58,18 @@ const CAPTURED_ENVIRONMENT: &str = "$c";
 
 /// Whether a host marker has a safe Rust body that optimizer modes may replace
 /// (v1 `host.rs::is_async_marker`).
-#[allow(
-    dead_code,
-    reason = "predicate exposed for host lowering tests and diagnostics"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "predicate exposed for host lowering tests and diagnostics"
+    )
 )]
 pub fn is_async_marker(marker: &str) -> bool {
     HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_async_driver)
 }
 
 /// Whether a `Callee::Direct` link name is one of the marker functions W9 intercepts.
-#[allow(
-    dead_code,
-    reason = "predicate exposed for host lowering tests and diagnostics"
-)]
 pub fn is_marker_name(name: &str) -> bool {
     name.starts_with(HOST_PREFIX) || name.starts_with(MAP_PREFIX)
 }

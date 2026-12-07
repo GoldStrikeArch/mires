@@ -4324,7 +4324,7 @@ mod licm_tests {
     use super::*;
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "explicit JS AST fixture for split_at + split_first loop"
     )]

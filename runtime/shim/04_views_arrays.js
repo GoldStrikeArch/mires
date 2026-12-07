@@ -500,6 +500,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
 // bundles that never call `note_prefix` still prune `_offset0_of` completely.
 globalThis.__rt._offset0_of = null;
 globalThis.__rt.note_prefix = (obj, chain) => {
+  "use strict";
   if (obj !== null && typeof obj === "object") {
     let store = globalThis.__rt._offset0_of;
     if (store === null) {
@@ -519,22 +520,31 @@ globalThis.__rt.note_prefix = (obj, chain) => {
           return undefined;
         },
         set: (k, v) => {
-          const cur = k[_sym];
-          if (cur !== undefined && _has.call(k, _sym)) {
-            if (cur === v && (_fb === null || !_fb.has(k))) return;
+          if (globalThis.__rt._fast_sym) {
             try {
               k[_sym] = v;
               if (_fb !== null) _fb.delete(k);
               return;
             } catch (_) {}
-          } else {
-            try {
-              _desc.value = v;
-              Object.defineProperty(k, _sym, _desc);
-              _desc.value = undefined;
-              return;
-            } catch (_) {
-              _desc.value = undefined;
+          }
+          if (!globalThis.__rt._fast_sym) {
+            const cur = k[_sym];
+            if (cur !== undefined && _has.call(k, _sym)) {
+              if (cur === v && (_fb === null || !_fb.has(k))) return;
+              try {
+                k[_sym] = v;
+                if (_fb !== null) _fb.delete(k);
+                return;
+              } catch (_) {}
+            } else {
+              try {
+                _desc.value = v;
+                Object.defineProperty(k, _sym, _desc);
+                _desc.value = undefined;
+                return;
+              } catch (_) {
+                _desc.value = undefined;
+              }
             }
           }
           if (_fb === null) _fb = new WeakMap();
@@ -1950,13 +1960,25 @@ globalThis.__rt._bv_enable = (() => {
 })();
 
 globalThis.__rt.read_byte = (p, signed) => {
-  if (p.$s === undefined && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
-    const blk = globalThis.__rt._blk_get(p.$b);
-    if (blk === undefined || blk.es === 1) {
-      const v = p.$b[p.$o];
-      if (v !== undefined) return v;
+  if (p.$s === undefined) {
+    const b = p.$b;
+    if (b instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
+      const v = b[p.$o];
+      if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+    } else if (
+      !(_has_retyped && b[globalThis.__rt._retyped] === true) &&
+      !(_has_freed_ta && b[globalThis.__rt._freed] === true)
+    ) {
+      const blk = globalThis.__rt._blocks !== null ? b[globalThis.__rt._blk] : undefined;
+      if (blk === undefined || blk.es === 1) {
+        const v = b[p.$o];
+        if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+      }
     }
   }
+  return _read_byte_slow(p, signed);
+};
+function _read_byte_slow(p, signed) {
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
     if (hit !== undefined) {
@@ -1965,7 +1987,7 @@ globalThis.__rt.read_byte = (p, signed) => {
     }
   }
   return globalThis.__rt._bv_read(p.$b, p.$o, p.$s, !!signed);
-};
+}
 
 globalThis.__rt.write_byte = (p, value) => {
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
@@ -1987,11 +2009,17 @@ globalThis.__rt.write_byte = (p, value) => {
 };
 
 globalThis.__rt.read_byte_at = (buf, off, signed) => {
-  if (buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
-    const blk = globalThis.__rt._blk_get(buf);
+  if (buf instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
+    const v = buf[off];
+    if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+  } else if (
+    !(_has_retyped && buf[globalThis.__rt._retyped] === true) &&
+    !(_has_freed_ta && buf[globalThis.__rt._freed] === true)
+  ) {
+    const blk = globalThis.__rt._blocks !== null ? buf[globalThis.__rt._blk] : undefined;
     if (blk === undefined || blk.es === 1) {
       const v = buf[off];
-      if (v !== undefined) return v;
+      if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
     }
   }
   return globalThis.__rt._bv_read(buf, off, undefined, !!signed);

@@ -521,7 +521,7 @@ mod tests {
         let custom_vec = vec![1_i32, 2, 3];
         assert!(MemoDepProbe(&custom_vec).__mires_dep_key().is_none());
 
-        #[allow(
+        #[expect(
             clippy::needless_borrow,
             reason = "verifies double-reference autoref dispatch syntax directly"
         )]

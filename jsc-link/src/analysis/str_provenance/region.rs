@@ -283,10 +283,6 @@ fn any_const_or_static_str_in_demands(
 /// - any `&str`-carrying non-vtable function pointer or `static` is shared across `R` and `!R`;
 /// - any shared downward callee is missing an `Ok(Func)` body or already committed in `native_bodies`;
 /// - or no functions remain outside `R`.
-#[allow(
-    clippy::too_many_lines,
-    reason = "single end-to-end sound region closure + fail-closed invariant checker"
-)]
 pub fn compute_fat_region<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -410,7 +406,7 @@ fn collect_func_region_refs<'a, 'n>(
     })
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "explicit mode parameter for unit testing region soundness"

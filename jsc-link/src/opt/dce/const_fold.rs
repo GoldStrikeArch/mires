@@ -1,7 +1,7 @@
 //! Constant propagation and folding over JIR-R: promoted constant references, static and
 //! known-variant discriminants, constant comparisons, settled asserts, and constant switches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rcgjs_object::index_vec::IndexVec;
 
@@ -12,7 +12,7 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::{mask, mask_bits};
 use super::super::witness::{CmpOp, ConstArithOp, IntBytes, ScalarBits, Witness};
-use super::{built_unpinned, signed_value, CfgMutation};
+use super::{signed_value, CfgMutation, RoundCache};
 
 /// Whether `tree` is a self-contained value tree that can materialize directly as `OpKind::Const`
 /// for a direct, non-cloned type.
@@ -72,7 +72,7 @@ fn index_const_tree<'a>(
 fn project_const_tree<'a>(
     table: &TypeTable,
     values: &IndexVec<ValueId, ValueDef>,
-    scalar_consts: &BTreeMap<ValueId, (u128, u8)>,
+    scalar_consts: &IndexVec<ValueId, Option<(u128, u8)>>,
     mut tree: &'a ConstTree,
     mut ty: TypeId,
     proj: &[Proj],
@@ -145,7 +145,7 @@ fn project_const_tree<'a>(
                 let (false, bits) = table.int_info(values[idx_val].ty)? else {
                     return None;
                 };
-                let (raw, raw_bytes) = scalar_consts.get(&idx_val).copied()?;
+                let (raw, raw_bytes) = scalar_consts.get(idx_val).copied().flatten()?;
                 let idx = u64::try_from(mask_bits(mask(raw, raw_bytes), bits)).ok()?;
                 let (next_tree, next_ty) = index_const_tree(table, tree, ty, idx, false)?;
                 tree = next_tree;
@@ -160,21 +160,33 @@ fn project_const_tree<'a>(
     Some((tree, ty))
 }
 
-fn collect_const_val_taints_and_scalars(
-    func: &Func,
-) -> (BTreeMap<ValueId, (u128, u8)>, BTreeSet<ValueId>) {
-    let mut scalar_consts: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
-    let mut tainted: BTreeSet<ValueId> = BTreeSet::new();
+type ConstValTaintsAndScalars = (
+    IndexVec<ValueId, Option<(u128, u8)>>,
+    IndexVec<ValueId, bool>,
+);
+
+fn collect_const_val_taints_and_scalars(func: &Func) -> ConstValTaintsAndScalars {
+    let n_values = func.values.len();
+    let mut scalar_consts: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, n_values);
+    let mut has_scalars = false;
+    let mut tainted: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
     let mut derived_from: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut copy_moves: Vec<(ValueId, ValueId)> = Vec::new();
+    let mark_tainted = |v: ValueId, tainted: &mut IndexVec<ValueId, bool>| {
+        if let Some(slot) = tainted.get_mut(v) {
+            *slot = true;
+        }
+    };
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::SetField { base, v, .. } => {
-                    tainted.insert(*base);
-                    tainted.insert(*v);
+                    mark_tainted(*base, &mut tainted);
+                    mark_tainted(*v, &mut tainted);
                 }
                 OpKind::SetDiscriminant { base, .. } => {
-                    tainted.insert(*base);
+                    mark_tainted(*base, &mut tainted);
                 }
                 OpKind::BorrowView {
                     root: Root::Value(v),
@@ -185,23 +197,25 @@ fn collect_const_val_taints_and_scalars(
                     root: Root::Value(v),
                     ..
                 } => {
-                    tainted.insert(*v);
+                    mark_tainted(*v, &mut tainted);
                 }
                 OpKind::Drop {
                     root: Root::Value(v),
                     glue,
                     ..
                 } if !matches!(glue, crate::jir::semantic::DropGlue::None) => {
-                    tainted.insert(*v);
+                    mark_tainted(*v, &mut tainted);
                 }
                 OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
                     if let Some(res) = op.result {
-                        scalar_consts.insert(res, (*bits, *bytes));
+                        scalar_consts[res] = Some((*bits, *bytes));
+                        has_scalars = true;
                     }
                 }
                 OpKind::Copy(src) | OpKind::Move(src) => {
                     if let Some(res) = op.result {
                         derived_from.push((res, *src));
+                        copy_moves.push((res, *src));
                     }
                 }
                 OpKind::BorrowView {
@@ -229,71 +243,67 @@ fn collect_const_val_taints_and_scalars(
                 | OpKind::RawView { .. } => {}
                 other => {
                     other.for_each_use(|u| {
-                        tainted.insert(u);
+                        mark_tainted(u, &mut tainted);
                     });
                 }
             }
         }
         match &block.term {
             crate::jir::repr::RTerm::Return(Some(v)) => {
-                tainted.insert(*v);
+                mark_tainted(*v, &mut tainted);
             }
             crate::jir::repr::RTerm::Goto(target) => {
-                for v in &target.args {
-                    tainted.insert(*v);
+                for &v in &target.args {
+                    mark_tainted(v, &mut tainted);
                 }
             }
             crate::jir::repr::RTerm::Switch { cases, default, .. } => {
                 for case in cases {
-                    for v in &case.target.args {
-                        tainted.insert(*v);
+                    for &v in &case.target.args {
+                        mark_tainted(v, &mut tainted);
                     }
                 }
-                for v in &default.args {
-                    tainted.insert(*v);
+                for &v in &default.args {
+                    mark_tainted(v, &mut tainted);
                 }
             }
             crate::jir::repr::RTerm::Invoke { normal, unwind, .. } => {
-                for v in &normal.args {
-                    tainted.insert(*v);
+                for &v in &normal.args {
+                    mark_tainted(v, &mut tainted);
                 }
-                for v in &unwind.args {
-                    tainted.insert(*v);
+                for &v in &unwind.args {
+                    mark_tainted(v, &mut tainted);
                 }
             }
             _ => {}
         }
     }
     loop {
-        let before = tainted.len();
+        let mut changed = false;
         for &(dst, src) in &derived_from {
-            if tainted.contains(&dst) {
-                tainted.insert(src);
+            if tainted[dst] && !tainted[src] {
+                tainted[src] = true;
+                changed = true;
             }
         }
-        if tainted.len() == before {
+        if !changed {
             break;
         }
     }
-    for _ in 0..4 {
-        let before = scalar_consts.len();
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                let Some(res) = op.result else {
-                    continue;
-                };
-                if scalar_consts.contains_key(&res) {
-                    continue;
-                }
-                if let OpKind::Copy(src) | OpKind::Move(src) = &op.kind {
-                    if let Some(c) = scalar_consts.get(src).copied() {
-                        scalar_consts.insert(res, c);
+    if has_scalars {
+        for _ in 0..4 {
+            let mut changed = false;
+            for &(res, src) in &copy_moves {
+                if scalar_consts[res].is_none() {
+                    if let Some(c) = scalar_consts[src] {
+                        scalar_consts[res] = Some(c);
+                        changed = true;
                     }
                 }
             }
-        }
-        if scalar_consts.len() == before {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
     (scalar_consts, tainted)
@@ -308,16 +318,20 @@ fn collect_const_val_taints_and_scalars(
 pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
     let (scalar_consts, tainted) = collect_const_val_taints_and_scalars(func);
 
-    let mut const_refs: BTreeMap<ValueId, (ConstTree, TypeId)> = BTreeMap::new();
-    let mut const_vals: BTreeMap<ValueId, (ConstTree, TypeId)> = BTreeMap::new();
+    let n_values = func.values.len();
+    let mut const_refs: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
+    let mut ref_pool: Vec<(ConstTree, TypeId)> = Vec::new();
+    let mut const_vals: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
+    let mut val_pool: Vec<(ConstTree, TypeId)> = Vec::new();
+    let mut resolved = 0usize;
     for _ in 0..4 {
-        let before = const_refs.len() + const_vals.len();
+        let before = resolved;
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
-                if const_refs.contains_key(&result) || const_vals.contains_key(&result) {
+                if const_refs[result].is_some() || const_vals[result].is_some() {
                     continue;
                 }
                 let res_def = func.values[result];
@@ -327,40 +341,56 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                 match &op.kind {
                     OpKind::Const(ConstTree::Reference(inner)) => {
                         if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
-                            const_refs.insert(result, ((**inner).clone(), pointee));
+                            let idx = ref_pool.len() as u32;
+                            ref_pool.push(((**inner).clone(), pointee));
+                            const_refs[result] = Some(idx);
+                            resolved += 1;
                         }
                     }
                     OpKind::Const(ConstTree::ConstSlot { index, elements }) => {
                         if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
                             if let Some(elem) = elements.get(*index as usize) {
-                                const_refs.insert(result, (elem.clone(), pointee));
+                                let idx = ref_pool.len() as u32;
+                                ref_pool.push((elem.clone(), pointee));
+                                const_refs[result] = Some(idx);
+                                resolved += 1;
                             }
                         }
                     }
                     OpKind::Const(ConstTree::Slice(elems)) => {
                         if let Some((pointee, false, false)) = table.ptr_info(res_def.ty) {
-                            const_refs.insert(result, (ConstTree::Slice(elems.clone()), pointee));
+                            let idx = ref_pool.len() as u32;
+                            ref_pool.push((ConstTree::Slice(elems.clone()), pointee));
+                            const_refs[result] = Some(idx);
+                            resolved += 1;
                         }
                     }
                     OpKind::Const(tree @ (ConstTree::Aggregate(_) | ConstTree::Variant { .. }))
-                        if !tainted.contains(&result) =>
+                        if !tainted[result] =>
                     {
-                        const_vals.insert(result, (tree.clone(), res_def.ty));
+                        let idx = val_pool.len() as u32;
+                        val_pool.push((tree.clone(), res_def.ty));
+                        const_vals[result] = Some(idx);
+                        resolved += 1;
                     }
                     OpKind::Copy(src) | OpKind::Move(src) => {
-                        if let Some((tree, pointee)) = const_refs.get(src).cloned() {
+                        if let Some(src_idx) = const_refs[*src] {
+                            let pointee = ref_pool[src_idx as usize].1;
                             if table
                                 .ptr_info(res_def.ty)
                                 .is_some_and(|(pt, is_mut, is_raw)| {
                                     !is_mut && !is_raw && pt == pointee
                                 })
                             {
-                                const_refs.insert(result, (tree, pointee));
+                                const_refs[result] = Some(src_idx);
+                                resolved += 1;
                             }
-                        } else if !tainted.contains(&result) {
-                            if let Some((tree, ty)) = const_vals.get(src).cloned() {
+                        } else if !tainted[result] {
+                            if let Some(src_idx) = const_vals[*src] {
+                                let ty = val_pool[src_idx as usize].1;
                                 if res_def.ty == ty {
-                                    const_vals.insert(result, (tree, ty));
+                                    const_vals[result] = Some(src_idx);
+                                    resolved += 1;
                                 }
                             }
                         }
@@ -371,7 +401,8 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                         mutable: false,
                     } => {
                         let projected = if let [Proj::Deref, rest @ ..] = path.as_slice() {
-                            const_refs.get(src).and_then(|(base_tree, base_ty)| {
+                            const_refs[*src].and_then(|src_idx| {
+                                let (base_tree, base_ty) = &ref_pool[src_idx as usize];
                                 project_const_tree(
                                     table,
                                     &func.values,
@@ -382,7 +413,8 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                                 )
                             })
                         } else {
-                            const_vals.get(src).and_then(|(base_tree, base_ty)| {
+                            const_vals[*src].and_then(|src_idx| {
+                                let (base_tree, base_ty) = &val_pool[src_idx as usize];
                                 project_const_tree(
                                     table,
                                     &func.values,
@@ -400,7 +432,11 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                                     !is_mut && !is_raw && pt == sub_ty
                                 })
                             {
-                                const_refs.insert(result, (sub_tree.clone(), sub_ty));
+                                let cloned = sub_tree.clone();
+                                let idx = ref_pool.len() as u32;
+                                ref_pool.push((cloned, sub_ty));
+                                const_refs[result] = Some(idx);
+                                resolved += 1;
                             }
                         }
                     }
@@ -408,11 +444,11 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
                 }
             }
         }
-        if const_refs.len() + const_vals.len() == before {
+        if resolved == before {
             break;
         }
     }
-    if const_refs.is_empty() {
+    if ref_pool.is_empty() {
         return false;
     }
 
@@ -425,9 +461,10 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
             let Some(res) = op.result else {
                 continue;
             };
-            let Some((tree, pointee)) = const_refs.get(&ptr) else {
+            let Some(ref_idx) = const_refs.get(ptr).copied().flatten() else {
                 continue;
             };
+            let (tree, pointee) = &ref_pool[ref_idx as usize];
             let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline
                 || res_def.ty != *pointee
@@ -447,8 +484,12 @@ pub(super) fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool 
 /// Folds `OpKind::Discriminant(base)` to `OpKind::Const(ConstTree::Scalar { .. })` when `base`'s
 /// variant is statically known via `built_unpinned` (or the type has at most one inhabited
 /// variant) and the discriminant's result type is an integer.
-pub(super) fn fold_constant_discriminants(func: &mut Func, table: &TypeTable) -> bool {
-    let built = built_unpinned(func, table);
+pub(super) fn fold_constant_discriminants(
+    func: &mut Func,
+    table: &TypeTable,
+    cache: &mut RoundCache,
+) -> bool {
+    let built = cache.built(func, table);
     let mut changed = false;
     for block in &mut func.blocks {
         for op in &mut block.plain_ops {
@@ -470,10 +511,8 @@ pub(super) fn fold_constant_discriminants(func: &mut Func, table: &TypeTable) ->
                 Some(0)
             } else {
                 built
-                    .get(&base)
-                    .and_then(|&(ty, variant)| {
-                        table.logical_discriminant(table.peeled(ty), variant)
-                    })
+                    .get(base)
+                    .and_then(|(ty, variant)| table.logical_discriminant(table.peeled(ty), variant))
                     .or_else(|| {
                         let peeled = table.peeled(base_ty);
                         let Some(repr) = table.enum_repr(peeled) else {
@@ -607,7 +646,7 @@ fn eval_int_arith(
 struct BinaryEvalCx<'a> {
     values: &'a IndexVec<ValueId, ValueDef>,
     table: &'a TypeTable,
-    constants: &'a BTreeMap<ValueId, (u128, u8)>,
+    constants: &'a IndexVec<ValueId, Option<(u128, u8)>>,
 }
 
 impl BinaryEvalCx<'_> {
@@ -623,8 +662,8 @@ impl BinaryEvalCx<'_> {
         if res_def.carrier != Carrier::Baseline {
             return None;
         }
-        let l_val = self.constants.get(&l).copied()?;
-        let r_val = self.constants.get(&r).copied()?;
+        let l_val = self.constants.get(l).copied().flatten()?;
+        let r_val = self.constants.get(r).copied().flatten()?;
 
         if let Some((signed, bits)) = self.table.int_info(ty) {
             let l_bytes = IntBytes::from_bytes(l_val.1)?;
@@ -733,35 +772,50 @@ pub(super) fn fold_constant_comparisons(
     table: &TypeTable,
     witnesses: &mut Vec<Witness>,
 ) -> bool {
-    let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
-    let mut const_type_ids: BTreeMap<ValueId, u128> = BTreeMap::new();
+    let n_values = func.values.len();
+    let mut constants: IndexVec<ValueId, Option<(u128, u8)>> = IndexVec::from_elem(None, n_values);
+    let mut const_count = 0usize;
+    let mut const_type_ids: Option<IndexVec<ValueId, Option<u128>>> = None;
+    let mut const_type_id_count = 0usize;
     for _ in 0..8 {
-        let before = constants.len() + const_type_ids.len();
+        let before = const_count + const_type_id_count;
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
-                if constants.contains_key(&result) {
+                if constants[result].is_some() {
                     continue;
                 }
                 match &op.kind {
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        constants.insert(result, (*bits, *bytes));
+                        constants[result] = Some((*bits, *bytes));
+                        const_count += 1;
                     }
                     OpKind::Const(tree) => {
                         if let Some((_, bits)) =
                             crate::opt::type_id_fold::extract_const_type_id(tree)
                         {
-                            const_type_ids.insert(result, bits);
+                            let tids = const_type_ids
+                                .get_or_insert_with(|| IndexVec::from_elem(None, n_values));
+                            if tids[result].is_none() {
+                                tids[result] = Some(bits);
+                                const_type_id_count += 1;
+                            }
                         }
                     }
                     OpKind::Copy(src) | OpKind::Move(src) => {
-                        if let Some(c) = constants.get(src).copied() {
-                            constants.insert(result, c);
+                        if let Some(c) = constants[*src] {
+                            constants[result] = Some(c);
+                            const_count += 1;
                         }
-                        if let Some(&bits) = const_type_ids.get(src) {
-                            const_type_ids.insert(result, bits);
+                        if let Some(tids) = const_type_ids.as_mut() {
+                            if tids[result].is_none() {
+                                if let Some(bits) = tids[*src] {
+                                    tids[result] = Some(bits);
+                                    const_type_id_count += 1;
+                                }
+                            }
                         }
                     }
                     OpKind::Cast {
@@ -770,9 +824,13 @@ pub(super) fn fold_constant_comparisons(
                         to,
                         ..
                     } => {
-                        if let Some(&bits) = const_type_ids.get(v) {
+                        if let Some(bits) = const_type_ids
+                            .as_ref()
+                            .and_then(|tids| tids.get(*v).copied().flatten())
+                        {
                             if table.int_info(*to).is_some_and(|(_, b)| b == 128) {
-                                constants.insert(result, (bits, 16));
+                                constants[result] = Some((bits, 16));
+                                const_count += 1;
                             }
                         }
                     }
@@ -786,11 +844,8 @@ pub(super) fn fold_constant_comparisons(
                             Some((raw, raw_bytes)),
                             Some((from_signed, from_bits)),
                             Some((_, to_bits)),
-                        ) = (
-                            constants.get(v).copied(),
-                            table.int_info(*from),
-                            table.int_info(*to),
-                        ) {
+                        ) = (constants[*v], table.int_info(*from), table.int_info(*to))
+                        {
                             let masked = mask(raw, raw_bytes);
                             let extended = if from_signed {
                                 signed_value(masked, from_bits) as u128
@@ -799,7 +854,8 @@ pub(super) fn fold_constant_comparisons(
                             };
                             let out_bits = mask_bits(extended, to_bits);
                             let out_bytes = (to_bits / 8).max(1) as u8;
-                            constants.insert(result, (out_bits, out_bytes));
+                            constants[result] = Some((out_bits, out_bytes));
+                            const_count += 1;
                         }
                     }
                     OpKind::Binary {
@@ -816,10 +872,12 @@ pub(super) fn fold_constant_comparisons(
                         if let Some(folded) = cx.eval(result, *binary, *l, *r, *ty) {
                             match folded {
                                 FoldedBinary::Comparison { value, .. } => {
-                                    constants.insert(result, (u128::from(value), 1));
+                                    constants[result] = Some((u128::from(value), 1));
+                                    const_count += 1;
                                 }
                                 FoldedBinary::Arith { result: sb, .. } => {
-                                    constants.insert(result, (sb.bits, sb.bytes.as_u8()));
+                                    constants[result] = Some((sb.bits, sb.bytes.as_u8()));
+                                    const_count += 1;
                                 }
                             }
                         }
@@ -828,9 +886,12 @@ pub(super) fn fold_constant_comparisons(
                 }
             }
         }
-        if constants.len() + const_type_ids.len() == before {
+        if const_count + const_type_id_count == before {
             break;
         }
+    }
+    if const_count == 0 {
+        return false;
     }
     let mut changed = false;
     let cx = BinaryEvalCx {
@@ -900,18 +961,25 @@ pub(super) fn fold_constant_comparisons(
 }
 
 struct BitAndFacts {
-    constants: BTreeMap<ValueId, (u128, u8)>,
-    aligned_ptrs: BTreeMap<ValueId, u64>,
+    constants: IndexVec<ValueId, Option<(u128, u8)>>,
+    aligned_ptrs: IndexVec<ValueId, Option<u64>>,
+    has_consts: bool,
 }
 
-fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
-    let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
-    let mut aligned_ptrs: BTreeMap<ValueId, u64> = BTreeMap::new();
+fn collect_bitand_facts(
+    func: &Func,
+    table: &TypeTable,
+    pinned: &IndexVec<ValueId, bool>,
+) -> BitAndFacts {
+    let n_values = func.values.len();
+    let mut constants: IndexVec<ValueId, Option<(u128, u8)>> = IndexVec::from_elem(None, n_values);
+    let mut aligned_ptrs: IndexVec<ValueId, Option<u64>> = IndexVec::from_elem(None, n_values);
+    let mut const_count = 0usize;
+    let mut aligned_count = 0usize;
     let mut agg_fields: BTreeMap<(ValueId, u32, u32), ValueId> = BTreeMap::new();
-    let pinned = super::pinned_values(func);
 
     for _ in 0..4 {
-        let before = constants.len() + aligned_ptrs.len() + agg_fields.len();
+        let before = const_count + aligned_count + agg_fields.len();
         for block in &func.blocks {
             for op in block.all_ops() {
                 let Some(result) = op.result else {
@@ -919,18 +987,27 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
                 };
                 match &op.kind {
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        constants.entry(result).or_insert((*bits, *bytes));
+                        if constants[result].is_none() {
+                            constants[result] = Some((*bits, *bytes));
+                            const_count += 1;
+                        }
                     }
                     OpKind::Copy(src) | OpKind::Move(src) => {
-                        if let Some(&c) = constants.get(src) {
-                            constants.entry(result).or_insert(c);
+                        if constants[result].is_none() {
+                            if let Some(c) = constants[*src] {
+                                constants[result] = Some(c);
+                                const_count += 1;
+                            }
                         }
-                        if let Some(&align) = aligned_ptrs.get(src) {
-                            aligned_ptrs.entry(result).or_insert(align);
+                        if aligned_ptrs[result].is_none() {
+                            if let Some(align) = aligned_ptrs[*src] {
+                                aligned_ptrs[result] = Some(align);
+                                aligned_count += 1;
+                            }
                         }
                     }
                     OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
-                        if path.is_empty() =>
+                        if path.is_empty() && aligned_ptrs[result].is_none() =>
                     {
                         let pointee_ty = match *root {
                             Root::Cell(cell) => func.cells[cell].ty,
@@ -942,7 +1019,8 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
                             .map(|a| a.min(4096))
                             .filter(|&a| a >= 2 && a.is_power_of_two())
                         {
-                            aligned_ptrs.entry(result).or_insert(align);
+                            aligned_ptrs[result] = Some(align);
+                            aligned_count += 1;
                         }
                     }
                     OpKind::Aggregate {
@@ -960,11 +1038,17 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
                         field,
                     } => {
                         if let Some(&fv) = agg_fields.get(&(*base, variant.unwrap_or(0), *field)) {
-                            if let Some(&c) = constants.get(&fv) {
-                                constants.entry(result).or_insert(c);
+                            if constants[result].is_none() {
+                                if let Some(c) = constants[fv] {
+                                    constants[result] = Some(c);
+                                    const_count += 1;
+                                }
                             }
-                            if let Some(&align) = aligned_ptrs.get(&fv) {
-                                aligned_ptrs.entry(result).or_insert(align);
+                            if aligned_ptrs[result].is_none() {
+                                if let Some(align) = aligned_ptrs[fv] {
+                                    aligned_ptrs[result] = Some(align);
+                                    aligned_count += 1;
+                                }
                             }
                         }
                     }
@@ -978,18 +1062,26 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
                         v,
                         from,
                         to,
-                    } => {
+                    } if (constants[result].is_none() && constants[*v].is_some())
+                        || (aligned_ptrs[result].is_none() && aligned_ptrs[*v].is_some()) =>
+                    {
                         let same_size = table
                             .get(*from)
                             .and_then(|d| d.layout.size())
                             .zip(table.get(*to).and_then(|d| d.layout.size()))
                             .is_some_and(|(a, b)| a == b);
                         if same_size {
-                            if let Some(&c) = constants.get(v) {
-                                constants.entry(result).or_insert(c);
+                            if constants[result].is_none() {
+                                if let Some(c) = constants[*v] {
+                                    constants[result] = Some(c);
+                                    const_count += 1;
+                                }
                             }
-                            if let Some(&align) = aligned_ptrs.get(v) {
-                                aligned_ptrs.entry(result).or_insert(align);
+                            if aligned_ptrs[result].is_none() {
+                                if let Some(align) = aligned_ptrs[*v] {
+                                    aligned_ptrs[result] = Some(align);
+                                    aligned_count += 1;
+                                }
                             }
                         }
                     }
@@ -997,13 +1089,14 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
                 }
             }
         }
-        if constants.len() + aligned_ptrs.len() + agg_fields.len() == before {
+        if const_count + aligned_count + agg_fields.len() == before {
             break;
         }
     }
     BitAndFacts {
         constants,
         aligned_ptrs,
+        has_consts: const_count > 0,
     }
 }
 
@@ -1013,11 +1106,19 @@ fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
 ///   from a zero-offset `BorrowView` / `RawView` whose pointee has power-of-two alignment `A >= 2`)
 ///   and the other is a constant mask whose bits all lie below `A` (e.g. `bits & 1` on
 ///   `&[core::fmt::rt::Argument; N]` inside `Arguments::as_str()`), which is statically `0`.
-pub(super) fn fold_bitand_and_aligned_ptrs(func: &mut Func, table: &TypeTable) -> bool {
+pub(super) fn fold_bitand_and_aligned_ptrs(
+    func: &mut Func,
+    table: &TypeTable,
+    cache: &mut RoundCache,
+) -> bool {
     let BitAndFacts {
         constants,
         aligned_ptrs,
-    } = collect_bitand_facts(func, table);
+        has_consts,
+    } = collect_bitand_facts(func, table, cache.pinned(func));
+    if !has_consts {
+        return false;
+    }
 
     let mut changed = false;
     for block in &mut func.blocks {
@@ -1035,8 +1136,9 @@ pub(super) fn fold_bitand_and_aligned_ptrs(func: &mut Func, table: &TypeTable) -
                 continue;
             };
             let width_bytes = (bits_width / 8) as u8;
-            if let (Some(&(lb, lbytes)), Some(&(rb, rbytes))) = (constants.get(l), constants.get(r))
-            {
+            let lc = constants.get(*l).copied().flatten();
+            let rc = constants.get(*r).copied().flatten();
+            if let (Some((lb, lbytes)), Some((rb, rbytes))) = (lc, rc) {
                 let folded = mask(lb, lbytes) & mask(rb, rbytes);
                 op.kind = OpKind::Const(ConstTree::Scalar {
                     bits: mask(folded, width_bytes),
@@ -1045,12 +1147,14 @@ pub(super) fn fold_bitand_and_aligned_ptrs(func: &mut Func, table: &TypeTable) -
                 changed = true;
                 continue;
             }
-            let aligned_zero = match (aligned_ptrs.get(l), constants.get(r)) {
-                (Some(&align), Some(&(cb, cbytes))) => {
+            let la = aligned_ptrs.get(*l).copied().flatten();
+            let ra = aligned_ptrs.get(*r).copied().flatten();
+            let aligned_zero = match (la, rc) {
+                (Some(align), Some((cb, cbytes))) => {
                     (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0
                 }
-                _ => match (constants.get(l), aligned_ptrs.get(r)) {
-                    (Some(&(cb, cbytes)), Some(&align)) => {
+                _ => match (lc, ra) {
+                    (Some((cb, cbytes)), Some(align)) => {
                         (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0
                     }
                     _ => false,
@@ -1076,24 +1180,32 @@ pub(super) fn fold_bitand_and_aligned_ptrs(func: &mut Func, table: &TypeTable) -
 /// *disagrees* with `expected` always fires and is kept — deleting a throw would change what the
 /// function does.
 pub(super) fn remove_settled_asserts(func: &mut Func) -> bool {
-    let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
+    let mut constants: IndexVec<ValueId, Option<(u128, u8)>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut has_consts = false;
     for block in &func.blocks {
         for op in block.all_ops() {
             if let (Some(result), OpKind::Const(ConstTree::Scalar { bits, bytes })) =
                 (op.result, &op.kind)
             {
-                constants.insert(result, (*bits, *bytes));
+                constants[result] = Some((*bits, *bytes));
+                has_consts = true;
             }
         }
+    }
+    if !has_consts {
+        return false;
     }
     let mut changed = false;
     for block in &mut func.blocks {
         let before = block.plain_ops.len();
         block.plain_ops.retain(|op| match &op.kind {
-            OpKind::Assert { cond, expected, .. } => match constants.get(cond) {
-                Some((bits, bytes)) => (mask(*bits, *bytes) != 0) != *expected,
-                None => true,
-            },
+            OpKind::Assert { cond, expected, .. } => {
+                match constants.get(*cond).copied().flatten() {
+                    Some((bits, bytes)) => (mask(bits, bytes) != 0) != *expected,
+                    None => true,
+                }
+            }
             _ => true,
         });
         changed |= block.plain_ops.len() != before;
@@ -1113,32 +1225,63 @@ pub(super) fn fold_constant_switches(
     func: &mut Func,
     table: &TypeTable,
     witnesses: &mut Vec<Witness>,
+    cache: &mut RoundCache,
 ) -> CfgMutation {
-    let built = built_unpinned(func, table);
-    let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
-    let mut discriminants: BTreeMap<ValueId, i128> = BTreeMap::new();
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            let Some(result) = op.result else {
-                continue;
-            };
-            match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                    constants.insert(result, (*bits, *bytes));
-                }
-                OpKind::Discriminant(base) => {
-                    let ty = func.values[*base].ty;
-                    if let Some(discr) = static_discriminant(table, ty) {
-                        discriminants.insert(result, discr);
-                    } else if let Some(&(ty, variant)) = built.get(base) {
-                        if let Some(discr) = table.logical_discriminant(table.peeled(ty), variant) {
-                            discriminants.insert(result, discr);
+    let n_values = func.values.len();
+    let has_discr = cache.presence(func).has_discr();
+    let mut constants: IndexVec<ValueId, Option<(u128, u8)>> = IndexVec::from_elem(None, n_values);
+    let mut has_any_const = false;
+    let mut discriminants: Option<IndexVec<ValueId, Option<i128>>> = if has_discr {
+        Some(IndexVec::from_elem(None, n_values))
+    } else {
+        None
+    };
+    let mut has_any_discr = false;
+    if has_discr {
+        let built = cache.built(func, table);
+        let discrs = discriminants.as_mut().expect("allocated when has_discr");
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                        constants[result] = Some((*bits, *bytes));
+                        has_any_const = true;
+                    }
+                    OpKind::Discriminant(base) => {
+                        let ty = func.values[*base].ty;
+                        if let Some(discr) = static_discriminant(table, ty) {
+                            discrs[result] = Some(discr);
+                            has_any_discr = true;
+                        } else if let Some((ty, variant)) = built.get(*base) {
+                            if let Some(discr) =
+                                table.logical_discriminant(table.peeled(ty), variant)
+                            {
+                                discrs[result] = Some(discr);
+                                has_any_discr = true;
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+    } else {
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let (Some(result), OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+                    (op.result, &op.kind)
+                {
+                    constants[result] = Some((*bits, *bytes));
+                    has_any_const = true;
+                }
+            }
+        }
+    }
+    if !has_any_const && !has_any_discr {
+        return CfgMutation::Unchanged;
     }
     let mut changed = false;
     for block in &mut func.blocks {
@@ -1156,9 +1299,16 @@ pub(super) fn fold_constant_switches(
             .and_then(|(_, bits)| IntBytes::from_bits(bits))
             .unwrap_or(IntBytes::B16);
         let Some((bits, bytes)) = constants
-            .get(scrut)
-            .and_then(|&(b, w)| Some((b, IntBytes::from_bytes(w)?)))
-            .or_else(|| Some((discriminants.get(scrut).copied()? as u128, width)))
+            .get(*scrut)
+            .copied()
+            .flatten()
+            .and_then(|(b, w)| Some((b, IntBytes::from_bytes(w)?)))
+            .or_else(|| {
+                let discr = discriminants
+                    .as_ref()
+                    .and_then(|d| d.get(*scrut).copied().flatten())?;
+                Some((discr as u128, width))
+            })
         else {
             continue;
         };

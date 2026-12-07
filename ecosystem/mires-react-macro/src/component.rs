@@ -837,7 +837,7 @@ fn emit_keyed_cached_body(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "zero-param component support codegen takes metadata and optimization plans"
 )]
@@ -1062,7 +1062,7 @@ fn emit_zero_param_support(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "props component support codegen takes metadata and optimization plans"
 )]
@@ -1243,7 +1243,7 @@ fn emit_props_support(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "component marker impl codegen takes builder, props, flatten, and SSR metadata"
 )]
@@ -2235,7 +2235,7 @@ mod tests {
         // Directly compile and exercise the exact struct/fn coexistence and builder typestate
         // pattern emitted by `#[component]`, including optional prop omission, `T`, `Some(T)`,
         // and `None`.
-        #[allow(
+        #[expect(
             non_snake_case,
             reason = "verifies PascalCase component function coexists with marker struct"
         )]
@@ -2243,10 +2243,6 @@ mod tests {
             (title, count)
         }
 
-        #[allow(
-            non_camel_case_types,
-            reason = "verifies marker struct in type namespace coexists with fn in value namespace"
-        )]
         struct Sample {}
         struct Missing {}
         struct Set<T>(T);

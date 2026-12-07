@@ -574,7 +574,7 @@ impl TaggedLane {
     }
 
     /// Iterates zipped `(slot_offset, may_hold_object)` sub-lane descriptors for this lane.
-    #[allow(
+    #[expect(
         dead_code,
         reason = "zipped TaggedLane sub-lane accessor prepared for lower/js/value.rs follow-up"
     )]
@@ -715,10 +715,6 @@ pub struct NonEmptyFields {
     pub rest: Vec<u32>,
 }
 
-#[allow(
-    clippy::len_without_is_empty,
-    reason = "NonEmptyFields always contains at least one field by construction"
-)]
 impl NonEmptyFields {
     /// Builds [`NonEmptyFields`] from a field-index vector, returning `None` if empty.
     pub fn from_vec(passed: Vec<u32>) -> Option<Self> {

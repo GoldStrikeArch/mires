@@ -1620,7 +1620,7 @@ fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
 }
 
 /// The tag key, re-exported for the constant tests.
-#[allow(dead_code, reason = "re-exported for constant lowering tests")]
+#[expect(dead_code, reason = "re-exported for constant lowering tests")]
 pub const TAG_KEY: &str = TAG;
 
 #[cfg(test)]

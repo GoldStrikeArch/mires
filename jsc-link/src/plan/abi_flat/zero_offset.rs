@@ -695,7 +695,7 @@ fn receiver_is_native_global_vec(body: &OffZeroBody<'_>, args: &[ValueId]) -> bo
         })
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "internal zero-offset body builder"
 )]

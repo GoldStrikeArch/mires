@@ -62,8 +62,8 @@
 //! * **Item names, at codegen time.** They carry the `$h` hash infix and are the link step's
 //!   business; the local pass sees them as free identifiers and merely refuses to reuse them.
 //! * **Fixed names** (`#[no_mangle]`, `#[export_name]`, an imported binding), at either pass.
-//!   `counter_clicked` is called from `demo/index.html` and `rust_entry` from `scripts/entry.js`;
-//!   renaming those would be renaming the program's public interface.
+//!   Exported entries such as `rust_entry` form the program's public interface and must keep their
+//!   declared spelling.
 //! * **`__rt`, the imported bindings and the JavaScript globals.** They are free identifiers in
 //!   every function that uses one, so the local pass already refuses to reuse their spellings;
 //!   `GLOBALS` and `IMPORT_PREFIX` additionally refuse them in functions that do *not*, which is

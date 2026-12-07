@@ -39,7 +39,7 @@ pub(crate) mod tx;
 pub(crate) mod type_id_fold;
 pub mod witness;
 
-#[allow(unused_imports, reason = "re-exported for optimizer unit tests")]
+#[expect(unused_imports, reason = "re-exported for optimizer unit tests")]
 pub use pipeline::{
     observed_carriers, optimize, optimize_for_inline_probe, optimize_for_probe,
     optimize_verified_for_inline_probe, optimize_verified_for_probe,

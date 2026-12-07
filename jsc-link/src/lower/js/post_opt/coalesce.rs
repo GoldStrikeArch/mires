@@ -847,12 +847,19 @@ pub(crate) fn recursive_function_names<'a>(
         .collect()
 }
 
+/// Minimum number of live uninitialized local candidates before running liveness-based
+/// register coalescing under [`CoalescePolicy::Speed`]. Keeps hot frames below V8 Ignition's
+/// 128-register `.Wide` operand cliff and JSC FTL's candidate cost ceiling while preserving
+/// strict `ValueBucket` separation.
+const SPEED_COALESCE_MIN_UNINIT_LOCALS: usize = 64;
+
 /// Policy governing liveness-based local slot coalescing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CoalescePolicy {
-    /// Speed-first (`release-speed` / default optimized): coalesce only large (`>= 400`) or
-    /// recursive (`>= 221`) frames and keep `ValueBucket`s separated to preserve V8
-    /// Smi/Double/Object monomorphism.
+    /// Speed-first (`release-speed` / default optimized): prune genuinely dead uninitialized
+    /// `let`s (`>= 1`) for every function, coalesce frames with `>= 64` live uninitialized
+    /// locals, and keep `ValueBucket`s strictly separated to preserve V8/JSC
+    /// Smi/Int32/Double/Object monomorphism.
     Speed { is_recursive: bool },
     /// Size-first (`release-size`): prune dead uninitialized `let`s (`>= 1`) and coalesce
     /// disjoint lifetimes (`>= 2`) across `ValueBucket`s to minimize local count and
@@ -865,22 +872,15 @@ impl CoalescePolicy {
     /// candidate collection / dead-decl pruning.
     pub(crate) const fn min_prefix_uninit(self) -> usize {
         match self {
-            Self::Speed { is_recursive: true } => 221,
-            Self::Speed {
-                is_recursive: false,
-            } => 400,
-            Self::Size => 1,
+            Self::Speed { .. } | Self::Size => 1,
         }
     }
 
-    const fn min_coalesce_candidates(self, self_recursive: bool) -> usize {
+    const fn min_coalesce_candidates(self) -> usize {
         match self {
             Self::Speed { is_recursive } => {
-                if is_recursive || self_recursive {
-                    221
-                } else {
-                    400
-                }
+                let _ = is_recursive;
+                SPEED_COALESCE_MIN_UNINIT_LOCALS
             }
             Self::Size => 2,
         }
@@ -902,23 +902,11 @@ impl CoalescePolicy {
 ///
 /// Returns `true` iff any local was coalesced or any dead uninitialized `let` was pruned.
 pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, policy: CoalescePolicy) -> bool {
-    let Stmt::FunctionDecl {
-        name, params, body, ..
-    } = decl
-    else {
+    let Stmt::FunctionDecl { params, body, .. } = decl else {
         return false;
     };
-    let self_recursive = matches!(
-        policy,
-        CoalescePolicy::Speed {
-            is_recursive: false
-        }
-    ) && body_calls_self(name, body);
-    let min_coalesce = policy.min_coalesce_candidates(self_recursive);
-    let min_prefix_uninit = match policy {
-        CoalescePolicy::Speed { .. } => min_coalesce,
-        CoalescePolicy::Size => 1,
-    };
+    let min_coalesce = policy.min_coalesce_candidates();
+    let min_prefix_uninit = policy.min_prefix_uninit();
     coalesce_disjoint_locals_inner(
         params,
         body,
@@ -928,6 +916,7 @@ pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, policy: CoalescePol
     )
 }
 
+#[cfg(test)]
 pub(super) fn body_calls_self(self_name: &str, stmts: &[Stmt]) -> bool {
     jsast::any_expr_in_stmts(stmts, |expr| {
         matches!(

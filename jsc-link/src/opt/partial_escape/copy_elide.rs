@@ -336,7 +336,7 @@ fn loc_strictly_before_consume(
 /// / `BorrowView` / `Unsize` envelopes, or direct Rust calls whose other `&mut` pointees cannot
 /// receive references and whose pointer-carrying results are dead on every path from
 /// `consume_loc`) that all execute strictly before `consume_loc`.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "CFG/def-use borrow-liveness check needs function, type table, reachability, ref cache, sites, and target"
 )]
@@ -539,7 +539,7 @@ fn is_dead_readonly_borrow_before(
 /// (with optional `extra_after_bb` that receives the transferred value, such as a target block
 /// for an edge transfer) has ZERO overlapping live uses of `src`'s ownership root `root` that can
 /// execute concurrently with or after `consume_loc` on the same dynamic definition of `root`.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "ownership-transfer predicate needs function, type table, CFG, reachability, ref cache, def-use, incoming edges, sites, freshness, and target"
 )]
@@ -768,7 +768,7 @@ fn is_exclusively_consumed_at(
 /// Computes the set of freshly-owned values (guaranteed unaliased with parameters/globals/cells/
 /// dereferenced heap pointers, and transferred with exclusive ownership across `Aggregate` and
 /// block-parameter boundaries).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "fresh-owned fixpoint takes function, type table, CFG, reachability, ref cache, def-use, incoming edges, and use sites"
 )]
@@ -1290,7 +1290,7 @@ fn resolve_place_key(func: &Func, du: &DefUse, v: ValueId, depth: u8) -> Option<
 /// is followed in the same block by an overwriting `StoreThrough(p2, new_val)` /
 /// `SetField(b, f, new_val)` of the exact same structural place (with `new_val` independent of
 /// `old`/`res` and no intervening memory writes).
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "same-block Option::take/mem::replace structural place matcher needs block coordinates and value ids"
 )]

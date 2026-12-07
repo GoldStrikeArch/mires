@@ -1958,7 +1958,7 @@ fn is_ascii_const(
 }
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "unit tests build multi-block JIR fixtures inline"
 )]

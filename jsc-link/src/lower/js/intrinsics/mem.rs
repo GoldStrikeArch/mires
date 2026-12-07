@@ -7,7 +7,7 @@ use mires_jsast::ptr;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::semantic::CastKind;
 use rcgjs_object::jir::types::{
-    AdtKind, IntRepr, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+    AdtKind, EnumRepr, FieldKey, IntRepr, PointerForm, RepresentationCandidate, TypeId, TypeKind,
 };
 
 use super::super::{decline, match_shim_member, pod_codec, shim_call, value, JsCx, Res};
@@ -21,12 +21,14 @@ const VTABLE_ALIGN_SLOT: f64 = 2.0;
 const RAW_EQ_ELEMENT: &str = "$e";
 const RAW_EQ_INDEX: &str = "$i";
 
-/// Direct field access pattern for `typed_swap_nonoverlapping` on a plain indirect struct/tuple.
+/// Direct field access pattern for `typed_swap_nonoverlapping` on a plain indirect struct/enum/tuple.
 enum BareSwapAccess {
     /// Named property keys on a plain JS object (`a.k`, `b.k`).
     Props(Vec<String>),
     /// Positional indices on a non-empty JS tuple array (`a[0]`, `b[0]`, ...).
     Indices(usize),
+    /// Shallow own-property swap via `Object.assign({}, a)` + `__rt.overwrite` for large enums (>12 keys).
+    Overwrite,
 }
 
 fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess> {
@@ -93,6 +95,62 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 keys.push(k);
             }
             Some(BareSwapAccess::Props(keys))
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } if desc.tag_key().is_none()
+            && matches!(
+                table.enum_repr(peeled),
+                Some(EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false })
+            ) =>
+        {
+            if let Some(payload_keys) = value::uniform_int_tag_keys(table, cx.interns, peeled) {
+                let mut keys = Vec::with_capacity(1 + payload_keys.len());
+                keys.push(value::TAG.to_owned());
+                keys.extend(payload_keys);
+                return Some(BareSwapAccess::Props(keys));
+            }
+            let mut keys: Vec<String> = vec![value::TAG.to_owned()];
+            let mut valid_keys = true;
+            for variant in variants {
+                for field in &variant.fields {
+                    if matches!(field.key, FieldKey::Transparent) {
+                        continue;
+                    }
+                    let Some(k) = value::key_name(cx.interns, field.key) else {
+                        valid_keys = false;
+                        break;
+                    };
+                    if k == "__proto__" || k == value::TAG {
+                        valid_keys = false;
+                        break;
+                    }
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                if !valid_keys {
+                    break;
+                }
+            }
+            if !valid_keys {
+                return None;
+            }
+            let is_int_tag_multi = matches!(
+                table.enum_repr(peeled),
+                Some(EnumRepr::IntTag { fieldless: false })
+            ) && variants.len() >= 2;
+            if !is_int_tag_multi
+                && keys.len() > 1
+                && keys.len() <= 1 + value::UNIFORM_INT_TAG_MAX_KEYS
+            {
+                Some(BareSwapAccess::Props(keys))
+            } else if keys.len() > 1 {
+                Some(BareSwapAccess::Overwrite)
+            } else {
+                None
+            }
         }
         TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 12 => {
             Some(BareSwapAccess::Indices(elems.len()))
@@ -331,7 +389,7 @@ pub(in super::super) fn direct_swap_bare_args(
 
 /// How an argument of `typed_swap_nonoverlapping` maps to its underlying bare JS object.
 enum BareSwapArg {
-    /// Already lowered as a bare JS object via `is_direct_ref_copy_cast`.
+    /// Already lowered as a bare JS object via `is_direct_ref_copy_cast` or `direct_swap_bare_args`.
     DirectArg,
     /// Inline pointer expression whose lowering may be `__rt.box(inner)`.
     InlineBox,
@@ -339,8 +397,355 @@ enum BareSwapArg {
     DirectSsaValue(ValueId),
     /// Non-boxed indirect local cell unmodified between its `RawView` and this swap.
     DirectCell(CellId),
-    /// Materialized `__rt.box(...)` slot local, safe to dereference via `slot.$b[slot.$o]`.
+    /// Inlined field-projected `RawView` walked directly via `walk_place` + `read_place` (zero slot).
+    DirectPlace(Root, Vec<Proj>),
+    /// Materialized `__rt.box(...)` / field slot local, safe to dereference via `slot.$b[slot.$o]`.
     BoxedSlotArg,
+}
+
+/// Validates a field-projected `RawView { root, path }` for bare-aggregate swap lowering.
+/// Returns `Some(has_pod_elem_risk)` when `path` is a safe `Deref`/`Downcast`/`Field` chain
+/// landing on `peeled` without crossing unions, SoA layouts, or unsafe raw byte derefs.
+fn validate_field_projected_raw_view(
+    cx: &JsCx<'_>,
+    cur: ValueId,
+    root: Root,
+    path: &[Proj],
+    peeled: TypeId,
+) -> Option<bool> {
+    if path.is_empty() || matches!(path, [Proj::Deref]) {
+        return None;
+    }
+    let has_field = path.iter().any(|p| matches!(p, Proj::Field { .. }));
+    if !has_field
+        || !path
+            .iter()
+            .all(|p| matches!(p, Proj::Deref | Proj::Downcast { .. } | Proj::Field { .. }))
+    {
+        return None;
+    }
+    let table = cx.table;
+    let to_ty = cx.ty_of(cur).ok()?;
+    let to_pt = value::pointee_of(table, to_ty)?;
+    if !value::is_raw(table, to_ty)
+        || table.crosses_transparent_union(to_pt)
+        || table.peeled(to_pt) != peeled
+    {
+        return None;
+    }
+    match root {
+        Root::Value(v) => {
+            if !both_baseline_for(cx, cur, v) {
+                return None;
+            }
+        }
+        Root::Cell(c) => {
+            if cx.cell_boxed(c)
+                || cx.is_unboxed_map_key_cell(c)
+                || cx
+                    .func
+                    .values
+                    .get(cur)
+                    .is_none_or(|d| d.carrier != Carrier::Baseline)
+            {
+                return None;
+            }
+        }
+    }
+    let mut ty = cx.func.root_ty(root)?;
+    let mut has_pod_elem_risk = false;
+    for proj in path {
+        if cx.soa_layout(ty).is_some() {
+            return None;
+        }
+        let step_peeled = table.peeled(ty);
+        if matches!(
+            value::kind(table, step_peeled),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. },
+                ..
+            })
+        ) {
+            return None;
+        }
+        match proj {
+            Proj::Deref => {
+                let pt = value::pointee_of(table, ty)?;
+                if cx.soa_layout(pt).is_some() || table.crosses_transparent_union(pt) {
+                    return None;
+                }
+                if value::is_raw(table, ty) {
+                    if cx.byte_views.raw_byte_derefs() || !table.is_indirect(table.peeled(pt)) {
+                        return None;
+                    }
+                } else if table.pointer_form(ty) != Some(PointerForm::Thin) {
+                    return None;
+                }
+                ty = pt;
+            }
+            Proj::Downcast { .. } => {}
+            Proj::Field { ty: field_ty, .. } => {
+                if table.is_indirect(ty)
+                    && pod_codec::classify_pod_elem_dag(table, cx.interns, ty, to_pt, true)
+                        .is_some_and(|(count, _)| count >= 2)
+                {
+                    has_pod_elem_risk = true;
+                }
+                if cx.soa_layout(*field_ty).is_some() {
+                    return None;
+                }
+                ty = *field_ty;
+            }
+            _ => return None,
+        }
+    }
+    if table.crosses_transparent_union(ty) || table.peeled(ty) != peeled {
+        return None;
+    }
+    Some(has_pod_elem_risk)
+}
+
+fn classify_bare_swap_arg_for(
+    cx: &mut JsCx<'_>,
+    val: ValueId,
+    peeled: TypeId,
+    swap_args: &[ValueId],
+) -> Option<BareSwapArg> {
+    if cx.is_direct_ref_copy_cast(val) || cx.is_direct_swap_bare_arg(val) {
+        return Some(BareSwapArg::DirectArg);
+    }
+    let table = cx.table;
+    let mut cur = val;
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(cur) {
+        let op = cx.def_of(cur)?;
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                v,
+                from,
+                to,
+            } => {
+                if !is_thin_ref_to_peeled_for(table, *from, *to, peeled)
+                    || !both_baseline_for(cx, cur, *v)
+                {
+                    return None;
+                }
+                return Some(if cx.is_inline(val) {
+                    BareSwapArg::InlineBox
+                } else if !cx.is_inline(*v) {
+                    BareSwapArg::DirectSsaValue(*v)
+                } else {
+                    BareSwapArg::BoxedSlotArg
+                });
+            }
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } if matches!(path.as_slice(), [Proj::Deref]) => {
+                let (from, to) = (cx.ty_of(*v).ok()?, cx.ty_of(cur).ok()?);
+                if !is_thin_ref_to_peeled_for(table, from, to, peeled)
+                    || !both_baseline_for(cx, cur, *v)
+                {
+                    return None;
+                }
+                return Some(if cx.is_inline(val) {
+                    BareSwapArg::InlineBox
+                } else if !cx.is_inline(*v) {
+                    BareSwapArg::DirectSsaValue(*v)
+                } else {
+                    BareSwapArg::BoxedSlotArg
+                });
+            }
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } if path.is_empty() => {
+                let (val_ty, to_ty) = (cx.ty_of(*v).ok()?, cx.ty_of(cur).ok()?);
+                let to_pt = value::pointee_of(table, to_ty)?;
+                if !value::is_raw(table, to_ty)
+                    || table.crosses_transparent_union(val_ty)
+                    || table.crosses_transparent_union(to_pt)
+                    || table.peeled(val_ty) != peeled
+                    || table.peeled(to_pt) != peeled
+                    || !both_baseline_for(cx, cur, *v)
+                {
+                    return None;
+                }
+                return Some(if cx.is_inline(val) {
+                    BareSwapArg::InlineBox
+                } else if !cx.is_inline(*v) {
+                    BareSwapArg::DirectSsaValue(*v)
+                } else {
+                    BareSwapArg::BoxedSlotArg
+                });
+            }
+            OpKind::RawView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            } if path.is_empty() => {
+                if cx.cell_boxed(*cell)
+                    || cx.is_unboxed_map_key_cell(*cell)
+                    || cx
+                        .func
+                        .values
+                        .get(cur)
+                        .is_none_or(|d| d.carrier != Carrier::Baseline)
+                {
+                    return None;
+                }
+                let cell_ty = cx.cell_ty(*cell).ok()?;
+                let to_ty = cx.ty_of(cur).ok()?;
+                let to_pt = value::pointee_of(table, to_ty)?;
+                if !value::is_raw(table, to_ty)
+                    || table.crosses_transparent_union(cell_ty)
+                    || table.crosses_transparent_union(to_pt)
+                    || table.peeled(cell_ty) != peeled
+                    || table.peeled(to_pt) != peeled
+                {
+                    return None;
+                }
+                return Some(if cx.is_inline(val) {
+                    BareSwapArg::InlineBox
+                } else if cell_unmodified_before_swap_for(cx, cur, *cell, swap_args) {
+                    BareSwapArg::DirectCell(*cell)
+                } else {
+                    BareSwapArg::BoxedSlotArg
+                });
+            }
+            OpKind::RawView { root, path, .. } => {
+                let has_pod_elem_risk =
+                    validate_field_projected_raw_view(cx, cur, *root, path, peeled)?;
+                if cx.is_inline(val) {
+                    return Some(BareSwapArg::DirectPlace(*root, path.clone()));
+                }
+                return (!has_pod_elem_risk).then_some(BareSwapArg::BoxedSlotArg);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn materialize_bare_swap_arg_for(
+    cx: &mut JsCx<'_>,
+    arg_val: ValueId,
+    kind: BareSwapArg,
+    stmts: &mut Vec<Stmt>,
+) -> Res<Expr> {
+    match kind {
+        BareSwapArg::DirectArg => cx.expr_of(arg_val),
+        BareSwapArg::DirectSsaValue(v) => cx.expr_of(v),
+        BareSwapArg::DirectCell(cell) => cx.cell_expr(cell),
+        BareSwapArg::DirectPlace(root, path) => {
+            let walk = cx.walk_place(&root, &path)?;
+            Ok(cx.read_place(&walk.place))
+        }
+        BareSwapArg::InlineBox => {
+            let expr = cx.expr_of(arg_val)?;
+            match unwrap_inline_rt_box(expr) {
+                Ok((prefix, inner)) => {
+                    stmts.extend(prefix.into_iter().map(jsast::expr_stmt));
+                    Ok(inner)
+                }
+                Err(slot) => {
+                    let slot = cx.bind_temp_if_needed(slot, stmts);
+                    Ok(ptr::slot_element(slot))
+                }
+            }
+        }
+        BareSwapArg::BoxedSlotArg => {
+            let slot = cx.expr_of(arg_val)?;
+            let slot = cx.bind_temp_if_needed(slot, stmts);
+            Ok(ptr::slot_element(slot))
+        }
+    }
+}
+
+/// Lowers `typed_swap_nonoverlapping::<T>(x, y)` on plain indirect structs/enums/tuples directly
+/// BEFORE operand materialization so inlined field-projected `RawView`s and `__rt.box(...)`
+/// expressions are bypassed cleanly without emitting throwaway slot temporaries in `prelude`.
+pub(super) fn try_lower_bare_swap(
+    cx: &mut JsCx<'_>,
+    pointee: TypeId,
+    args: &[ValueId],
+) -> Res<Option<Vec<Stmt>>> {
+    if !cx.opts.is_optimized() || args.len() < 2 {
+        return Ok(None);
+    }
+    let Some(access) = bare_swap_access_for(cx, pointee) else {
+        return Ok(None);
+    };
+    let peeled = cx.table.peeled(pointee);
+    let Some(x_kind) = classify_bare_swap_arg_for(cx, args[0], peeled, args) else {
+        return Ok(None);
+    };
+    let Some(y_kind) = classify_bare_swap_arg_for(cx, args[1], peeled, args) else {
+        return Ok(None);
+    };
+    let mut stmts = Vec::new();
+    let a_expr = materialize_bare_swap_arg_for(cx, args[0], x_kind, &mut stmts)?;
+    let a = cx.bind_temp_if_needed(a_expr, &mut stmts);
+    let b_expr = materialize_bare_swap_arg_for(cx, args[1], y_kind, &mut stmts)?;
+    let b = cx.bind_temp_if_needed(b_expr, &mut stmts);
+    match access {
+        BareSwapAccess::Props(keys) => {
+            let tmp = cx.alloc_temp();
+            for key in keys {
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(tmp.clone()),
+                    jsast::member(a.clone(), key.clone()),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(a.clone(), key.clone()),
+                    jsast::member(b.clone(), key.clone()),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(b.clone(), key),
+                    jsast::id(tmp.clone()),
+                ));
+            }
+        }
+        BareSwapAccess::Indices(len) => {
+            let tmp = cx.alloc_temp();
+            for idx in 0..len {
+                let k = jsast::num(idx as f64);
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(tmp.clone()),
+                    jsast::index(a.clone(), k.clone()),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(a.clone(), k.clone()),
+                    jsast::index(b.clone(), k.clone()),
+                ));
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(b.clone(), k),
+                    jsast::id(tmp.clone()),
+                ));
+            }
+        }
+        BareSwapAccess::Overwrite => {
+            let (saved_bind, saved) = cx.temp(jsast::method_call(
+                jsast::id("Object"),
+                "assign",
+                vec![jsast::object(Vec::new()), a.clone()],
+            ));
+            stmts.push(saved_bind);
+            stmts.push(jsast::expr_stmt(shim_call(
+                ShimHelper::Overwrite,
+                vec![a, b.clone()],
+            )));
+            stmts.push(jsast::expr_stmt(shim_call(
+                ShimHelper::Overwrite,
+                vec![b, saved],
+            )));
+        }
+    }
+    Ok(Some(stmts))
 }
 
 /// Peels any leading `Expr::Seq` and unwraps a tail `__rt.box(inner)` call into `(prefix, inner)`.
@@ -809,9 +1214,6 @@ impl Intrinsic<'_, '_> {
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.
     fn typed_swap(&mut self) -> Res<Outcome> {
         let pointee = self.type_at(0)?;
-        if let Some(stmts) = self.try_direct_bare_aggregate_swap(pointee)? {
-            return Ok(Outcome::Done(stmts));
-        }
         let x_direct = self
             .args
             .first()
@@ -862,230 +1264,6 @@ impl Intrinsic<'_, '_> {
         Ok(Outcome::Done(statements))
     }
 
-    /// Lowers `typed_swap_nonoverlapping::<T>(x, y)` on plain indirect structs/tuples directly to
-    /// field-by-field swaps when both pointers provably name bare indirect aggregate objects
-    /// (bypassing temporary clone object allocations, `__rt._put`/`__rt._put_tracked`, and
-    /// `__rt.overwrite` while preserving both object identities).
-    fn try_direct_bare_aggregate_swap(&mut self, pointee: TypeId) -> Res<Option<Vec<Stmt>>> {
-        if !self.cx.opts.is_optimized() || self.args.len() < 2 {
-            return Ok(None);
-        }
-        let Some(access) = self.bare_swap_access(pointee) else {
-            return Ok(None);
-        };
-        let peeled = self.cx.table.peeled(pointee);
-        let Some(x_kind) = self.classify_bare_swap_arg(self.args[0], peeled) else {
-            return Ok(None);
-        };
-        let Some(y_kind) = self.classify_bare_swap_arg(self.args[1], peeled) else {
-            return Ok(None);
-        };
-        let mut stmts = Vec::new();
-        let a_expr = self.materialize_bare_swap_arg(0, x_kind, &mut stmts)?;
-        let b_expr = self.materialize_bare_swap_arg(1, y_kind, &mut stmts)?;
-        let a = self.cx.bind_temp_if_needed(a_expr, &mut stmts);
-        let b = self.cx.bind_temp_if_needed(b_expr, &mut stmts);
-        let tmp = self.cx.alloc_temp();
-        match access {
-            BareSwapAccess::Props(keys) => {
-                for key in keys {
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(tmp.clone()),
-                        jsast::member(a.clone(), key.clone()),
-                    ));
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(a.clone(), key.clone()),
-                        jsast::member(b.clone(), key.clone()),
-                    ));
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::member(b.clone(), key),
-                        jsast::id(tmp.clone()),
-                    ));
-                }
-            }
-            BareSwapAccess::Indices(len) => {
-                for idx in 0..len {
-                    let k = jsast::num(idx as f64);
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::ident(tmp.clone()),
-                        jsast::index(a.clone(), k.clone()),
-                    ));
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::index(a.clone(), k.clone()),
-                        jsast::index(b.clone(), k.clone()),
-                    ));
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::index(b.clone(), k),
-                        jsast::id(tmp.clone()),
-                    ));
-                }
-            }
-        }
-        Ok(Some(stmts))
-    }
-
-    fn bare_swap_access(&self, pointee: TypeId) -> Option<BareSwapAccess> {
-        bare_swap_access_for(self.cx, pointee)
-    }
-
-    fn classify_bare_swap_arg(&mut self, val: ValueId, peeled: TypeId) -> Option<BareSwapArg> {
-        if self.cx.is_direct_ref_copy_cast(val) || self.cx.is_direct_swap_bare_arg(val) {
-            return Some(BareSwapArg::DirectArg);
-        }
-        let table = self.cx.table;
-        let mut cur = val;
-        let mut seen = std::collections::BTreeSet::new();
-        while seen.insert(cur) {
-            let op = self.cx.def_of(cur)?;
-            match &op.kind {
-                OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
-                OpKind::Cast {
-                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
-                    v,
-                    from,
-                    to,
-                } => {
-                    if !self.is_thin_ref_to_peeled(*from, *to, peeled)
-                        || !self.both_baseline(cur, *v)
-                    {
-                        return None;
-                    }
-                    return Some(if self.cx.is_inline(val) {
-                        BareSwapArg::InlineBox
-                    } else if !self.cx.is_inline(*v) {
-                        BareSwapArg::DirectSsaValue(*v)
-                    } else {
-                        BareSwapArg::BoxedSlotArg
-                    });
-                }
-                OpKind::RawView {
-                    root: Root::Value(v),
-                    path,
-                    ..
-                } if matches!(path.as_slice(), [Proj::Deref]) => {
-                    let (from, to) = (self.cx.ty_of(*v).ok()?, self.cx.ty_of(cur).ok()?);
-                    if !self.is_thin_ref_to_peeled(from, to, peeled) || !self.both_baseline(cur, *v)
-                    {
-                        return None;
-                    }
-                    return Some(if self.cx.is_inline(val) {
-                        BareSwapArg::InlineBox
-                    } else if !self.cx.is_inline(*v) {
-                        BareSwapArg::DirectSsaValue(*v)
-                    } else {
-                        BareSwapArg::BoxedSlotArg
-                    });
-                }
-                OpKind::RawView {
-                    root: Root::Value(v),
-                    path,
-                    ..
-                } if path.is_empty() => {
-                    let (val_ty, to_ty) = (self.cx.ty_of(*v).ok()?, self.cx.ty_of(cur).ok()?);
-                    let to_pt = value::pointee_of(table, to_ty)?;
-                    if !value::is_raw(table, to_ty)
-                        || table.crosses_transparent_union(val_ty)
-                        || table.crosses_transparent_union(to_pt)
-                        || table.peeled(val_ty) != peeled
-                        || table.peeled(to_pt) != peeled
-                        || !self.both_baseline(cur, *v)
-                    {
-                        return None;
-                    }
-                    return Some(if self.cx.is_inline(val) {
-                        BareSwapArg::InlineBox
-                    } else if !self.cx.is_inline(*v) {
-                        BareSwapArg::DirectSsaValue(*v)
-                    } else {
-                        BareSwapArg::BoxedSlotArg
-                    });
-                }
-                OpKind::RawView {
-                    root: Root::Cell(cell),
-                    path,
-                    ..
-                } if path.is_empty() => {
-                    if self.cx.cell_boxed(*cell)
-                        || self.cx.is_unboxed_map_key_cell(*cell)
-                        || self
-                            .cx
-                            .func
-                            .values
-                            .get(cur)
-                            .is_none_or(|d| d.carrier != Carrier::Baseline)
-                    {
-                        return None;
-                    }
-                    let cell_ty = self.cx.cell_ty(*cell).ok()?;
-                    let to_ty = self.cx.ty_of(cur).ok()?;
-                    let to_pt = value::pointee_of(table, to_ty)?;
-                    if !value::is_raw(table, to_ty)
-                        || table.crosses_transparent_union(cell_ty)
-                        || table.crosses_transparent_union(to_pt)
-                        || table.peeled(cell_ty) != peeled
-                        || table.peeled(to_pt) != peeled
-                    {
-                        return None;
-                    }
-                    return Some(if self.cx.is_inline(val) {
-                        BareSwapArg::InlineBox
-                    } else if self.cell_unmodified_before_swap(cur, *cell) {
-                        BareSwapArg::DirectCell(*cell)
-                    } else {
-                        BareSwapArg::BoxedSlotArg
-                    });
-                }
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    fn is_thin_ref_to_peeled(&self, from: TypeId, to: TypeId, peeled: TypeId) -> bool {
-        is_thin_ref_to_peeled_for(self.cx.table, from, to, peeled)
-    }
-
-    fn both_baseline(&self, a: ValueId, b: ValueId) -> bool {
-        both_baseline_for(self.cx, a, b)
-    }
-
-    /// True when `def_val` and this `typed_swap_nonoverlapping` op lie in the same block with no
-    /// intervening `CellStore` to `cell` (and no duplicate identical swap in that block).
-    fn cell_unmodified_before_swap(&self, def_val: ValueId, cell: CellId) -> bool {
-        cell_unmodified_before_swap_for(self.cx, def_val, cell, self.args)
-    }
-
-    fn materialize_bare_swap_arg(
-        &mut self,
-        index: usize,
-        kind: BareSwapArg,
-        stmts: &mut Vec<Stmt>,
-    ) -> Res<Expr> {
-        match kind {
-            BareSwapArg::DirectArg => self.arg(index),
-            BareSwapArg::DirectSsaValue(v) => self.cx.expr_of(v),
-            BareSwapArg::DirectCell(cell) => self.cx.cell_expr(cell),
-            BareSwapArg::InlineBox => {
-                let expr = self.arg(index)?;
-                match unwrap_inline_rt_box(expr) {
-                    Ok((prefix, inner)) => {
-                        stmts.extend(prefix.into_iter().map(jsast::expr_stmt));
-                        Ok(inner)
-                    }
-                    Err(slot) => {
-                        let slot = self.cx.bind_temp_if_needed(slot, stmts);
-                        Ok(ptr::slot_element(slot))
-                    }
-                }
-            }
-            BareSwapArg::BoxedSlotArg => {
-                let slot = self.arg(index)?;
-                let slot = self.cx.bind_temp_if_needed(slot, stmts);
-                Ok(ptr::slot_element(slot))
-            }
-        }
-    }
-
     /// `compare_bytes(a, b, count)`: lexicographic byte comparison with a Tier-A `Uint8Array`
     /// inline fast path when raw byte views and non-Rc raw allocations are absent.
     fn compare_bytes(&mut self) -> Res<Outcome> {
@@ -1098,7 +1276,7 @@ impl Intrinsic<'_, '_> {
         let heap = self.cx.heap();
         if !(self.cx.opts.is_optimized()
             && self.cx.opts.link.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
-            && heap.typed_heap_enabled
+            && heap.is_unregistered_typed_heap()
             && !heap.non_rc_raw_alloc_reachable
             && !self.cx.byte_views.raw_byte_derefs())
         {

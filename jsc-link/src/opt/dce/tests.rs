@@ -18,7 +18,12 @@ use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind
 use crate::jir::{OriginId, StrId};
 
 fn split_payload_merges(func: &mut Func, table: &TypeTable) -> bool {
-    super::jump_thread::split_payload_merges(func, table, &mut CfgCache::new())
+    super::jump_thread::split_payload_merges(
+        func,
+        table,
+        &mut CfgCache::new(),
+        &mut RoundCache::new(),
+    )
 }
 
 fn fold_signed_lt_step_overflow(func: &mut Func, table: &TypeTable) -> bool {
@@ -26,7 +31,13 @@ fn fold_signed_lt_step_overflow(func: &mut Func, table: &TypeTable) -> bool {
 }
 
 fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> bool {
-    super::jump_thread::thread_one_merge(func, table, witnesses, &mut CfgCache::new())
+    super::jump_thread::thread_one_merge(
+        func,
+        table,
+        witnesses,
+        &mut CfgCache::new(),
+        &mut RoundCache::new(),
+    )
 }
 
 const I32: TypeId = TypeId(1);
@@ -3691,6 +3702,7 @@ fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
         &mut func,
         &tbl,
         &mut witnesses,
+        &mut RoundCache::new(),
     )));
     assert!(cfg.get_cached().is_none());
     assert_eq!(cfg.doms(&func).rpo.len(), 2);
@@ -3868,7 +3880,7 @@ mod corpus {
     }
 
     /// `None` when the two runs agree, `Some(None)` when the comparison says nothing.
-    #[allow(
+    #[expect(
         clippy::option_option,
         reason = "distinguishes agreement (None), inconclusive (Some(None)), and divergence (Some(Some(_)))"
     )]
@@ -4006,7 +4018,11 @@ fn aligned_ptr_bitand_folds_only_below_alignment() {
     b.terminate(entry, RTerm::Return(Some(sum)));
     let mut func = b.finish();
 
-    assert!(const_fold::fold_bitand_and_aligned_ptrs(&mut func, &types));
+    assert!(const_fold::fold_bitand_and_aligned_ptrs(
+        &mut func,
+        &types,
+        &mut RoundCache::new(),
+    ));
     let low_op = func.blocks[entry]
         .plain_ops
         .iter()
@@ -4227,7 +4243,11 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
     func.verify(&types).expect("fixture verifies");
 
     assert!(const_fold::fold_const_ref_derefs(&mut func, &types));
-    assert!(const_fold::fold_constant_discriminants(&mut func, &types));
+    assert!(const_fold::fold_constant_discriminants(
+        &mut func,
+        &types,
+        &mut RoundCache::new(),
+    ));
     func.verify(&types).expect("folded IR verifies");
 
     let inner_discr_op = func.blocks[entry]
@@ -4842,4 +4862,69 @@ fn const_fold_projects_const_arrays_slices_and_non_ptr_variants() {
             "SetField-mutated constant struct/enum must NOT fold back to initial value 64"
         );
     }
+}
+
+#[test]
+fn worklist_dead_op_sweep_cascades_deep_value_and_cell_chains_in_one_call() {
+    let tbl = table();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+
+    // Dead cell chain: CellAlloc -> CellStore(deep_chain) -> unused CellLoad.
+    let dead_cell = b.cell(I32, false, NO_ORIGIN);
+    b.effect(entry, OpKind::CellAlloc(dead_cell), NO_ORIGIN);
+    let mut cur = b.op(entry, constant(1), I32, NO_ORIGIN);
+    for _ in 0..32 {
+        cur = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cur,
+                r: cur,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+    }
+    b.effect(
+        entry,
+        OpKind::CellStore {
+            cell: dead_cell,
+            v: cur,
+        },
+        NO_ORIGIN,
+    );
+    let _unused_load = b.op(entry, OpKind::CellLoad(dead_cell), I32, NO_ORIGIN);
+
+    // Dead Nop call whose operand should also cascade.
+    let nop_arg = b.op(entry, constant(99), I32, NO_ORIGIN);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![nop_arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        NO_ORIGIN,
+    );
+
+    // Live return value stays intact.
+    let ret = b.op(entry, constant(7), I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Return(Some(ret)));
+    let mut func = finished(b);
+    func.verify(&tbl).expect("initial IR verifies");
+
+    assert!(cleanup::remove_dead_ops(&mut func, None));
+    cleanup::compact_values(&mut func);
+    func.verify(&tbl).expect("swept IR verifies");
+    assert_eq!(func.blocks[entry].plain_ops.len(), 1);
+    assert!(matches!(
+        func.blocks[entry].plain_ops[0].kind,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 })
+    ));
+    assert_eq!(func.values.len(), 1);
+    // Second sweep is a clean no-op.
+    assert!(!cleanup::remove_dead_ops(&mut func, None));
 }

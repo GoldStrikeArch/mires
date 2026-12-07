@@ -379,10 +379,6 @@ fn log_disqualify(
 
 /// Whole-type planner entry point for `Box<T, Global>` drop elision and native JS `Map` / `Set`
 /// lowering (`BTreeMap` with ordered iterators, `StdHashMap`, `StdHashSet`, `HostHashMap`).
-#[allow(
-    clippy::too_many_lines,
-    reason = "top-level whole-type native container planner coordinating helper resolution, fixpoint, and commit"
-)]
 pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -763,10 +759,6 @@ fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
             || path.contains("boxed::Box::pin"))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "single dispatch table classifying methods across BTreeMap, StdHashMap, StdHashSet, and HostHashMap"
-)]
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
@@ -1422,10 +1414,6 @@ fn user_reachable_excluding_maps<F: std::borrow::Borrow<Func>>(
     seen
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "vtable audit checks reachable items, funcs, heap hooks, and active maps"
-)]
 fn item_is_audited_callable<F>(
     target_str: &str,
     table: &BTreeMap<JsName, LinkItem>,
@@ -1453,7 +1441,7 @@ fn item_is_audited_callable<F>(
     funcs.get(target).is_some_and(Result::is_ok)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "recursive vtable verification walks supertrait vtables within reachable items"
 )]
@@ -2154,7 +2142,7 @@ fn ptr_or_non_null_pointee(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "formatter validation checks link table, core crate id, pointee type, and audited status"
 )]
@@ -2239,7 +2227,7 @@ fn formatter_is_audited_fn(
 /// True when `root_val` (a raw pointer derived from `&T` for indirect `T`) ONLY flows into
 /// `core::fmt::rt::ArgumentType::Placeholder { value, formatter }` paired with an audited
 /// concrete formatter `FnDef` (e.g. `format!("{val:?}")`), never escaping or being dereferenced.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "escape analysis needs link table, func, type table, interns, uses, defs, and callable audit"
 )]
@@ -2349,7 +2337,7 @@ fn raw_ptr_only_feeds_safe_typed_swap(
     })
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single whole-function audit pass checking every op/terminator use of candidate collections"
@@ -3437,7 +3425,7 @@ fn map_has_owned_string_key(
     false
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "collection validation reads linker tables, iterator drop glues, audit flags, and repr context"
 )]

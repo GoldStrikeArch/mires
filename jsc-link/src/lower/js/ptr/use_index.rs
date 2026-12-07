@@ -82,8 +82,7 @@ impl<'a> JsCx<'a> {
         }
         let direct_ref_copy_eligible = {
             let heap = env.heap();
-            heap.typed_heap_enabled
-                && !heap.non_rc_raw_alloc_reachable
+            heap.is_unregistered_typed_heap()
                 && !env.byte_views.raw_byte_derefs()
                 && env.byte_views.elide_scale_scalar()
         };
@@ -142,6 +141,7 @@ pub(in super::super) struct PtrUseIndex {
     pub(super) chunk_slices_windowed: BTreeMap<(TypeId, TypeId), bool>,
     pub(super) chunk_slice_val_windowed: BTreeMap<ValueId, bool>,
     pub(super) array_refs_identity_free: BTreeMap<TypeId, bool>,
+    pub(super) array_ref_val_identity_free: BTreeMap<ValueId, bool>,
 }
 
 impl PtrUseIndex {
@@ -163,9 +163,9 @@ impl PtrUseIndex {
                     block: blk_idx,
                     op_idx: op_idx as u32,
                 };
-                for used in op.kind.uses() {
+                op.kind.for_each_use(|used| {
                     uses[used].push(StoredUseSite::Op(loc));
-                }
+                });
                 let Some(res) = op.result else { continue };
                 match &op.kind {
                     OpKind::Cast {
@@ -206,6 +206,21 @@ impl PtrUseIndex {
                     }
                     OpKind::Intrinsic { name, .. }
                         if interns.str(*name) == Some("aggregate_raw_ptr") =>
+                    {
+                        if let Some(p) = value::pointee_of(table, func.values[res].ty) {
+                            slice_ctors.entry(table.peeled(p)).or_default().push(res);
+                        }
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant: 0,
+                        active_field: None,
+                        fields,
+                    } if fields.len() == 2
+                        && matches!(
+                            value::kind(table, table.peeled(*ty)),
+                            Some(TypeKind::RawPointer { .. })
+                        ) =>
                     {
                         if let Some(p) = value::pointee_of(table, func.values[res].ty) {
                             slice_ctors.entry(table.peeled(p)).or_default().push(res);
@@ -256,6 +271,7 @@ impl PtrUseIndex {
             chunk_slices_windowed: BTreeMap::new(),
             chunk_slice_val_windowed: BTreeMap::new(),
             array_refs_identity_free: BTreeMap::new(),
+            array_ref_val_identity_free: BTreeMap::new(),
         }
     }
 

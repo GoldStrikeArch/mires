@@ -809,7 +809,7 @@ fn rename_const_refs_in_decl(decl: &mut Stmt, redirects: &BTreeMap<String, Strin
 /// Respects export boundaries (`!linkage.is_exported()`), source-ordered items (`order.is_none()`),
 /// static dependencies, direct mutations, raw-JS tokens, non-lowered baseline references, and
 /// lexical shadowing. Returns `(deduped_any, surviving_indices)` for [`seed_table_dedup`].
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "whole-program const dedup reads table, lowered items, live sets, mutations, and exclusions"
 )]

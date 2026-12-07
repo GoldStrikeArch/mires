@@ -221,6 +221,28 @@ pub struct DirectInlinePrelude {
     pub member_idents: BTreeMap<String, String>,
 }
 
+/// Symbol property definition mode for `_boxes` and `_offset0_of` runtime tables.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BoxSymMode {
+    /// Define non-enumerable symbol properties via `Object.defineProperty` so boxed aggregates
+    /// stay invisible to `Object.assign`, `{ ...obj }`, and `assert.deepStrictEqual`.
+    #[default]
+    NonEnumerable,
+    /// Assign symbol properties directly (`k[_sym] = v`) inside strict mode with `WeakMap`
+    /// fallback for frozen/sealed/non-extensible objects (~28x faster when no identity-exported
+    /// aggregate can be boxed).
+    FastDirect,
+}
+
+/// Code-generation and specialization options for emitted runtime shims.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RuntimeBundleOptions {
+    /// Strip comments, mangle internal bindings, prune dead branches, and minify whitespace.
+    pub minify: bool,
+    /// Symbol property definition mode for `_boxes` and `_offset0_of`.
+    pub box_sym_mode: BoxSymMode,
+}
+
 /// Options controlling manifest-driven runtime emission (`--emit-runtime`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EmitRuntimeOptions {
@@ -238,7 +260,23 @@ pub fn try_emit_minimal_shim(
     format: RuntimeFormat,
     minify: bool,
 ) -> Result<String, RuntimeEmitError> {
-    bundle::emit_minimal_shim_from(runtime_shim::shim(), direct, format, minify)
+    try_emit_minimal_shim_with_options(
+        direct,
+        format,
+        RuntimeBundleOptions {
+            minify,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+}
+
+/// Typed variant of [`emit_minimal_shim_with_options`] returning [`RuntimeEmitError`].
+pub fn try_emit_minimal_shim_with_options(
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+) -> Result<String, RuntimeEmitError> {
+    bundle::emit_minimal_shim_from_with_options(runtime_shim::shim(), direct, format, options)
         .map(|emitted| emitted.source)
 }
 
@@ -262,12 +300,36 @@ pub fn emit_minimal_shim_with_minify(
     try_emit_minimal_shim(direct, format, minify).map_err(|err| err.to_string())
 }
 
+/// Like [`emit_minimal_shim`], with explicit [`RuntimeBundleOptions`] (minification and
+/// [`BoxSymMode`]).
+pub fn emit_minimal_shim_with_options(
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+) -> Result<String, String> {
+    try_emit_minimal_shim_with_options(direct, format, options).map_err(|err| err.to_string())
+}
+
 /// Typed variant of [`emit_inline_direct_prelude`] returning [`RuntimeEmitError`].
 pub fn try_emit_inline_direct_prelude(
     direct: &BTreeSet<String>,
     forbidden_idents: &HashSet<String>,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
-    bundle::emit_inline_direct_prelude_from(runtime_shim::shim(), direct, forbidden_idents)
+    try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, BoxSymMode::NonEnumerable)
+}
+
+/// Typed variant of [`emit_inline_direct_prelude_with_box_sym`] returning [`RuntimeEmitError`].
+pub fn try_emit_inline_direct_prelude_with_box_sym(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &HashSet<String>,
+    box_sym_mode: BoxSymMode,
+) -> Result<DirectInlinePrelude, RuntimeEmitError> {
+    bundle::emit_inline_direct_prelude_from_with_box_sym(
+        runtime_shim::shim(),
+        direct,
+        forbidden_idents,
+        box_sym_mode,
+    )
 }
 
 /// Emits a minified inline prelude with direct lexical runtime bindings (omitting
@@ -280,10 +342,26 @@ pub fn emit_inline_direct_prelude(
     try_emit_inline_direct_prelude(direct, forbidden_idents).map_err(|err| err.to_string())
 }
 
+/// Like [`emit_inline_direct_prelude`], with an explicit [`BoxSymMode`] toggle for `_boxes` and
+/// `_offset0_of`.
+pub fn emit_inline_direct_prelude_with_box_sym(
+    direct: &BTreeSet<String>,
+    forbidden_idents: &HashSet<String>,
+    box_sym_mode: BoxSymMode,
+) -> Result<DirectInlinePrelude, String> {
+    try_emit_inline_direct_prelude_with_box_sym(direct, forbidden_idents, box_sym_mode)
+        .map_err(|err| err.to_string())
+}
+
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
 /// or a plain script (`module == false`).
 pub fn emit_full_shim(module: bool) -> String {
-    bundle::emit_full_shim_from(runtime_shim::shim(), module, false).source
+    emit_full_shim_with_options(module, RuntimeBundleOptions::default())
+}
+
+/// Emits every member of the bundled `runtime/shim.js` with explicit [`RuntimeBundleOptions`].
+pub fn emit_full_shim_with_options(module: bool, options: RuntimeBundleOptions) -> String {
+    bundle::emit_full_shim_from_with_options(runtime_shim::shim(), module, options).source
 }
 
 /// Pure-Rust equivalent of `scripts/minimal-shim.mjs --manifest <manifest.json> <out.js>`.

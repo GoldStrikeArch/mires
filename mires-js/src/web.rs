@@ -34,7 +34,6 @@ use crate::{js_bindings, HostHandle, HostValue, JsString, JsValue};
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct JsUint8Array {
-    #[allow(dead_code, reason = "opaque host handle lowered by backend")]
     handle: HostHandle,
 }
 
@@ -189,7 +188,7 @@ impl TryFrom<JsValue> for JsUint8Array {
 /// target contract.
 #[derive(Clone, Copy, Debug)]
 pub struct TypedArrayBase64 {
-    #[allow(
+    #[expect(
         dead_code,
         reason = "private zero-sized field prevents external struct construction"
     )]
@@ -251,7 +250,6 @@ macro_rules! compression_stream_type {
         #[repr(transparent)]
         #[derive(Clone, Copy)]
         pub struct $name {
-            #[allow(dead_code, reason = "opaque host handle lowered by backend")]
             handle: HostHandle,
         }
 
@@ -344,7 +342,7 @@ compression_stream_type! {
 /// ```
 #[derive(Clone, Copy, Debug)]
 pub struct CompressionStreams {
-    #[allow(
+    #[expect(
         dead_code,
         reason = "private zero-sized field prevents external struct construction"
     )]

@@ -1,0 +1,572 @@
+//! Call-site discovery and eligibility filtering inside one caller [`Func`].
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use crate::item::JsName;
+use crate::jir::interns::Interns;
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{Func, OpKind, RAssertMessage, RBlockId, RCallee, RTerm, ValueId};
+use crate::jir::semantic::CallSemantic;
+
+use super::cost::CostPolicy;
+use super::driver::{CallSiteAbi, SiteLookup};
+use super::eligibility::{
+    callee_has_host_boundary, callee_has_only_noop_invokes, callee_invoke_safe,
+    callee_retargets_collide, count_direct_sites, count_item_refs, directly_calls_self,
+    has_non_baseline_carrier, is_const_char_arg, is_core_encode_utf8_const_link_name,
+    is_core_ptr_swap_nonoverlapping_link_name, is_core_slice_cmp_link_name,
+    is_core_slice_reverse_link_name, is_core_slice_revswap_link_name, is_direct_alloc_call,
+    is_host_boundary_op, is_protected_primitive_slice_cmp, is_ta_vec_resize_receiver,
+    location_param_fields, unused_caller_location,
+};
+use super::remap::{InternsPool, Metadata};
+use super::{is_pre_repr_protected_map_callee, InlineConfig, InlineDecline, InlineStats, Site};
+
+/// Read-only site-collection context shared by [`InlineCx`] (serial pre-step) and
+/// [`CallerWorker`] (silent re-collection for multi-site sole-caller batching).
+pub(super) struct SiteCollector<'a> {
+    pub(super) config: &'a InlineConfig<'a>,
+    pub(super) policy: CostPolicy,
+    pub(super) pool: &'a InternsPool,
+    pub(super) recursive: &'a HashSet<JsName>,
+    pub(super) base_mutual_callees: &'a BTreeSet<JsName>,
+    pub(super) local_mutual_callees: &'a [JsName],
+}
+
+impl SiteCollector<'_> {
+    pub(super) const fn is_speed(&self) -> bool {
+        self.policy.is_speed()
+    }
+
+    pub(super) fn is_mutual_callee_inlined(&self, callee: &JsName) -> bool {
+        self.base_mutual_callees.contains(callee) || self.local_mutual_callees.contains(callee)
+    }
+
+    /// The candidate call sites of one caller, in block-and-op order.
+    pub(super) fn collect_sites(
+        &self,
+        caller: &JsName,
+        func: &Func,
+        caller_metadata: &Metadata<'_>,
+        lookup: SiteLookup<'_, '_>,
+        mut stats: Option<&mut InlineStats>,
+    ) -> Vec<Site> {
+        let caller_interns = self.pool.interns_of(caller_metadata);
+        let cx = CollectSiteCx {
+            caller,
+            func,
+            caller_metadata,
+            caller_interns,
+            lookup,
+            caller_retargets: self.config.call_retargets.and_then(|map| map.get(caller)),
+            direct_site_counts: if self.is_speed() {
+                count_direct_sites(func, caller_interns)
+            } else {
+                BTreeMap::new()
+            },
+        };
+        let mut sites = Vec::new();
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            for op_index in 0..block.op_count() {
+                match self.evaluate_call_site(&cx, block_id, op_index) {
+                    Some(Ok(site)) => sites.push(site),
+                    Some(Err(reason)) => {
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.decline(reason);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        sites
+    }
+
+    /// Evaluates one op in `cx.func` as a candidate inline call site.
+    ///
+    /// Returns `None` for non-direct-call ops (or unresolved link names) that do not record an
+    /// inline decline, `Some(Err(reason))` for declined direct call sites, and `Some(Ok(site))`
+    /// for accepted candidates.
+    pub(super) fn evaluate_call_site(
+        &self,
+        cx: &CollectSiteCx<'_, '_>,
+        block_id: RBlockId,
+        op_index: usize,
+    ) -> Option<Result<Site, InlineDecline>> {
+        let speed = self.is_speed();
+        let block = &cx.func.blocks[block_id];
+        let op = block.op(op_index)?;
+        let OpKind::Call {
+            callee: RCallee::Direct { item, link_name },
+            args,
+            track_caller,
+            semantic,
+        } = &op.kind
+        else {
+            return None;
+        };
+        if cx
+            .caller_retargets
+            .is_some_and(|retargets| retargets.contains_key(item))
+        {
+            return Some(Err(InlineDecline::ReprRetarget));
+        }
+        let is_invoke = block.is_invoke_op(op_index);
+        if is_invoke {
+            let unwind_uses_result = matches!(
+                &block.term,
+                RTerm::Invoke { unwind, .. }
+                    if op.result.is_some_and(|r| unwind.args.contains(&r))
+            );
+            if !speed || unwind_uses_result {
+                return Some(Err(InlineDecline::ExceptionalControlFlow));
+            }
+        }
+        if !self.call_semantic_allowed(cx.func, cx.caller_interns, semantic, args)
+            || semantic.is_host()
+        {
+            return Some(Err(InlineDecline::SemanticBoundary));
+        }
+        let name = cx.caller_interns.str(*link_name)?;
+        if self
+            .config
+            .call_retargets
+            .and_then(|map| map.get(name))
+            .is_some_and(|retargets| !retargets.is_empty())
+        {
+            return Some(Err(InlineDecline::ReprRetarget));
+        }
+        if name == cx.caller.as_str() {
+            return Some(Err(InlineDecline::RecursiveBudget));
+        }
+        let callee = JsName::new(name.to_owned());
+        if self.recursive.contains(&callee) && !self.can_inline_recursive_callee(cx, &callee, name)
+        {
+            return Some(Err(InlineDecline::RecursiveBudget));
+        }
+        // An item with recorded zombies owes the link step its compile-time diagnostic chain;
+        // splicing its body would drop the item and silence the errors.
+        if !(self.config.zombie_free)(&callee) {
+            return Some(Err(InlineDecline::Zombie));
+        }
+        let Some(callee_metadata) = cx.lookup.metadata(&callee) else {
+            return Some(Err(InlineDecline::MetadataUnavailable));
+        };
+        if !cx.caller_metadata.compatible(callee_metadata) {
+            return Some(Err(InlineDecline::ObjectIncompatible));
+        }
+        let Some(callee_func) = cx.lookup.func(&callee) else {
+            return Some(Err(InlineDecline::BodyUnavailable));
+        };
+        let callee_interns = self.pool.interns_of(callee_metadata);
+        if is_invoke && !callee_invoke_safe(callee_func, callee_interns) {
+            return Some(Err(InlineDecline::ExceptionalControlFlow));
+        }
+        if cx
+            .caller_retargets
+            .is_some_and(|retargets| callee_retargets_collide(callee_func, retargets))
+        {
+            return Some(Err(InlineDecline::ReprRetarget));
+        }
+        if callee_func.sig.abi.inline.is_never() {
+            return Some(Err(InlineDecline::Never));
+        }
+        if self.is_protected_callee(&callee, callee_func, callee_interns)
+            || self.is_protected_const_encode_utf8_site(
+                cx.func,
+                block_id,
+                callee.as_str(),
+                callee_func,
+                args,
+            )
+        {
+            return Some(Err(InlineDecline::SemanticBoundary));
+        }
+        let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
+        let allow_host_boundary =
+            is_sole_caller && count_item_refs(cx.func, cx.caller_interns, callee.as_str()) == 1;
+        let site_abi = CallSiteAbi {
+            args_len: args.len(),
+            caller_caller_location: cx.func.sig.abi.caller_location,
+            track_caller: *track_caller,
+        };
+        if let Some(reason) = Self::body_decline(
+            self.config,
+            speed,
+            callee_func,
+            callee_interns,
+            cx.caller_interns,
+            site_abi,
+            allow_host_boundary,
+        ) {
+            return Some(Err(reason));
+        }
+        if has_non_baseline_carrier(cx.func, callee_func, args, op.result) {
+            return Some(Err(InlineDecline::CarrierConversionUnsupported));
+        }
+        Some(Ok(Site {
+            block: block_id,
+            op: op_index,
+            callee,
+            has_track_caller: track_caller.is_tracked()
+                || (callee_func.sig.abi.caller_location && unused_caller_location(callee_func)),
+            host_boundary: callee_has_host_boundary(callee_func, callee_interns, speed),
+        }))
+    }
+
+    /// Whether a direct call's [`CallSemantic`] is eligible for inlining in this phase.
+    pub(super) fn call_semantic_allowed(
+        &self,
+        func: &Func,
+        caller_interns: &Interns,
+        semantic: &CallSemantic,
+        args: &[ValueId],
+    ) -> bool {
+        let speed = self.is_speed();
+        match semantic {
+            CallSemantic::Ordinary => true,
+            CallSemantic::Standard(std_op) if std_op.is_type_id_cmp() => true,
+            CallSemantic::RawParts if self.config.allow_std_post_repr => true,
+            // A `str` identity (`js-str=bytes` only) stays a call: `lower/js/call.rs` spells it as
+            // the string operation it is, which inlining its body would take away.
+            CallSemantic::Standard(std_op)
+                if (!self.config.fat_str
+                    && (std_op.is_str()
+                        || std_op.is_native_string()
+                        || std_op.is_fast_str_op()))
+                    || std_op.is_typed_heap()
+                    || std_op.is_native_vec() =>
+            {
+                false
+            }
+            CallSemantic::Standard(std_op) if self.config.allow_std_post_repr => {
+                !crate::lower::semantic_ops::fmt_kernel::is_format_machinery(*std_op)
+                    && !matches!(
+                        std_op,
+                        crate::jir::semantic::StandardOperation::F64FromStr
+                            | crate::jir::semantic::StandardOperation::F32FromStr
+                            | crate::jir::semantic::StandardOperation::SliceSort
+                            | crate::jir::semantic::StandardOperation::SliceSortCmp
+                    )
+                    && !(!self.config.fat_str
+                        && self.config.str_repr == crate::opts::StrRepr::Bytes
+                        && matches!(
+                            std_op,
+                            crate::jir::semantic::StandardOperation::StringAsStr
+                                | crate::jir::semantic::StandardOperation::StrToLowercase
+                                | crate::jir::semantic::StandardOperation::StrToUppercase
+                        ))
+                    && !(speed
+                        && *std_op == crate::jir::semantic::StandardOperation::VecResize
+                        && args.first().is_some_and(|&recv| {
+                            is_ta_vec_resize_receiver(caller_interns, func.values[recv].ty)
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    /// Under `ReleaseSpeed`, allows inlining a single-callsite sole-caller mutually recursive
+    /// helper when `callee` is not directly self-recursive. Splicing eliminates `callee`, converts
+    /// its back-edge into direct self-recursion on `caller`, and prevents downstream minifiers
+    /// from turning `callee` into a hot closure IIFE.
+    pub(super) fn can_inline_recursive_callee(
+        &self,
+        cx: &CollectSiteCx<'_, '_>,
+        callee: &JsName,
+        name: &str,
+    ) -> bool {
+        self.is_speed()
+            && (self.config.sole_referrer)(callee, cx.caller)
+            && !self.is_mutual_callee_inlined(callee)
+            && cx.direct_site_counts.get(name).copied().unwrap_or(0) == 1
+            && cx.lookup.func(callee).is_some_and(|cf| {
+                cx.lookup
+                    .metadata(callee)
+                    .is_some_and(|cm| !directly_calls_self(cf, self.pool.interns_of(cm), callee))
+            })
+    }
+
+    /// Whether `callee` is a protected container drop glue or standard operation whose identity
+    /// must remain intact as a direct call boundary.
+    pub(super) fn is_protected_callee(
+        &self,
+        callee: &JsName,
+        callee_func: &Func,
+        callee_interns: &Interns,
+    ) -> bool {
+        let speed = self.is_speed();
+        let is_nonempty_drop_glue = speed
+            && callee.as_str().starts_with("core$ptr$drop_glue$")
+            && callee_func.sig.arguments.len() == 1
+            && !(callee_func.blocks.len() == 1
+                && callee_func.blocks[RBlockId(0)].plain_ops.is_empty()
+                && matches!(
+                    callee_func.blocks[RBlockId(0)].term,
+                    mires_jir_ssa::repr::RTerm::Return(None)
+                ));
+        let is_protected_drop_glue = is_nonempty_drop_glue
+            && callee_func
+                .sig
+                .arguments
+                .first()
+                .and_then(|&arg_ty| callee_interns.types.pointee(arg_ty))
+                .and_then(|pt| callee_interns.types.get(pt))
+                .is_some_and(|d| {
+                    (!self.config.fat_str
+                        && self.config.str_repr == crate::opts::StrRepr::Bytes
+                        && d.candidate()
+                            == rcgjs_object::jir::types::RepresentationCandidate::String)
+                        || (d.candidate() == rcgjs_object::jir::types::RepresentationCandidate::Vec
+                            && d.allocator() == rcgjs_object::jir::types::AllocatorIdentity::Global)
+                });
+        let is_pre_repr_map_callee = !self.config.allow_std_post_repr
+            && is_pre_repr_protected_map_callee(callee, callee_func, callee_interns);
+        is_protected_drop_glue
+            || is_pre_repr_map_callee
+            || self.is_static_protected_standard_callee(callee_func, callee_interns)
+            || self.is_protected_core_slice_op(callee.as_str(), callee_func, callee_interns)
+    }
+
+    /// Protects authenticated `core` slice/pointer operations lowered directly by `lower/js/call/slice_ops.rs`
+    /// (`slice::reverse`, `slice::reverse::revswap`, `ptr::swap_nonoverlapping`, and non-`u8` primitive
+    /// `slice::cmp` / `SliceOrd::compare`) so bottom-up inlining does not splice their slow generic bodies
+    /// before direct lowering runs.
+    pub(super) fn is_protected_core_slice_op(
+        &self,
+        callee_name: &str,
+        callee_func: &Func,
+        callee_interns: &Interns,
+    ) -> bool {
+        if callee_func.sig.abi.caller_location
+            || !self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+        {
+            return false;
+        }
+        is_core_slice_reverse_link_name(callee_name)
+            || is_core_slice_revswap_link_name(callee_name)
+            || is_core_ptr_swap_nonoverlapping_link_name(callee_name)
+            || (is_core_slice_cmp_link_name(callee_name)
+                && is_protected_primitive_slice_cmp(callee_func, &callee_interns.types))
+    }
+
+    /// Keeps constant-char `core::char::methods::{encode_utf8_raw,encode_utf8}` sites intact under
+    /// `js-str=bytes` so `str_ops::try_lower_encode_utf8_raw` can fold and elide the `[0u8; 4]`
+    /// scratch buffer, while still allowing dynamic-char sites to inline normally.
+    pub(super) fn is_protected_const_encode_utf8_site(
+        &self,
+        caller_func: &Func,
+        block_id: RBlockId,
+        callee_name: &str,
+        callee_func: &Func,
+        args: &[ValueId],
+    ) -> bool {
+        if self.config.fat_str
+            || self.config.str_repr != crate::opts::StrRepr::Bytes
+            || callee_func.sig.abi.caller_location
+            || !self
+                .config
+                .items
+                .get(&callee_func.item)
+                .is_some_and(|e| e.is_core)
+            || !is_core_encode_utf8_const_link_name(callee_name)
+        {
+            return false;
+        }
+        args.first()
+            .is_some_and(|&ch| is_const_char_arg(caller_func, block_id, ch))
+    }
+
+    pub(super) fn is_static_protected_standard_callee(
+        &self,
+        callee_func: &Func,
+        callee_interns: &Interns,
+    ) -> bool {
+        let speed = self.is_speed();
+        self.config
+            .items
+            .get(&callee_func.item)
+            .and_then(|entry| entry.standard)
+            .is_some_and(|op| {
+                crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op)
+                    || crate::lower::semantic_ops::num::is_float_from_str(op)
+                    || matches!(
+                        op,
+                        crate::jir::semantic::StandardOperation::SliceSort
+                            | crate::jir::semantic::StandardOperation::SliceSortCmp
+                    )
+                    || op.is_typed_heap()
+                    || (!self.config.fat_str && op.is_native_string())
+                    || op.is_native_vec()
+                    || (!self.config.fat_str && op.is_fast_str_op())
+                    || (!self.config.fat_str
+                        && self.config.str_repr == crate::opts::StrRepr::Bytes
+                        && matches!(
+                            op,
+                            crate::jir::semantic::StandardOperation::StrToLowercase
+                                | crate::jir::semantic::StandardOperation::StrToUppercase
+                        ))
+                    || (speed
+                        && op == crate::jir::semantic::StandardOperation::VecResize
+                        && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
+                            is_ta_vec_resize_receiver(callee_interns, arg_ty)
+                        }))
+            })
+    }
+
+    /// The semantic boundary preventing a callee body from being spliced at this site.
+    pub(super) fn body_decline(
+        config: &InlineConfig<'_>,
+        speed: bool,
+        callee: &Func,
+        interns: &Interns,
+        caller_interns: &Interns,
+        site_abi: CallSiteAbi,
+        allow_host_boundary: bool,
+    ) -> Option<InlineDecline> {
+        let items = config.items;
+        let args = site_abi.args_len;
+        let caller_caller_location = site_abi.caller_caller_location;
+        let site_track_caller = site_abi.track_caller;
+
+        let site_concrete = site_track_caller.site();
+        let site_forwards = site_track_caller.is_forward()
+            || (caller_caller_location && site_track_caller.is_none());
+        let site_is_not_tracked = site_track_caller.is_not_tracked();
+
+        if callee.has_invoke() && !(speed && callee_has_only_noop_invokes(callee)) {
+            return Some(InlineDecline::ExceptionalControlFlow);
+        }
+        let expected_params = if callee.sig.abi.caller_location {
+            if site_is_not_tracked {
+                return Some(InlineDecline::TrackCallerUnavailable);
+            }
+            let can_bind_used_loc = site_concrete.is_some_and(|fact| {
+                caller_interns.source_fact(fact).is_some()
+                    && callee
+                        .params()
+                        .last()
+                        .and_then(|p| location_param_fields(&interns.types, callee.values[*p].ty))
+                        .is_some()
+            });
+            if callee.params().len() == args + 1
+                && (unused_caller_location(callee) || can_bind_used_loc)
+            {
+                args + 1
+            } else {
+                return Some(InlineDecline::TrackCallerUnavailable);
+            }
+        } else if site_track_caller.is_tracked() {
+            return Some(InlineDecline::TrackCallerUnavailable);
+        } else {
+            args
+        };
+        if (!speed && callee.sig.abi.spread.is_some())
+            || callee.blocks.is_empty()
+            || callee.params().len() != expected_params
+        {
+            return Some(InlineDecline::AbiUnsupported);
+        }
+        let forwards_caller_location = site_forwards;
+        callee
+            .blocks
+            .iter()
+            .flat_map(|block| block.all_ops())
+            .find_map(|op| match &op.kind {
+                // Resume assertions identify coroutine bodies until JIR-R carries a dedicated flag.
+                OpKind::Assert {
+                    msg:
+                        RAssertMessage::ResumedAfterReturn(_)
+                        | RAssertMessage::ResumedAfterPanic(_)
+                        | RAssertMessage::ResumedAfterDrop(_),
+                    ..
+                } => Some(InlineDecline::CoroutineUnsupported),
+                OpKind::Assert { .. }
+                    if callee.sig.abi.caller_location
+                        && !forwards_caller_location
+                        && site_concrete.is_none() =>
+                {
+                    Some(InlineDecline::TrackCallerUnavailable)
+                }
+                // The original item owes the linker its compile-time required-by diagnostic.
+                OpKind::Zombie(_) => Some(InlineDecline::Zombie),
+                OpKind::Intrinsic {
+                    name,
+                    track_caller: inner_tc,
+                    ..
+                } if interns.str(*name) == Some("caller_location") => {
+                    let ok = speed
+                        && (inner_tc.site().is_some()
+                            || (callee.sig.abi.caller_location
+                                && (site_concrete.is_some() || forwards_caller_location)));
+                    (!ok).then_some(InlineDecline::TrackCallerUnavailable)
+                }
+                // Host and template lowering may own item-local bindings and observable ordering.
+                _ if !allow_host_boundary && is_host_boundary_op(&op.kind, interns, speed) => {
+                    Some(InlineDecline::HostBoundary)
+                }
+                // Do not inline bodies that call the raw global allocator directly: splicing a
+                // stdlib allocator call into a non-stdlib user function triggers `byte_views`'s
+                // conservative `direct_alloc` fallback and forces the ES6 Proxy byte-view shim
+                // across the whole program.
+                OpKind::Call {
+                    callee: inner_callee,
+                    ..
+                } if is_direct_alloc_call(inner_callee, interns) => {
+                    Some(InlineDecline::SemanticBoundary)
+                }
+                OpKind::Call {
+                    track_caller: CallerLocation::NotTracked,
+                    ..
+                } => None,
+                OpKind::Call {
+                    track_caller: CallerLocation::Forward,
+                    ..
+                } if callee.sig.abi.caller_location => (site_concrete.is_none()
+                    && !forwards_caller_location)
+                    .then_some(InlineDecline::TrackCallerUnavailable),
+                OpKind::Call {
+                    callee: inner_callee,
+                    args: inner_args,
+                    track_caller: CallerLocation::None,
+                    ..
+                } if callee.sig.abi.caller_location => match inner_callee {
+                    RCallee::Direct { item, .. } => {
+                        let Some(entry) = items.get(item) else {
+                            return Some(InlineDecline::TrackCallerUnavailable);
+                        };
+                        if entry.params
+                            != Some(inner_args.len() + usize::from(entry.caller_location))
+                            || (entry.caller_location
+                                && site_concrete.is_none()
+                                && !forwards_caller_location)
+                        {
+                            Some(InlineDecline::TrackCallerUnavailable)
+                        } else {
+                            None
+                        }
+                    }
+                    RCallee::Foreign { .. }
+                    | RCallee::Runtime { .. }
+                    | RCallee::Indirect { .. } => None,
+                    _ => Some(InlineDecline::TrackCallerUnavailable),
+                },
+                _ => None,
+            })
+    }
+}
+
+/// Shared caller-level inputs for [`InlineCx::collect_sites`] and its helper checks.
+pub(super) struct CollectSiteCx<'a, 'm> {
+    pub(super) caller: &'a JsName,
+    pub(super) func: &'a Func,
+    pub(super) caller_metadata: &'a Metadata<'m>,
+    pub(super) caller_interns: &'a Interns,
+    pub(super) lookup: SiteLookup<'a, 'm>,
+    pub(super) caller_retargets: Option<&'a crate::lower::CallRetargets>,
+    pub(super) direct_site_counts: BTreeMap<&'a str, usize>,
+}

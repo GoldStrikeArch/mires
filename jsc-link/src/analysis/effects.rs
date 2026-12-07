@@ -2528,7 +2528,7 @@ mod tests {
 /// `Escape::No` parameter never aliases the return value. A construct the interpreter does not
 /// model is skipped, not counted.
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "unit tests build multi-item effect-analysis fixtures inline"
 )]

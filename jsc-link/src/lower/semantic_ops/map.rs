@@ -1261,7 +1261,7 @@ fn bind_receiver(recv: Expr, recv_is_ident: bool, stmts: &mut Vec<Stmt>) -> Expr
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "drop loop emission needs receiver, value descriptor, storage policy, drop glue, and output sets"
 )]
@@ -1482,7 +1482,7 @@ pub(crate) fn rewrite_collection_with_config(
     })
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single dispatch table covering all 14 native Map/Set operations in one place"
@@ -3101,7 +3101,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end Node.js test fixture covering unboxed Map, StdHashSet, HostHashMap, and unwind-safe Drop"
     )]

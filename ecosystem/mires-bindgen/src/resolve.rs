@@ -810,7 +810,7 @@ impl<'a> GraphMerger<'a> {
         out
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "export directive resolution needs module graph, local table, and cycle stack"
     )]

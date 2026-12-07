@@ -2740,4 +2740,392 @@ eq("nonmax(1<<32)", nonmax_u64_opt(BIT32), BIT32);"#
         );
         run_node("null_niche_i64_escaping_and_nonzero_niche", &script);
     }
+
+    fn build_raw_pair_array_loop_fn(
+        raw_mut_arr16: TypeId,
+        raw_const_arr16: TypeId,
+        raw_mut_u64: TypeId,
+        raw_const_u64: TypeId,
+    ) -> Func {
+        let mut b = FuncBuilder::new(item(70), sig(vec![U64], U64));
+        let seed = b.param(U64, NO_ORIGIN);
+        let cell = b.cell(ARR_U64_16, false, NO_ORIGIN);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), NO_ORIGIN);
+        let z64 = u64_const(&mut b, FuncBuilder::ENTRY, 0);
+        let init_arr = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: z64, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: init_arr },
+            NO_ORIGIN,
+        );
+        let zero_u = usize_const(&mut b, FuncBuilder::ENTRY, 0);
+        let sixteen = usize_const(&mut b, FuncBuilder::ENTRY, 16);
+        let one_u = usize_const(&mut b, FuncBuilder::ENTRY, 1);
+
+        let bb_w = b.block();
+        let wi = b.block_param(bb_w, USIZE, NO_ORIGIN);
+        let bb_wbody = b.block();
+        let bb_r = b.block();
+        let ri = b.block_param(bb_r, USIZE, NO_ORIGIN);
+        let racc = b.block_param(bb_r, U64, NO_ORIGIN);
+        let bb_rbody = b.block();
+        let bb_exit = b.block();
+
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_w, vec![zero_u])),
+        );
+        let wcond = b.op(
+            bb_w,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: wi,
+                r: sixteen,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_w,
+            RTerm::Switch {
+                scrut: wcond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, bb_wbody)],
+                default: BlockTarget::new(bb_r, vec![zero_u, z64]),
+            },
+        );
+        let whole_mut = b.op(
+            bb_wbody,
+            OpKind::RawView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            raw_mut_arr16,
+            NO_ORIGIN,
+        );
+        let elem_raw = b.op(
+            bb_wbody,
+            OpKind::RawView {
+                root: Root::Value(whole_mut),
+                path: vec![Proj::Deref, Proj::Index(wi)],
+                mutable: true,
+            },
+            raw_mut_u64,
+            NO_ORIGIN,
+        );
+        let elem_cast = b.op(
+            bb_wbody,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: elem_raw,
+                from: raw_mut_u64,
+                to: raw_mut_u64,
+            },
+            raw_mut_u64,
+            NO_ORIGIN,
+        );
+        let wi64 = b.op(
+            bb_wbody,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: wi,
+                from: USIZE,
+                to: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let val = b.op(
+            bb_wbody,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: seed,
+                r: wi64,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        b.effect(
+            bb_wbody,
+            OpKind::StoreThrough {
+                ptr: elem_cast,
+                v: val,
+            },
+            NO_ORIGIN,
+        );
+        let wnext = b.op(
+            bb_wbody,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: wi,
+                r: one_u,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_wbody, RTerm::Goto(BlockTarget::new(bb_w, vec![wnext])));
+
+        let rcond = b.op(
+            bb_r,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: ri,
+                r: sixteen,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_r,
+            RTerm::Switch {
+                scrut: rcond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase::bare(1, bb_rbody)],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        let whole_mut_r = b.op(
+            bb_rbody,
+            OpKind::RawView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            raw_mut_arr16,
+            NO_ORIGIN,
+        );
+        let whole_const_r = b.op(
+            bb_rbody,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: whole_mut_r,
+                from: raw_mut_arr16,
+                to: raw_const_arr16,
+            },
+            raw_const_arr16,
+            NO_ORIGIN,
+        );
+        let relem_raw = b.op(
+            bb_rbody,
+            OpKind::RawView {
+                root: Root::Value(whole_const_r),
+                path: vec![Proj::Deref, Proj::Index(ri)],
+                mutable: false,
+            },
+            raw_const_u64,
+            NO_ORIGIN,
+        );
+        let relem_cast = b.op(
+            bb_rbody,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: relem_raw,
+                from: raw_const_u64,
+                to: raw_const_u64,
+            },
+            raw_const_u64,
+            NO_ORIGIN,
+        );
+        let loaded = b.op(bb_rbody, OpKind::Deref(relem_cast), U64, NO_ORIGIN);
+        let acc_next = b.op(
+            bb_rbody,
+            OpKind::Binary {
+                op: BinaryOp::BitXor,
+                l: racc,
+                r: loaded,
+                ty: U64,
+            },
+            U64,
+            NO_ORIGIN,
+        );
+        let rnext = b.op(
+            bb_rbody,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: ri,
+                r: one_u,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_rbody,
+            RTerm::Goto(BlockTarget::new(bb_r, vec![rnext, acc_next])),
+        );
+        b.terminate(bb_exit, RTerm::Return(Some(racc)));
+        b.finish()
+    }
+
+    #[test]
+    fn raw_view_and_pointer_preserving_cast_scalarize_pair_array_and_reject_slice_or_transmute() {
+        let mut interns = test_interns();
+        let raw_mut_arr16 = TypeId(70);
+        let raw_const_arr16 = TypeId(71);
+        let raw_mut_u64 = TypeId(72);
+        let raw_const_u64 = TypeId(73);
+        let slice_u64 = TypeId(74);
+        let raw_mut_slice_u64 = TypeId(75);
+        let raw_mut_i64 = TypeId(76);
+
+        let raw_desc = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
+            let mut d = base_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+            d.js.pointer_form = Some(form);
+            d
+        };
+        interns.intern_type(raw_desc(raw_mut_arr16, ARR_U64_16, true, PointerForm::Thin));
+        interns.intern_type(raw_desc(
+            raw_const_arr16,
+            ARR_U64_16,
+            false,
+            PointerForm::Thin,
+        ));
+        interns.intern_type(raw_desc(raw_mut_u64, U64, true, PointerForm::Slot));
+        interns.intern_type(raw_desc(raw_const_u64, U64, false, PointerForm::Slot));
+        interns.intern_type(base_desc(slice_u64, TypeKind::Slice(U64), 0));
+        interns.intern_type(raw_desc(
+            raw_mut_slice_u64,
+            slice_u64,
+            true,
+            PointerForm::FatSlice,
+        ));
+        interns.intern_type(raw_desc(raw_mut_i64, I64, true, PointerForm::Slot));
+
+        let pos_fn = build_raw_pair_array_loop_fn(
+            raw_mut_arr16,
+            raw_const_arr16,
+            raw_mut_u64,
+            raw_const_u64,
+        );
+        let js_pos = lower_fn("raw_pair_arr", &pos_fn, &interns, Profile::ReleaseSpeed);
+        assert!(
+            js_pos.contains("new Int32Array(16)"),
+            "RawView + pointer-preserving Cast must scalarize [u64; 16] into paired Int32Arrays:\n{js_pos}"
+        );
+        assert!(
+            !js_pos.contains("0n, 0n"),
+            "scalarized Repeat initializer must not allocate a BigInt[] literal:\n{js_pos}"
+        );
+
+        // 2. Negative A: PointerCoercion unsizing `*mut [u64; 16] -> *mut [u64]` (slice) fails closed.
+        let mut b_slice = FuncBuilder::new(item(71), sig(vec![U64], USIZE));
+        let sv = b_slice.param(U64, NO_ORIGIN);
+        let s_arr = b_slice.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: sv, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let s_whole = b_slice.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(s_arr),
+                path: Vec::new(),
+                mutable: true,
+            },
+            raw_mut_arr16,
+            NO_ORIGIN,
+        );
+        let s_unsized = b_slice.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: s_whole,
+                from: raw_mut_arr16,
+                to: raw_mut_slice_u64,
+            },
+            raw_mut_slice_u64,
+            NO_ORIGIN,
+        );
+        let s_len = b_slice.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                v: s_unsized,
+                ty: raw_mut_slice_u64,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b_slice.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s_len)));
+        let js_slice = lower_fn(
+            "unsized_slice_reject",
+            &b_slice.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            !js_slice.contains("Int32Array"),
+            "unsizing PointerCoercion to slice must fail closed:\n{js_slice}"
+        );
+
+        // 3. Negative B: `CastKind::Transmute` on element pointer fails closed.
+        let mut b_xm = FuncBuilder::new(item(72), sig(vec![U64], I64));
+        let xv = b_xm.param(U64, NO_ORIGIN);
+        let x_arr = b_xm.op(
+            FuncBuilder::ENTRY,
+            OpKind::Repeat { v: xv, count: 16 },
+            ARR_U64_16,
+            NO_ORIGIN,
+        );
+        let x_idx = usize_const(&mut b_xm, FuncBuilder::ENTRY, 3);
+        let x_ep = b_xm.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(x_arr),
+                path: vec![Proj::Index(x_idx)],
+                mutable: true,
+            },
+            raw_mut_u64,
+            NO_ORIGIN,
+        );
+        let x_xm = b_xm.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: x_ep,
+                from: raw_mut_u64,
+                to: raw_mut_i64,
+            },
+            raw_mut_i64,
+            NO_ORIGIN,
+        );
+        let x_val = b_xm.op(FuncBuilder::ENTRY, OpKind::Deref(x_xm), I64, NO_ORIGIN);
+        b_xm.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x_val)));
+        let js_xm = lower_fn(
+            "transmute_elem_reject",
+            &b_xm.finish(),
+            &interns,
+            Profile::ReleaseSpeed,
+        );
+        assert!(
+            !js_xm.contains("Int32Array") && !js_xm.contains("$lo") && js_xm.contains("[$v0,"),
+            "CastKind::Transmute on element pointer must fail closed:\n{js_xm}"
+        );
+
+        let script = format!(
+            r#"{js_pos}
+function refRaw(seed) {{
+  let acc = 0n;
+  for (let i = 0n; i < 16n; i++) acc ^= (seed + i) & 0xffffffffffffffffn;
+  return acc;
+}}
+for (const s of [0n, 1n, 0xfffffff8n, 0xfffffffffffffff8n, 0x0123456789abcdefn]) {{
+  const got = raw_pair_arr(s);
+  const want = refRaw(s);
+  if (got !== want) throw new Error("raw_pair_arr(" + s + "): got " + got + ", want " + want);
+}}"#
+        );
+        run_node("raw_view_and_cast_pair_array", &script);
+    }
 }

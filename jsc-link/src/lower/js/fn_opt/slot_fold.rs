@@ -9,7 +9,7 @@ use mires_jsast::jsast::{
 };
 use mires_jsast::ptr;
 
-use super::super::ast_util::{self, LocalUseMatch, LocalUsePolicy, LocalWrite};
+use super::super::ast_util::{self, LocalUseMatch, LocalUsePolicy, LocalWrite, WriteScanMode};
 
 // ---------------------------------------------------------------------------
 // fold_zero_offset_arith
@@ -288,9 +288,13 @@ fn expr_clobbers_slot(
     dep_props: &[String],
     forbid_calls: bool,
 ) -> bool {
-    let mut written = HashSet::new();
-    ast_util::collect_written_idents_expr(expr, &mut written);
-    if deps.iter().any(|r| written.contains(r)) {
+    let mut clobbered_dep = false;
+    ast_util::visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
+        if !clobbered_dep && ctx.scope.targets_outer() && deps.iter().any(|r| r == name) {
+            clobbered_dep = true;
+        }
+    });
+    if clobbered_dep {
         return true;
     }
     jsast::any_expr(expr, |e| match e {
@@ -313,9 +317,17 @@ fn stmt_clobbers_slot(
     dep_props: &[String],
     forbid_calls: bool,
 ) -> bool {
-    let mut written = HashSet::new();
-    ast_util::collect_written_idents_stmt(stmt, &mut written);
-    if deps.iter().any(|r| written.contains(r)) {
+    let mut clobbered_dep = false;
+    ast_util::visit_local_writes_stmts_with(
+        std::slice::from_ref(stmt),
+        WriteScanMode::ALL,
+        |name, _kind, ctx| {
+            if !clobbered_dep && ctx.scope.targets_outer() && deps.iter().any(|r| r == name) {
+                clobbered_dep = true;
+            }
+        },
+    );
+    if clobbered_dep {
         return true;
     }
     ast_util::any_local_expr_in_stmts(std::slice::from_ref(stmt), |expr| match expr {
@@ -759,7 +771,7 @@ pub(super) fn fold_sfp_deref_only(body: &mut [Stmt], locals: &HashSet<String>) {
     let deref_only: HashSet<String> = scan
         .usage
         .into_iter()
-        .filter(|(_, (w, sfp, idx, other))| *w == 1 && *sfp == 1 && *idx >= 1 && *other == 0)
+        .filter(|(_, (w, sfp, _idx, other))| *w == 1 && *sfp == 1 && *other == 0)
         .map(|(name, _)| name)
         .collect();
     if deref_only.is_empty() {

@@ -748,6 +748,51 @@ impl<'a> AfterSet<'a> {
     }
 }
 
+/// Lazy per-function cache for `try`/`catch` opaque local sets.
+///
+/// Tracks whether the function contains any `Stmt::TryCatch` at all (immutable across SROA
+/// rounds since no SROA pass creates `TryCatch` statements), avoiding repeated AST scans when
+/// no `TryCatch` is present and reusing the computed set across sub-passes within a round until
+/// a sub-pass mutates the body.
+pub(super) enum TryCatchOpaqueCache {
+    /// Function contains no `Stmt::TryCatch`; the opaque set is permanently empty.
+    NoTryCatch,
+    /// Function contains `Stmt::TryCatch`, and the cached set must be (re)computed on demand.
+    Dirty,
+    /// Cached opaque set valid for the current function body.
+    Ready(BTreeSet<String>),
+}
+
+impl TryCatchOpaqueCache {
+    pub(super) fn for_decl(decl: &Stmt) -> Self {
+        match decl {
+            Stmt::FunctionDecl { body, .. } if stmts_contain_try_catch(body) => Self::Dirty,
+            _ => Self::NoTryCatch,
+        }
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        if matches!(self, Self::Ready(_)) {
+            *self = Self::Dirty;
+        }
+    }
+
+    pub(super) fn get(&mut self, body: &[Stmt]) -> &BTreeSet<String> {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        match self {
+            Self::NoTryCatch => &EMPTY,
+            Self::Dirty => {
+                *self = Self::Ready(collect_try_catch_opaque_known_present(body));
+                let Self::Ready(set) = self else {
+                    unreachable!("just installed Ready");
+                };
+                set
+            }
+            Self::Ready(set) => set,
+        }
+    }
+}
+
 /// Identifies locals that must stay opaque because of `Stmt::TryCatch` exception boundaries:
 /// - any catch parameter binding (shadows outer locals of the same name),
 /// - any local mentioned inside a `catch` handler (or redeclared inside `try`/`catch`),
@@ -757,17 +802,14 @@ impl<'a> AfterSet<'a> {
 /// Locals whose entire lifetime is strictly before, strictly after, read-only across, or strictly
 /// inside one non-looping `try` body are left unflagged and remain eligible for scalarization and
 /// alias forwarding.
-pub(super) fn collect_try_catch_opaque(stmts: &[Stmt]) -> BTreeSet<String> {
-    if !stmts_contain_try_catch(stmts) {
-        return BTreeSet::new();
-    }
+fn collect_try_catch_opaque_known_present(stmts: &[Stmt]) -> BTreeSet<String> {
     let mut opaque = BTreeSet::new();
     let mut after = AfterSet::new();
     walk_try_catch_block(stmts, &mut after, &mut opaque);
     opaque
 }
 
-fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
+pub(super) fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
     struct Finder(bool);
     impl Visit for Finder {
         fn visit_stmt(&mut self, stmt: &Stmt) {
@@ -1359,10 +1401,14 @@ impl Visit for UseCollector<'_> {
     }
 }
 
-pub(super) fn collect_stmts(stmts: &[Stmt], uses: &mut BTreeMap<String, LocalUse>) {
+pub(super) fn collect_stmts_with_try_opaque(
+    stmts: &[Stmt],
+    uses: &mut BTreeMap<String, LocalUse>,
+    try_opaque: &BTreeSet<String>,
+) {
     UseCollector(uses).visit_stmts(stmts);
-    for name in collect_try_catch_opaque(stmts) {
-        if let Some(use_) = uses.get_mut(&name) {
+    for name in try_opaque {
+        if let Some(use_) = uses.get_mut(name) {
             use_.mark_opaque();
         }
     }

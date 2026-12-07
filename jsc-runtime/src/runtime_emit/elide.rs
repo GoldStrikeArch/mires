@@ -10,11 +10,12 @@ use super::mangle::{
     apply_span_edits, collect_mangle_tokens, find_matching_delim, scan_non_trivia_tokens,
     DelimDepth, MangleTok,
 };
-use super::{TableKeepRule, ELIDABLE_TABLES, TAIL_REF_BOXES_READERS};
+use super::{BoxSymMode, TableKeepRule, ELIDABLE_TABLES, TAIL_REF_BOXES_READERS};
 
 #[derive(Clone, Copy)]
 pub(super) enum ElidedMember {
     Null,
+    Bool(bool),
     BlockFn {
         params: &'static str,
         body: &'static str,
@@ -30,6 +31,7 @@ impl ElidedMember {
     pub(super) fn to_global_stmt(self, name: &str) -> String {
         match self {
             Self::Null => format!("globalThis.__rt.{name} = null;"),
+            Self::Bool(value) => format!("globalThis.__rt.{name} = {value};"),
             Self::BlockFn { params, body } => {
                 format!("globalThis.__rt.{name} = {params} => {{ {body} }};")
             }
@@ -50,6 +52,7 @@ impl ElidedMember {
     pub(super) fn to_lexical_stmt(self, name: &str) -> String {
         match self {
             Self::Null => format!("const $rt_{name} = null;"),
+            Self::Bool(value) => format!("const $rt_{name} = {value};"),
             Self::BlockFn { params, body } => format!("function $rt_{name}{params} {{ {body} }}"),
             Self::ExprFn { params, expr, .. } => {
                 format!("function $rt_{name}{params} {{ return {expr}; }}")
@@ -113,12 +116,18 @@ pub(super) struct ElisionPlan {
     elide_tail_ref_boxes: bool,
     elide_boxes: bool,
     elide_blocks: bool,
+    box_sym_mode: BoxSymMode,
     null_flags: BTreeSet<&'static str>,
     null_replacements: BTreeSet<&'static str>,
+    bool_knobs: BTreeMap<&'static str, bool>,
 }
 
 impl ElisionPlan {
-    pub(super) fn from_needed(direct: &BTreeSet<String>, needed: &BTreeSet<String>) -> Self {
+    pub(super) fn from_needed(
+        direct: &BTreeSet<String>,
+        needed: &BTreeSet<String>,
+        box_sym_mode: BoxSymMode,
+    ) -> Self {
         let has = |name: &str| needed.contains(name);
         let has_direct = |name: &str| direct.contains(name);
         let elide_rc = !has("retype_rc");
@@ -158,13 +167,18 @@ impl ElisionPlan {
             }
         }
 
+        let mut bool_knobs = BTreeMap::new();
+        bool_knobs.insert("_fast_sym", matches!(box_sym_mode, BoxSymMode::FastDirect));
+
         Self {
             elide_rc,
             elide_tail_ref_boxes,
             elide_boxes,
             elide_blocks,
+            box_sym_mode,
             null_flags,
             null_replacements,
+            bool_knobs,
         }
     }
 
@@ -179,6 +193,9 @@ impl ElisionPlan {
     /// Canonical dead-feature replacement lookup shared by pruning (`prepare_member_stmt`) and
     /// lexical rendering (`render_lexical_shim`).
     pub(super) fn replacement(&self, name: &str) -> Option<ElidedMember> {
+        if name == "_fast_sym" && self.box_sym_mode == BoxSymMode::FastDirect {
+            return Some(ElidedMember::Bool(true));
+        }
         if self.null_replacements.contains(name) {
             return Some(ElidedMember::Null);
         }
@@ -203,8 +220,15 @@ pub(super) fn prepare_member_stmt(
     if plan.elide_boxes && name == "_put" {
         stmt = strip_put_boxes_block(&stmt);
     }
-    if prune_branches && (!plan.null_flags.is_empty() || !false_flags.is_empty()) {
-        stmt = prune_elided_branches(&stmt, &plan.null_flags, false_flags);
+    if prune_branches
+        && (!plan.null_flags.is_empty() || !false_flags.is_empty() || !plan.bool_knobs.is_empty())
+    {
+        stmt = prune_elided_branches_with_knobs(
+            &stmt,
+            &plan.null_flags,
+            false_flags,
+            &plan.bool_knobs,
+        );
     } else if !false_flags.is_empty() {
         stmt = prune_elided_branches(&stmt, &BTreeSet::new(), false_flags);
     }
@@ -398,10 +422,21 @@ pub(super) fn prune_elided_branches(
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
 ) -> String {
+    prune_elided_branches_with_knobs(stmt, elided, false_flags, &BTreeMap::new())
+}
+
+/// Like [`prune_elided_branches`], also folding compile-time boolean runtime knobs (`bool_knobs`,
+/// e.g. `globalThis.__rt._fast_sym`).
+pub(super) fn prune_elided_branches_with_knobs(
+    stmt: &str,
+    elided: &BTreeSet<&str>,
+    false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
+) -> String {
     let mut cur = stmt.to_owned();
     for _ in 0..16 {
         let tokens = scan_non_trivia_tokens(&cur);
-        let edits = collect_pruned_branch_edits(&cur, &tokens, elided, false_flags);
+        let edits = collect_pruned_branch_edits(&cur, &tokens, elided, false_flags, bool_knobs);
         if edits.is_empty() {
             break;
         }
@@ -415,6 +450,7 @@ fn collect_pruned_branch_edits(
     tokens: &[jslex::Token],
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
 ) -> Vec<(usize, usize, String)> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut last_edit_end = 0usize;
@@ -438,7 +474,7 @@ fn collect_pruned_branch_edits(
             }
             if let Some(close_paren) = find_matching_delim(source, tokens, i + 1, "(", ")") {
                 let cond_slice = &tokens[i + 2..close_paren];
-                if cond_is_provably_false(source, cond_slice, elided, false_flags) {
+                if cond_is_provably_false(source, cond_slice, elided, false_flags, bool_knobs) {
                     if let Some(body_end) = find_if_then_end(source, tokens, close_paren + 1) {
                         let prev_is_else = i > 0
                             && tokens[i - 1].start >= last_edit_end
@@ -470,7 +506,7 @@ fn collect_pruned_branch_edits(
                         }
                         continue;
                     }
-                } else if cond_is_provably_true(source, cond_slice, elided, false_flags)
+                } else if cond_is_provably_true(source, cond_slice, elided, false_flags, bool_knobs)
                     && i > 0
                     && matches!(tokens[i - 1].text(source), "{" | ";" | "}")
                 {
@@ -504,6 +540,26 @@ fn collect_pruned_branch_edits(
                                 }
                             }
                         }
+                    } else if close_paren + 1 < tokens.len()
+                        && tokens[close_paren + 1].kind == TokenKind::Punct
+                        && tokens[close_paren + 1].text(source) == "{"
+                    {
+                        // Always-true standalone `if (<provably_true>) { ... }` (no `else`)
+                        // unwraps cleanly to `{ ... }`, dropping dead knob/flag references.
+                        if let Some(body_end) =
+                            find_matching_delim(source, tokens, close_paren + 1, "{", "}")
+                        {
+                            let next_is_else = body_end + 1 < tokens.len()
+                                && tokens[body_end + 1].kind == TokenKind::Ident
+                                && tokens[body_end + 1].text(source) == "else";
+                            if !next_is_else {
+                                let end = tokens[close_paren].end;
+                                edits.push((tokens[i].start, end, String::new()));
+                                last_edit_end = end;
+                                i = close_paren + 1;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -529,6 +585,7 @@ fn collect_pruned_branch_edits(
                         &tokens[i + 2..close_paren],
                         elided,
                         false_flags,
+                        bool_knobs,
                     )
                 {
                     let needs_space =
@@ -559,6 +616,7 @@ fn collect_pruned_branch_edits(
                         &tokens[i + 1..semi],
                         elided,
                         false_flags,
+                        bool_knobs,
                     )
                 {
                     let end = tokens[semi].start;
@@ -577,7 +635,13 @@ fn collect_pruned_branch_edits(
             )
         {
             if let Some(q_idx) = find_top_level_question(source, tokens, i) {
-                if cond_is_provably_false(source, &tokens[i..q_idx], elided, false_flags) {
+                if cond_is_provably_false(
+                    source,
+                    &tokens[i..q_idx],
+                    elided,
+                    false_flags,
+                    bool_knobs,
+                ) {
                     if let Some(colon_idx) = find_matching_ternary_colon(source, tokens, q_idx + 1)
                     {
                         let end = tokens[colon_idx].end;
@@ -612,6 +676,7 @@ fn collect_pruned_branch_edits(
                         &tokens[i + 1..close_paren],
                         elided,
                         false_flags,
+                        bool_knobs,
                     )
                 {
                     let needs_space =
@@ -717,11 +782,55 @@ fn match_elided_null_cmp(
         && elided.contains(slice[ident_idx].text(source))
 }
 
+fn match_rt_member_ident<'a>(source: &'a str, slice: &[jslex::Token]) -> Option<&'a str> {
+    let slice = strip_enclosing_parens(source, slice);
+    if slice.len() == 5
+        && slice[0].text(source) == "globalThis"
+        && slice[1].text(source) == "."
+        && slice[2].text(source) == "__rt"
+        && slice[3].text(source) == "."
+        && slice[4].kind == TokenKind::Ident
+    {
+        return Some(slice[4].text(source));
+    }
+    if slice.len() == 3
+        && slice[0].text(source) == "__rt"
+        && slice[1].text(source) == "."
+        && slice[2].kind == TokenKind::Ident
+    {
+        return Some(slice[2].text(source));
+    }
+    None
+}
+
+fn match_bool_knob(
+    source: &str,
+    slice: &[jslex::Token],
+    expected: bool,
+    bool_knobs: &BTreeMap<&str, bool>,
+) -> bool {
+    if bool_knobs.is_empty() {
+        return false;
+    }
+    let slice = strip_enclosing_parens(source, slice);
+    if !slice.is_empty() && slice[0].kind == TokenKind::Punct && slice[0].text(source) == "!" {
+        if let Some(member) = match_rt_member_ident(source, &slice[1..]) {
+            return bool_knobs.get(member) == Some(&!expected);
+        }
+        return false;
+    }
+    if let Some(member) = match_rt_member_ident(source, slice) {
+        return bool_knobs.get(member) == Some(&expected);
+    }
+    false
+}
+
 fn cond_is_provably_true(
     source: &str,
     conj: &[jslex::Token],
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
 ) -> bool {
     let slice = strip_enclosing_parens(source, conj);
     if !slice.is_empty()
@@ -732,6 +841,7 @@ fn cond_is_provably_true(
         return true;
     }
     match_elided_null_cmp(source, slice, "===", elided)
+        || match_bool_knob(source, slice, true, bool_knobs)
 }
 
 fn find_if_then_end(source: &str, tokens: &[jslex::Token], start: usize) -> Option<usize> {
@@ -814,8 +924,9 @@ fn cond_is_provably_false(
     cond: &[jslex::Token],
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
 ) -> bool {
-    cond_is_provably_false_inner(source, cond, elided, false_flags, false)
+    cond_is_provably_false_inner(source, cond, elided, false_flags, bool_knobs, false)
 }
 
 /// Like [`cond_is_provably_false`], but additionally guarantees the JS expression evaluates to
@@ -826,8 +937,9 @@ fn cond_is_provably_boolean_false(
     cond: &[jslex::Token],
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
 ) -> bool {
-    cond_is_provably_false_inner(source, cond, elided, false_flags, true)
+    cond_is_provably_false_inner(source, cond, elided, false_flags, bool_knobs, true)
 }
 
 fn cond_is_provably_false_inner(
@@ -835,6 +947,7 @@ fn cond_is_provably_false_inner(
     cond: &[jslex::Token],
     elided: &BTreeSet<&str>,
     false_flags: &BTreeSet<String>,
+    bool_knobs: &BTreeMap<&str, bool>,
     require_boolean_result: bool,
 ) -> bool {
     let cond = strip_enclosing_parens(source, cond);
@@ -865,6 +978,7 @@ fn cond_is_provably_false_inner(
         start = end + 1;
         if is_false_flag_ident(source, conj, false_flags)
             || is_elided_not_null_check(source, conj, elided)
+            || match_bool_knob(source, conj, false, bool_knobs)
         {
             return true;
         }

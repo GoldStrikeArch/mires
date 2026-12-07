@@ -124,7 +124,7 @@ impl BoundaryCx<'_> {
 /// (so the internal Rust function can be exported directly with zero wrapper bytes).
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
         reason = "unchecked wrapper predicate preserved for tests and callers"
     )

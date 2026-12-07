@@ -41,7 +41,7 @@ out_dir="$root/build/sizes"
 log_dir="$root/build/logs"
 
 # name:source-kind pairs. mini_core crates compile standalone; core crates need
-# the sysroot; the demo is the one fixture that is neither a test nor `no_std`.
+# the sysroot.
 FIXTURES="
 01_arith:mini
 04_enums:mini
@@ -51,7 +51,6 @@ FIXTURES="
 01_option:core
 04_iter_range:core
 09_closure:core
-counter:demo
 "
 
 MODES="readable locals minify"
@@ -114,7 +113,6 @@ for mode in $MODES; do
 		case $kind in
 		mini) src="$tests_dir/$name.rs" ;;
 		core) src="$core_dir/$name.rs" ;;
-		demo) src="$root/demo/$name.rs" ;;
 		esac
 		out="$out_dir/$name.$mode.js"
 

@@ -1,0 +1,1190 @@
+//! Per-function cast/deref classification, hazard collection, and local scalar byte-copy matching.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::{CastKind, DropGlue};
+use rcgjs_object::jir::types::{
+    FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
+
+use crate::analysis::std_index::adt_short_name;
+use crate::item::{JsName, LinkItem};
+use crate::lower::js::value;
+
+use super::flow::same_byte_ptr_sign;
+use super::origins::{
+    collect_def_map, collect_unsigned_consts, collect_value_uses, collect_zero_consts,
+    propagate_scalar_origins, UseSite, ValueUses,
+};
+use super::reach::reachable_blocks;
+use super::{
+    ByteViewHazard, CastHazard, CastHazardKind, LocalScalarByteCopy, LocalScalarByteCopyKind,
+    ScalarOrigin, ScalarView, WideIntWidth,
+};
+
+/// Collected candidate pointer-cast sites in one function that need escape analysis.
+#[derive(Default)]
+pub(super) struct CastHits<'a> {
+    pub(super) unscale_uninit_casts: Vec<(ValueId, Option<ValueId>)>,
+    pub(super) non_scalar_scales: Vec<(ValueId, u64, TypeId)>,
+    pub(super) scalar_scales: Vec<(ValueId, u64, TypeId, ScalarView)>,
+    pub(super) direct_alloc_sites: Vec<(ValueId, DirectAllocKind, &'a [ValueId])>,
+}
+
+/// Kind of direct raw-allocator call outside `in_stdlib_alloc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DirectAllocKind {
+    Alloc,
+    Realloc,
+}
+
+/// Per-function context for byte-view escape and alignment checks.
+pub(super) struct ByteViewFuncCx<'a> {
+    pub(super) item: &'a LinkItem,
+    pub(super) func: &'a Func,
+    pub(super) table: &'a TypeTable,
+    pub(super) interns: &'a Interns,
+    pub(super) items: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) std_crate_ids: &'a BTreeSet<u64>,
+    pub(super) in_stdlib_alloc: bool,
+    pub(super) reached: BTreeSet<RBlockId>,
+    pub(super) def_map: IndexVec<ValueId, Option<&'a Op>>,
+    pub(super) uses: IndexVec<ValueId, Vec<UseSite<'a>>>,
+    pub(super) cell_reads: IndexVec<CellId, Vec<ValueId>>,
+    pub(super) cell_has_view: IndexVec<CellId, bool>,
+    pub(super) zero_consts: IndexVec<ValueId, bool>,
+    pub(super) u_consts: IndexVec<ValueId, Option<u128>>,
+    pub(super) scalar_origins: IndexVec<ValueId, Option<ScalarOrigin>>,
+    pub(super) debug: bool,
+}
+
+/// Computes the [`ByteViewHazard`] flags for a single function.
+pub(super) fn analyze_func(
+    item: &LinkItem,
+    func: &Func,
+    interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
+    std_crate_ids: &BTreeSet<u64>,
+    debug: bool,
+) -> ByteViewHazard {
+    let ty_table = &interns.types;
+    let in_stdlib_alloc = is_stdlib_alloc_wrapper(item, std_crate_ids);
+    let reached = reachable_blocks(func, ty_table);
+    let ValueUses {
+        uses,
+        cell_reads,
+        cell_has_view,
+    } = collect_value_uses(func, &reached);
+    let def_map = collect_def_map(func, &reached);
+    let zero_consts = collect_zero_consts(func, &reached);
+    let u_consts = collect_unsigned_consts(func, ty_table, &reached);
+
+    let mut hazards = ByteViewHazard::default();
+    let mut cast_hits = CastHits::default();
+    let mut wide_rawvec_byte_ptrs: Vec<(ValueId, u64)> = Vec::new();
+
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Cast { .. } => {
+                    if let Some(CastHazard { kind, reason }) =
+                        classify_cast(ty_table, interns, in_stdlib_alloc, op, &mut cast_hits)
+                    {
+                        if debug {
+                            eprintln!(
+                                "[bv] {} ({}): {reason}",
+                                item.name.as_str(),
+                                item.debug_path
+                            );
+                        }
+                        hazards.record_cast(kind);
+                    }
+                }
+                OpKind::SliceView { ptr, .. } => {
+                    if let Some(res) = op.result {
+                        let res_ty = func.values[res].ty;
+                        if is_byte_slice_or_str_ptr(ty_table, res_ty) {
+                            let ptr_ty = func.values[*ptr].ty;
+                            if ptr_pointee_is_wide_or_erased(ty_table, ptr_ty) {
+                                if debug {
+                                    eprintln!(
+                                        "[bv] {} ({}): slice_view",
+                                        item.name.as_str(),
+                                        item.debug_path
+                                    );
+                                }
+                                hazards.raw_byte_derefs = true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Intrinsic { name, args, .. } => {
+                    let intr = interns.str(*name).unwrap_or("");
+                    if intr == "aggregate_raw_ptr" {
+                        if let (Some(res), Some(data)) = (op.result, args.first()) {
+                            let res_ty = func.values[res].ty;
+                            if is_byte_ptr_or_slice_or_str(ty_table, res_ty) {
+                                let data_ty = func.values[*data].ty;
+                                if ptr_pointee_is_wide_or_erased(ty_table, data_ty) {
+                                    if debug {
+                                        eprintln!(
+                                            "[bv] {} ({}): aggregate_raw_ptr",
+                                            item.name.as_str(),
+                                            item.debug_path
+                                        );
+                                    }
+                                    hazards.raw_byte_derefs = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Call { callee, args, .. } => {
+                    if !in_stdlib_alloc {
+                        if let Some(alloc_kind) = direct_alloc_callee_kind(callee, interns, items) {
+                            if let Some(res) = op.result {
+                                cast_hits.direct_alloc_sites.push((
+                                    res,
+                                    alloc_kind,
+                                    args.as_slice(),
+                                ));
+                            } else {
+                                if debug {
+                                    eprintln!(
+                                        "[bv] {} ({}): direct_alloc_no_result",
+                                        item.name.as_str(),
+                                        item.debug_path
+                                    );
+                                }
+                                hazards.raw_byte_derefs = true;
+                            }
+                        }
+                    }
+                }
+                OpKind::Field { base, .. } => {
+                    if !in_stdlib_alloc {
+                        if let Some(res) = op.result {
+                            let base_ty = func.values[*base].ty;
+                            let res_ty = func.values[res].ty;
+                            if let Some(elem_size) = wide_vec_or_rawvec_elem_size(
+                                ty_table,
+                                interns,
+                                base_ty,
+                                std_crate_ids,
+                            ) {
+                                if is_byte_ptr_or_rawvec_inner(
+                                    ty_table,
+                                    interns,
+                                    res_ty,
+                                    std_crate_ids,
+                                ) {
+                                    wide_rawvec_byte_ptrs.push((res, elem_size));
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                    if !in_stdlib_alloc =>
+                {
+                    if let Some(res) = op.result {
+                        let res_ty = func.values[res].ty;
+                        if is_byte_ptr_or_rawvec_inner(ty_table, interns, res_ty, std_crate_ids) {
+                            if let Some(elem_size) = root_wide_vec_elem_size(
+                                func,
+                                ty_table,
+                                interns,
+                                root,
+                                path,
+                                std_crate_ids,
+                            ) {
+                                wide_rawvec_byte_ptrs.push((res, elem_size));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let scalar_scale_origins: Vec<(ValueId, ScalarView)> = cast_hits
+        .scalar_scales
+        .iter()
+        .map(|&(val, _, _, view)| (val, view))
+        .collect();
+    let scalar_origins = propagate_scalar_origins(func, &reached, ty_table, &scalar_scale_origins);
+
+    let cx = ByteViewFuncCx {
+        item,
+        func,
+        table: ty_table,
+        interns,
+        items,
+        std_crate_ids,
+        in_stdlib_alloc,
+        reached,
+        def_map,
+        uses,
+        cell_reads,
+        cell_has_view,
+        zero_consts,
+        u_consts,
+        scalar_origins,
+        debug,
+    };
+
+    cx.check_escape_hazards(cast_hits, wide_rawvec_byte_ptrs, &mut hazards);
+    hazards
+}
+
+impl<'a> ByteViewFuncCx<'a> {
+    pub(super) fn check_escape_hazards(
+        &self,
+        cast_hits: CastHits<'_>,
+        wide_rawvec_byte_ptrs: Vec<(ValueId, u64)>,
+        hazards: &mut ByteViewHazard,
+    ) {
+        for (res, alloc_kind, args) in cast_hits.direct_alloc_sites {
+            if let Some(why) = self.direct_alloc_escapes(res, alloc_kind, args) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): direct_alloc ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (src, res) in cast_hits.unscale_uninit_casts {
+            if !self.unscale_uninit_source_is_private(src, res) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): unscale_uninit_shared_or_escaped",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (val, elem_size, eff_from) in cast_hits.non_scalar_scales {
+            if let Some(why) = self.scale_value_escapes(val, elem_size, eff_from, None) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): non_scalar_scale_escape ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
+            if let Some(why) =
+                self.scale_value_escapes(val, elem_size, eff_from, view.int_or_char())
+            {
+                if view
+                    .int_or_char()
+                    .is_some_and(|orig| self.classify_local_scalar_byte_copy(val, orig).is_some())
+                {
+                    continue;
+                }
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): scalar_scale_escape ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.scalar_byte_views = true;
+            }
+        }
+
+        for (val, elem_size) in wide_rawvec_byte_ptrs {
+            if self.rawvec_byte_ptr_escapes(val, elem_size) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): rawvec_byte_ptr_escape",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+    }
+
+    /// Checks whether an `unscale_uninit` cast's source pointer comes from a function-local cell
+    /// (`OpKind::CellAlloc`) that is NEVER observed as bytes or escaped outside `unscale_uninit`
+    /// casts (e.g., `core::slice::sort`'s local `MaybeUninit<[u8; N]>` scratch buffer).
+    pub(super) fn unscale_uninit_source_is_private(
+        &self,
+        src: ValueId,
+        cast_res: Option<ValueId>,
+    ) -> bool {
+        let Some(cell) = self.trace_to_local_cell(src) else {
+            return false;
+        };
+        // Ensure `cell` is never written to via `CellStore` with a foreign value or read/borrowed
+        // for anything other than feeding an `unscale_uninit` cast (or `Drop` of `MaybeUninit`).
+        let mut visited = BTreeSet::new();
+        let mut queue: Vec<ValueId> = self.cell_reads[cell].clone();
+        while let Some(v) = queue.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            for site in &self.uses[v] {
+                match site {
+                    UseSite::EdgeArg(param) => queue.push(*param),
+                    UseSite::Return | UseSite::OtherTerm | UseSite::SwitchZero => return false,
+                    UseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            if let Some(r) = op.result {
+                                queue.push(r);
+                            }
+                        }
+                        OpKind::Cast { .. } if op.result == cast_res => {
+                            // The `unscale_uninit` cast itself.
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                            ..
+                        } => {
+                            if let Some(r) = op.result {
+                                queue.push(r);
+                            }
+                        }
+                        OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. }
+                            if !path.iter().any(|p| matches!(p, Proj::Deref)) =>
+                        {
+                            if let Some(r) = op.result {
+                                queue.push(r);
+                            }
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    },
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn trace_to_local_cell(&self, start: ValueId) -> Option<CellId> {
+        let mut cur = start;
+        let mut seen = BTreeSet::new();
+        while seen.insert(cur) {
+            let op = self.def_map[cur]?;
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => cur = *v,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    path,
+                    ..
+                } if !path.iter().any(|p| matches!(p, Proj::Deref)) => {
+                    // Verify `cell` is locally allocated via `CellAlloc` (not a parameter cell).
+                    let is_local_alloc = self.func.blocks.iter_enumerated().any(|(bid, b)| {
+                        self.reached.contains(&bid)
+                            && b.all_ops()
+                                .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
+                    });
+                    return is_local_alloc.then_some(*cell);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                } if !path.iter().any(|p| matches!(p, Proj::Deref)) => cur = *v,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Recognizes a non-escaping local-scalar `from_le_bytes` / `to_le_bytes` `copy_nonoverlapping`
+    /// site (`P[0] = 0; ar = scale_scalar({$b:P,$o:0}, W, kind); copy_nonoverlapping(src, ar, W);
+    /// M = P[0];` or the reverse write `copy_nonoverlapping(ar, dst, W)`).
+    pub(super) fn classify_local_scalar_byte_copy(
+        &self,
+        cast_val: ValueId,
+        origin: ScalarOrigin,
+    ) -> Option<LocalScalarByteCopy> {
+        classify_local_scalar_byte_copy_in(
+            self.func,
+            self.table,
+            self.interns,
+            &self.reached,
+            &self.def_map,
+            &self.uses,
+            &self.u_consts,
+            &self.scalar_origins,
+            cast_val,
+            origin,
+        )
+    }
+}
+
+pub(super) fn trace_to_whole_local_scalar_cell_in(
+    func: &Func,
+    table: &TypeTable,
+    reached: &BTreeSet<RBlockId>,
+    def_map: &IndexVec<ValueId, Option<&Op>>,
+    start: ValueId,
+    origin: ScalarOrigin,
+) -> Option<CellId> {
+    let mut cur = start;
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur) {
+        let op = def_map[cur]?;
+        match &op.kind {
+            OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => cur = *v,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            } if path.is_empty() => {
+                let cell_ty = func.cells.get(*cell)?.ty;
+                if scalar_view_origin(table, cell_ty) != Some(ScalarView::IntOrChar(origin)) {
+                    return None;
+                }
+                let is_local_alloc = func.blocks.iter_enumerated().any(|(bid, b)| {
+                    reached.contains(&bid)
+                        && b.all_ops()
+                            .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
+                });
+                return is_local_alloc.then_some(*cell);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared helper called from both ByteViewFuncCx and standalone Phase-2 detector"
+)]
+pub(super) fn classify_local_scalar_byte_copy_in(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    reached: &BTreeSet<RBlockId>,
+    def_map: &IndexVec<ValueId, Option<&Op>>,
+    uses: &IndexVec<ValueId, Vec<UseSite<'_>>>,
+    u_consts: &IndexVec<ValueId, Option<u128>>,
+    scalar_origins: &IndexVec<ValueId, Option<ScalarOrigin>>,
+    cast_val: ValueId,
+    origin: ScalarOrigin,
+) -> Option<LocalScalarByteCopy> {
+    let ScalarOrigin::Int {
+        width: width @ (WideIntWidth::W16 | WideIntWidth::W32 | WideIntWidth::W64),
+        signed,
+    } = origin
+    else {
+        return None;
+    };
+    let byte_width = width.byte_size();
+    let cast_op = def_map[cast_val]?;
+    let OpKind::Cast { v: cast_src, .. } = cast_op.kind else {
+        return None;
+    };
+    let cell =
+        trace_to_whole_local_scalar_cell_in(func, table, reached, def_map, cast_src, origin)?;
+
+    // Ensure `cell` itself has no escaping borrows/raw views besides byte-ptr casts that are ALL
+    // verified `LocalScalarByteCopy` sites (plain `CellLoad`/`CellStore`/`Drop(None)` on the
+    // scalar are allowed).
+    let mut cell_views: Vec<ValueId> = Vec::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    path,
+                    ..
+                } if *c == cell => {
+                    if !path.is_empty() {
+                        return None;
+                    }
+                    let res = op.result?;
+                    cell_views.push(res);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut sibling_casts = BTreeSet::new();
+    let mut view_seen = BTreeSet::new();
+    while let Some(v) = cell_views.pop() {
+        if !view_seen.insert(v) {
+            continue;
+        }
+        for site in &uses[v] {
+            match site {
+                UseSite::Op(op) if op.result == Some(cast_val) => {
+                    sibling_casts.insert(cast_val);
+                }
+                UseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        cell_views.push(op.result?);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        ..
+                    } if op.result.is_some_and(|r| {
+                        value::pointee_of(table, func.values[r].ty).is_some_and(|p| {
+                            scalar_view_origin(table, p) == Some(ScalarView::IntOrChar(origin))
+                        })
+                    }) =>
+                    {
+                        cell_views.push(op.result?);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        ..
+                    } if op
+                        .result
+                        .is_some_and(|r| is_byte_ptr(table, func.values[r].ty)) =>
+                    {
+                        sibling_casts.insert(op.result?);
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+    if !sibling_casts.contains(&cast_val) {
+        return None;
+    }
+
+    let verify_cast = |target_cast: ValueId| -> Option<(RBlockId, LocalScalarByteCopyKind, u64)> {
+        // Follow `target_cast` across trivial copies / same-sign byte-ptr casts and verify EVERY
+        // terminal use is a single `copy_nonoverlapping` with a non-scaled byte ptr (`count == W`
+        // for `LoadFromBytes`, `1 <= count <= W` for `StoreToBytes`).
+        let mut visited = BTreeSet::new();
+        let mut queue = vec![target_cast];
+        let mut found: Option<(RBlockId, LocalScalarByteCopyKind, u64)> = None;
+        while let Some(v) = queue.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            for site in &uses[v] {
+                match site {
+                    UseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            queue.push(op.result?);
+                        }
+                        OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
+                            queue.push(op.result?);
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if interns.str(*name) == Some("copy_nonoverlapping")
+                                && args.len() >= 3 =>
+                        {
+                            let count = u64::try_from(u_consts[args[2]]?).ok()?;
+                            let src = args[0];
+                            let dst = args[1];
+                            if src == v && dst == v {
+                                return None;
+                            }
+                            let kind = if dst == v {
+                                if count != byte_width
+                                    || scalar_origins[src].is_some()
+                                    || !is_byte_ptr(table, func.values[src].ty)
+                                {
+                                    return None;
+                                }
+                                LocalScalarByteCopyKind::LoadFromBytes
+                            } else if src == v {
+                                if count == 0
+                                    || count > byte_width
+                                    || scalar_origins[dst].is_some()
+                                    || !is_byte_ptr(table, func.values[dst].ty)
+                                {
+                                    return None;
+                                }
+                                LocalScalarByteCopyKind::StoreToBytes
+                            } else {
+                                return None;
+                            };
+                            if found.is_some() {
+                                return None;
+                            }
+                            let target_ptr = std::ptr::from_ref(*op);
+                            let copy_block =
+                                func.blocks.iter_enumerated().find_map(|(bid, b)| {
+                                    (reached.contains(&bid)
+                                        && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
+                                    .then_some(bid)
+                                })?;
+                            found = Some((copy_block, kind, count));
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+        }
+        found
+    };
+
+    let mut result_info = None;
+    for sibling in sibling_casts {
+        let info = verify_cast(sibling)?;
+        if sibling == cast_val {
+            result_info = Some(info);
+        }
+    }
+    let (copy_block, kind, copy_count) = result_info?;
+    Some(LocalScalarByteCopy {
+        cast_val,
+        cell,
+        copy_block,
+        kind,
+        bits: width.bits(),
+        signed,
+        width: byte_width,
+        copy_count,
+    })
+}
+
+/// Identifies all verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes`
+/// `copy_nonoverlapping` sites in `func`.
+pub(crate) fn find_local_scalar_byte_copies(
+    func: &Func,
+    interns: &Interns,
+) -> Vec<LocalScalarByteCopy> {
+    let ty_table = &interns.types;
+    let reached = reachable_blocks(func, ty_table);
+    let uses = collect_value_uses(func, &reached).uses;
+    let def_map = collect_def_map(func, &reached);
+    let u_consts = collect_unsigned_consts(func, ty_table, &reached);
+
+    let mut cast_hits = CastHits::default();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        if !reached.contains(&block_id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            if matches!(op.kind, OpKind::Cast { .. }) {
+                let _ = classify_cast(ty_table, interns, false, op, &mut cast_hits);
+            }
+        }
+    }
+    if cast_hits.scalar_scales.is_empty() {
+        return Vec::new();
+    }
+    let scalar_scale_origins: Vec<(ValueId, ScalarView)> = cast_hits
+        .scalar_scales
+        .iter()
+        .map(|&(val, _, _, view)| (val, view))
+        .collect();
+    let scalar_origins = propagate_scalar_origins(func, &reached, ty_table, &scalar_scale_origins);
+    cast_hits
+        .scalar_scales
+        .into_iter()
+        .filter_map(|(val, _, _, view)| {
+            let orig = view.int_or_char()?;
+            classify_local_scalar_byte_copy_in(
+                func,
+                ty_table,
+                interns,
+                &reached,
+                &def_map,
+                &uses,
+                &u_consts,
+                &scalar_origins,
+                val,
+                orig,
+            )
+        })
+        .collect()
+}
+
+pub(super) fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bool {
+    let path = item.debug_path.as_str();
+    if path.starts_with("__rustc::")
+        || path.contains("::__rust_alloc")
+        || path.contains("::__rust_realloc")
+    {
+        return true;
+    }
+    let is_std_def = item.crate_name == "core"
+        || item.crate_name == "alloc"
+        || item
+            .jir
+            .body()
+            .is_some_and(|b| std_crate_ids.contains(&b.item().definition.crate_id));
+    if !is_std_def {
+        return false;
+    }
+    path.starts_with("core::alloc::")
+        || path.starts_with("alloc::alloc::")
+        || path.starts_with("std::alloc::")
+        || path.starts_with("alloc::Global::")
+        || path.starts_with("<alloc::Global as ")
+        || path.starts_with("<alloc::alloc::Global as ")
+        || path.starts_with("<std::alloc::Global as ")
+        || path.starts_with("alloc::raw_vec::")
+        || path.starts_with("std::raw_vec::")
+        || path.starts_with("raw_vec::")
+        || path.starts_with("alloc::boxed::")
+        || path.starts_with("<alloc::boxed::")
+        || path.starts_with("std::boxed::")
+        || path.starts_with("<std::boxed::")
+        || path.starts_with("boxed::")
+        || path.starts_with("<boxed::")
+        || path.starts_with("alloc::rc::")
+        || path.starts_with("<alloc::rc::")
+        || path.starts_with("std::rc::")
+        || path.starts_with("<std::rc::")
+        || path.starts_with("rc::")
+        || path.starts_with("<rc::")
+        || path.starts_with("alloc::sync::")
+        || path.starts_with("<alloc::sync::")
+        || path.starts_with("std::sync::")
+        || path.starts_with("<std::sync::")
+        || path.starts_with("sync::")
+        || path.starts_with("<sync::")
+        || path.starts_with("alloc::vec::")
+        || path.starts_with("<alloc::vec::")
+        || path.starts_with("std::vec::")
+        || path.starts_with("<std::vec::")
+        || path.starts_with("vec::")
+        || path.starts_with("<vec::")
+        || path.starts_with("alloc::string::")
+        || path.starts_with("<alloc::string::")
+        || path.starts_with("std::string::")
+        || path.starts_with("<std::string::")
+        || path.starts_with("string::")
+        || path.starts_with("<string::")
+        || path.starts_with("alloc::slice::")
+        || path.starts_with("std::slice::")
+        || path.starts_with("slice::")
+        || path.contains(" as alloc::slice::")
+        || path.contains(" as std::slice::")
+        || path.contains(" as slice::")
+}
+
+pub(super) fn direct_alloc_callee_kind(
+    callee: &RCallee,
+    interns: &Interns,
+    items: &BTreeMap<JsName, LinkItem>,
+) -> Option<DirectAllocKind> {
+    match callee {
+        RCallee::Runtime { member, .. } => match interns.str(*member).unwrap_or("") {
+            "alloc" | "alloc_zeroed" => Some(DirectAllocKind::Alloc),
+            "realloc" => Some(DirectAllocKind::Realloc),
+            _ => None,
+        },
+        RCallee::Foreign { symbol, .. } => {
+            let sym = interns.str(*symbol).unwrap_or("");
+            if sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler") {
+                Some(DirectAllocKind::Alloc)
+            } else if sym.contains("__rust_realloc") {
+                Some(DirectAllocKind::Realloc)
+            } else {
+                None
+            }
+        }
+        RCallee::Direct { link_name, .. } => {
+            let name = interns.str(*link_name).unwrap_or("");
+            if name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler") {
+                return Some(DirectAllocKind::Alloc);
+            }
+            if name.contains("__rust_realloc") {
+                return Some(DirectAllocKind::Realloc);
+            }
+            if let Some(target) = items.get(name) {
+                let dp = target.debug_path.as_str();
+                if matches!(
+                    dp,
+                    "alloc::alloc::alloc"
+                        | "alloc::alloc::alloc_zeroed"
+                        | "std::alloc::alloc"
+                        | "std::alloc::alloc_zeroed"
+                ) || dp.starts_with("alloc::alloc::Global::alloc_impl")
+                    || dp.starts_with("std::alloc::Global::alloc_impl")
+                    || dp.starts_with("alloc::Global::alloc_impl")
+                    || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::allocate")
+                    || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::allocate")
+                    || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::allocate")
+                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::allocate")
+                {
+                    return Some(DirectAllocKind::Alloc);
+                }
+                if matches!(dp, "alloc::alloc::realloc" | "std::alloc::realloc")
+                    || dp.starts_with("alloc::alloc::Global::grow_impl")
+                    || dp.starts_with("std::alloc::Global::grow_impl")
+                    || dp.starts_with("alloc::Global::grow_impl")
+                    || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::grow")
+                    || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::grow")
+                    || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::grow")
+                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::grow")
+                {
+                    return Some(DirectAllocKind::Realloc);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn is_byte_int(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Integer {
+            width: IntWidth::W8,
+            ..
+        })
+    )
+}
+
+/// Returns [`ScalarView::IntOrChar`] for wide integer/char scalars, [`ScalarView::Float`] for
+/// `f32`/`f64`, and `None` for non-scalar types.
+pub(super) fn scalar_view_origin(table: &TypeTable, ty: TypeId) -> Option<ScalarView> {
+    let peeled = table.peeled(ty);
+    match value::kind(table, peeled) {
+        Some(TypeKind::Integer { signed, width }) => {
+            let width = WideIntWidth::from_bits(width.bits())?;
+            Some(ScalarView::IntOrChar(ScalarOrigin::Int {
+                width,
+                signed: *signed,
+            }))
+        }
+        Some(TypeKind::Char) => Some(ScalarView::IntOrChar(ScalarOrigin::Char)),
+        Some(TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)) => Some(ScalarView::Float),
+        _ => None,
+    }
+}
+
+pub(super) fn is_byte_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    value::pointee_of(table, ty).is_some_and(|p| is_byte_int(table, p))
+}
+
+pub(super) fn is_byte_slice_or_str_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(p) = value::pointee_of(table, ty) else {
+        return false;
+    };
+    match value::kind(table, table.peeled(p)) {
+        Some(TypeKind::Slice(e)) => is_byte_int(table, *e),
+        Some(TypeKind::Str) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn is_byte_ptr_or_slice_or_str(table: &TypeTable, ty: TypeId) -> bool {
+    is_byte_ptr(table, ty) || is_byte_slice_or_str_ptr(table, ty)
+}
+
+pub(super) fn ptr_pointee_is_wide_or_erased(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(p) = value::pointee_of(table, ty) else {
+        return false;
+    };
+    let peeled = table.peeled(p);
+    match value::kind(table, peeled) {
+        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
+            value::size_of(table, *e).is_none_or(|s| s != 1)
+        }
+        Some(TypeKind::Str) => false,
+        _ => value::size_of(table, peeled).is_none_or(|s| s != 1),
+    }
+}
+
+/// Returns `Some(CastHazard)` if the cast immediately requires byte-view machinery.
+pub(super) fn classify_cast(
+    table: &TypeTable,
+    interns: &Interns,
+    in_stdlib_alloc: bool,
+    op: &Op,
+    hits: &mut CastHits,
+) -> Option<CastHazard> {
+    let OpKind::Cast { kind, v, from, to } = op.kind else {
+        return None;
+    };
+    let result = op.result;
+    let (Some(fp), Some(tp)) = (value::pointee_of(table, from), value::pointee_of(table, to))
+    else {
+        if kind == CastKind::Transmute
+            && (is_byte_ptr_or_slice_or_str(table, from) || is_byte_ptr_or_slice_or_str(table, to))
+            && (ptr_pointee_is_wide_or_erased(table, from)
+                || ptr_pointee_is_wide_or_erased(table, to))
+        {
+            return Some(CastHazard {
+                kind: CastHazardKind::RawByteDeref,
+                reason: "transmute_wide_byte",
+            });
+        }
+        return None;
+    };
+
+    let from_p = table.peeled(fp);
+    let to_p = table.peeled(tp);
+    let from_size = value::size_of(table, from_p);
+    let to_size = value::size_of(table, to_p);
+
+    if table.crosses_transparent_union(fp) && from_size == Some(1) && to_size.is_some_and(|s| s > 1)
+    {
+        hits.unscale_uninit_casts.push((v, result));
+    }
+
+    // Erased `()` -> 1-byte pointer (`thin(_, 1)`).
+    if from_size == Some(0) && is_byte_int(table, to_p) {
+        return Some(CastHazard {
+            kind: CastHazardKind::ScalarByteView,
+            reason: "thin_erased_to_byte",
+        });
+    }
+
+    // `u8` <-> `i8` (`byte_sign`).
+    if let (
+        Some(TypeKind::Integer {
+            signed: s1,
+            width: IntWidth::W8,
+        }),
+        Some(TypeKind::Integer {
+            signed: s2,
+            width: IntWidth::W8,
+        }),
+    ) = (value::kind(table, from_p), value::kind(table, to_p))
+    {
+        if s1 != s2 {
+            return Some(CastHazard {
+                kind: CastHazardKind::ScalarByteView,
+                reason: "byte_sign",
+            });
+        }
+    }
+
+    // Peel nested Slice/Array layers on the source pointee (e.g. `*const [u32; 64] -> *const [u8; 256]`).
+    let mut eff_from = from_p;
+    while let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+        value::kind(table, eff_from)
+    {
+        eff_from = table.peeled(*e);
+    }
+    let eff_from_size = value::size_of(table, eff_from);
+
+    // Wide scalar (or array of wide scalars) or homogeneous-byte aggregate -> byte-integer array
+    // (`[u8; N]` / `[i8; N]` / `[MaybeUninit<u8>; N]`): needs `scale_scalar` / `pod_byte_view`
+    // (`elide_scale_scalar = false`) while keeping `raw_byte_derefs = false` and Tier A on.
+    if let Some(TypeKind::Array { element, .. }) = value::kind(table, to_p) {
+        if is_byte_int(table, table.peeled(*element)) {
+            if matches!(
+                crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, from_p),
+                Some((
+                    crate::lower::js::pod_codec::PodByteKind::HomogeneousBytes,
+                    _,
+                    _
+                ))
+            ) {
+                return Some(CastHazard {
+                    kind: CastHazardKind::ScalarByteView,
+                    reason: "pod_byte_to_byte_array",
+                });
+            }
+            if eff_from_size.is_some_and(|s| s > 1) && scalar_view_origin(table, eff_from).is_some()
+            {
+                return Some(CastHazard {
+                    kind: CastHazardKind::ScalarByteView,
+                    reason: "scale_scalar_to_byte_array",
+                });
+            }
+        }
+    }
+
+    // User/crate 1-byte pointer -> zero-padding POD-scalar struct (`bytemuck::from_bytes` /
+    // `cast_slice::<u8, Vertex>`): needs `pod_unbyte_view` (`elide_scale_scalar = false`), while
+    // keeping stdlib allocator wrappers (`RawVec`/`Box`/`Vec`) completely free of byte views.
+    if !in_stdlib_alloc
+        && from_size == Some(1)
+        && !table.is_indirect(from_p)
+        && is_byte_int(table, from_p)
+        && matches!(
+            crate::lower::js::pod_codec::classify_pod_byte_dag(table, interns, to_p),
+            Some((crate::lower::js::pod_codec::PodByteKind::PodScalars, _, _))
+        )
+    {
+        return Some(CastHazard {
+            kind: CastHazardKind::ScalarByteView,
+            reason: "byte_to_pod_scalars",
+        });
+    }
+
+    if to_size == Some(1) && !table.is_indirect(to_p) {
+        if let Some(es) = eff_from_size.filter(|&s| s > 1) {
+            if is_byte_int(table, to_p) {
+                if let Some(view) = scalar_view_origin(table, eff_from) {
+                    if let Some(res) = result {
+                        hits.scalar_scales.push((res, es, eff_from, view));
+                        return None;
+                    }
+                    return Some(CastHazard {
+                        kind: CastHazardKind::ScalarByteView,
+                        reason: "scale_scalar_no_result",
+                    });
+                }
+            }
+            if let Some(res) = result {
+                hits.non_scalar_scales.push((res, es, eff_from));
+            } else {
+                return Some(CastHazard {
+                    kind: CastHazardKind::RawByteDeref,
+                    reason: "scale_no_result",
+                });
+            }
+        }
+    }
+
+    None
+}
+
+pub(super) fn is_std_adt(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<u64>) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Vec
+            | RepresentationCandidate::Box
+            | RepresentationCandidate::String
+    ) {
+        return true;
+    }
+    matches!(&desc.kind, TypeKind::Adt { def, .. } if std_crate_ids.contains(&def.crate_id))
+}
+
+pub(super) fn wide_vec_or_rawvec_elem_size(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+) -> Option<u64> {
+    let mut cur = table.peeled(ty);
+    if let Some(p) = value::pointee_of(table, cur) {
+        cur = table.peeled(p);
+    }
+    let desc = table.get(cur)?;
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return None;
+    };
+    let is_vec_or_rawvec = matches!(desc.candidate(), RepresentationCandidate::Vec)
+        || (is_std_adt(table, cur, std_crate_ids)
+            && matches!(adt_short_name(table, interns, cur), "Vec" | "RawVec"));
+    if !is_vec_or_rawvec {
+        return None;
+    }
+    let elem = *args.first()?;
+    let size = value::size_of(table, elem)?;
+    (size > 1).then_some(size)
+}
+
+pub(super) fn is_byte_ptr_or_rawvec_inner(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    let cur = table.peeled(ty);
+    if is_byte_ptr(table, cur) {
+        return true;
+    }
+    let has_byte_ptr_field = |adt_ty: TypeId| -> bool {
+        let Some(fields) = table.struct_fields(adt_ty) else {
+            return false;
+        };
+        fields.iter().any(|f| {
+            let fty = table.peeled(f.ty);
+            if is_byte_ptr(table, fty) {
+                return true;
+            }
+            if is_std_adt(table, fty, std_crate_ids)
+                && adt_short_name(table, interns, fty) == "RawVecInner"
+            {
+                if let Some(inner_fields) = table.struct_fields(fty) {
+                    return inner_fields
+                        .iter()
+                        .any(|ff| is_byte_ptr(table, table.peeled(ff.ty)));
+                }
+            }
+            false
+        })
+    };
+    (is_std_adt(table, ty, std_crate_ids)
+        && matches!(adt_short_name(table, interns, ty), "RawVecInner" | "RawVec")
+        && has_byte_ptr_field(ty))
+        || (is_std_adt(table, cur, std_crate_ids)
+            && matches!(
+                adt_short_name(table, interns, cur),
+                "RawVecInner" | "RawVec"
+            )
+            && has_byte_ptr_field(cur))
+}
+
+pub(super) fn root_wide_vec_elem_size(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    root: &Root,
+    path: &[Proj],
+    std_crate_ids: &BTreeSet<u64>,
+) -> Option<u64> {
+    let mut ty = func.root_ty(*root)?;
+    if let Some(sz) = wide_vec_or_rawvec_elem_size(table, interns, ty, std_crate_ids) {
+        return Some(sz);
+    }
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                ty = value::pointee_of(table, ty)?;
+            }
+            Proj::Field { ty: field_ty, .. } => {
+                ty = *field_ty;
+            }
+            _ => return None,
+        }
+        if let Some(sz) = wide_vec_or_rawvec_elem_size(table, interns, ty, std_crate_ids) {
+            return Some(sz);
+        }
+    }
+    None
+}

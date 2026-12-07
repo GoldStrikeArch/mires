@@ -1745,3 +1745,247 @@ fn sinks_cold_panic_boxed_arrays_and_keeps_loop_carried_boxes_hoisted() {
         "non-diverging loop-body box must remain hoisted out of loop:\n{printed}"
     );
 }
+
+#[test]
+fn box_sink_multi_candidate_lca_preserves_exact_order_folding_and_nesting() {
+    use super::analyze::TryCatchOpaqueCache;
+    use super::box_sink::sink_boxed_array_inits_in_place;
+
+    let run = |mut func: Stmt| -> String {
+        let mut cache = TryCatchOpaqueCache::for_decl(&func);
+        sink_boxed_array_inits_in_place(&mut func, &mut cache);
+        jsast::program_to_string(std::slice::from_ref(&func))
+    };
+
+    // 1. Multiple candidates targeting the same statement, including fold + non-fold in BOTH
+    //    prelude declaration orders (`[a, b]` and `[b, a]`), plus ancestor + descendant sinking,
+    //    `pre_loop` hoisting inside an outer branch, switch single-case vs test-mention, and
+    //    top-level `let` mentioning another candidate.
+    for b_before_a in [false, true] {
+        let mut lets = Vec::new();
+        if b_before_a {
+            lets.push(("b".to_owned(), Some(jsast::array(vec![]))));
+            lets.push(("a".to_owned(), Some(jsast::array(vec![]))));
+        } else {
+            lets.push(("a".to_owned(), Some(jsast::array(vec![]))));
+            lets.push(("b".to_owned(), Some(jsast::array(vec![]))));
+        }
+        lets.extend([
+            ("c1".to_owned(), Some(jsast::array(vec![]))),
+            ("c2".to_owned(), Some(jsast::array(vec![]))),
+            ("outer".to_owned(), Some(jsast::array(vec![]))),
+            ("inner".to_owned(), Some(jsast::array(vec![]))),
+            ("pre".to_owned(), Some(jsast::array(vec![]))),
+            ("sw_one".to_owned(), Some(jsast::array(vec![]))),
+            ("sw_test".to_owned(), Some(jsast::array(vec![]))),
+            ("top_ref".to_owned(), Some(jsast::array(vec![]))),
+            (
+                "escaped_init".to_owned(),
+                Some(jsast::call(jsast::id("peek"), vec![jsast::id("top_ref")])),
+            ),
+        ]);
+        let func = Stmt::FunctionDecl {
+            name: "multi_sink".to_owned(),
+            params: vec!["p".to_owned(), "q".to_owned(), "k".to_owned()],
+            body: vec![
+                Stmt::Lets(lets),
+                // Fold `b[0] = a[0]` while inserting `a = []` immediately before it.
+                jsast::if_(
+                    jsast::id("p"),
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::index(jsast::id("b"), jsast::num(0.0)),
+                            jsast::index(jsast::id("a"), jsast::num(0.0)),
+                        ),
+                        jsast::expr_stmt(jsast::call(
+                            jsast::id("use2"),
+                            vec![jsast::id("a"), jsast::id("b")],
+                        )),
+                        // Both `c1` and `c2` insert before the same call in prelude order.
+                        jsast::expr_stmt(jsast::call(
+                            jsast::id("use_pair"),
+                            vec![jsast::id("c1"), jsast::id("c2")],
+                        )),
+                    ],
+                ),
+                // Ancestor (`outer` at index 0) + descendant (`inner` inside child `if` at index 1).
+                jsast::if_(
+                    jsast::id("q"),
+                    vec![
+                        jsast::expr_stmt(jsast::call(
+                            jsast::id("use_outer"),
+                            vec![jsast::id("outer")],
+                        )),
+                        jsast::if_(
+                            jsast::id("k"),
+                            vec![
+                                jsast::assign_stmt(
+                                    AssignTarget::index(jsast::id("inner"), jsast::num(0.0)),
+                                    jsast::num(7.0),
+                                ),
+                                jsast::expr_stmt(jsast::call(
+                                    jsast::id("use_inner"),
+                                    vec![jsast::id("inner")],
+                                )),
+                            ],
+                        ),
+                        // Non-diverging loop inside outer branch -> `pre` hoists to `pre_loop`
+                        // right before `while` inside `if (q)`.
+                        Stmt::While(
+                            jsast::id("k"),
+                            vec![jsast::expr_stmt(jsast::call(
+                                jsast::id("use_pre"),
+                                vec![jsast::id("pre")],
+                            ))],
+                        ),
+                    ],
+                ),
+                // Switch: `sw_one` only in case 0 -> sinks into case 0; `sw_test` in case 0 body
+                // AND case 1 test -> stops at the switch (top-level), so stays in prelude.
+                Stmt::Switch(
+                    jsast::id("k"),
+                    vec![
+                        jsast::case(
+                            jsast::num(0.0),
+                            vec![
+                                jsast::expr_stmt(jsast::call(
+                                    jsast::id("use_sw"),
+                                    vec![jsast::id("sw_one"), jsast::id("sw_test")],
+                                )),
+                                Stmt::Break(None),
+                            ],
+                        ),
+                        jsast::case(jsast::id("sw_test"), vec![Stmt::Break(None)]),
+                    ],
+                ),
+                // `top_ref` was already mentioned in `escaped_init`, so stays at top-level.
+                jsast::if_(
+                    jsast::id("p"),
+                    vec![jsast::expr_stmt(jsast::call(
+                        jsast::id("use_top"),
+                        vec![jsast::id("top_ref")],
+                    ))],
+                ),
+            ],
+        };
+        let printed = run(func);
+        assert!(
+            printed.contains("a = [];\n    b = [a[0]];"),
+            "b_before_a={b_before_a}: expected `a = []; b = [a[0]];`:\n{printed}"
+        );
+        assert!(
+            printed.contains("c1 = [];\n    c2 = [];\n    use_pair(c1, c2);"),
+            "b_before_a={b_before_a}: expected prelude order for c1, c2:\n{printed}"
+        );
+        assert!(
+            printed.contains("outer = [];\n    use_outer(outer);"),
+            "outer must sink to start of if(q):\n{printed}"
+        );
+        assert!(
+            printed.contains("inner = [7];\n      use_inner(inner);"),
+            "inner must still sink into nested if(k) after outer inserts in ancestor:\n{printed}"
+        );
+        assert!(
+            printed.contains("pre = [];\n    while (k)"),
+            "loop-carried box inside outer branch must sink to pre_loop:\n{printed}"
+        );
+        assert!(
+            printed.contains("case 0:\n      sw_one = [];\n      use_sw(sw_one, sw_test);"),
+            "sw_one must sink into case 0:\n{printed}"
+        );
+        assert!(
+            printed.contains("sw_test = []"),
+            "sw_test referenced in case 1 test must stay in prelude:\n{printed}"
+        );
+        assert!(
+            printed.contains("top_ref = []"),
+            "top_ref referenced in top-level let init must stay in prelude:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn pod_init_slot_verifies_many_candidates_and_control_flow_invalidation() {
+    // Exercises `CandBits::Heap` (> 64 candidates) as well as control-flow `defined` preservation
+    // vs invalidation across branches.
+    let dag = || jsast::array(vec![jsast::num(0.0)]);
+    let slot_obj = |name: &str| {
+        jsast::object(vec![
+            (crate::ptr::BUF.to_owned(), jsast::id(name)),
+            (crate::ptr::OFF.to_owned(), jsast::num(0.0)),
+        ])
+    };
+    let slot_deref = |w: &str| {
+        jsast::index(
+            jsast::member(jsast::id(w), crate::ptr::BUF),
+            jsast::member(jsast::id(w), crate::ptr::OFF),
+        )
+    };
+
+    let mut lets = Vec::new();
+    let mut stmts = Vec::new();
+    for i in 0..70 {
+        let arr = format!("a{i}");
+        let w = format!("w{i}");
+        lets.push((arr.clone(), Some(jsast::array(vec![]))));
+        lets.push((w.clone(), None));
+        // Define slot `a{i}` with a definite value before an unrelated `if`.
+        stmts.push(jsast::assign_stmt(
+            AssignTarget::index(jsast::id(arr.clone()), jsast::num(0.0)),
+            jsast::num(i as f64),
+        ));
+    }
+    // `a0` is touched inside `if(c)` (invalidates `defined` for `a0`), while `a1..a69` are not!
+    stmts.push(jsast::if_(
+        jsast::id("c"),
+        vec![jsast::assign_stmt(
+            AssignTarget::index(jsast::id("a0"), jsast::num(0.0)),
+            jsast::id("unknown_val"),
+        )],
+    ));
+    for i in 0..70 {
+        let arr = format!("a{i}");
+        let w = format!("w{i}");
+        stmts.push(jsast::assign_stmt(
+            AssignTarget::ident(w.clone()),
+            jsast::rt_call("pod_init_slot", vec![slot_obj(&arr), dag()]),
+        ));
+        // Read `w{i}.$b[w{i}.$o]` without overwriting first: valid for `a1..a69` (still definitely
+        // defined across the unrelated `if`), INVALID for `a0` (invalidated by the `if`).
+        stmts.push(jsast::expr_stmt(jsast::call(
+            jsast::id("sink"),
+            vec![slot_deref(&w)],
+        )));
+    }
+    let mut body = vec![Stmt::Lets(lets)];
+    body.extend(stmts);
+    let func = Stmt::FunctionDecl {
+        name: "many_pods".to_owned(),
+        params: vec!["c".to_owned(), "unknown_val".to_owned()],
+        body,
+    };
+
+    let optimized = optimize_jir_for_speed_tracked(
+        func,
+        OptimizerMode::On,
+        EcmaTarget::Es2018,
+        StrRepr::Bytes,
+        true,
+    )
+    .0;
+    let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
+    // `a0` must keep its `pod_init_slot` because `if(c)` invalidated its `defined` fact.
+    assert!(
+        printed.contains("a0 = []") && printed.contains("pod_init_slot({ $b: a0"),
+        "a0 invalidated by branch must keep pod_init_slot:\n{printed}"
+    );
+    // `a1` and `a69` (above the 64-bit inline bitset boundary) must both scalarize.
+    assert!(
+        !printed.contains("a1 = []") && !printed.contains("pod_init_slot({ $b: a1"),
+        "a1 untouched by branch must scalarize:\n{printed}"
+    );
+    assert!(
+        !printed.contains("a69 = []") && !printed.contains("pod_init_slot({ $b: a69"),
+        "a69 (>64 bitset lane) untouched by branch must scalarize:\n{printed}"
+    );
+}

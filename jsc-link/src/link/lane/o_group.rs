@@ -14,11 +14,14 @@ use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
 use crate::jir::repr::{
-    Func, OpKind, PassResult, PreAbi, Proj, RAssertMessage, RCallee, RTerm, VerifiedFunc,
+    Carrier, Func, OpKind, PassResult, PreAbi, Proj, RAssertMessage, RCallee, RTerm, VerifiedFunc,
 };
-use crate::jir::semantic::{DefinitionId, TypeId};
+use crate::jir::semantic::{
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
+    TypeId,
+};
 use crate::jir::summary::ItemSummary;
-use crate::jir::types::{TypeDescriptor, TypeKind, TypeTable};
+use crate::jir::types::{RepresentationCandidate, TypeDescriptor, TypeKind, TypeTable};
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
 use crate::opt::pipeline::OPass;
@@ -86,6 +89,10 @@ impl OGroupCache {
         }
         if let Some(dirty) = self.round_state.dirty_items.as_items_mut() {
             let HeapIncrementalSets {
+                typed_heap_mode: old_typed_mode,
+                native_string_enabled: old_nstr,
+                native_vec_enabled: old_nvec,
+                raw_alloc_reach: old_raw_alloc,
                 boxed_defs: old_boxed_defs,
                 raw_field_projected_defs: old_raw_defs,
                 smi_u32_fields: old_smi_u32,
@@ -93,12 +100,22 @@ impl OGroupCache {
                 identity_free_array_params: old_id_free,
             } = old_sets;
             let HeapIncrementalSets {
+                typed_heap_mode: new_typed_mode,
+                native_string_enabled: new_nstr,
+                native_vec_enabled: new_nvec,
+                raw_alloc_reach: new_raw_alloc,
                 boxed_defs: new_boxed_defs,
                 raw_field_projected_defs: new_raw_defs,
                 smi_u32_fields: new_smi_u32,
                 packed_arr_vec_types: new_packed_vecs,
                 identity_free_array_params: new_id_free,
             } = new_sets;
+            let mode_diff = HeapModeDiff {
+                native_str_changed: old_nstr != new_nstr,
+                native_vec_changed: old_nvec != new_nvec,
+                typed_heap_or_raw_changed: old_typed_mode != new_typed_mode
+                    || old_raw_alloc != new_raw_alloc,
+            };
             let changed_defs: HashSet<DefinitionId> = old_boxed_defs
                 .symmetric_difference(new_boxed_defs)
                 .chain(old_raw_defs.symmetric_difference(new_raw_defs))
@@ -127,6 +144,7 @@ impl OGroupCache {
             if !changed_defs.is_empty()
                 || !changed_tys.is_empty()
                 || !changed_id_free_fns.is_empty()
+                || mode_diff.any()
             {
                 let mut affected_by_universe: HashMap<InternsKey, HashSet<TypeId>> = HashMap::new();
                 for (name, res) in funcs {
@@ -140,20 +158,35 @@ impl OGroupCache {
                     let Ok(func) = res else {
                         continue;
                     };
-                    let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+                    let Some(item) = table.get(name) else {
+                        dirty.insert(name.clone());
+                        continue;
+                    };
+                    let Some(interns) = item.jir.interns() else {
                         dirty.insert(name.clone());
                         continue;
                     };
                     let uk = InternsKey::of(interns);
                     let affected_tys = affected_by_universe.entry(uk).or_insert_with(|| {
-                        if changed_defs.is_empty() && changed_tys.is_empty() {
+                        if changed_defs.is_empty() && changed_tys.is_empty() && !mode_diff.any() {
                             HashSet::new()
                         } else {
-                            affected_types_in_table(&interns.types, &changed_defs, &changed_tys)
+                            affected_types_in_table(
+                                &interns.types,
+                                &changed_defs,
+                                &changed_tys,
+                                mode_diff,
+                            )
                         }
                     });
-                    if func_affected_by_heap_diff(func, interns, affected_tys, &changed_id_free_fns)
-                    {
+                    if func_affected_by_heap_diff(
+                        func,
+                        item,
+                        interns,
+                        affected_tys,
+                        &changed_id_free_fns,
+                        mode_diff,
+                    ) {
                         dirty.insert(name.clone());
                     }
                 }
@@ -161,6 +194,20 @@ impl OGroupCache {
         }
         self.byte_views = byte_views;
         self.heap = heap.clone();
+    }
+}
+
+/// Which incrementally-diffable [`HeapPlan`] mode flags changed between analysis snapshots.
+#[derive(Clone, Copy, Default)]
+struct HeapModeDiff {
+    native_str_changed: bool,
+    native_vec_changed: bool,
+    typed_heap_or_raw_changed: bool,
+}
+
+impl HeapModeDiff {
+    const fn any(self) -> bool {
+        self.native_str_changed || self.native_vec_changed || self.typed_heap_or_raw_changed
     }
 }
 
@@ -233,13 +280,20 @@ fn affected_types_in_table(
     table: &TypeTable,
     changed_defs: &HashSet<DefinitionId>,
     changed_tys: &HashSet<TypeId>,
+    mode_diff: HeapModeDiff,
 ) -> HashSet<TypeId> {
     let mut affected = HashSet::new();
     let mut queue: Vec<TypeId> = Vec::new();
     for desc in table.descriptors() {
         let direct = changed_tys.contains(&desc.id)
             || changed_tys.contains(&desc.js.peeled)
-            || matches!(&desc.kind, TypeKind::Adt { def, .. } if changed_defs.contains(def));
+            || matches!(&desc.kind, TypeKind::Adt { def, .. } if changed_defs.contains(def))
+            || (mode_diff.native_str_changed
+                && desc.candidate() == RepresentationCandidate::String)
+            || ((mode_diff.native_vec_changed || mode_diff.typed_heap_or_raw_changed)
+                && crate::analysis::heap::is_direct_global_vec_ty(table, desc.id))
+            || (mode_diff.typed_heap_or_raw_changed
+                && desc.candidate() == RepresentationCandidate::Box);
         if direct && affected.insert(desc.id) {
             queue.push(desc.id);
         }
@@ -267,10 +321,35 @@ fn affected_types_in_table(
 
 fn func_affected_by_heap_diff(
     func: &Func,
+    item: &LinkItem,
     interns: &Interns,
     affected_tys: &HashSet<TypeId>,
     changed_id_free_fns: &HashSet<&str>,
+    mode_diff: HeapModeDiff,
 ) -> bool {
+    if mode_diff.any() {
+        match item.jir.body().and_then(|b| b.semantic()) {
+            Some(
+                BodySemantic::JsExportOut
+                | BodySemantic::JsMarshalToJs
+                | BodySemantic::JsMarshalFromJs
+                | BodySemantic::JsCodecToJs
+                | BodySemantic::JsCodecFromJs,
+            ) => return true,
+            Some(BodySemantic::DropGlue { .. }) if mode_diff.typed_heap_or_raw_changed => {
+                return true;
+            }
+            _ => {}
+        }
+        if mode_diff.native_str_changed
+            && func
+                .values
+                .iter()
+                .any(|v| matches!(v.carrier, Carrier::HostString))
+        {
+            return true;
+        }
+    }
     if !affected_tys.is_empty()
         && (affected_tys.contains(&func.sig.result)
             || func
@@ -283,7 +362,7 @@ fn func_affected_by_heap_diff(
     {
         return true;
     }
-    if affected_tys.is_empty() && changed_id_free_fns.is_empty() {
+    if affected_tys.is_empty() && changed_id_free_fns.is_empty() && !mode_diff.any() {
         return false;
     }
     for block in &func.blocks {
@@ -294,42 +373,154 @@ fn func_affected_by_heap_diff(
         }
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Aggregate { ty, .. }
-                | OpKind::Binary { ty, .. }
-                | OpKind::Unary { ty, .. } => {
-                    if affected_tys.contains(ty) {
-                        return true;
-                    }
-                }
-                OpKind::Cast { from, to, .. } => {
-                    if affected_tys.contains(from) || affected_tys.contains(to) {
-                        return true;
-                    }
-                }
-                OpKind::Intrinsic { types, .. } => {
-                    if types.iter().any(|ty| affected_tys.contains(ty)) {
-                        return true;
-                    }
-                }
-                OpKind::BorrowView { path, .. }
-                | OpKind::RawView { path, .. }
-                | OpKind::Drop { path, .. } => {
-                    if path
-                        .iter()
-                        .any(|p| matches!(p, Proj::Field { ty, .. } if affected_tys.contains(ty)))
+                OpKind::Aggregate { ty, .. } => {
+                    if affected_tys.contains(ty)
+                        || (mode_diff.typed_heap_or_raw_changed
+                            && matches!(
+                                interns
+                                    .types
+                                    .get(interns.types.peeled(*ty))
+                                    .map(|d| &d.kind),
+                                Some(TypeKind::RawPointer { .. })
+                            ))
                     {
                         return true;
                     }
                 }
-                OpKind::Call {
-                    callee: RCallee::Direct { link_name, .. },
-                    ..
-                } if !changed_id_free_fns.is_empty()
-                    && interns
-                        .str(*link_name)
-                        .is_some_and(|callee| changed_id_free_fns.contains(callee)) =>
+                OpKind::Binary { op, ty, .. } => {
+                    if affected_tys.contains(ty)
+                        || (mode_diff.typed_heap_or_raw_changed && *op == BinaryOp::Offset)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Unary { ty, .. } => {
+                    if affected_tys.contains(ty) {
+                        return true;
+                    }
+                }
+                OpKind::Cast { kind, from, to, .. } => {
+                    if affected_tys.contains(from)
+                        || affected_tys.contains(to)
+                        || (mode_diff.typed_heap_or_raw_changed
+                            && matches!(
+                                kind,
+                                CastKind::PtrToPtr
+                                    | CastKind::PointerCoercion
+                                    | CastKind::Transmute
+                            ))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Intrinsic { types, .. } => {
+                    if mode_diff.typed_heap_or_raw_changed
+                        || types.iter().any(|ty| affected_tys.contains(ty))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => {
+                    if mode_diff.typed_heap_or_raw_changed
+                        || path.iter().any(
+                            |p| matches!(p, Proj::Field { ty, .. } if affected_tys.contains(ty)),
+                        )
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Drop { path, glue, .. } => {
+                    if mode_diff.typed_heap_or_raw_changed
+                        || ((mode_diff.native_vec_changed || mode_diff.native_str_changed)
+                            && matches!(glue, DropGlue::Dynamic))
+                        || path.iter().any(
+                            |p| matches!(p, Proj::Field { ty, .. } if affected_tys.contains(ty)),
+                        )
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Deref(_) | OpKind::StoreThrough { .. } | OpKind::SliceView { .. } => {
+                    if mode_diff.typed_heap_or_raw_changed {
+                        return true;
+                    }
+                }
+                OpKind::SetField { v, .. } if mode_diff.typed_heap_or_raw_changed => {
+                    if func
+                        .values
+                        .get(*v)
+                        .is_some_and(|val| interns.types.is_indirect(val.ty))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Host { .. }
+                    if mode_diff.native_vec_changed || mode_diff.typed_heap_or_raw_changed =>
                 {
                     return true;
+                }
+                OpKind::CellStore { cell, .. } if mode_diff.typed_heap_or_raw_changed => {
+                    if let Some(cell_def) = func.cells.get(*cell) {
+                        if cell_def.boxed && interns.types.is_indirect(cell_def.ty) {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    if let RCallee::Direct { link_name, .. } = callee {
+                        if !changed_id_free_fns.is_empty()
+                            && interns
+                                .str(*link_name)
+                                .is_some_and(|callee| changed_id_free_fns.contains(callee))
+                        {
+                            return true;
+                        }
+                    }
+                    if mode_diff.any() {
+                        if (mode_diff.native_vec_changed || mode_diff.typed_heap_or_raw_changed)
+                            && semantic.is_host()
+                        {
+                            return true;
+                        }
+                        if let CallSemantic::Standard(std_op) = semantic {
+                            if mode_diff.native_str_changed
+                                && (std_op.is_native_string()
+                                    || matches!(
+                                        std_op,
+                                        StandardOperation::StringAsStr
+                                            | StandardOperation::StrToLowercase
+                                            | StandardOperation::StrToUppercase
+                                    )
+                                    || crate::lower::semantic_ops::fmt_kernel::is_format_machinery(
+                                        *std_op,
+                                    ))
+                            {
+                                return true;
+                            }
+                            if mode_diff.native_vec_changed
+                                && (std_op.is_native_vec()
+                                    || std_op.is_native_string()
+                                    || matches!(
+                                        std_op,
+                                        StandardOperation::VecAsSlice
+                                            | StandardOperation::VecAsMutSlice
+                                            | StandardOperation::VecResize
+                                    ))
+                            {
+                                return true;
+                            }
+                            if mode_diff.typed_heap_or_raw_changed
+                                && (std_op.is_typed_heap()
+                                    || std_op.is_native_vec()
+                                    || std_op.is_native_string()
+                                    || std_op.is_str())
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -773,7 +964,11 @@ impl InlineRoundState {
                     if let Some(summary) = metadata.summary.as_deref() {
                         input.summary = summary;
                     }
-                    crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
+                    crate::plan::cost::measure_inline_item_precleaned(
+                        &input,
+                        func,
+                        &self.inline_renames,
+                    )
                 };
             let (round_inline, shared_interns) = crate::profile::time("o.inline_run", || {
                 crate::opt::inline::run_with_shared_interns_filtered(

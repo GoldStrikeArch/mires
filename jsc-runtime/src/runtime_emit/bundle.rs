@@ -20,8 +20,8 @@ use super::mangle::{
     scan_non_trivia_tokens, DelimDepth, MangleScope,
 };
 use super::{
-    DirectInlinePrelude, EmitRuntimeOptions, LexicalFormat, RuntimeEmitError, RuntimeFormat,
-    ShimMode,
+    BoxSymMode, DirectInlinePrelude, EmitRuntimeOptions, LexicalFormat, RuntimeBundleOptions,
+    RuntimeEmitError, RuntimeFormat, ShimMode,
 };
 
 pub(super) struct EmittedShim {
@@ -311,6 +311,7 @@ fn resolve_minimal_subset(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     prune_dead_branches: bool,
+    box_sym_mode: BoxSymMode,
 ) -> Result<MinimalShimSubset, RuntimeEmitError> {
     let mut needed = index
         .try_closure(direct)
@@ -320,7 +321,7 @@ fn resolve_minimal_subset(
     if prune_dead_branches {
         let mut all_false_flags: BTreeSet<String> = BTreeSet::new();
         for _ in 0..6 {
-            let plan = ElisionPlan::from_needed(direct, &needed);
+            let plan = ElisionPlan::from_needed(direct, &needed, box_sym_mode);
             let round_false_flags = collect_dead_false_flags(needed.iter().map(|name| {
                 pruned_stmts
                     .get(name)
@@ -358,6 +359,23 @@ pub(super) fn emit_minimal_shim_from(
     format: RuntimeFormat,
     minify: bool,
 ) -> Result<EmittedShim, RuntimeEmitError> {
+    emit_minimal_shim_from_with_options(
+        index,
+        direct,
+        format,
+        RuntimeBundleOptions {
+            minify,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+}
+
+pub(super) fn emit_minimal_shim_from_with_options(
+    index: &ShimIndex,
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    options: RuntimeBundleOptions,
+) -> Result<EmittedShim, RuntimeEmitError> {
     if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
         return Ok(EmittedShim {
             names: Vec::new(),
@@ -366,8 +384,9 @@ pub(super) fn emit_minimal_shim_from(
     }
 
     let mode = ShimMode::from(format);
-    let prune_dead_branches = minify && matches!(mode, ShimMode::Lexical(_));
-    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, prune_dead_branches)?;
+    let prune_dead_branches = options.minify && matches!(mode, ShimMode::Lexical(_));
+    let (names, needed, pruned_stmts) =
+        resolve_minimal_subset(index, direct, prune_dead_branches, options.box_sym_mode)?;
     let raw_source = render_shim(
         index,
         &names,
@@ -379,8 +398,9 @@ pub(super) fn emit_minimal_shim_from(
         } else {
             None
         },
+        options.box_sym_mode,
     );
-    let source = finalize_shim(raw_source, mode, minify);
+    let source = finalize_shim(raw_source, mode, options.minify);
     Ok(EmittedShim { names, source })
 }
 
@@ -400,10 +420,11 @@ fn finalize_shim(raw_source: String, mode: ShimMode, minify: bool) -> String {
     minify_shim_js(&mangled)
 }
 
-pub(super) fn emit_inline_direct_prelude_from(
+pub(super) fn emit_inline_direct_prelude_from_with_box_sym(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     forbidden_idents: &HashSet<String>,
+    box_sym_mode: BoxSymMode,
 ) -> Result<DirectInlinePrelude, RuntimeEmitError> {
     if direct.is_empty() {
         return Ok(DirectInlinePrelude {
@@ -412,7 +433,7 @@ pub(super) fn emit_inline_direct_prelude_from(
         });
     }
 
-    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, true)?;
+    let (names, needed, pruned_stmts) = resolve_minimal_subset(index, direct, true, box_sym_mode)?;
     let raw_source = render_lexical_shim(
         index,
         &names,
@@ -420,6 +441,7 @@ pub(super) fn emit_inline_direct_prelude_from(
         direct,
         LexicalFormat::InlineDirect,
         Some(&pruned_stmts),
+        box_sym_mode,
     );
     let mangled = mangle_shim_js_with_options(
         &raw_source,
@@ -441,6 +463,21 @@ pub(super) fn emit_inline_direct_prelude_from(
 }
 
 pub(super) fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> EmittedShim {
+    emit_full_shim_from_with_options(
+        index,
+        module,
+        RuntimeBundleOptions {
+            minify,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+}
+
+pub(super) fn emit_full_shim_from_with_options(
+    index: &ShimIndex,
+    module: bool,
+    options: RuntimeBundleOptions,
+) -> EmittedShim {
     let names = index.order.clone();
     let needed: BTreeSet<String> = names.iter().cloned().collect();
     let mode = if module {
@@ -448,8 +485,16 @@ pub(super) fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool)
     } else {
         ShimMode::Script
     };
-    let raw_source = render_shim(index, &names, &needed, &needed, mode, None);
-    let source = finalize_shim(raw_source, mode, minify);
+    let raw_source = render_shim(
+        index,
+        &names,
+        &needed,
+        &needed,
+        mode,
+        None,
+        options.box_sym_mode,
+    );
+    let source = finalize_shim(raw_source, mode, options.minify);
     EmittedShim { names, source }
 }
 
@@ -466,21 +511,32 @@ fn render_shim(
     direct: &BTreeSet<String>,
     mode: ShimMode,
     pruned_stmts: Option<&BTreeMap<String, String>>,
+    box_sym_mode: BoxSymMode,
 ) -> String {
     match mode {
-        ShimMode::Script => render_script_shim(index, names),
-        ShimMode::Lexical(format) => {
-            render_lexical_shim(index, names, needed, direct, format, pruned_stmts)
-        }
+        ShimMode::Script => render_script_shim(index, names, box_sym_mode),
+        ShimMode::Lexical(format) => render_lexical_shim(
+            index,
+            names,
+            needed,
+            direct,
+            format,
+            pruned_stmts,
+            box_sym_mode,
+        ),
     }
 }
 
-fn render_script_shim(index: &ShimIndex, names: &[String]) -> String {
+fn render_script_shim(index: &ShimIndex, names: &[String], box_sym_mode: BoxSymMode) -> String {
     let mut lines = Vec::with_capacity(names.len() + 3);
     lines.push("// The subset of runtime/shim.js this program reaches. Generated; do not edit.");
     lines.push("globalThis.__rt = globalThis.__rt || {};");
     for name in names {
-        lines.push(index.members[name].as_str());
+        if box_sym_mode == BoxSymMode::FastDirect && name == "_fast_sym" {
+            lines.push("globalThis.__rt._fast_sym = true;");
+        } else {
+            lines.push(index.members[name].as_str());
+        }
     }
     lines.push("");
     lines.join("\n")
@@ -493,8 +549,9 @@ fn render_lexical_shim(
     direct: &BTreeSet<String>,
     format: LexicalFormat,
     pruned_stmts: Option<&BTreeMap<String, String>>,
+    box_sym_mode: BoxSymMode,
 ) -> String {
-    let plan = ElisionPlan::from_needed(direct, needed);
+    let plan = ElisionPlan::from_needed(direct, needed, box_sym_mode);
     let empty_false_flags = BTreeSet::new();
     let mut prepared = Vec::with_capacity(names.len());
     for name in names {

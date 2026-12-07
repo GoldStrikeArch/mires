@@ -68,7 +68,7 @@ impl<K, V> HashMap<K, V> {
     /// Takes and drops every stored `V` value (when `V` needs drop) without clearing the map.
     fn drop_values_only(&mut self) {
         if core::mem::needs_drop::<V>() && raw::map_len(self.raw) != 0 {
-            #[allow(
+            #[expect(
                 unsafe_code,
                 reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
             )]
@@ -98,7 +98,7 @@ impl<K, V> HashMap<K, V> {
             }
 
             let _clear = ClearGuard { raw: self.raw };
-            #[allow(
+            #[expect(
                 unsafe_code,
                 reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
             )]
@@ -150,7 +150,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     /// Inserts a value, returning the one the key held before.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let class = key.as_class();
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
@@ -173,14 +173,14 @@ impl<K: MapKey, V> HashMap<K, V> {
     /// The value a key holds.
     #[must_use]
     pub fn get(&self, key: &K::Class) -> Option<&V> {
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
         // SAFETY: Every entry in `self.raw` is a `MapEntry<V>`, and `&self` prevents concurrent
         // mutation for the returned lifetime.
         let held: &MapEntry<V> = unsafe { raw::map_try_get(self.raw, key) }?;
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "reads MapEntry Cell under shared &self borrow; invariant documented below"
         )]
@@ -197,7 +197,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     /// [`get`](HashMap::get) reads.
     #[must_use]
     pub fn get_mut(&mut self, key: &K::Class) -> Option<&mut V> {
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
@@ -209,7 +209,7 @@ impl<K: MapKey, V> HashMap<K, V> {
 
     /// Removes a key, returning the value it held.
     pub fn remove(&mut self, key: &K::Class) -> Option<V> {
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
@@ -233,14 +233,14 @@ impl<K: MapKey, V> HashMap<K, V> {
     /// performs zero per-entry `Map` lookups. The map cannot change while the iterator is alive.
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
         // SAFETY: Every key in `self.raw` snapshots as `K::Snapshot`, and the returned slice
         // borrows from `&self`.
         let keys = unsafe { raw::map_keys::<K::Snapshot>(self.raw) };
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]
@@ -306,7 +306,7 @@ impl<'a, K: MapKey, V> Iterator for Iter<'a, K, V> {
         while self.index < len {
             let i = self.index;
             self.index = i + 1;
-            #[allow(
+            #[expect(
                 unsafe_code,
                 reason = "reads MapEntry Cell under shared &HashMap borrow held by Iter"
             )]

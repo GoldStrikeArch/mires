@@ -1,17 +1,25 @@
-#![allow(
+#![expect(
     clippy::too_many_lines,
     reason = "unit tests build multi-block JIR fixtures inline"
 )]
 
+use super::eligibility::independent_host;
+use super::remap::{InternsPool, PreImportedCallee};
 use super::*;
 use crate::analysis::callgraph;
 use crate::jir::interns::StrId;
-use crate::jir::repr::{BlockTarget, Carrier, FuncBuilder, RCallee, Root, SwitchCase};
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{
+    BlockTarget, Carrier, FuncBuilder, OpKind, RAssertMessage, RCallee, RTerm, Root, SwitchCase,
+    ValueId,
+};
 use crate::jir::semantic::{
-    AbiSignature, BinaryOp, ConstTree, DefinitionId, InlineHint, ItemId, Signature, TypeId,
+    AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, HostPayload, InlineHint, ItemId,
+    Signature, TypeId,
 };
 use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
 use crate::jir::OriginId;
+use crate::opt::observed_carriers;
 
 const O: OriginId = OriginId(0);
 const I32: TypeId = TypeId(1);
@@ -4945,11 +4953,23 @@ fn speed_sole_caller_scalar_array_leaf_inlines_into_large_caller_and_stays_bound
     assert_eq!(stats_multi.applied, 0);
     assert_eq!(prog_multi.calls_in("compress"), 2);
 
-    // 5. Huge callee (`> 1024` B) stays bounded.
-    let (stats_huge_callee, prog_huge_callee, ..) = run_case(
+    // 5. Medium callee (`1_500 <= SPEED_REPR_SOLE_CALLEE_FOOTPRINT = 2_048`) inlines (accounting
+    // for unhoisted panic `Location` literals), while huge callee (`> 2_048` B) stays bounded.
+    let (stats_med_callee, prog_med_callee, ..) = run_case(
         ARR_U64_16,
         60_000,
         1_500,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_med_callee.applied, 1);
+    assert_eq!(prog_med_callee.calls_in("compress"), 0);
+
+    let (stats_huge_callee, prog_huge_callee, ..) = run_case(
+        ARR_U64_16,
+        60_000,
+        2_500,
         true,
         1,
         crate::opts::Profile::ReleaseSpeed,
@@ -5117,4 +5137,622 @@ fn speed_loop_leaf_helper_within_loop_footprint_inlines_cleanly() {
         "in-loop leaf helper within SPEED_LOOP_CALLEE_FOOTPRINT must inline"
     );
     assert_eq!(prog.calls_in("loop_caller"), 0);
+}
+
+#[test]
+fn repr_sole_exempt_bypasses_probe_budget_and_prioritizes_block_zero_over_cold_sites() {
+    use rcgjs_object::jir::types::IntWidth;
+    use std::num::NonZeroU64;
+
+    const U64: TypeId = TypeId(601);
+    const ARR_U64_16: TypeId = TypeId(602);
+
+    let mut prog = Prog::new();
+    prog.interns.intern_type(TypeDescriptor {
+        id: U64,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: IntWidth::W64,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: U64,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    prog.interns.intern_type(TypeDescriptor {
+        id: ARR_U64_16,
+        name: None,
+        kind: TypeKind::Array {
+            element: U64,
+            length: 16,
+        },
+        layout: LayoutFacts::sized(128, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ARR_U64_16,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let repr_str = prog.strid("load_block16");
+    let cold_str = prog.strid("cold_reject");
+
+    // Sole-caller leaf returning `[u64; 16]`.
+    let mut rb = FuncBuilder::new(
+        item(600),
+        Signature {
+            arguments: vec![U64],
+            result: ARR_U64_16,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let rp = rb.param(U64, O);
+    let arr = rb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: ARR_U64_16,
+            variant: 0,
+            active_field: None,
+            fields: vec![rp; 16],
+        },
+        ARR_U64_16,
+        O,
+    );
+    rb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arr)));
+    prog.add("load_block16", rb.finish());
+
+    // Shared cold helper called from many high-numbered blocks to consume probe budget.
+    let mut cb = FuncBuilder::new(item(601), sig(1));
+    let cp = cb.param(I32, O);
+    let one = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        I32,
+        O,
+    );
+    let sum = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: cp,
+            r: one,
+            ty: I32,
+        },
+        I32,
+        O,
+    );
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+    prog.add("cold_reject", cb.finish());
+
+    // Giant caller with 520 blocks (`caller_probe_budget(520, 18_000) == Some(24)`):
+    // block 0 calls sole-caller `load_block16`, while blocks 1..=30 each call `cold_reject`
+    // and blocks 31..520 form a linear chain so back-to-front ordering would starve block 0.
+    let mut fb = FuncBuilder::new(
+        item(602),
+        Signature {
+            arguments: vec![U64, I32],
+            result: ARR_U64_16,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let p_u64 = fb.param(U64, O);
+    let p_i32 = fb.param(I32, O);
+    let loaded = fb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(600),
+                link_name: repr_str,
+            },
+            args: vec![p_u64],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        ARR_U64_16,
+        O,
+    );
+    let mut prev = FuncBuilder::ENTRY;
+    for i in 1..520usize {
+        let next = fb.block();
+        fb.terminate(prev, RTerm::Goto(BlockTarget::new(next, vec![])));
+        if i <= 30 {
+            let _ = fb.op(
+                next,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(601),
+                        link_name: cold_str,
+                    },
+                    args: vec![p_i32],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+        }
+        prev = next;
+    }
+    fb.terminate(prev, RTerm::Return(Some(loaded)));
+    prog.add("giant_caller", fb.finish());
+
+    let caller_name = JsName::new("giant_caller".to_owned());
+    let repr_name = JsName::new("load_block16".to_owned());
+    let cold_name = JsName::new("cold_reject".to_owned());
+    let sizes = BTreeMap::from([
+        (caller_name.clone(), 18_000),
+        (repr_name.clone(), 1_500),
+        (cold_name, 400),
+    ]);
+    let stats = {
+        let interns = &prog.interns;
+        let funcs = &mut prog.funcs;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|name| (name.clone(), interns)).collect();
+        let graph = callgraph::build(funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    metadata_dummy_refs(funcs[name].as_ref().unwrap(), interns),
+                )
+            })
+            .collect();
+        run_with_config(
+            funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, meta| {
+                    if name != &caller_name {
+                        return Some((sizes[name], BTreeSet::new()));
+                    }
+                    let (_, refs) = measurement(func, meta);
+                    let has_repr = refs.contains(&repr_name);
+                    let cold_calls = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.all_ops())
+                        .filter(|op| {
+                            matches!(
+                                &op.kind,
+                                OpKind::Call {
+                                    callee: RCallee::Direct { link_name, .. },
+                                    ..
+                                } if meta.interns.str(*link_name) == Some("cold_reject")
+                            )
+                        })
+                        .count();
+                    let bytes = if cold_calls < 30 {
+                        // Force every `cold_reject` probe to fail cost check.
+                        50_000
+                    } else if !has_repr {
+                        18_000 + 1_450
+                    } else {
+                        18_000
+                    };
+                    Some((bytes, refs))
+                },
+                sole_referrer: &|callee, caller| callee == &repr_name && caller == &caller_name,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
+            },
+        )
+    };
+    assert_eq!(
+        stats.applied, 1,
+        "block-0 repr_sole_exempt helper must inline ahead of cold probe-budget exhaustion"
+    );
+    let (_, remaining_refs) = measurement(
+        prog.func("giant_caller"),
+        &Metadata {
+            universe: &prog.interns,
+            interns: std::borrow::Cow::Borrowed(&prog.interns),
+            origins: None,
+            header: None,
+            summary: None,
+        },
+    );
+    assert!(
+        !remaining_refs.contains(&repr_name),
+        "load_block16 must be fully inlined into giant_caller"
+    );
+}
+
+#[test]
+fn sole_caller_batch_skips_duplicate_probe_after_full_same_callee_rejection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut prog = Prog::new();
+    let helper_str = prog.strid("sole_multi");
+
+    let mut hb = FuncBuilder::new(item(700), sig(1));
+    let hp = hb.param(I32, O);
+    let c1 = hb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+        I32,
+        O,
+    );
+    let mul = hb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Mul,
+            l: hp,
+            r: c1,
+            ty: I32,
+        },
+        I32,
+        O,
+    );
+    hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(mul)));
+    prog.add("sole_multi", hb.finish());
+
+    let mut fb = FuncBuilder::new(item(701), sig(1));
+    let mut cur = fb.param(I32, O);
+    for _ in 0..3 {
+        cur = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(700),
+                    link_name: helper_str,
+                },
+                args: vec![cur],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+    }
+    fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cur)));
+    prog.add("caller_multi", fb.finish());
+
+    let caller_name = JsName::new("caller_multi".to_owned());
+    let helper_name = JsName::new("sole_multi".to_owned());
+    let sizes = BTreeMap::from([(caller_name.clone(), 1_000), (helper_name.clone(), 200)]);
+    let caller_probes = AtomicUsize::new(0);
+
+    let stats = {
+        let interns = &prog.interns;
+        let funcs = &mut prog.funcs;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|name| (name.clone(), interns)).collect();
+        let graph = callgraph::build(funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    metadata_dummy_refs(funcs[name].as_ref().unwrap(), interns),
+                )
+            })
+            .collect();
+        run_with_config(
+            funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, meta| {
+                    if name != &caller_name {
+                        return Some((sizes[name], BTreeSet::new()));
+                    }
+                    caller_probes.fetch_add(1, Ordering::Relaxed);
+                    let (_, refs) = measurement(func, meta);
+                    let rem = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.all_ops())
+                        .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                        .count();
+                    let inlined = 3u64.saturating_sub(rem as u64);
+                    // Make every partial and full inline grow net-positively (+250 > removed 200)
+                    // so `try_same_callee_batch_at` rejects all 3 sites, individual sites reject,
+                    // and `try_sole_caller_batches` must skip the duplicate 3-site batch probe.
+                    Some((1_000 + inlined * 150, refs))
+                },
+                sole_referrer: &|callee, caller| callee == &helper_name && caller == &caller_name,
+                zombie_free: &|_| true,
+                program_bytes: 50_000,
+                sizes: &sizes,
+                allow_std_post_repr: false,
+                profile: None,
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
+            },
+        )
+    };
+    assert_eq!(stats.applied, 0);
+    assert_eq!(
+        caller_probes.load(Ordering::Relaxed),
+        4,
+        "expected 1 same-callee full batch probe + 3 individual probes with zero duplicate sole_batch probe"
+    );
+}
+
+#[test]
+fn dynamic_dag_scheduler_is_bit_for_bit_deterministic_across_worker_counts() {
+    use rcgjs_object::object::Header;
+    use std::borrow::Cow;
+
+    let make_header = |crate_name: &str| Header {
+        jir_schema: crate::jir::JIR_SCHEMA,
+        rustc_version_hash: 11,
+        data_layout: "wasm32".to_owned(),
+        emit_args: "faithful".to_owned(),
+        crate_name: crate_name.to_owned(),
+        codec: crate::jir::codec::Codec::Deflate,
+        hash: crate::jir::hash::HashAlgorithm::SipHash13x128,
+    };
+    let header_a = make_header("crate_a");
+    let header_b = make_header("crate_b");
+
+    let run_scenario = |program_bytes: u64,
+                        workers: usize|
+     -> (InlineStats, BTreeMap<JsName, Func>) {
+        let mut prog_a = Prog::new();
+        let mut prog_b = Prog::new();
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        let mut interns_map: BTreeMap<JsName, &Interns> = BTreeMap::new();
+        let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+
+        // Pre-intern all link names in both object universes.
+        let names_a: Vec<String> = (0..12).map(|i| format!("a_{i}")).collect();
+        let names_b: Vec<String> = (0..12).map(|i| format!("b_{i}")).collect();
+        for n in names_a.iter().chain(names_b.iter()) {
+            let _ = prog_a.strid(n);
+            let _ = prog_b.strid(n);
+        }
+
+        let build_leaf = |id: u64, k: u64| -> Func {
+            let mut b = FuncBuilder::new(item(id), sig(1));
+            let p = b.param(I32, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(k),
+                    bytes: 4,
+                }),
+                I32,
+                O,
+            );
+            let s = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p,
+                    r: c,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+            b.finish()
+        };
+
+        let build_caller = |prog: &mut Prog, id: u64, callees: &[(u64, &str)]| -> Func {
+            let mut b = FuncBuilder::new(item(id), sig(1));
+            let mut cur = b.param(I32, O);
+            for &(cid, cname) in callees {
+                let sym = prog.strid(cname);
+                cur = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: item(cid),
+                            link_name: sym,
+                        },
+                        args: vec![cur],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    I32,
+                    O,
+                );
+            }
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cur)));
+            b.finish()
+        };
+
+        // Level 0 leaves in both universes (a_0..a_3, b_0..b_3).
+        let mut built_a: Vec<(String, Func)> = Vec::new();
+        let mut built_b: Vec<(String, Func)> = Vec::new();
+        for i in 0..4u64 {
+            built_a.push((format!("a_{i}"), build_leaf(100 + i, i + 1)));
+            built_b.push((format!("b_{i}"), build_leaf(200 + i, i + 10)));
+        }
+        // Level 1 cross-universe diamond callers (a_4..a_7 call a_i + b_i; b_4..b_7 call b_i + a_i).
+        for i in 0..4u64 {
+            let na = format!("a_{i}");
+            let nb = format!("b_{i}");
+            built_a.push((
+                format!("a_{}", 4 + i),
+                build_caller(&mut prog_a, 104 + i, &[(100 + i, &na), (200 + i, &nb)]),
+            ));
+            built_b.push((
+                format!("b_{}", 4 + i),
+                build_caller(&mut prog_b, 204 + i, &[(200 + i, &nb), (100 + i, &na)]),
+            ));
+        }
+        // Level 2 & 3 deeper chains + fan-in roots (a_8..a_11, b_8..b_11).
+        for i in 0..4u64 {
+            let p1 = format!("a_{}", 4 + i);
+            let p2 = format!("b_{}", 4 + ((i + 1) % 4));
+            built_a.push((
+                format!("a_{}", 8 + i),
+                build_caller(
+                    &mut prog_a,
+                    108 + i,
+                    &[(104 + i, &p1), (204 + ((i + 1) % 4), &p2)],
+                ),
+            ));
+            let q1 = format!("b_{}", 4 + i);
+            let q2 = format!("a_{}", 4 + ((i + 2) % 4));
+            built_b.push((
+                format!("b_{}", 8 + i),
+                build_caller(
+                    &mut prog_b,
+                    208 + i,
+                    &[(204 + i, &q1), (104 + ((i + 2) % 4), &q2)],
+                ),
+            ));
+        }
+
+        let mut is_a: BTreeSet<JsName> = BTreeSet::new();
+        for (name, func) in built_a {
+            let jn = JsName::new(name);
+            let v = func
+                .into_verified::<PreAbi>(&prog_a.interns.types)
+                .expect("a verifies");
+            sizes.insert(jn.clone(), 400);
+            funcs.insert(jn.clone(), Ok(v));
+            is_a.insert(jn);
+        }
+        for (name, func) in built_b {
+            let jn = JsName::new(name);
+            let v = func
+                .into_verified::<PreAbi>(&prog_b.interns.types)
+                .expect("b verifies");
+            sizes.insert(jn.clone(), 400);
+            funcs.insert(jn, Ok(v));
+        }
+        for name in funcs.keys() {
+            interns_map.insert(
+                name.clone(),
+                if is_a.contains(name) {
+                    &prog_a.interns
+                } else {
+                    &prog_b.interns
+                },
+            );
+        }
+        let graph = callgraph::build(&funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|name| {
+                let (u, h) = if is_a.contains(name) {
+                    (&prog_a.interns, &header_a)
+                } else {
+                    (&prog_b.interns, &header_b)
+                };
+                (
+                    name.clone(),
+                    Metadata {
+                        universe: u,
+                        interns: Cow::Borrowed(u),
+                        origins: None,
+                        header: Some(h),
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let stats = run_with_config_workers(
+            &mut funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|_, func, meta| {
+                    let (_, refs) = measurement(func, meta);
+                    let calls = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.all_ops())
+                        .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                        .count() as u64;
+                    let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+                    // Positive net growth per inline under ReleaseSpeed so tight budgets trigger
+                    // canonical-commit conflict reruns and dependent propagation.
+                    Some((400 + ops * 35 + calls * 10, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
+            },
+            workers,
+        );
+        let final_funcs = funcs
+            .into_iter()
+            .map(|(k, v)| (k, v.expect("ok").as_func().clone()))
+            .collect();
+        (stats, final_funcs)
+    };
+
+    // Scenario A: generous budget (parallel fast-path commits across 2 universes).
+    let (stats_1_gen, funcs_1_gen) = run_scenario(100_000, 1);
+    let (stats_8_gen, funcs_8_gen) = run_scenario(100_000, 8);
+    assert!(stats_1_gen.applied > 0);
+    assert!(stats_1_gen.cross_object_applied > 0);
+    assert_eq!(stats_1_gen, stats_8_gen);
+    assert_eq!(funcs_1_gen.len(), funcs_8_gen.len());
+    for (name, f1) in &funcs_1_gen {
+        let f8 = &funcs_8_gen[name];
+        assert_eq!(
+            format!("{f1:?}"),
+            format!("{f8:?}"),
+            "func `{name}` diverged between workers=1 and workers=8 (generous budget)"
+        );
+    }
+
+    // Scenario B: tight budget forcing budget-conflict sequential reruns and dependent propagation.
+    let (stats_1_tight, funcs_1_tight) = run_scenario(1_000, 1);
+    let (stats_8_tight, funcs_8_tight) = run_scenario(1_000, 8);
+    assert!(stats_1_tight.applied > 0);
+    assert_eq!(stats_1_tight, stats_8_tight);
+    for (name, f1) in &funcs_1_tight {
+        let f8 = &funcs_8_tight[name];
+        assert_eq!(
+            format!("{f1:?}"),
+            format!("{f8:?}"),
+            "func `{name}` diverged between workers=1 and workers=8 (tight budget)"
+        );
+    }
 }

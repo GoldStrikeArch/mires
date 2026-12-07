@@ -69,7 +69,7 @@ impl<T: MapKey> HashSet<T> {
     /// Over a snapshot of the keys, with zero per-entry map lookups.
     #[must_use]
     pub fn iter(&self) -> SetIter<'_, T> {
-        #[allow(
+        #[expect(
             unsafe_code,
             reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
         )]

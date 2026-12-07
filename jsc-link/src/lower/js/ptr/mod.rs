@@ -26,6 +26,8 @@ mod window;
 
 pub use ptr_to_int::{simplify_addr_align_mask, simplify_addr_zero_eq};
 
+pub(crate) use cast::compute_erased_cast_targets;
+
 pub(super) use carriers::{
     FatSliceExpr, RawPtrExpr, RefExpr, ScaledSlotExpr, SlotExpr, WindowSlotExpr,
 };
@@ -40,7 +42,7 @@ pub(super) use read_write::{
 pub(super) use str_hybrid::bytes_str_args;
 pub(super) use use_index::PtrUseIndex;
 pub(super) use window::{parse_slice_literal, parse_slot_literal, SlotLiteralKind};
-#[allow(
+#[expect(
     unused_imports,
     reason = "re-exported return types of parse_slot_literal / parse_slice_literal preserving lower::js::ptr API surface"
 )]
@@ -89,7 +91,10 @@ impl<'a> JsCx<'a> {
 
     /// Resolves an `Expr::Ident` to its unique SSA JIR `ValueId` when it is not shared across
     /// multiple SSA values, cell locals, or copy temps.
-    fn unique_ssa_ident_value(&self, ident: &str) -> Option<mires_jir_ssa::repr::ValueId> {
+    pub(super) fn unique_ssa_ident_value(
+        &self,
+        ident: &str,
+    ) -> Option<mires_jir_ssa::repr::ValueId> {
         let mut found: Option<mires_jir_ssa::repr::ValueId> = None;
         for (&val, name) in &self.plan.names {
             if name == ident {

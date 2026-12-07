@@ -29,13 +29,13 @@ mod local_vecs;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rcgjs_object::index_vec::IndexVec;
 
 use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
-use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
+use crate::analysis::heap::{global_vec_elem_ty, is_global_vec_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     BlockTarget, CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm,
@@ -96,7 +96,7 @@ pub fn run_with_facts(
 /// [`ProgramBoundsFacts`], without interprocedural effects summaries.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "default-effects wrapper used by unit tests")
+    expect(dead_code, reason = "default-effects wrapper used by unit tests")
 )]
 pub fn run_with_interns_and_facts(
     func: &mut Func,
@@ -1190,6 +1190,23 @@ enum VecRootKey {
     CellField(CellId, u32),
 }
 
+/// Affine unsigned arithmetic definition recorded per value so facts on `base` (e.g. `h < 16`
+/// established by a branch or same-block assert after `off = 8 * h`) tighten `const * x`,
+/// `x << const`, and `x + const` intervals whenever no unsigned overflow can occur.
+#[derive(Clone, Copy, Debug)]
+enum AffineDef {
+    Scale {
+        base: ValueId,
+        scale: u128,
+        bits: u32,
+    },
+    AddConst {
+        base: ValueId,
+        offset: u128,
+        bits: u32,
+    },
+}
+
 /// Everything the proofs read, computed once per function.
 struct Analysis {
     doms: Dominators,
@@ -1203,13 +1220,19 @@ struct Analysis {
     intervals: IndexVec<ValueId, Option<Iv>>,
     /// The unsigned bit width per value.
     widths: IndexVec<ValueId, Option<u32>>,
+    /// Affine unsigned `const * x` / `x + const` definitions for on-demand fact refinement.
+    affine_defs: BTreeMap<ValueId, AffineDef>,
     facts: Vec<Fact>,
     /// Fact indices valid on entry to each block (dominating edges and asserts).
     entry_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// Fact indices established by `Site::Assert` directly inside each block.
+    block_assert_facts: IndexVec<RBlockId, Vec<usize>>,
     /// Known-true `v != c` disequality facts.
     ne_facts: Vec<NeFact>,
     /// `ne_facts` indices valid on entry to each block.
     entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
+    /// `ne_facts` indices established by `Site::Assert` directly inside each block.
+    block_assert_ne_facts: IndexVec<RBlockId, Vec<usize>>,
     /// Predecessor blocks, deduplicated.
     preds: IndexVec<RBlockId, Vec<RBlockId>>,
     /// Exact length facts (`Const` / `OneShl` / `Dynamic`) attached during value numbering.
@@ -1227,6 +1250,80 @@ struct Analysis {
     ret_vec_elem_len: BTreeMap<ValueId, (ValueId, ItemId)>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
+}
+
+fn has_any_vec_ty(func: &Func, table: &TypeTable) -> bool {
+    func.cells.iter().any(|c| is_global_vec_ty(table, c.ty))
+        || func.values.iter().any(|v| {
+            is_global_vec_ty(table, v.ty)
+                || table
+                    .pointee(v.ty)
+                    .is_some_and(|pt| is_global_vec_ty(table, pt))
+        })
+}
+
+const fn simple_cast_tag(kind: CastKind) -> (u8, Option<u32>) {
+    match kind {
+        CastKind::PointerExposeProvenance => (0, None),
+        CastKind::PointerWithExposedProvenance => (1, None),
+        CastKind::PointerCoercion => (2, None),
+        CastKind::IntToInt => (3, None),
+        CastKind::FloatToInt => (4, None),
+        CastKind::FloatToFloat => (5, None),
+        CastKind::IntToFloat => (6, None),
+        CastKind::PtrToPtr => (7, None),
+        CastKind::FnPtrToPtr => (8, None),
+        CastKind::Transmute => (9, None),
+        CastKind::Subtype => (10, None),
+        CastKind::DynUpcast { slot } => (11, slot),
+    }
+}
+
+const fn simple_binop_tag(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Add => 0,
+        BinaryOp::AddUnchecked => 1,
+        BinaryOp::AddWithOverflow => 2,
+        BinaryOp::Sub => 3,
+        BinaryOp::SubUnchecked => 4,
+        BinaryOp::SubWithOverflow => 5,
+        BinaryOp::Mul => 6,
+        BinaryOp::MulUnchecked => 7,
+        BinaryOp::MulWithOverflow => 8,
+        BinaryOp::Div => 9,
+        BinaryOp::Rem => 10,
+        BinaryOp::BitXor => 11,
+        BinaryOp::BitAnd => 12,
+        BinaryOp::BitOr => 13,
+        BinaryOp::Shl => 14,
+        BinaryOp::ShlUnchecked => 15,
+        BinaryOp::Shr => 16,
+        BinaryOp::ShrUnchecked => 17,
+        BinaryOp::Eq => 18,
+        BinaryOp::Lt => 19,
+        BinaryOp::Le => 20,
+        BinaryOp::Ne => 21,
+        BinaryOp::Ge => 22,
+        BinaryOp::Gt => 23,
+        BinaryOp::Cmp => 24,
+        BinaryOp::Offset => 25,
+    }
+}
+
+const fn simple_unop_tag(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Not => 0,
+        UnaryOp::Neg => 1,
+        UnaryOp::PtrMetadata => 2,
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum SimpleGvnKey {
+    Scalar(u128, u8, TypeId),
+    Binary(u8, u32, u32, TypeId),
+    Unary(u8, u32, TypeId),
+    Cast((u8, Option<u32>), u32, TypeId, TypeId),
 }
 
 impl Analysis {
@@ -1293,10 +1390,13 @@ impl Analysis {
             def_blocks,
             intervals: IndexVec::from_elem(None, n),
             widths,
+            affine_defs: BTreeMap::new(),
             facts: Vec::new(),
             entry_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+            block_assert_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             ne_facts: Vec::new(),
             entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+            block_assert_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             preds,
             len_origins: BTreeMap::new(),
             downward_bounds: Vec::new(),
@@ -1308,11 +1408,290 @@ impl Analysis {
             mode,
         };
         let no_excluded = BTreeSet::new();
-        analysis.number_values(ctx);
+        if mode.is_smi() && arena_facts.is_none() && !has_any_vec_ty(func, table) {
+            analysis.number_values_without_vec_tracker(ctx);
+        } else {
+            analysis.number_values(ctx);
+        }
+        analysis.collect_affine_defs(func, table, interns);
         analysis.collect_facts(func, table, interns, &no_excluded);
         analysis.scope_facts(func);
         analysis.compute_intervals(ctx);
         analysis
+    }
+
+    /// Lightweight value numbering used in `RangeMode::SmiEstimate` when `func` has zero `Vec`
+    /// types and no `ProgramBoundsFacts`: produces the bit-exact same `canon` classes while
+    /// skipping `VecLenTracker` and `unify_lockstep_slice_params`.
+    fn number_values_without_vec_tracker(&mut self, ctx: RangeInputs<'_>) {
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
+        let incoming: Option<IndexVec<RBlockId, Vec<Vec<ValueId>>>> =
+            (func.blocks.len() > 1).then(|| {
+                let mut inc: IndexVec<RBlockId, Vec<Vec<ValueId>>> =
+                    IndexVec::from_elem(Vec::new(), func.blocks.len());
+                for block in &func.blocks {
+                    for (target, args) in block.term.edges() {
+                        inc[target].push(args.to_vec());
+                    }
+                }
+                inc
+            });
+        let mut classes: HashMap<SimpleGvnKey, ValueId> = HashMap::new();
+        for &block in &self.doms.rpo.clone() {
+            if block.0 != 0 {
+                if let Some(ref incoming) = incoming {
+                    for (position, param) in func.blocks[block].params.iter().enumerate() {
+                        let mut representative: Option<ValueId> = None;
+                        let mut equal = true;
+                        for args in &incoming[block] {
+                            let Some(arg) = args.get(position).copied() else {
+                                equal = false;
+                                break;
+                            };
+                            if arg == *param {
+                                continue;
+                            }
+                            let arg = self.canon(arg);
+                            match representative {
+                                None => representative = Some(arg),
+                                Some(known) if known == arg => {}
+                                Some(_) => {
+                                    equal = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if equal {
+                            if let Some(representative) = representative {
+                                self.canon[*param] = representative;
+                            }
+                        }
+                    }
+                }
+            }
+            for op in func.blocks[block].all_ops() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                let ty = func.values[result].ty;
+                let key = match &op.kind {
+                    OpKind::Copy(v) | OpKind::Move(v) => {
+                        self.canon[result] = self.canon(*v);
+                        continue;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v,
+                        from,
+                        to,
+                    } if matches!(
+                        (table.int_info(*from), table.int_info(*to)),
+                        (Some((false, fb)), Some((false, tb))) if fb == tb
+                    ) =>
+                    {
+                        self.canon[result] = self.canon(*v);
+                        continue;
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        ..
+                    } if matches!(path.as_slice(), [Proj::Deref])
+                        && is_slice_pointer(table, ty) =>
+                    {
+                        self.canon[result] = self.canon(*v);
+                        continue;
+                    }
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v,
+                        ty: operand_ty,
+                    } => {
+                        match self.peel_slice_source(func, table, interns, *v, self.widths[result])
+                        {
+                            Ok(len) => {
+                                self.canon[result] = len;
+                                continue;
+                            }
+                            Err(base) => SimpleGvnKey::Unary(
+                                simple_unop_tag(UnaryOp::PtrMetadata),
+                                base.0,
+                                *operand_ty,
+                            ),
+                        }
+                    }
+                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                        SimpleGvnKey::Scalar(*bits, *bytes, ty)
+                    }
+                    OpKind::Binary {
+                        op: binary,
+                        l,
+                        r,
+                        ty: operand_ty,
+                    } if *binary != BinaryOp::Offset => SimpleGvnKey::Binary(
+                        simple_binop_tag(*binary),
+                        self.canon(*l).0,
+                        self.canon(*r).0,
+                        *operand_ty,
+                    ),
+                    OpKind::Unary {
+                        op: unary,
+                        v,
+                        ty: operand_ty,
+                    } => {
+                        SimpleGvnKey::Unary(simple_unop_tag(*unary), self.canon(*v).0, *operand_ty)
+                    }
+                    OpKind::Cast {
+                        kind:
+                            kind @ (CastKind::IntToInt
+                            | CastKind::FloatToFloat
+                            | CastKind::IntToFloat
+                            | CastKind::Subtype),
+                        v,
+                        from,
+                        to,
+                    } => SimpleGvnKey::Cast(simple_cast_tag(*kind), self.canon(*v).0, *from, *to),
+                    _ => continue,
+                };
+                let entry = classes.entry(key).or_insert(result);
+                self.canon[result] = *entry;
+            }
+        }
+    }
+
+    /// Indexes unsigned affine `const * x`, `x << const`, and `x + const` ops once after value
+    /// numbering so dominating/same-block facts on `x` can refine derived indices on demand.
+    fn collect_affine_defs(&mut self, func: &Func, table: &TypeTable, interns: Option<&Interns>) {
+        for &block in &self.doms.rpo {
+            for op in func.blocks[block].all_ops() {
+                let Some(res) = op.result else { continue };
+                let Some(bits) = self.widths[res] else {
+                    continue;
+                };
+                let max = width_max(bits);
+                let const_u = |side: ValueId| match self.def_kind(func, self.canon(side)) {
+                    Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
+                        Some(mask(*raw, *bytes).min(max))
+                    }
+                    _ => None,
+                };
+                let affine = match &op.kind {
+                    OpKind::Binary {
+                        op: BinaryOp::Mul | BinaryOp::MulUnchecked,
+                        l,
+                        r,
+                        ty,
+                    } if table.int_info(*ty) == Some((false, bits)) => {
+                        match (const_u(*l), const_u(*r)) {
+                            (Some(c), None) => Some(AffineDef::Scale {
+                                base: *r,
+                                scale: c,
+                                bits,
+                            }),
+                            (None, Some(c)) => Some(AffineDef::Scale {
+                                base: *l,
+                                scale: c,
+                                bits,
+                            }),
+                            _ => None,
+                        }
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
+                        l,
+                        r,
+                        ty,
+                    } if table.int_info(*ty) == Some((false, bits)) && bits <= 128 => {
+                        match self.def_kind(func, self.canon(*r)) {
+                            Some(OpKind::Const(ConstTree::Scalar {
+                                bits: shift_raw,
+                                bytes,
+                            })) => {
+                                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                                if shift < 128 {
+                                    Some(AffineDef::Scale {
+                                        base: *l,
+                                        scale: 1u128 << shift,
+                                        bits,
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                        l,
+                        r,
+                        ty,
+                    } if table.int_info(*ty) == Some((false, bits)) => {
+                        match (const_u(*l), const_u(*r)) {
+                            (Some(k), None) => Some(AffineDef::AddConst {
+                                base: *r,
+                                offset: k,
+                                bits,
+                            }),
+                            (None, Some(k)) => Some(AffineDef::AddConst {
+                                base: *l,
+                                offset: k,
+                                bits,
+                            }),
+                            _ => None,
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. } if args.len() == 2 => {
+                        let iname = interns.and_then(|i| i.str(*name));
+                        match iname {
+                            Some("wrapping_mul" | "unchecked_mul")
+                                if self.widths[args[0]] == Some(bits)
+                                    && self.widths[args[1]] == Some(bits) =>
+                            {
+                                match (const_u(args[0]), const_u(args[1])) {
+                                    (Some(c), None) => Some(AffineDef::Scale {
+                                        base: args[1],
+                                        scale: c,
+                                        bits,
+                                    }),
+                                    (None, Some(c)) => Some(AffineDef::Scale {
+                                        base: args[0],
+                                        scale: c,
+                                        bits,
+                                    }),
+                                    _ => None,
+                                }
+                            }
+                            Some("wrapping_add" | "unchecked_add")
+                                if self.widths[args[0]] == Some(bits)
+                                    && self.widths[args[1]] == Some(bits) =>
+                            {
+                                match (const_u(args[0]), const_u(args[1])) {
+                                    (Some(k), None) => Some(AffineDef::AddConst {
+                                        base: args[1],
+                                        offset: k,
+                                        bits,
+                                    }),
+                                    (None, Some(k)) => Some(AffineDef::AddConst {
+                                        base: args[0],
+                                        offset: k,
+                                        bits,
+                                    }),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(def) = affine {
+                    self.affine_defs.insert(res, def);
+                }
+            }
+        }
     }
 
     fn intervals_for_smi(func: &Func, table: &TypeTable, interns: &Interns) -> Self {
@@ -1358,7 +1737,13 @@ impl Analysis {
         for f in &mut self.entry_facts {
             f.clear();
         }
+        for f in &mut self.block_assert_facts {
+            f.clear();
+        }
         for f in &mut self.entry_ne_facts {
+            f.clear();
+        }
+        for f in &mut self.block_assert_ne_facts {
             f.clear();
         }
         self.intervals.as_mut_slice().fill(None);
@@ -1680,94 +2065,82 @@ impl Analysis {
     /// its site is an edge into the block or a dominator, or an assert in a strict dominator
     /// (every op of a strict dominator has run by the time the block is entered).
     fn scope_facts(&mut self, func: &Func) {
-        let by_edge_target: BTreeMap<RBlockId, Vec<usize>> = {
-            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-            for (index, fact) in self.facts.iter().enumerate() {
-                if let Site::Edge { target, .. } = fact.site {
-                    map.entry(target).or_default().push(index);
-                }
+        let n_blocks = func.blocks.len();
+        let mut by_edge_target: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
+        for list in &mut self.block_assert_facts {
+            list.clear();
+        }
+        for (index, fact) in self.facts.iter().enumerate() {
+            match fact.site {
+                Site::Edge { target, .. } => by_edge_target[target].push(index),
+                Site::Assert { block, .. } => self.block_assert_facts[block].push(index),
             }
-            map
-        };
-        let by_assert_block: BTreeMap<RBlockId, Vec<usize>> = {
-            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-            for (index, fact) in self.facts.iter().enumerate() {
-                if let Site::Assert { block, .. } = fact.site {
-                    map.entry(block).or_default().push(index);
-                }
+        }
+
+        let mut ne_by_edge_target: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
+        for list in &mut self.block_assert_ne_facts {
+            list.clear();
+        }
+        for (index, fact) in self.ne_facts.iter().enumerate() {
+            match fact.site {
+                Site::Edge { target, .. } => ne_by_edge_target[target].push(index),
+                Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(index),
             }
-            map
-        };
-        let ne_by_edge_target: BTreeMap<RBlockId, Vec<usize>> = {
-            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-            for (index, fact) in self.ne_facts.iter().enumerate() {
-                if let Site::Edge { target, .. } = fact.site {
-                    map.entry(target).or_default().push(index);
-                }
-            }
-            map
-        };
-        let ne_by_assert_block: BTreeMap<RBlockId, Vec<usize>> = {
-            let mut map: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-            for (index, fact) in self.ne_facts.iter().enumerate() {
-                if let Site::Assert { block, .. } = fact.site {
-                    map.entry(block).or_default().push(index);
-                }
-            }
-            map
-        };
+        }
+
         for &block in &self.doms.rpo.clone() {
             let mut list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_facts[idom].clone();
-                    if let Some(asserts) = by_assert_block.get(&idom) {
-                        inherited.extend_from_slice(asserts);
-                    }
+                    let parent_entry = &self.entry_facts[idom];
+                    let parent_asserts = &self.block_assert_facts[idom];
+                    let edges = &by_edge_target[block];
+                    let mut inherited =
+                        Vec::with_capacity(parent_entry.len() + parent_asserts.len() + edges.len());
+                    inherited.extend_from_slice(parent_entry);
+                    inherited.extend_from_slice(parent_asserts);
                     inherited
                 }
-                _ => Vec::new(),
+                _ => Vec::with_capacity(by_edge_target[block].len()),
             };
-            if let Some(edges) = by_edge_target.get(&block) {
-                list.extend_from_slice(edges);
-            }
+            list.extend_from_slice(&by_edge_target[block]);
             self.entry_facts[block] = list;
 
             let mut ne_list = match self.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_ne_facts[idom].clone();
-                    if let Some(asserts) = ne_by_assert_block.get(&idom) {
-                        inherited.extend_from_slice(asserts);
-                    }
+                    let parent_entry = &self.entry_ne_facts[idom];
+                    let parent_asserts = &self.block_assert_ne_facts[idom];
+                    let edges = &ne_by_edge_target[block];
+                    let mut inherited =
+                        Vec::with_capacity(parent_entry.len() + parent_asserts.len() + edges.len());
+                    inherited.extend_from_slice(parent_entry);
+                    inherited.extend_from_slice(parent_asserts);
                     inherited
                 }
-                _ => Vec::new(),
+                _ => Vec::with_capacity(ne_by_edge_target[block].len()),
             };
-            if let Some(edges) = ne_by_edge_target.get(&block) {
-                ne_list.extend_from_slice(edges);
-            }
+            ne_list.extend_from_slice(&ne_by_edge_target[block]);
             self.entry_ne_facts[block] = ne_list;
         }
-        let _ = func;
     }
 
     /// Fact indices that hold at `block`'s terminator: everything at entry plus its own asserts.
     fn term_facts(&self, block: RBlockId) -> Vec<usize> {
-        let mut list = self.entry_facts[block].clone();
-        for (index, fact) in self.facts.iter().enumerate() {
-            if matches!(fact.site, Site::Assert { block: b, .. } if b == block) {
-                list.push(index);
-            }
-        }
+        let entry = &self.entry_facts[block];
+        let local = &self.block_assert_facts[block];
+        let mut list = Vec::with_capacity(entry.len() + local.len());
+        list.extend_from_slice(entry);
+        list.extend_from_slice(local);
         list
     }
 
     fn term_ne_facts(&self, block: RBlockId) -> Vec<usize> {
-        let mut list = self.entry_ne_facts[block].clone();
-        for (index, fact) in self.ne_facts.iter().enumerate() {
-            if matches!(fact.site, Site::Assert { block: b, .. } if b == block) {
-                list.push(index);
-            }
-        }
+        let entry = &self.entry_ne_facts[block];
+        let local = &self.block_assert_ne_facts[block];
+        let mut list = Vec::with_capacity(entry.len() + local.len());
+        list.extend_from_slice(entry);
+        list.extend_from_slice(local);
         list
     }
 
@@ -1902,8 +2275,20 @@ impl Analysis {
         }
     }
 
-    /// Refines `v`'s interval against `facts` and `ne_facts` (both upper and lower bounds).
+    /// Refines `v`'s interval against `facts` and `ne_facts` (both upper and lower bounds),
+    /// propagating non-overflowing affine `const * x`, `x << const`, and `x + const` bounds from
+    /// facts on `x`.
     fn interval_under(&self, v: ValueId, facts: &[usize], ne_facts: &[usize]) -> Option<Iv> {
+        self.interval_under_depth(v, facts, ne_facts, 4)
+    }
+
+    fn interval_under_depth(
+        &self,
+        v: ValueId,
+        facts: &[usize],
+        ne_facts: &[usize],
+        depth: u8,
+    ) -> Option<Iv> {
         let mut iv = self.interval(v)?;
         let canon = self.canon(v);
         for &index in facts {
@@ -1957,6 +2342,17 @@ impl Analysis {
                 break;
             }
         }
+        if depth > 0 {
+            if let Some(&def) = self
+                .affine_defs
+                .get(&v)
+                .or_else(|| self.affine_defs.get(&canon))
+            {
+                iv = self.tighten_affine(iv, def, |base| {
+                    self.interval_under_depth(base, facts, ne_facts, depth - 1)
+                });
+            }
+        }
         Some(iv)
     }
 
@@ -1967,6 +2363,17 @@ impl Analysis {
         block: RBlockId,
         facts: &[usize],
         ne_facts: &[usize],
+    ) -> Option<Iv> {
+        self.interval_under_in_depth(v, block, facts, ne_facts, 4)
+    }
+
+    fn interval_under_in_depth(
+        &self,
+        v: ValueId,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+        depth: u8,
     ) -> Option<Iv> {
         let mut iv = self.interval_at(v, block)?;
         let canon = self.canon(v);
@@ -2019,7 +2426,64 @@ impl Analysis {
                 break;
             }
         }
+        if depth > 0 {
+            let def = self.affine_defs.get(&v).copied().or_else(|| {
+                (canon != v && self.doms.dominates(self.def_blocks[canon], block))
+                    .then(|| self.affine_defs.get(&canon).copied())
+                    .flatten()
+            });
+            if let Some(def) = def {
+                let base = match def {
+                    AffineDef::Scale { base, .. } | AffineDef::AddConst { base, .. } => base,
+                };
+                if self.doms.dominates(self.def_blocks[base], block) {
+                    iv = self.tighten_affine(iv, def, |b| {
+                        self.interval_under_in_depth(b, block, facts, ne_facts, depth - 1)
+                    });
+                }
+            }
+        }
         Some(iv)
+    }
+
+    fn tighten_affine(
+        &self,
+        iv: Iv,
+        def: AffineDef,
+        base_iv_fn: impl FnOnce(ValueId) -> Option<Iv>,
+    ) -> Iv {
+        let derived = match def {
+            AffineDef::Scale { base, scale, bits } => {
+                let max = width_max(bits);
+                if scale == 0 {
+                    Some(Iv::point(0))
+                } else {
+                    base_iv_fn(base).and_then(|b_iv| {
+                        let hi = b_iv.hi().checked_mul(scale)?;
+                        if hi <= max {
+                            Iv::try_new(b_iv.lo().saturating_mul(scale), hi)
+                        } else {
+                            None
+                        }
+                    })
+                }
+            }
+            AffineDef::AddConst { base, offset, bits } => {
+                let max = width_max(bits);
+                base_iv_fn(base).and_then(|b_iv| {
+                    let hi = b_iv.hi().checked_add(offset)?;
+                    if hi <= max {
+                        Iv::try_new(b_iv.lo() + offset, hi)
+                    } else {
+                        None
+                    }
+                })
+            }
+        };
+        match derived {
+            Some(d) => Iv::try_new(iv.lo().max(d.lo()), iv.hi().min(d.hi())).unwrap_or(iv),
+            None => iv,
+        }
     }
 
     /// Interval of `v` refined by the facts that hold on entry to `block`.
@@ -2144,28 +2608,21 @@ impl Analysis {
                 }
             }
         }
-        // Doubling loop back-edge: `arg = base << 1` where `facts` caps `base < B <= 2^(bits-1)`.
-        if let Some(OpKind::Binary {
-            op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
-            l: base,
-            r: shift,
-            ty,
-        }) = self.def_kind(func, self.canon(arg))
+        // Scaling loop back-edge: `arg = base << const_s` or `const_c * base` where `facts` caps
+        // `base * scale <= max`.
+        if let Some(AffineDef::Scale { base, scale, bits }) = self
+            .affine_defs
+            .get(&arg)
+            .or_else(|| self.affine_defs.get(&self.canon(arg)))
+            .copied()
         {
-            if let Some((false, bits)) = table.int_info(*ty) {
+            if scale >= 1 {
                 let max = width_max(bits);
-                let is_one = matches!(
-                    self.def_kind(func, self.canon(*shift)),
-                    Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-                );
-                if is_one {
-                    if let Some(base_iv) = self.interval_under_in(*base, block, facts, ne_facts) {
-                        if base_iv.hi() <= (max >> 1) {
-                            let doubled_hi = base_iv.hi() << 1;
-                            let doubled_lo = base_iv.lo() << 1;
-                            iv = iv.intersect_upper_with_floor(doubled_lo, doubled_hi);
-                            cap = Some(cap.map_or(doubled_hi, |c| c.min(doubled_hi)));
-                        }
+                if let Some(base_iv) = self.interval_under_in(base, block, facts, ne_facts) {
+                    if let Some(scaled_hi) = base_iv.hi().checked_mul(scale).filter(|&h| h <= max) {
+                        let scaled_lo = base_iv.lo().saturating_mul(scale);
+                        iv = iv.intersect_upper_with_floor(scaled_lo, scaled_hi);
+                        cap = Some(cap.map_or(scaled_hi, |c| c.min(scaled_hi)));
                     }
                 }
             }
@@ -2222,10 +2679,29 @@ impl Analysis {
                 }
                 self.transfer_unsigned_binary(func, table, block, *op, *l, *r, bits, max)
             }
-            OpKind::Intrinsic { name, args, .. } if self.mode.is_smi() => {
+            OpKind::Intrinsic { name, args, .. } => {
                 let Some(iname) = ctx.interns.and_then(|i| i.str(*name)) else {
                     return top;
                 };
+                if matches!(iname, "wrapping_mul" | "unchecked_mul")
+                    && args.len() == 2
+                    && self.widths[args[0]] == Some(bits)
+                    && self.widths[args[1]] == Some(bits)
+                {
+                    return self.transfer_unsigned_binary(
+                        func,
+                        table,
+                        block,
+                        BinaryOp::Mul,
+                        args[0],
+                        args[1],
+                        bits,
+                        max,
+                    );
+                }
+                if !self.mode.is_smi() {
+                    return top;
+                }
                 match iname {
                     "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => {
                         Some(Iv::full(128u128.min(max)))
@@ -2254,7 +2730,6 @@ impl Analysis {
                         let mapped = match iname {
                             "wrapping_add" | "unchecked_add" => Some(BinaryOp::Add),
                             "wrapping_sub" | "unchecked_sub" => Some(BinaryOp::Sub),
-                            "wrapping_mul" | "unchecked_mul" => Some(BinaryOp::Mul),
                             "unchecked_div" | "exact_div" => Some(BinaryOp::Div),
                             "unchecked_rem" => Some(BinaryOp::Rem),
                             "disjoint_bitor" => Some(BinaryOp::BitOr),
@@ -2347,7 +2822,7 @@ impl Analysis {
         Some(Iv::full(width_max(bits - 1) / u128::from(es)))
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "shared unsigned binary interval transfer for Binary ops and wrapping/unchecked intrinsics"
     )]
@@ -2372,6 +2847,18 @@ impl Analysis {
                 self.interval_in(r, block),
                 max,
             ));
+        }
+        // Zero multiplier produces `0` even if the other operand is still bottom.
+        if matches!(op, BinaryOp::Mul | BinaryOp::MulUnchecked) {
+            let is_zero = |side: ValueId| {
+                matches!(
+                    self.def_kind(func, self.canon(side)),
+                    Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                )
+            };
+            if is_zero(l) || is_zero(r) {
+                return Some(Iv::point(0));
+            }
         }
         // Unsigned left shift:
         // - `1 << k` in Rust masks `k` modulo `bits`, so it is ALWAYS in `[1, 1 << (bits - 1)]`!
@@ -3368,13 +3855,12 @@ impl Analysis {
                 }),
                 Site::Edge { .. } => true,
             })
-            .chain(self.facts.iter().enumerate().filter_map(|(i, fact)| {
+            .chain(self.block_assert_facts[block].iter().copied().filter(|&i| {
                 matches!(
-                    fact.site,
+                    self.facts[i].site,
                     Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                        if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
                 )
-                .then_some(i)
             }))
             .collect();
         let active_ne: Vec<usize> = self.entry_ne_facts[block]
@@ -3391,14 +3877,18 @@ impl Analysis {
                 }),
                 Site::Edge { .. } => true,
             })
-            .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
-                matches!(
-                    nf.site,
-                    Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
-                )
-                .then_some(i)
-            }))
+            .chain(
+                self.block_assert_ne_facts[block]
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        matches!(
+                            self.ne_facts[i].site,
+                            Site::Assert { block: fb, index: fi, .. }
+                                if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                        )
+                    }),
+            )
             .collect();
         (active_facts, active_ne)
     }
@@ -3406,7 +3896,7 @@ impl Analysis {
     /// Evaluates an integer comparison `OpKind::Binary { op: Lt | Le | Gt | Ge | Eq | Ne, l, r, ty }`
     /// when proven operand intervals or non-wrapping same-base relations decide the outcome for
     /// every reachable runtime value.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "evaluates one comparison op against both unsigned and optional signed interval analyses"
     )]
@@ -3525,7 +4015,7 @@ impl Analysis {
 
     /// Checks whether `lhs` is a non-wrapping `rhs + delta` or non-underflowing `rhs - delta`
     /// whose `delta` interval decides `lhs cmp_op rhs`.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "relational comparison helper sharing active facts and operand bounds"
     )]
@@ -3588,7 +4078,7 @@ impl Analysis {
 
     /// Tries to fold an `RTerm::Switch` whose scrutinee is a folded boolean comparison or has a
     /// proven interval selecting a unique target arm (including proving all cases out of range).
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "evaluates one Switch terminator against folded bools and unsigned/signed intervals"
     )]
@@ -4091,8 +4581,10 @@ struct SignedAnalysis {
     widths: IndexVec<ValueId, Option<u32>>,
     facts: Vec<SFact>,
     entry_facts: IndexVec<RBlockId, Vec<usize>>,
+    block_assert_facts: IndexVec<RBlockId, Vec<usize>>,
     ne_facts: Vec<SNeFact>,
     entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
+    block_assert_ne_facts: IndexVec<RBlockId, Vec<usize>>,
 }
 
 impl SignedAnalysis {
@@ -4117,8 +4609,10 @@ impl SignedAnalysis {
             widths,
             facts: Vec::new(),
             entry_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+            block_assert_facts: IndexVec::from_elem(Vec::new(), n_blocks),
             ne_facts: Vec::new(),
             entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+            block_assert_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
         };
         sa.collect_facts(func, table, unsigned, excluded_asserts);
         sa.scope_facts(unsigned);
@@ -4293,51 +4787,53 @@ impl SignedAnalysis {
     }
 
     fn scope_facts(&mut self, unsigned: &Analysis) {
-        let mut by_edge: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-        let mut by_assert: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let n_blocks = self.entry_facts.len();
+        let mut by_edge: IndexVec<RBlockId, Vec<usize>> = IndexVec::from_elem(Vec::new(), n_blocks);
         for (i, fact) in self.facts.iter().enumerate() {
             match fact.site {
-                Site::Edge { target, .. } => by_edge.entry(target).or_default().push(i),
-                Site::Assert { block, .. } => by_assert.entry(block).or_default().push(i),
+                Site::Edge { target, .. } => by_edge[target].push(i),
+                Site::Assert { block, .. } => self.block_assert_facts[block].push(i),
             }
         }
-        let mut ne_by_edge: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
-        let mut ne_by_assert: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut ne_by_edge: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
         for (i, fact) in self.ne_facts.iter().enumerate() {
             match fact.site {
-                Site::Edge { target, .. } => ne_by_edge.entry(target).or_default().push(i),
-                Site::Assert { block, .. } => ne_by_assert.entry(block).or_default().push(i),
+                Site::Edge { target, .. } => ne_by_edge[target].push(i),
+                Site::Assert { block, .. } => self.block_assert_ne_facts[block].push(i),
             }
         }
         for &block in &unsigned.doms.rpo {
             let mut list = match unsigned.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_facts[idom].clone();
-                    if let Some(asserts) = by_assert.get(&idom) {
-                        inherited.extend_from_slice(asserts);
-                    }
+                    let mut inherited = Vec::with_capacity(
+                        self.entry_facts[idom].len()
+                            + self.block_assert_facts[idom].len()
+                            + by_edge[block].len(),
+                    );
+                    inherited.extend_from_slice(&self.entry_facts[idom]);
+                    inherited.extend_from_slice(&self.block_assert_facts[idom]);
                     inherited
                 }
-                _ => Vec::new(),
+                _ => Vec::with_capacity(by_edge[block].len()),
             };
-            if let Some(edges) = by_edge.get(&block) {
-                list.extend_from_slice(edges);
-            }
+            list.extend_from_slice(&by_edge[block]);
             self.entry_facts[block] = list;
 
             let mut ne_list = match unsigned.doms.idom[block] {
                 Some(idom) if idom != block => {
-                    let mut inherited = self.entry_ne_facts[idom].clone();
-                    if let Some(asserts) = ne_by_assert.get(&idom) {
-                        inherited.extend_from_slice(asserts);
-                    }
+                    let mut inherited = Vec::with_capacity(
+                        self.entry_ne_facts[idom].len()
+                            + self.block_assert_ne_facts[idom].len()
+                            + ne_by_edge[block].len(),
+                    );
+                    inherited.extend_from_slice(&self.entry_ne_facts[idom]);
+                    inherited.extend_from_slice(&self.block_assert_ne_facts[idom]);
                     inherited
                 }
-                _ => Vec::new(),
+                _ => Vec::with_capacity(ne_by_edge[block].len()),
             };
-            if let Some(edges) = ne_by_edge.get(&block) {
-                ne_list.extend_from_slice(edges);
-            }
+            ne_list.extend_from_slice(&ne_by_edge[block]);
             self.entry_ne_facts[block] = ne_list;
         }
     }
@@ -4362,13 +4858,12 @@ impl SignedAnalysis {
                 }),
                 Site::Edge { .. } => true,
             })
-            .chain(self.facts.iter().enumerate().filter_map(|(i, fact)| {
+            .chain(self.block_assert_facts[block].iter().copied().filter(|&i| {
                 matches!(
-                    fact.site,
+                    self.facts[i].site,
                     Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                        if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
                 )
-                .then_some(i)
             }))
             .collect();
         let active_ne: Vec<usize> = self.entry_ne_facts[block]
@@ -4385,14 +4880,18 @@ impl SignedAnalysis {
                 }),
                 Site::Edge { .. } => true,
             })
-            .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
-                matches!(
-                    nf.site,
-                    Site::Assert { block: fb, index: fi, .. }
-                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
-                )
-                .then_some(i)
-            }))
+            .chain(
+                self.block_assert_ne_facts[block]
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        matches!(
+                            self.ne_facts[i].site,
+                            Site::Assert { block: fb, index: fi, .. }
+                                if fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                        )
+                    }),
+            )
             .collect();
         (active_facts, active_ne)
     }
@@ -4679,7 +5178,7 @@ impl SignedAnalysis {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "signed binary interval transfer mirrors unsigned transfer_unsigned_binary"
     )]
@@ -4768,7 +5267,7 @@ impl SignedAnalysis {
         Some(signed_binary_transfer(op, l_iv, r_iv, smin, smax))
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "signed offset peeling shares analysis state and active block facts"
     )]
@@ -4883,7 +5382,7 @@ impl SignedAnalysis {
         (unsigned.canon(at), offset)
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "evaluates one signed integer comparison using proven signed intervals and peels"
     )]

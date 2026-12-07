@@ -2711,7 +2711,19 @@ impl<'a> JsCx<'a> {
                 if matches!(value::kind(table, *pointee), Some(TypeKind::Dynamic { .. })) {
                     Ok(shim_call(ShimHelper::DynFromRaw, vec![data, meta]))
                 } else {
-                    self.build_fat(*pointee, true, data_ty, data, meta)
+                    let data_val = match &data {
+                        Expr::Ident(name) => self.unique_ssa_ident_value(name),
+                        _ => None,
+                    };
+                    let meta_val = match &meta {
+                        Expr::Ident(name) => self.unique_ssa_ident_value(name),
+                        _ => None,
+                    };
+                    let result_val =
+                        self.infer_raw_ptr_aggregate_result(ty, *pointee, data_val, meta_val);
+                    self.build_fat_for_value(
+                        result_val, data_val, *pointee, true, data_ty, data, meta,
+                    )
                 }
             }
             other => Err(decline(
@@ -3380,7 +3392,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The scrutinee value of `ValueId` `v` for `SwitchInt` case spelling.
-    #[allow(dead_code, reason = "helper exposed for switch-case lowering tests")]
+    #[expect(dead_code, reason = "helper exposed for switch-case lowering tests")]
     pub fn switch_case_value(&self, ty: TypeId, raw: u128) -> Expr {
         value::int_literal(self.table, ty, raw).unwrap_or_else(|| jsast::num(raw as f64))
     }
@@ -3681,7 +3693,6 @@ fn float_round(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId, value: E
 }
 
 /// Unused marker to keep `ValueId` imported for the doc references above.
-#[allow(dead_code, reason = "keeps ValueId in scope for rustdoc links")]
 fn _value_id(_: ValueId) {}
 
 #[cfg(test)]
@@ -4064,10 +4075,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "self-contained MIR fixture covering u64/u32/u16 byte splats, escape rejection, and Node execution"
-    )]
     fn byte_splat_repeat_folds_to_imul_i64_pair_u32_u16_and_executes_in_node() {
         use crate::analysis::byte_views::ByteViewPlan;
         use crate::lower::js::{host, unsize, ItemSummary};
@@ -4321,7 +4328,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "MIR regression suite verifying mutated [0u8; 8]/[0u8; 4] repeats and aggregates never fold to constant 0"
     )]

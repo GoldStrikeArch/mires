@@ -19,7 +19,7 @@ use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem, LoweringP
 use super::{decline, emit, fn_opt, value, JsCx, PassGroup, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
-#[allow(
+#[expect(
     unused_imports,
     reason = "re-exported for crate-internal and test callers"
 )]
@@ -41,9 +41,12 @@ struct LoweredBody {
 }
 
 /// Lowers a function body whose SSA form, plan and region tree are in hand.
-#[allow(
-    dead_code,
-    reason = "public lowering entrypoint used by unit tests and probes"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public lowering entrypoint used by unit tests and probes"
+    )
 )]
 pub fn lower(
     input: &LowerInput<'_>,
@@ -87,6 +90,48 @@ pub fn lower_with_plans(
     )
 }
 
+/// Full function-lowering entrypoint carrying Phase C whole-program plans plus whole-program
+/// `erased_cast_targets` for selective `__rt.note_prefix` elision.
+pub(crate) fn lower_func_with_erased_targets<S>(
+    input: &LowerInput<'_>,
+    func: &mires_jir_ssa::repr::VerifiedFunc<S>,
+    pass_plans: LowerPassPlans<'_>,
+    erased_cast_targets: Option<&BTreeSet<rcgjs_object::jir::types::TypeId>>,
+) -> Result<LoweredItem, Decline> {
+    if let Some(BodySemantic::Standard(
+        op @ (rcgjs_object::jir::semantic::StandardOperation::F64FromStr
+        | rcgjs_object::jir::semantic::StandardOperation::F32FromStr),
+    )) = input.body.semantic()
+    {
+        if let Some(lowered) = crate::lower::semantic_ops::num::lower_float_from_str(
+            input,
+            op == rcgjs_object::jir::semantic::StandardOperation::F32FromStr,
+        ) {
+            return lowered;
+        }
+    }
+    let plan = crate::profile::time("lower.fuse", || {
+        crate::lower::fuse::plan(func, input.origins, input.table, input.interns, input.opts)
+    });
+    let force_dispatch = matches!(
+        input.opts.link.structure,
+        crate::opts::Structure::Trampoline
+    );
+    let structured = crate::profile::time("lower.structure", || {
+        crate::lower::structure::structure(func, &plan, input.table, force_dispatch)
+    })?;
+    crate::profile::time("lower.js_emit", || {
+        lower_with_pass_plans_and_erased_targets(
+            input,
+            func,
+            &plan,
+            structured.region,
+            pass_plans,
+            erased_cast_targets,
+        )
+    })
+}
+
 /// [`lower`] carrying the full set of Phase C whole-program lowering plans.
 pub fn lower_with_pass_plans(
     input: &LowerInput<'_>,
@@ -94,6 +139,17 @@ pub fn lower_with_pass_plans(
     plan: &Plan,
     region: Region<BlockPayload, RScrut>,
     pass_plans: LowerPassPlans<'_>,
+) -> Result<LoweredItem, Decline> {
+    lower_with_pass_plans_and_erased_targets(input, func, plan, region, pass_plans, None)
+}
+
+fn lower_with_pass_plans_and_erased_targets(
+    input: &LowerInput<'_>,
+    func: &Func,
+    plan: &Plan,
+    region: Region<BlockPayload, RScrut>,
+    pass_plans: LowerPassPlans<'_>,
+    erased_cast_targets: Option<&BTreeSet<rcgjs_object::jir::types::TypeId>>,
 ) -> Result<LoweredItem, Decline> {
     let active_abi = input
         .phase
@@ -122,7 +178,9 @@ pub fn lower_with_pass_plans(
         }
     }
     let mut cx = crate::profile::time("js_emit.build_cx", || {
-        build_js_cx(input, func, plan, active_abi, pass_plans)
+        let mut cx = build_js_cx(input, func, plan, active_abi, pass_plans);
+        cx.set_erased_cast_targets(erased_cast_targets);
+        cx
     });
     let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
     let mut lowered_body = crate::profile::time("js_emit.emit_body", || {
@@ -326,7 +384,7 @@ fn build_js_cx<'a>(
     active_abi: Option<ActiveAbi<'a>>,
     pass_plans: LowerPassPlans<'a>,
 ) -> JsCx<'a> {
-    JsCx::with_plans(
+    JsCx::with_plans_for_phase(
         func,
         plan,
         input.table,
@@ -352,6 +410,7 @@ fn build_js_cx<'a>(
             track_alloc_origins: input.phase.is_final() && input.opts.needs_lane_telemetry(),
             track_panic_unwind: input.track_panic_unwind,
         },
+        input.phase,
     )
 }
 
@@ -993,7 +1052,7 @@ fn try_lower_slice_sort(
 /// `__rt.slice_sort`) gives V8/JSC a monomorphic call site so TurboFan inlines `cmp_name`,
 /// escape-analyzes the reusable `{ $b, $o }` slot views into registers, and hoists closure/vtable
 /// loads out of the comparison loops.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "structured JS AST emission for monomorphized insertion + bottom-up merge sort"
 )]
@@ -1580,7 +1639,7 @@ fn empty_func(
 /// The `LoweredItem` around a finished declaration: refs by `visit_free_idents`, the names table
 /// led by the item's own debug path, the root location. `bigints` names the declaration's BigInt
 /// constants when it is a function lowered for phase C on the ES2018 target.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "collects all lowering outputs into one LoweredItem"
 )]
@@ -1869,7 +1928,7 @@ mod tests {
     use crate::lower::{CallRetargets, NestedClone};
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "constructs self-contained JIR fixtures covering positive and negative slice_sort cases"
     )]
@@ -2284,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "constructs JIR fixtures testing slice_sort_ind and slice_sort_str positive/negative cases"
     )]
@@ -2738,10 +2797,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "self-contained synthetic JIR harness covering positive and negative cases"
-    )]
     fn monomorphized_direct_slice_sort_respects_opt_mode_and_indirect() {
         use crate::lower::NestedClone;
         use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeKind};

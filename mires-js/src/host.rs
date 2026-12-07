@@ -117,7 +117,6 @@ impl HostValue for &str {
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct JsValue {
-    #[allow(dead_code, reason = "opaque host value handle lowered by backend")]
     handle: crate::HostHandle,
 }
 
@@ -1311,15 +1310,21 @@ pub fn abort(message: &str) -> ! {
 }
 
 macro_rules! js_obj_marker {
-    ($name:ident $(, $k:ident, $v:ident)* $(,)?) => {
+    (wide $name:ident $(, $k:ident, $v:ident)* $(,)?) => {
+        js_obj_marker!(
+            #[expect(
+                clippy::too_many_arguments,
+                reason = "variadic-by-arity JS object literal host marker"
+            )]
+            $name $(, $k, $v)*
+        );
+    };
+    ($(#[$meta:meta])* $name:ident $(, $k:ident, $v:ident)* $(,)?) => {
         #[doc = concat!(
             "Constructs a plain JavaScript object literal via `rcgjs.host.objlit`."
         )]
         #[must_use]
-        #[allow(
-            clippy::too_many_arguments,
-            reason = "variadic-by-arity JS object literal host marker"
-        )]
+        $(#[$meta])*
         #[cfg_attr(
             mires,
             allow(
@@ -1344,34 +1349,40 @@ js_obj_marker!(js_obj0);
 js_obj_marker!(js_obj1, k0, v0);
 js_obj_marker!(js_obj2, k0, v0, k1, v1);
 js_obj_marker!(js_obj3, k0, v0, k1, v1, k2, v2);
-js_obj_marker!(js_obj4, k0, v0, k1, v1, k2, v2, k3, v3);
-js_obj_marker!(js_obj5, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4);
-js_obj_marker!(js_obj6, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5);
-js_obj_marker!(js_obj7, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6);
-js_obj_marker!(js_obj8, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7);
-js_obj_marker!(js_obj9, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8);
+js_obj_marker!(wide js_obj4, k0, v0, k1, v1, k2, v2, k3, v3);
+js_obj_marker!(wide js_obj5, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4);
+js_obj_marker!(wide js_obj6, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5);
+js_obj_marker!(wide js_obj7, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6);
+js_obj_marker!(wide js_obj8, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7);
+js_obj_marker!(wide js_obj9, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8);
 js_obj_marker!(
-    js_obj10, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9
+    wide js_obj10, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9
 );
 js_obj_marker!(
-    js_obj11, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9, k10,
-    v10
+    wide js_obj11, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9,
+    k10, v10
 );
 js_obj_marker!(
-    js_obj12, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9, k10,
-    v10, k11, v11
+    wide js_obj12, k0, v0, k1, v1, k2, v2, k3, v3, k4, v4, k5, v5, k6, v6, k7, v7, k8, v8, k9, v9,
+    k10, v10, k11, v11
 );
 
 macro_rules! js_arr_marker {
-    ($name:ident $(, $v:ident)* $(,)?) => {
+    (wide $name:ident $(, $v:ident)* $(,)?) => {
+        js_arr_marker!(
+            #[expect(
+                clippy::too_many_arguments,
+                reason = "variadic-by-arity JS array literal host marker"
+            )]
+            $name $(, $v)*
+        );
+    };
+    ($(#[$meta:meta])* $name:ident $(, $v:ident)* $(,)?) => {
         #[doc = concat!(
             "Constructs a JavaScript array literal via `rcgjs.host.arrlit`."
         )]
         #[must_use]
-        #[allow(
-            clippy::too_many_arguments,
-            reason = "variadic-by-arity JS array literal host marker"
-        )]
+        $(#[$meta])*
         #[cfg_attr(
             mires,
             allow(
@@ -1400,15 +1411,15 @@ js_arr_marker!(js_arr4, v0, v1, v2, v3);
 js_arr_marker!(js_arr5, v0, v1, v2, v3, v4);
 js_arr_marker!(js_arr6, v0, v1, v2, v3, v4, v5);
 js_arr_marker!(js_arr7, v0, v1, v2, v3, v4, v5, v6);
-js_arr_marker!(js_arr8, v0, v1, v2, v3, v4, v5, v6, v7);
-js_arr_marker!(js_arr9, v0, v1, v2, v3, v4, v5, v6, v7, v8);
-js_arr_marker!(js_arr10, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
-js_arr_marker!(js_arr11, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10);
-js_arr_marker!(js_arr12, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11);
-js_arr_marker!(js_arr13, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12);
-js_arr_marker!(js_arr14, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13);
-js_arr_marker!(js_arr15, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14);
-js_arr_marker!(js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
+js_arr_marker!(wide js_arr8, v0, v1, v2, v3, v4, v5, v6, v7);
+js_arr_marker!(wide js_arr9, v0, v1, v2, v3, v4, v5, v6, v7, v8);
+js_arr_marker!(wide js_arr10, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9);
+js_arr_marker!(wide js_arr11, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10);
+js_arr_marker!(wide js_arr12, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11);
+js_arr_marker!(wide js_arr13, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12);
+js_arr_marker!(wide js_arr14, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13);
+js_arr_marker!(wide js_arr15, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14);
+js_arr_marker!(wide js_arr16, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15);
 
 /// Reads `arr[idx]` directly via `rcgjs.host.slotget`.
 #[must_use]

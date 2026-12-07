@@ -7,10 +7,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::item::JsName;
 use crate::jir::semantic::ItemId;
 use crate::plan::abi_flat::{AbiPlan, AbiReason};
 
 const SPEED_SMALL_PROGRAM_SLACK_BYTES: u64 = 4_096;
+/// Matches `LocalAbiScreener::screen_local`'s inner `par::map` threshold (`trial_funcs.len() >= 64`):
+/// groups reaching this size run sequentially at the outer level so inner `screen_local` uses all
+/// worker threads cleanly without nested `N × N` thread oversubscription.
+const LARGE_GROUP_TRIAL_THRESHOLD: usize = 64;
 
 /// Verdict for one ABI-connected economic group after local measurement screening.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,12 +31,28 @@ pub(crate) struct LocalDelta {
     pub delta_min: i64,
     pub delta_alloc: i64,
     pub delta_loop_alloc: i64,
-    #[allow(
-        dead_code,
-        reason = "populated by lane driver's local screener for allocation-weighted diagnostics"
-    )]
     pub delta_alloc_term: i64,
     pub call_graph_changed: bool,
+}
+
+fn estimated_trial_funcs_len(plan: &AbiPlan) -> usize {
+    let mut names: BTreeSet<&JsName> = BTreeSet::new();
+    names.extend(plan.touched_names().iter());
+    names.extend(plan.retargeted_callers());
+    names.extend(plan.site_retargeted_callers());
+    names.extend(plan.target_names());
+    names.extend(plan.clones().keys());
+    names.len()
+}
+
+fn eval_one_group(
+    plan: &AbiPlan,
+    screen: &(impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync),
+) -> GroupVerdict {
+    match screen(plan) {
+        None => GroupVerdict::Drop(AbiReason::PhysicalMeasurement),
+        Some(delta) => decide_local(plan, delta),
+    }
 }
 
 /// Evaluates each ABI-connected economic group in `candidate` using `screen` and returns the
@@ -41,26 +62,40 @@ pub(crate) fn evaluate_groups_local(
     screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
     let groups = candidate.economic_groups();
-    let mut order: Vec<usize> = (0..groups.len()).collect();
-    order.sort_by(|&a, &b| {
-        groups[b]
-            .len()
-            .cmp(&groups[a].len())
-            .then_with(|| a.cmp(&b))
+    let mut large: Vec<(usize, AbiPlan, usize)> = Vec::new();
+    let mut small: Vec<(usize, AbiPlan, usize)> = Vec::new();
+    for (idx, group) in groups.iter().enumerate() {
+        let plan = candidate.subset(group);
+        let est_trials = estimated_trial_funcs_len(&plan);
+        if est_trials >= LARGE_GROUP_TRIAL_THRESHOLD {
+            large.push((idx, plan, est_trials));
+        } else {
+            small.push((idx, plan, est_trials));
+        }
+    }
+    small.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| groups[b.0].len().cmp(&groups[a.0].len()))
+            .then_with(|| a.0.cmp(&b.0))
     });
-    let scheduled = crate::par::map(&order, |&idx| {
-        let plan = candidate.subset(&groups[idx]);
-        let verdict = match screen(&plan) {
-            None => GroupVerdict::Drop(AbiReason::PhysicalMeasurement),
-            Some(delta) => decide_local(&plan, delta),
-        };
-        (idx, verdict)
+
+    let mut verdicts: Vec<Option<GroupVerdict>> = (0..groups.len()).map(|_| None).collect();
+    // Large groups invoke inner `par::map` inside `screen_local`; evaluate them sequentially at
+    // the outer level to avoid nested `N × N` thread oversubscription.
+    for (idx, plan, _) in &large {
+        verdicts[*idx] = Some(eval_one_group(plan, &screen));
+    }
+    let small_results = crate::par::map(&small, |(idx, plan, _)| {
+        (*idx, eval_one_group(plan, &screen))
     });
+    for (idx, verdict) in small_results {
+        verdicts[idx] = Some(verdict);
+    }
 
     let mut selected: BTreeSet<ItemId> = BTreeSet::new();
     let mut reasons: BTreeMap<ItemId, AbiReason> = BTreeMap::new();
-    for (idx, verdict) in scheduled {
-        match verdict {
+    for (idx, verdict) in verdicts.into_iter().enumerate() {
+        match verdict.expect("every economic group produced a verdict") {
             GroupVerdict::Keep => selected.extend(groups[idx].iter().copied()),
             GroupVerdict::Drop(reason) => {
                 for &item in &groups[idx] {
@@ -403,5 +438,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn large_groups_run_sequentially_on_outer_thread_and_reassemble_deterministically() {
+        let mut candidate = plan_with(vec![
+            (1, "small_keep", FlatSig::default()),
+            (2, "large_keep", FlatSig::default()),
+            (3, "large_drop", FlatSig::default()),
+            (4, "small_drop", FlatSig::default()),
+        ]);
+        for large_id in [2u64, 3] {
+            candidate.add_test_callers(
+                item(large_id),
+                (0..LARGE_GROUP_TRIAL_THRESHOLD)
+                    .map(|i| JsName::new(format!("caller_{large_id}_{i}"))),
+            );
+        }
+
+        let main_thread = std::thread::current().id();
+        let selected = evaluate_groups_local(&candidate, |sub| {
+            let (&id, _) = sub.flat_map().iter().next()?;
+            let est = estimated_trial_funcs_len(sub);
+            if matches!(id.definition.local_hash, 2 | 3) {
+                assert!(est >= LARGE_GROUP_TRIAL_THRESHOLD);
+                assert_eq!(
+                    std::thread::current().id(),
+                    main_thread,
+                    "large groups must run sequentially at outer level to avoid nested par::map"
+                );
+            } else {
+                assert!(est < LARGE_GROUP_TRIAL_THRESHOLD);
+            }
+            Some(match id.definition.local_hash {
+                1 | 2 => LocalDelta {
+                    before_min: 1_000,
+                    delta_min: -16,
+                    ..LocalDelta::default()
+                },
+                _ => LocalDelta {
+                    before_min: 1_000,
+                    delta_min: 32,
+                    ..LocalDelta::default()
+                },
+            })
+        });
+
+        assert!(selected.flat_map().contains_key(&item(1)));
+        assert!(selected.flat_map().contains_key(&item(2)));
+        assert!(!selected.flat_map().contains_key(&item(3)));
+        assert!(!selected.flat_map().contains_key(&item(4)));
+        assert_eq!(
+            decision_reason(&selected, "large_drop"),
+            Some("cost.hotness-evidence-missing")
+        );
+        assert_eq!(
+            decision_reason(&selected, "small_drop"),
+            Some("cost.hotness-evidence-missing")
+        );
     }
 }

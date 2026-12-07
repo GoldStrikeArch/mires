@@ -197,7 +197,7 @@ impl FatStrRegion {
 
 /// Computes whether the reachable program requires fat-slice `{ $b, $o, $l }` `&str` provenance.
 #[cfg(test)]
-#[allow(dead_code, reason = "convenience wrapper for unit tests")]
+#[expect(dead_code, reason = "convenience wrapper for unit tests")]
 pub fn analyze_reachable<F: std::borrow::Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,

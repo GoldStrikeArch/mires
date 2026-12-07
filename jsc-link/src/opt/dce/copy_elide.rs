@@ -1019,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "multi-scenario JIR fixture for disjoint-field and Cell raw-pointer copy elision"
     )]

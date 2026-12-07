@@ -889,6 +889,7 @@ fn is_known_ascii_call(
             ShimHelper::FmtIntDec | ShimHelper::FmtIntHex | ShimHelper::FmtFloatFixed => true,
             ShimHelper::BstrOut
             | ShimHelper::BstrIn
+            | ShimHelper::BstrSlice
             | ShimHelper::BstrSub
             | ShimHelper::BstrSubFrom
             | ShimHelper::BstrSubTo

@@ -11,7 +11,7 @@
 //! merging objects re-interns.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -92,7 +92,11 @@ impl Bucket {
 /// second copy of the indexed values.
 #[derive(Clone, Debug, Default)]
 struct HashIndex {
-    buckets: HashMap<u64, Bucket>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "private O(1) lookup index over ordered Vec entries; never iterated or serialized"
+    )]
+    buckets: std::collections::HashMap<u64, Bucket>,
 }
 
 impl HashIndex {

@@ -78,6 +78,11 @@ pub fn lower(
             return Ok(Lowered::Done(stmts));
         }
     }
+    if name == "typed_swap_nonoverlapping" && args.len() >= 2 && !types.is_empty() {
+        if let Some(stmts) = mem::try_lower_bare_swap(cx, types[0], args)? {
+            return Ok(Lowered::Done(stmts));
+        }
+    }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
     let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
     let smi_i31 = op.result.is_some_and(|result| cx.is_smi_i31_u32(result));
@@ -145,6 +150,15 @@ pub fn lower(
             None
         };
         let unwrapped_copy_slots = if name == "copy_nonoverlapping" && arguments.len() == 3 {
+            if cx.byte_views.proxy_free() {
+                for idx in 0..2 {
+                    if let Some(unwrapped) =
+                        unwrap_copy_slice_view_arg(cx, args[idx], &arguments[idx])
+                    {
+                        arguments[idx] = unwrapped;
+                    }
+                }
+            }
             let s0 = unwrap_safe_slot(&arguments[0]);
             let s1 = unwrap_safe_slot(&arguments[1]);
             if s0.is_some() || s1.is_some() {
@@ -239,6 +253,7 @@ pub fn lower(
         cx,
         types,
         args,
+        result: op.result,
         result_ty,
         int32_only,
         smi_i31,
@@ -297,6 +312,7 @@ struct Intrinsic<'a, 'b> {
     cx: &'a mut JsCx<'b>,
     types: &'a [TypeId],
     args: &'a [ValueId],
+    result: Option<ValueId>,
     result_ty: Option<TypeId>,
     int32_only: bool,
     smi_i31: bool,
@@ -450,9 +466,85 @@ impl Intrinsic<'_, '_> {
     }
 }
 
-/// Extracts `(buf, off)` from a plain `{ buf, off }` slot literal (or a zero-offset guard
-/// `c === 0 ? { buf, off: num } : { buf, off: ... }` whose `then` arm is already a numeric slot
-/// literal, safe to evaluate even when `count === 0`).
+/// When `byte_views.proxy_free()` holds, unwraps an inlined (`__rt.sfp(inner_ptr, len)`) or
+/// local-bound `OpKind::SliceView` over a 1-byte non-indirect `PointerForm::Slot` pointer feeding
+/// `copy_nonoverlapping`, eliminating the throwaway fat-slice indirection (allowing dead-store
+/// elimination of `__rt.sfp` when no other use remains).
+fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Option<Expr> {
+    let inlined_inner = if let Expr::Call(callee, call_args) = expr {
+        if super::match_shim_member(callee) != Some(jsc_runtime::rt_helper::ShimHelper::Sfp) {
+            return None;
+        }
+        let [mires_jsast::jsast::ArgOrElem::Value(inner_expr), mires_jsast::jsast::ArgOrElem::Value(len_expr)] =
+            call_args.as_slice()
+        else {
+            return None;
+        };
+        if !jsast::is_droppable(len_expr) {
+            return None;
+        }
+        Some(inner_expr.clone())
+    } else if matches!(expr, Expr::Ident(_)) {
+        None
+    } else {
+        return None;
+    };
+    let table = cx.table;
+    let mut cur = val;
+    for _ in 0..8 {
+        let op = cx.def_of(cur)?;
+        match &op.kind {
+            OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+            OpKind::Cast {
+                kind:
+                    rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                    | rcgjs_object::jir::semantic::CastKind::PointerCoercion,
+                v,
+                ..
+            } => cur = *v,
+            OpKind::SliceView { ptr: inner_val, .. } => {
+                let slice_pt = value::pointee_of(table, cx.ty_of(cur).ok()?)?;
+                let rcgjs_object::jir::types::TypeKind::Slice(elem) =
+                    value::kind(table, table.peeled(slice_pt))?
+                else {
+                    return None;
+                };
+                if value::size_of(table, *elem) != Some(1) || table.is_indirect(*elem) {
+                    return None;
+                }
+                let inner_ty = cx.ty_of(*inner_val).ok()?;
+                if table.pointer_form(inner_ty) != Some(rcgjs_object::jir::types::PointerForm::Slot)
+                {
+                    return None;
+                }
+                let inner_pt = value::pointee_of(table, inner_ty)?;
+                if value::size_of(table, inner_pt) != Some(1)
+                    || table.is_indirect(inner_pt)
+                    || value::is_str(table, inner_pt)
+                {
+                    return None;
+                }
+                if let Some(inner_expr) = inlined_inner {
+                    return Some(inner_expr);
+                }
+                if cx.is_inline(*inner_val) {
+                    return None;
+                }
+                let name = cx.env.plan.names.get(inner_val)?;
+                if cx.unique_ssa_ident_value(name) == Some(*inner_val) {
+                    return Some(jsast::id(name.clone()));
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extracts `(buf, off)` from a plain `{ buf, off }` (or droppable-len `{ buf, off, len }`) slot
+/// literal, or a zero-offset guard `c === 0 ? { buf, off: num } : { buf, off: ... }` whose `then`
+/// arm is already a numeric slot literal, safe to evaluate even when `count === 0`.
 fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
     let fields = match expr {
         Expr::Object(fields) => fields,
@@ -479,7 +571,12 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
         }
         _ => return None,
     };
-    if fields.len() != 2 {
+    let is_plain_or_droppable_slice = fields.len() == 2
+        || (fields.len() == 3
+            && fields
+                .iter()
+                .any(|(k, v)| k == js_ptr::LEN && jsast::is_droppable(v)));
+    if !is_plain_or_droppable_slice {
         return None;
     }
     let buf = fields

@@ -12,12 +12,12 @@ use crate::jsast::{
 };
 
 use super::super::super::js::ast_util::{
-    any_local_stmt, exact_u32, is_one_num, is_zero_num, stmts_definitely_exit,
-    visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
+    any_local_expr_in_stmts, any_local_stmt, exact_u32, is_one_num, is_simple_atom, is_zero_num,
+    stmts_definitely_exit, visit_local_writes_stmts_with, LocalWrite, WriteScanMode,
 };
 use super::{
-    collect_written_locals, flip_cmp_op, match_method_call, rt_shim_call, rt_shim_member,
-    strip_u32_wrap, FnScope,
+    collect_written_locals, flip_cmp_op, match_method_call, rt_member_expr, rt_shim_call,
+    rt_shim_member, strip_u32_wrap, FnScope,
 };
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -647,11 +647,28 @@ fn update_env_for_assign(
     }
 }
 
+fn emit_unchecked_slice(use_bstr_slice: bool, recv: Expr, start: Expr, end: Option<Expr>) -> Expr {
+    if use_bstr_slice {
+        let mut args = vec![recv, start];
+        if let Some(end) = end {
+            args.push(end);
+        }
+        jsast::call(rt_member_expr(ShimHelper::BstrSlice), args)
+    } else {
+        let mut args = vec![start];
+        if let Some(end) = end {
+            args.push(end);
+        }
+        jsast::method_call(recv, "slice", args)
+    }
+}
+
 fn try_rewrite_bstr_sub_call(
     expr: &mut Expr,
     env: &SubEnv,
     u32_locals: &BTreeSet<String>,
     known_ascii: &BTreeSet<String>,
+    use_bstr_slice: bool,
 ) {
     let Some((helper, raw_args)) = rt_shim_call(expr) else {
         return;
@@ -701,10 +718,11 @@ fn try_rewrite_bstr_sub_call(
             && env.is_valid_boundary_atom(known_ascii, &root_s, &b)
             && env.is_le_atoms(&root_s, &a, &b)
         {
-            Some(jsast::method_call(
+            Some(emit_unchecked_slice(
+                use_bstr_slice,
                 args[0].clone(),
-                "slice",
-                vec![args[1].clone(), args[2].clone()],
+                args[1].clone(),
+                Some(args[2].clone()),
             ))
         } else {
             None
@@ -717,10 +735,11 @@ fn try_rewrite_bstr_sub_call(
             if idx == IndexAtom::Const(0) && jsast::is_droppable(args[1]) {
                 Some(args[0].clone())
             } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
-                Some(jsast::method_call(
+                Some(emit_unchecked_slice(
+                    use_bstr_slice,
                     args[0].clone(),
-                    "slice",
-                    vec![args[1].clone()],
+                    args[1].clone(),
+                    None,
                 ))
             } else {
                 None
@@ -733,10 +752,11 @@ fn try_rewrite_bstr_sub_call(
         } else if idx == IndexAtom::StrLen(root_s.clone()) && jsast::is_droppable(args[1]) {
             Some(args[0].clone())
         } else if env.is_valid_boundary_atom(known_ascii, &root_s, &idx) {
-            Some(jsast::method_call(
+            Some(emit_unchecked_slice(
+                use_bstr_slice,
                 args[0].clone(),
-                "slice",
-                vec![jsast::num(0), args[1].clone()],
+                jsast::num(0),
+                Some(args[1].clone()),
             ))
         } else {
             None
@@ -849,7 +869,13 @@ impl VisitMut for ExprWalk<'_, '_, '_> {
             _ => walk_expr_mut(self, expr),
         }
         if matches!(self.mode, WalkMode::Rewrite) {
-            try_rewrite_bstr_sub_call(expr, self.env, self.w.u32_locals, self.w.known_ascii);
+            try_rewrite_bstr_sub_call(
+                expr,
+                self.env,
+                self.w.u32_locals,
+                self.w.known_ascii,
+                self.w.use_bstr_slice,
+            );
         }
     }
 }
@@ -858,6 +884,7 @@ struct SubWalker<'a> {
     u32_locals: &'a BTreeSet<String>,
     known_ascii: &'a BTreeSet<String>,
     captured: &'a BTreeSet<String>,
+    use_bstr_slice: bool,
 }
 
 impl SubWalker<'_> {
@@ -1122,15 +1149,310 @@ impl SubWalker<'_> {
     }
 }
 
+fn body_contains_bstr_bytes(body: &[Stmt]) -> bool {
+    any_local_expr_in_stmts(
+        body,
+        |e| matches!(e, Expr::Call(callee, _) if rt_shim_member(callee) == Some(ShimHelper::BstrBytes)),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProvenBstrSlice {
+    parent_str: String,
+    start: Expr,
+    end: Option<Expr>,
+}
+
+impl ProvenBstrSlice {
+    fn mentions_ident(&self, var: &str) -> bool {
+        self.parent_str == var
+            || matches!(&self.start, Expr::Ident(n) if n == var)
+            || matches!(&self.end, Some(Expr::Ident(n)) if n == var)
+    }
+}
+
+#[derive(Clone, Default)]
+struct BstrBytesSliceEnv {
+    /// `str_local -> bstr_bytes_local` for dominating `let bv = __rt.bstr_bytes(s)` bindings.
+    str_to_bv: BTreeMap<String, String>,
+    /// `sub_local -> ProvenBstrSlice` for dominating `let sub = __rt.bstr_slice(s, start[, end])`.
+    sub_slices: BTreeMap<String, ProvenBstrSlice>,
+}
+
+impl BstrBytesSliceEnv {
+    fn kill_var(&mut self, var: &str) {
+        self.str_to_bv.retain(|s, bv| s != var && bv != var);
+        self.sub_slices
+            .retain(|sub, info| sub != var && !info.mentions_ident(var));
+    }
+
+    fn intersect(a: &Self, b: &Self) -> Self {
+        Self {
+            str_to_bv: intersect_map(&a.str_to_bv, &b.str_to_bv),
+            sub_slices: a
+                .sub_slices
+                .iter()
+                .filter(|(k, v)| b.sub_slices.get(*k) == Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    fn build_slice_view(&self, info: &ProvenBstrSlice) -> Option<Expr> {
+        let bv_name = self.str_to_bv.get(&info.parent_str)?;
+        let bv = jsast::id(bv_name.clone());
+        let base_buf = mires_jsast::ptr::slot_buf(bv.clone());
+        let base_off = mires_jsast::ptr::slot_off(bv.clone());
+        let base_len = mires_jsast::ptr::slot_len(bv);
+        let off = if is_zero_num(&info.start) {
+            base_off
+        } else {
+            jsast::binary(BinOp::Add, base_off, info.start.clone())
+        };
+        let len = match &info.end {
+            Some(end) if is_zero_num(&info.start) => end.clone(),
+            Some(end) => jsast::binary(BinOp::Sub, end.clone(), info.start.clone()),
+            None if is_zero_num(&info.start) => base_len,
+            None => jsast::binary(BinOp::Sub, base_len, info.start.clone()),
+        };
+        Some(mires_jsast::ptr::fat_slice(base_buf, off, len))
+    }
+}
+
+fn match_proven_bstr_slice(expr: &Expr, captured: &BTreeSet<String>) -> Option<ProvenBstrSlice> {
+    let (ShimHelper::BstrSlice, args) = rt_shim_call(expr)? else {
+        return None;
+    };
+    let (s, start, end) = match args {
+        [jsast::ArgOrElem::Value(Expr::Ident(s)), jsast::ArgOrElem::Value(start)] => {
+            (s, start, None)
+        }
+        [jsast::ArgOrElem::Value(Expr::Ident(s)), jsast::ArgOrElem::Value(start), jsast::ArgOrElem::Value(end)] => {
+            (s, start, Some(end))
+        }
+        _ => return None,
+    };
+    if captured.contains(s)
+        || !is_simple_atom(start)
+        || matches!(start, Expr::Ident(n) if captured.contains(n))
+        || end.is_some_and(|e| {
+            !is_simple_atom(e) || matches!(e, Expr::Ident(n) if captured.contains(n))
+        })
+    {
+        return None;
+    }
+    Some(ProvenBstrSlice {
+        parent_str: s.clone(),
+        start: start.clone(),
+        end: end.cloned(),
+    })
+}
+
+fn update_bstr_bytes_env_for_assign(
+    env: &mut BstrBytesSliceEnv,
+    lhs: &str,
+    rhs: &Expr,
+    captured: &BTreeSet<String>,
+) {
+    env.kill_var(lhs);
+    if captured.contains(lhs) {
+        return;
+    }
+    if let Some((ShimHelper::BstrBytes, [jsast::ArgOrElem::Value(Expr::Ident(s))])) =
+        rt_shim_call(rhs)
+    {
+        if !captured.contains(s) && s != lhs {
+            env.str_to_bv.insert(s.clone(), lhs.to_owned());
+        }
+        return;
+    }
+    if let Some(info) = match_proven_bstr_slice(rhs, captured) {
+        if !info.mentions_ident(lhs) {
+            env.sub_slices.insert(lhs.to_owned(), info);
+        }
+    }
+}
+
+fn fold_bstr_bytes_in_expr(
+    expr: &mut Expr,
+    env: &mut BstrBytesSliceEnv,
+    captured: &BTreeSet<String>,
+) {
+    struct Folder<'a> {
+        env: &'a mut BstrBytesSliceEnv,
+        captured: &'a BTreeSet<String>,
+    }
+    impl VisitMut for Folder<'_> {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            match expr {
+                Expr::Assign(lhs, rhs) => {
+                    self.visit_expr_mut(rhs);
+                    if let jsast::AssignTarget::Ident(n) = lhs {
+                        update_bstr_bytes_env_for_assign(self.env, n, rhs, self.captured);
+                    } else {
+                        self.visit_assign_target_mut(lhs);
+                        if let jsast::AssignTarget::Member(obj, _) = lhs {
+                            if let Expr::Ident(n) = obj.as_ref() {
+                                self.env.kill_var(n);
+                            }
+                        }
+                    }
+                    return;
+                }
+                Expr::CompoundAssign(_, lhs, rhs) => {
+                    self.visit_expr_mut(rhs);
+                    self.visit_assign_target_mut(lhs);
+                    if let jsast::AssignTarget::Ident(n) = lhs {
+                        self.env.kill_var(n);
+                    }
+                    return;
+                }
+                Expr::Arrow(_, _) => return,
+                _ => walk_expr_mut(self, expr),
+            }
+            if let Some((ShimHelper::BstrBytes, [jsast::ArgOrElem::Value(arg)])) =
+                rt_shim_call(expr)
+            {
+                let view = match arg {
+                    Expr::Ident(sub) => self
+                        .env
+                        .sub_slices
+                        .get(sub)
+                        .and_then(|info| self.env.build_slice_view(info)),
+                    other => match_proven_bstr_slice(other, self.captured)
+                        .and_then(|info| self.env.build_slice_view(&info)),
+                };
+                if let Some(view) = view {
+                    *expr = view;
+                }
+            }
+        }
+    }
+    Folder { env, captured }.visit_expr_mut(expr);
+}
+
+fn fold_bstr_bytes_in_stmts(
+    stmts: &mut [Stmt],
+    env: &mut BstrBytesSliceEnv,
+    captured: &BTreeSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => {
+                fold_bstr_bytes_in_expr(init, env, captured);
+                update_bstr_bytes_env_for_assign(env, n, init, captured);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(init) = init {
+                        fold_bstr_bytes_in_expr(init, env, captured);
+                        update_bstr_bytes_env_for_assign(env, n, init, captured);
+                    }
+                }
+            }
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+                fold_bstr_bytes_in_expr(e, env, captured);
+            }
+            Stmt::If(test, then_b, else_b) => {
+                fold_bstr_bytes_in_expr(test, env, captured);
+                let mut then_env = env.clone();
+                fold_bstr_bytes_in_stmts(then_b, &mut then_env, captured);
+                let mut else_env = env.clone();
+                let else_exits = else_b.as_deref_mut().is_some_and(|eb| {
+                    fold_bstr_bytes_in_stmts(eb, &mut else_env, captured);
+                    stmts_definitely_exit(eb)
+                });
+                let then_exits = stmts_definitely_exit(then_b);
+                *env = match (then_exits, else_exits) {
+                    (true, false) => else_env,
+                    (false, true) => then_env,
+                    _ => BstrBytesSliceEnv::intersect(&then_env, &else_env),
+                };
+            }
+            Stmt::Switch(disc, cases) => {
+                fold_bstr_bytes_in_expr(disc, env, captured);
+                let mut modified = BTreeSet::new();
+                for c in cases.iter() {
+                    collect_assigned_vars_stmts(c.body(), &mut modified);
+                }
+                for c in cases {
+                    for t in c.tests_mut() {
+                        fold_bstr_bytes_in_expr(t, env, captured);
+                    }
+                    let mut case_env = env.clone();
+                    fold_bstr_bytes_in_stmts(c.body_mut(), &mut case_env, captured);
+                }
+                for v in &modified {
+                    env.kill_var(v);
+                }
+            }
+            Stmt::Block(b) => fold_bstr_bytes_in_stmts(b, env, captured),
+            Stmt::Labeled(_, inner) => {
+                let mut modified = BTreeSet::new();
+                collect_assigned_vars_stmts(std::slice::from_ref(&*inner), &mut modified);
+                for v in &modified {
+                    env.kill_var(v);
+                }
+                fold_bstr_bytes_in_stmts(std::slice::from_mut(inner), env, captured);
+            }
+            Stmt::LoopForever(loop_body) => {
+                let mut modified = BTreeSet::new();
+                collect_assigned_vars_stmts(loop_body, &mut modified);
+                for v in &modified {
+                    env.kill_var(v);
+                }
+                let mut body_env = env.clone();
+                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured);
+            }
+            Stmt::While(test, loop_body) => {
+                let mut modified = BTreeSet::new();
+                collect_assigned_vars_stmts(loop_body, &mut modified);
+                for v in &modified {
+                    env.kill_var(v);
+                }
+                fold_bstr_bytes_in_expr(test, env, captured);
+                let mut body_env = env.clone();
+                fold_bstr_bytes_in_stmts(loop_body, &mut body_env, captured);
+            }
+            Stmt::TryCatch {
+                body: try_body,
+                binding,
+                handler,
+            } => {
+                let mut modified = BTreeSet::new();
+                collect_assigned_vars_stmts(try_body, &mut modified);
+                modified.insert(binding.clone());
+                let mut try_env = env.clone();
+                fold_bstr_bytes_in_stmts(try_body, &mut try_env, captured);
+                let mut handler_env = env.clone();
+                for v in &modified {
+                    handler_env.kill_var(v);
+                }
+                fold_bstr_bytes_in_stmts(handler, &mut handler_env, captured);
+                *env = if stmts_definitely_exit(handler) {
+                    try_env
+                } else {
+                    BstrBytesSliceEnv::intersect(&try_env, &handler_env)
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Rewrites `__rt.bstr_sub` / `__rt.bstr_sub_from` / `__rt.bstr_sub_to` calls to direct
-/// `s.slice(...)` (or `s` / `""`) whenever BOTH bounds (`0 <= start <= end <= s.length`) AND
-/// UTF-8 char boundaries at `start`/`end` are statically proven from dominating guards,
-/// `KnownAscii` provenance, or loop-invariant boundary induction.
+/// `s.slice(...)` (or `__rt.bstr_slice(s, ...)` when the function also calls `__rt.bstr_bytes`,
+/// plus `s` / `""`) whenever BOTH bounds (`0 <= start <= end <= s.length`) AND UTF-8 char
+/// boundaries at `start`/`end` are statically proven from dominating guards, `KnownAscii`
+/// provenance, or loop-invariant boundary induction. When `__rt.bstr_bytes` is present in the
+/// same function, also folds `__rt.bstr_bytes(__rt.bstr_slice(s, a, b))` over a dominating
+/// `__rt.bstr_bytes(s)` directly into `{ $b, $o, $l }` without re-materializing bytes.
 pub(super) fn elide_proven_bstr_sub_in(
     body: &mut [Stmt],
     scope: &FnScope,
     known_ascii: &BTreeSet<String>,
 ) {
+    let has_bstr_bytes = body_contains_bstr_bytes(body);
     let u32_locals = collect_u32_locals(body, scope);
     let mut env = SubEnv::default();
     let empty_inv = BTreeSet::new();
@@ -1139,8 +1461,13 @@ pub(super) fn elide_proven_bstr_sub_in(
         u32_locals: &u32_locals,
         known_ascii,
         captured: &scope.captured,
+        use_bstr_slice: has_bstr_bytes,
     }
     .walk_stmts(body, &mut env, &empty_inv, &mut mode);
+    if has_bstr_bytes {
+        let mut bv_env = BstrBytesSliceEnv::default();
+        fold_bstr_bytes_in_stmts(body, &mut bv_env, &scope.captured);
+    }
 }
 
 #[cfg(test)]
@@ -1150,4 +1477,82 @@ pub(in crate::lower::bstr) fn elide_proven_bstr_sub(
 ) {
     let scope = FnScope::scan(&[], body);
     elide_proven_bstr_sub_in(body, &scope, known_ascii);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_rt(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+        jsast::call(rt_member_expr(helper), args)
+    }
+
+    #[test]
+    fn emits_bstr_slice_and_folds_same_fn_bstr_bytes_of_slice() {
+        let mut ascii = BTreeSet::new();
+        ascii.insert("s".to_owned());
+        // `let a = 1; let b = 4; if (a <= s.length && b <= s.length && a <= b) {
+        //    let bv = __rt.bstr_bytes(s); let sub = __rt.bstr_sub(s, a, b, 0);
+        //    return __rt.bstr_bytes(sub); }`
+        let guard = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::id("a"),
+                    jsast::member(jsast::id("s"), "length"),
+                ),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::id("b"),
+                    jsast::member(jsast::id("s"), "length"),
+                ),
+            ),
+            jsast::binary(BinOp::Le, jsast::id("a"), jsast::id("b")),
+        );
+        let mut body = vec![
+            Stmt::Let("a".to_owned(), Some(jsast::num(1))),
+            Stmt::Let("b".to_owned(), Some(jsast::num(4))),
+            Stmt::If(
+                guard,
+                vec![
+                    Stmt::Let(
+                        "bv".to_owned(),
+                        Some(call_rt(ShimHelper::BstrBytes, vec![jsast::id("s")])),
+                    ),
+                    Stmt::Let(
+                        "sub".to_owned(),
+                        Some(call_rt(
+                            ShimHelper::BstrSub,
+                            vec![
+                                jsast::id("s"),
+                                jsast::id("a"),
+                                jsast::id("b"),
+                                jsast::num(0),
+                            ],
+                        )),
+                    ),
+                    Stmt::Return(Some(call_rt(ShimHelper::BstrBytes, vec![jsast::id("sub")]))),
+                ],
+                None,
+            ),
+        ];
+        let scope = FnScope::scan(&["s".to_owned()], &body);
+        elide_proven_bstr_sub_in(&mut body, &scope, &ascii);
+        let js = jsast::program_to_string(&body);
+        assert!(
+            js.contains("__rt.bstr_slice(s, a, b)"),
+            "function with bstr_bytes must emit __rt.bstr_slice:\n{js}"
+        );
+        assert!(
+            js.contains("{ $b: bv.$b, $o: bv.$o + a, $l: b - a }"),
+            "same-fn bstr_bytes(sub) must fold to offset view over dominating bv:\n{js}"
+        );
+        assert_eq!(
+            js.matches("__rt.bstr_bytes(").count(),
+            1,
+            "second bstr_bytes must be eliminated:\n{js}"
+        );
+    }
 }

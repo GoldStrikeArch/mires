@@ -2,7 +2,7 @@
 
 This repository includes eight non-Rust compiler families ported to the same FingerprintJS workloads so Mires output can be checked and measured alongside existing compile-to-JS toolchains. Each family has a public OSS port under `experiments/fingerprintjs-<family>/` and a private Pro port under `experiments-pro/fp-pro-<family>/` (ignored by Git).
 
-Offline builds and checks cover deterministic kernels, seed boundaries, package shapes, and static transfer sizes. They are not a full multi-browser equivalence or execution-time study. Archived `STATUS.md`, `VERDICT.md`, and older comparison tables inside individual port directories are historical snapshots and should not be read as fresh runs.
+Offline builds and checks cover deterministic kernels, seed boundaries, package shapes, and static transfer sizes. They are not a full multi-browser equivalence or execution-time study. Older comparison tables inside `experiments/fingerprintjs-compare/` are historical snapshots and should not be read as fresh runs.
 
 ## Families and toolchains
 

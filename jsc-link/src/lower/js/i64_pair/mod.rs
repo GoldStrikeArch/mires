@@ -55,7 +55,7 @@ pub use null_niche::{
 
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         unused_imports,
         reason = "zero-cost carrier types and standalone helper preamble re-exported for unit tests and module API"
     )
@@ -63,34 +63,34 @@ pub use null_niche::{
 pub use carriers::{BigIntExpr, I64PairExpr, Int32Expr};
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         unused_imports,
         reason = "standalone helper preamble re-exported for unit-test harnesses"
     )
 )]
 pub use helpers::helper_preamble_js;
 
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserved i64_pair internal analysis types re-exported at module root"
 )]
 pub(super) use analyze::FusedDivRemFirst;
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"
 )]
 pub use arith::three_way_sign_expr;
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"
 )]
 pub use carriers::{emit_assign_pair_typed, emit_unpack_bigint};
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserved i64_pair API re-exports for lowering extensions and helper metadata"
 )]
 pub use helpers::{HELPER_F64_VIEW, HELPER_I32_VIEW};
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserved i64_pair internal analysis types re-exported at module root"
 )]

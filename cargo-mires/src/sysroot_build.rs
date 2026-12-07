@@ -379,10 +379,6 @@ fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str)
     flags
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal sysroot staging helper passes explicit paths and mode parameters"
-)]
 fn stage_and_install_sysroot(
     req: &SysrootBuildRequest<'_>,
     stdlib_dir: &Path,
@@ -497,7 +493,7 @@ fn stage_and_install_sysroot(
     Ok(sysroot_dir.to_path_buf())
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "internal sysroot crate compiler passes explicit target/sysroot staging paths"
 )]

@@ -5,7 +5,6 @@
 //! object literals, array literals, arrow closures, and `new`. Unlike JIR allocation accounting,
 //! it sees record-shaped pointer views and multi-result arrays introduced by lowering itself.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
@@ -285,8 +284,32 @@ impl<'a> OriginIndex<'a> {
     }
 }
 
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+}
+
+impl Hasher for Fnv1aHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
 fn expr_fingerprint(expr: &Expr) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = Fnv1aHasher::new();
     hash_expr(expr, &mut hasher);
     hasher.finish()
 }

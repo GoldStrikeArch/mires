@@ -206,6 +206,17 @@ impl OPass {
     }
 }
 
+/// Whether an inline-sizing probe input has already undergone `inline::clean_candidate`
+/// (`promote_cell_borrows` + `dce` + `unbox_cells`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProbePreClean {
+    /// Uncleaned IR: run the full initial `promote_cell_borrows` + `dce` prelude.
+    Raw,
+    /// Already verified and cleaned by `inline::clean_candidate`: skip the duplicate initial
+    /// `promote_cell_borrows` + `dce` pass when `host_args` makes no changes.
+    PostCleanCandidate,
+}
+
 /// Operating mode of one per-function optimizer pipeline invocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PipelineMode {
@@ -214,8 +225,9 @@ enum PipelineMode {
         inject_fault: bool,
         max_pea_rounds: usize,
     },
-    /// Throwaway sizing probe: single PEA round, defers final verification to the caller.
-    InlineProbe,
+    /// Throwaway sizing probe: single PEA round, skips GVN and range, defers final verification to
+    /// the caller.
+    InlineProbe { pre_clean: ProbePreClean },
 }
 
 impl PipelineMode {
@@ -236,8 +248,21 @@ impl PipelineMode {
     const fn max_pea_rounds(self) -> usize {
         match self {
             Self::Full { max_pea_rounds, .. } => max_pea_rounds,
-            Self::InlineProbe => 1,
+            Self::InlineProbe { .. } => 1,
         }
+    }
+
+    const fn skips_initial_preclean(self) -> bool {
+        matches!(
+            self,
+            Self::InlineProbe {
+                pre_clean: ProbePreClean::PostCleanCandidate,
+            }
+        )
+    }
+
+    const fn runs_gvn_and_range(self) -> bool {
+        matches!(self, Self::Full { .. })
     }
 }
 
@@ -418,7 +443,7 @@ fn run_dce_step<T: PipelineTarget>(
 /// something: an unchanged function was verified by the SSA builder already.
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
         reason = "default-facts optimizer wrapper used by unit tests"
     )
@@ -566,7 +591,9 @@ pub fn optimize_for_inline_probe(
         opts,
         facts: None,
         effects: None,
-        mode: PipelineMode::InlineProbe,
+        mode: PipelineMode::InlineProbe {
+            pre_clean: ProbePreClean::Raw,
+        },
     };
     let (_, any_changed) = run(RawTarget { func }, &cx, stats)?;
     // Verify the final post-probe IR once (instead of after every sub-pass) so invalid inlined
@@ -586,13 +613,44 @@ pub fn optimize_verified_for_inline_probe<S>(
     opts: &Opts,
     stats: &mut OptStats,
 ) -> Result<VerifiedFunc<S>, Decline> {
+    optimize_verified_for_inline_probe_with(func, table, interns, opts, ProbePreClean::Raw, stats)
+}
+
+/// Counterpart of [`optimize_verified_for_inline_probe`] for candidates already cleaned by
+/// `inline::clean_candidate`: skips the duplicate initial `promote_cell_borrows` + `dce` pass
+/// when `host_args` makes no changes.
+pub(crate) fn optimize_verified_for_inline_probe_precleaned<S>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
+    optimize_verified_for_inline_probe_with(
+        func,
+        table,
+        interns,
+        opts,
+        ProbePreClean::PostCleanCandidate,
+        stats,
+    )
+}
+
+fn optimize_verified_for_inline_probe_with<S>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    pre_clean: ProbePreClean,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
     let cx = PipelineCx {
         table,
         interns,
         opts,
         facts: None,
         effects: None,
-        mode: PipelineMode::InlineProbe,
+        mode: PipelineMode::InlineProbe { pre_clean },
     };
     let (func, ()) = func.try_pass(
         table,
@@ -653,9 +711,14 @@ fn run<T: PipelineTarget>(
     // per-field parameters are deleted wherever nothing varies.
     let mut dce_clean = false;
     let mut pea_clean = false;
-    for _ in 0..cx.mode.max_pea_rounds() {
+    for round_idx in 0..cx.mode.max_pea_rounds() {
         let mut round = false;
-        if runs_pea && target.has_cells() {
+        let skip_initial_preclean =
+            round_idx == 0 && cx.mode.skips_initial_preclean() && stats.host_args.would_lower == 0;
+        if skip_initial_preclean {
+            dce_clean = true;
+        }
+        if runs_pea && target.has_cells() && !skip_initial_preclean {
             let (next, promoted) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
                 let changed = crate::profile::time("opt.promote_cell", || {
                     super::partial_escape::promote_cell_borrows(func, table)
@@ -673,7 +736,7 @@ fn run<T: PipelineTarget>(
                 dce_clean = false;
             }
         }
-        if runs_dce {
+        if runs_dce && !skip_initial_preclean {
             let (next, changed) = run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
             target = next;
             stats.ast_dce_changed |= changed;
@@ -683,8 +746,9 @@ fn run<T: PipelineTarget>(
         if runs_pea {
             let (next, (pea, changed)) =
                 target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
-                    let pea =
-                        crate::profile::time("opt.pea", || super::partial_escape::run(func, table));
+                    let pea = crate::profile::time("opt.pea", || {
+                        super::partial_escape::run_with_interns(func, table, Some(interns))
+                    });
                     let changed = pea.changed()
                         || (!func.cells.is_empty()
                             && crate::profile::time("opt.unbox_cells", || {
@@ -750,7 +814,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if runs_dce && passes.contains(JirPass::Dce) {
+    if cx.mode.runs_gvn_and_range() && runs_dce && passes.contains(JirPass::Dce) {
         let (epoch, gvn_changed) = WitnessedTarget::begin(target).run_step(
             cx,
             JirPass::Gvn,
@@ -781,7 +845,7 @@ fn run<T: PipelineTarget>(
         }
     }
 
-    if runs_dce && passes.contains(JirPass::Range) {
+    if cx.mode.runs_gvn_and_range() && runs_dce && passes.contains(JirPass::Range) {
         let (epoch, range) = WitnessedTarget::begin(target).run_step(
             cx,
             JirPass::Range,
@@ -820,38 +884,53 @@ fn run<T: PipelineTarget>(
         }
     }
     if runs_pea && !pea_clean && target.has_cells() {
-        let (next, promoted) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
-            if super::partial_escape::promote_cell_borrows(func, table) {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
-        })?;
-        target = next;
-        if promoted {
-            stats.sroa_changed = true;
-            if runs_dce {
-                let (next, changed) =
-                    run_dce_step(target, cx, &dce_options, stats, &mut any_changed)?;
-                target = next;
-                if changed {
-                    stats.ast_dce_changed = true;
-                }
-            }
-        }
-        let (next, unboxed) = target.run_step(cx, JirPass::Pea, &mut any_changed, |func| {
-            if super::partial_escape::unbox_cells(func, table) {
-                PassResult::Changed(true)
-            } else {
-                PassResult::Unchanged(false)
-            }
-        })?;
-        target = next;
-        if unboxed {
-            stats.sroa_changed = true;
-        }
+        target =
+            run_post_cell_cleanup(target, cx, runs_dce, &dce_options, stats, &mut any_changed)?;
     }
     Ok((target, any_changed))
+}
+
+/// Runs trailing cell-borrow promotion, cleanup DCE (if promoted), and cell unboxing when late
+/// passes exposed newly unboxed or promotable cells.
+fn run_post_cell_cleanup<T: PipelineTarget>(
+    mut target: T,
+    cx: &PipelineCx<'_>,
+    runs_dce: bool,
+    dce_options: &dce::Options<'_>,
+    stats: &mut OptStats,
+    any_changed: &mut bool,
+) -> Result<T, Decline> {
+    let table = cx.table;
+    let (next, promoted) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+        if super::partial_escape::promote_cell_borrows(func, table) {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    target = next;
+    if promoted {
+        stats.sroa_changed = true;
+        if runs_dce {
+            let (next, changed) = run_dce_step(target, cx, dce_options, stats, any_changed)?;
+            target = next;
+            if changed {
+                stats.ast_dce_changed = true;
+            }
+        }
+    }
+    let (next, unboxed) = target.run_step(cx, JirPass::Pea, any_changed, |func| {
+        if super::partial_escape::unbox_cells(func, table) {
+            PassResult::Changed(true)
+        } else {
+            PassResult::Unchanged(false)
+        }
+    })?;
+    target = next;
+    if unboxed {
+        stats.sroa_changed = true;
+    }
+    Ok(target)
 }
 
 /// Runs `slice_iter` once, validates any cursor witnesses before DCE renumbers blocks,
@@ -1037,5 +1116,340 @@ mod tests {
         stats.aux_changed = false;
         assert!(stats.changed());
         assert_eq!(stats.scalarized + stats.escaped, stats.objects);
+    }
+
+    #[test]
+    fn precleaned_inline_probe_skips_initial_dce_while_still_running_pea() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{FuncBuilder, OpKind, PreAbi, RTerm};
+        use crate::jir::semantic::{
+            AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        };
+        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        use crate::jir::OriginId;
+
+        const I32: TypeId = TypeId(1);
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        let width = rcgjs_object::jir::types::IntWidth::W32;
+        table.insert(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: true,
+                    width,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: I32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let interns = Interns::default();
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+
+        // Function with a dead constant that initial DCE would sweep under `Raw`, but
+        // `PostCleanCandidate` skips the redundant initial DCE step.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: Vec::new(),
+                result: I32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let _dead = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 99, bytes: 4 }),
+            I32,
+            O,
+        );
+        let live = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            I32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(live)));
+        let func = b.finish();
+
+        let verified_raw = func
+            .clone()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
+        let mut raw_stats = OptStats::default();
+        let raw_out = optimize_verified_for_inline_probe(
+            verified_raw,
+            &table,
+            &interns,
+            &opts,
+            &mut raw_stats,
+        )
+        .expect("raw probe ok");
+        assert!(raw_stats.ast_dce_changed);
+        assert_eq!(raw_out.blocks[e].plain_ops.len(), 1);
+
+        let verified_pre = func.into_verified::<PreAbi>(&table).expect("verifies");
+        let mut pre_stats = OptStats::default();
+        let pre_out = optimize_verified_for_inline_probe_precleaned(
+            verified_pre,
+            &table,
+            &interns,
+            &opts,
+            &mut pre_stats,
+        )
+        .expect("precleaned probe ok");
+        assert!(!pre_stats.ast_dce_changed);
+        assert_eq!(pre_out.blocks[e].plain_ops.len(), 2);
+    }
+
+    #[test]
+    fn inline_probe_skips_gvn_and_range_while_full_pipeline_runs_both() {
+        use crate::jir::interns::Interns;
+        use crate::jir::repr::{FuncBuilder, OpKind, PreAbi, RAssertMessage, RTerm};
+        use crate::jir::semantic::{
+            AbiSignature, BinaryOp, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        };
+        use crate::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+        use crate::jir::OriginId;
+
+        const U32: TypeId = TypeId(1);
+        const BOOL: TypeId = TypeId(2);
+        const O: OriginId = OriginId(0);
+        let mut table = TypeTable::new();
+        let width = rcgjs_object::jir::types::IntWidth::W32;
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        table.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: BOOL,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let interns = Interns {
+            types: table.clone(),
+            ..Interns::default()
+        };
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+
+        // Duplicate `x + 1` (eliminated by GVN) plus a redundant `mask < 16` bounds assert after
+        // `mask = x & 7` (eliminated by range).
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let a1 = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let a2 = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let seven = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            U32,
+            O,
+        );
+        let mask = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: seven,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let sixteen = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 16, bytes: 4 }),
+            U32,
+            O,
+        );
+        let in_bounds = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: mask,
+                r: sixteen,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Assert {
+                cond: in_bounds,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: sixteen,
+                    index: mask,
+                },
+                track_caller: crate::jir::origin::CallerLocation::None,
+            },
+            O,
+        );
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: a1,
+                r: a2,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let func = b.finish();
+
+        let count_adds = |f: &Func| {
+            f.blocks[e]
+                .all_ops()
+                .filter(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Binary {
+                            op: BinaryOp::Add,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let count_asserts = |f: &Func| {
+            f.blocks[e]
+                .all_ops()
+                .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
+                .count()
+        };
+
+        let probe_in = func
+            .clone()
+            .into_verified::<PreAbi>(&table)
+            .expect("verifies");
+        let mut probe_stats = OptStats::default();
+        let probe_out =
+            optimize_verified_for_inline_probe(probe_in, &table, &interns, &opts, &mut probe_stats)
+                .expect("probe ok");
+        assert_eq!(probe_stats.asserts_removed, 0);
+        assert_eq!(count_asserts(&probe_out), 1);
+        assert_eq!(count_adds(&probe_out), 3);
+
+        let full_in = func.into_verified::<PreAbi>(&table).expect("verifies");
+        let mut full_stats = OptStats::default();
+        let full_out = optimize_verified_with_facts_and_effects(
+            full_in,
+            &table,
+            &interns,
+            &opts,
+            None,
+            None,
+            &mut full_stats,
+        )
+        .expect("full ok");
+        assert_eq!(full_stats.asserts_removed, 1);
+        assert_eq!(count_asserts(&full_out), 0);
+        assert_eq!(count_adds(&full_out), 2);
     }
 }

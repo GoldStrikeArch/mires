@@ -1476,7 +1476,7 @@ impl<'a> JsCx<'a> {
         };
         let key_name = value::key_name(self.interns, key).expect("tail field key");
         let heap = self.heap();
-        if heap.typed_heap_enabled && !heap.raw_alloc_reachable {
+        if heap.is_unregistered_typed_heap() && !heap.raw_alloc_reachable {
             let r_id = jsast::id("$r");
             let read_tail_buf = jsast::cond(
                 is_js_obj(&r_id),
@@ -1659,15 +1659,8 @@ impl<'a> JsCx<'a> {
             JsPlace::Var(expr) | JsPlace::Deref(expr) => expr.clone(),
             JsPlace::Slot {
                 pointer,
-                access: SlotAccess::DirectByte { signed: false },
-            } => shim_call(ShimHelper::ReadByte, vec![pointer.clone()]),
-            JsPlace::Slot {
-                pointer,
-                access: SlotAccess::DirectByte { signed: true },
-            } => shim_call(
-                ShimHelper::ReadByte,
-                vec![pointer.clone(), Expr::Bool(true)],
-            ),
+                access: SlotAccess::DirectByte { signed },
+            } => self.emit_read_byte(pointer.clone(), *signed),
             JsPlace::Slot {
                 pointer,
                 access: SlotAccess::DirectScalar | SlotAccess::IndirectAggregate,
@@ -1939,7 +1932,14 @@ impl<'a> JsCx<'a> {
         {
             if self.table.is_indirect(walk.ty) {
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, walk.ty) {
-                    return Ok(self.raw_array_to_ref(walk.ty, *element, *width, pointer.clone()));
+                    let seeds = self.matching_borrow_array_ref_seeds(walk.ty, root, path, mutable);
+                    return Ok(self.raw_array_to_ref_for(
+                        walk.ty,
+                        *element,
+                        *width,
+                        pointer.clone(),
+                        seeds.as_deref(),
+                    ));
                 }
                 return Ok(shim_call(
                     ShimHelper::ArrayRef,

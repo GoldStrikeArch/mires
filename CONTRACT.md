@@ -13,7 +13,7 @@ The canonical sources of truth for compiler-internal invariants live in Rust cod
 | Contract Domain | Canonical Source | Key Types / Constants / Checks |
 | --- | --- | --- |
 | Wire & object schemas | `rcgjs-object/src/{object.rs, jir/mod.rs, manifest.rs, jir/summary/physical.rs}` | `FORMAT_VERSION = 32`, `JIR_SCHEMA = 31`, `MANIFEST_VERSION = 9`, `PHYSICAL_SUMMARY_FORMAT = 2`, `ValidatedManifest`, `ValidatedPhysicalSummary`, `SerZombie` |
-| SSA IR & CFG invariants | `mires-jir-ssa/src/repr.rs`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
+| SSA IR & CFG invariants | `mires-jir-ssa/src/repr/`, `structurizer/src/region.rs` | `VerifiedFunc<S>`, `PassResult`, `InvokeOp`, `Func::verify`, `BlockId`/`SelId`/`CaseId`, `compile_fail` doctests |
 | Linker phase pipeline & proofs | `jsc-link/src/link/lane/driver.rs`, `jsc-link/src/opt/witness.rs`, `backend/src/jir/types.rs` | Move-consumed `LaneSession` phases, `WitnessedPass`, `BudgetTicket`, `EffectsState`, `ReprState`, `TypeTxn` rollback guard |
 | JS AST & lowering carriers | `mires-jsast/src/{jsast/ast.rs, ptr.rs, artifact.rs}`, `jsc-link/src/lower/js/{ptr/carriers.rs, i64_pair/carriers.rs, call/str_ops.rs}` | `JsOp`, `AssignTarget`, `PtrProp`, `SlotExpr`/`ScaledSlotExpr`/`WindowSlotExpr`/`FatSliceExpr`/`RawPtrExpr`/`RefExpr`, `Int32Expr`/`BigIntExpr`/`I64PairExpr`, `HostStrExpr`/`ByteStrExpr` |
 | Runtime shim registry & elision | `runtime/shim/manifest.json`, `jsc-runtime/src/{rt_helper.rs, runtime_shim.rs, runtime_emit/mod.rs}` | `ShimHelper`, `SHIM_PARTS`, `ELIDABLE_TABLES`, `TableKeepRule`, 1:1 lockstep tests against `runtime/shim/*.js` & `runtime/shim.js` |
@@ -70,7 +70,7 @@ js-profile=NAME              dev, report, release-size, release-balanced, or rel
 - `scripts/build-shim.mjs` — deterministically assembles `runtime/shim.js` from `runtime/shim/manifest.json` (`--check` verifies byte-for-byte sync).
 - `scripts/build_sysroot.sh`, `scripts/compile.sh`, `scripts/compile_core.sh` — sysroot & crate compilation drivers.
 - `scripts/test.sh` — runs `#![no_core]` (`examples/tests/`) and `#![no_std]` (`examples/core-tests/`) suites against `.expected` / `.absent` / `.expect_fail` / `.expect_abort` / `.no_bigint` / `.late_bigint` companions.
-- `scripts/emit-test.sh`, `scripts/module-test.sh`, `scripts/chunk-test.sh`, `scripts/check-sourcemap.js`, `scripts/extern-test.sh`, `scripts/check.sh` — golden, ESM-equivalence, chunking, source-map, FFI, and umbrella checks.
+- `scripts/emit-test.sh`, `scripts/module-test.sh`, `scripts/chunk-test.sh`, `scripts/check-sourcemap.js`, `scripts/extern-test.sh`, `contract/harness/check-js-extern.mjs`, `scripts/check.sh` — golden, ESM-equivalence, chunking, source-map, FFI/trace-vector, and umbrella checks.
 
 ---
 

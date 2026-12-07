@@ -917,7 +917,7 @@ pub fn three_way_ordering(
 }
 
 /// Computes `-1 | 0 | 1` three-way ordering on two 64-bit `(lo, hi)` pairs.
-#[allow(
+#[expect(
     dead_code,
     reason = "i64 three-way ordering helper retained for lowering tests and extensions"
 )]

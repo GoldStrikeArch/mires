@@ -559,7 +559,7 @@ fn rewrites_str_case_helpers_and_catches_leftovers() {
 
 #[test]
 fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
-    // 1. `($t0 = __rt.sfp(__rt.bstr_bytes(s), b), __rt.bstr_of($t0.$b, $t0.$o, $t0.$l))` -> `s.slice(0, b)`.
+    // 1. `($t0 = __rt.sfp(__rt.bstr_bytes(s), b), __rt.bstr_of($t0.$b, $t0.$o, $t0.$l))` -> `__rt.bstr_slice(s, 0, b)`.
     let mut roundtrip = jsast::ret(Expr::Seq(vec![
         Expr::Assign(
             jsast::AssignTarget::ident("$t0"),
@@ -579,7 +579,7 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
     ]));
     rewrite(&mut roundtrip, &crate::opts::Opts::default());
     let printed = jsast::program_to_string(std::slice::from_ref(&roundtrip));
-    assert!(printed.contains("s.slice(0, b)"), "{printed}");
+    assert!(printed.contains("__rt.bstr_slice(s, 0, b)"), "{printed}");
     assert!(!printed.contains("bstr_bytes"), "{printed}");
 
     // 2. Read-only `let bv; bv = __rt.bstr_bytes(s); return bv.$b[bv.$o + i];` -> `bv = s; return bv.charCodeAt(i);`.
@@ -1542,7 +1542,7 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
     rewrite(&mut s_arr, &opts);
     assert_eq!(jsast::stmt_to_string(&s_arr).trim(), "return \"Hi\\n\";");
 
-    // 4. `bstr_bytes` slice roundtrip with wrapped `(g.$o + d) >>> 0` offset folds to `.slice(d, d + len)`.
+    // 4. `bstr_bytes` slice roundtrip with wrapped `(g.$o + d) >>> 0` offset folds to `__rt.bstr_slice(s, d, d + n)`.
     let mut s_slice = jsast::ret(Expr::Seq(vec![
         jsast::assign(
             jsast::AssignTarget::ident("$t1"),
@@ -1579,7 +1579,7 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
     rewrite(&mut s_slice, &opts);
     assert_eq!(
         jsast::stmt_to_string(&s_slice).trim(),
-        "return s.slice(d, d + n);"
+        "return __rt.bstr_slice(s, d, d + n);"
     );
 }
 
@@ -1780,5 +1780,205 @@ fn typed_str_carriers_emit_canonical_conversions() {
     assert_eq!(
         jsast::stmt_to_string(&jsast::ret(slice_host.decode_to_host().into_expr())).trim(),
         "return __rt.fstr_out(s);"
+    );
+}
+
+#[test]
+fn elide_readonly_bstr_bytes_handles_read_byte_at_and_scale_guard_ternary() {
+    let scaled_slot = |var: &str, off: Expr| {
+        jsast::object_of(vec![
+            (ptr::BUF, jsast::member(jsast::id(var), ptr::BUF)),
+            (ptr::OFF, off),
+            (ptr::SCALE, jsast::member(jsast::id(var), ptr::SCALE)),
+        ])
+    };
+    let slice_off_add = |var: &str, idx: Expr| {
+        jsast::binary(
+            jsast::BinOp::Add,
+            jsast::member(jsast::id(var), ptr::OFF),
+            idx,
+        )
+    };
+    let read_byte_at = |var: &str, off: Expr, signed: Option<bool>| {
+        let mut args = vec![jsast::member(jsast::id(var), ptr::BUF), off];
+        if let Some(s) = signed {
+            args.push(Expr::Bool(s));
+        }
+        rt("read_byte_at", args)
+    };
+    let read_byte = |slot: Expr, signed: Option<bool>| {
+        let mut args = vec![slot];
+        if let Some(s) = signed {
+            args.push(Expr::Bool(s));
+        }
+        rt("read_byte", args)
+    };
+
+    // 1. Positive: direct `read_byte_at` (unsigned, signed, offset-0) + all `$s === undefined`
+    //    / `void 0 === $s` / `$s !== undefined` / `i === 0 ? f : ...` ternary forms.
+    let mut body = vec![
+        Stmt::Let("f".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        // Direct `__rt.read_byte_at(f.$b, f.$o + i)`
+        Stmt::Let(
+            "a".to_owned(),
+            Some(read_byte_at("f", slice_off_add("f", jsast::id("i")), None)),
+        ),
+        // Direct signed `__rt.read_byte_at(f.$b, f.$o, true)`
+        Stmt::Let(
+            "b".to_owned(),
+            Some(read_byte_at(
+                "f",
+                jsast::member(jsast::id("f"), ptr::OFF),
+                Some(true),
+            )),
+        ),
+        // Canonical Wave 1C ternary: `f.$s === undefined ? read_byte_at(f.$b, f.$o + i) : read_byte({ $b: f.$b, $o: f.$o + i, $s: f.$s })`
+        Stmt::Let(
+            "c".to_owned(),
+            Some(jsast::cond(
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::member(jsast::id("f"), ptr::SCALE),
+                    jsast::undefined(),
+                ),
+                read_byte_at("f", slice_off_add("f", jsast::id("i")), None),
+                read_byte(scaled_slot("f", slice_off_add("f", jsast::id("i"))), None),
+            )),
+        ),
+        // Reversed `void 0 === f.$s` with signed `true` on both branches
+        Stmt::Let(
+            "d".to_owned(),
+            Some(jsast::cond(
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::Void, jsast::num(0.0)),
+                    jsast::member(jsast::id("f"), ptr::SCALE),
+                ),
+                read_byte_at("f", slice_off_add("f", jsast::id("j")), Some(true)),
+                read_byte(
+                    scaled_slot("f", slice_off_add("f", jsast::id("j"))),
+                    Some(true),
+                ),
+            )),
+        ),
+        // Negated `f.$s !== undefined` with `k === 0 ? f : { ... }` in scaled branch and `false` signed arg
+        Stmt::Let(
+            "e".to_owned(),
+            Some(jsast::cond(
+                jsast::binary(
+                    jsast::BinOp::StrictNe,
+                    jsast::member(jsast::id("f"), ptr::SCALE),
+                    jsast::undefined(),
+                ),
+                read_byte(
+                    jsast::cond(
+                        jsast::binary(jsast::BinOp::StrictEq, jsast::id("k"), jsast::num(0.0)),
+                        jsast::id("f"),
+                        scaled_slot("f", slice_off_add("f", jsast::id("k"))),
+                    ),
+                    Some(false),
+                ),
+                read_byte_at("f", slice_off_add("f", jsast::id("k")), Some(false)),
+            )),
+        ),
+        jsast::ret(jsast::array(vec![
+            jsast::id("a"),
+            jsast::id("b"),
+            jsast::id("c"),
+            jsast::id("d"),
+            jsast::id("e"),
+        ])),
+    ];
+    elide_readonly_bstr_bytes(&mut body);
+    let printed = jsast::program_to_string(&body);
+    assert!(
+        !printed.contains("bstr_bytes")
+            && !printed.contains("read_byte")
+            && printed.contains("let f = s;")
+            && printed.contains("let a = f.charCodeAt(i);")
+            && printed.contains("let b = f.charCodeAt(0) << 24 >> 24;")
+            && printed.contains("let c = f.charCodeAt(i);")
+            && printed.contains("let d = f.charCodeAt(j) << 24 >> 24;")
+            && printed.contains("let e = f.charCodeAt(k);"),
+        "expected read_byte_at and $s === undefined ternaries to elide bstr_bytes:\n{printed}"
+    );
+
+    // 2. Negatives: mismatched signedness, mismatched index, wrong condition slice,
+    //    escaping fallback branch, and side-effecting `void side()` must fail closed.
+    let negatives = [
+        // Mismatched signedness (`true` vs omitted)
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("f"), ptr::SCALE),
+                jsast::undefined(),
+            ),
+            read_byte_at("f", slice_off_add("f", jsast::id("i")), Some(true)),
+            read_byte(scaled_slot("f", slice_off_add("f", jsast::id("i"))), None),
+        ),
+        // Mismatched index (`i` vs `j`)
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("f"), ptr::SCALE),
+                jsast::undefined(),
+            ),
+            read_byte_at("f", slice_off_add("f", jsast::id("i")), None),
+            read_byte(scaled_slot("f", slice_off_add("f", jsast::id("j"))), None),
+        ),
+        // Escaping else branch
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("f"), ptr::SCALE),
+                jsast::undefined(),
+            ),
+            read_byte_at("f", slice_off_add("f", jsast::id("i")), None),
+            jsast::call(jsast::id("escape"), vec![jsast::id("f")]),
+        ),
+        // Side-effecting `void side()` in condition
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("f"), ptr::SCALE),
+                jsast::unary(jsast::UnOp::Void, jsast::call(jsast::id("side"), vec![])),
+            ),
+            read_byte_at("f", slice_off_add("f", jsast::id("i")), None),
+            read_byte(scaled_slot("f", slice_off_add("f", jsast::id("i"))), None),
+        ),
+    ];
+    for (idx, ret_expr) in negatives.into_iter().enumerate() {
+        let mut neg_body = vec![
+            Stmt::Let("f".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+            jsast::ret(ret_expr),
+        ];
+        elide_readonly_bstr_bytes(&mut neg_body);
+        let neg_printed = jsast::program_to_string(&neg_body);
+        assert!(
+            neg_printed.contains("bstr_bytes"),
+            "negative case {idx} must NOT elide bstr_bytes:\n{neg_printed}"
+        );
+    }
+
+    // Condition referencing a different slice `g.$s` must NOT collapse the ternary or elide `g`.
+    let mut wrong_cond_body = vec![
+        Stmt::Let("f".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("g".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("t")]))),
+        jsast::ret(jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("g"), ptr::SCALE),
+                jsast::undefined(),
+            ),
+            read_byte_at("f", slice_off_add("f", jsast::id("i")), None),
+            read_byte(scaled_slot("f", slice_off_add("f", jsast::id("i"))), None),
+        )),
+    ];
+    elide_readonly_bstr_bytes(&mut wrong_cond_body);
+    let wrong_cond_printed = jsast::program_to_string(&wrong_cond_body);
+    assert!(
+        wrong_cond_printed.contains("let g = __rt.bstr_bytes(t);")
+            && wrong_cond_printed.contains("g.$s === undefined ?"),
+        "wrong-slice condition must keep g's bstr_bytes and the conditional check:\n{wrong_cond_printed}"
     );
 }

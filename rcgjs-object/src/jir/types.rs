@@ -11,7 +11,7 @@
 //! mentions must resolve in the table; [`TypeTable::verify`] checks the table's own references and
 //! `Body::verify` the body's.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use serde::ser::SerializeSeq;
@@ -1608,10 +1608,18 @@ impl SigTable {
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
     entries: Vec<TypeDescriptor>,
-    by_id: HashMap<TypeId, usize>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "private O(1) TypeId lookup index into entries; never serialized and Serialize sorts entries by TypeId"
+    )]
+    by_id: std::collections::HashMap<TypeId, usize>,
     /// Link-time specialized enum representations (`NullNiche`, `IntTag`, `SentinelNiche`),
     /// never serialized in `.o` files.
-    specialized_enum_reprs: HashMap<TypeId, SpecializedEnumRepr>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "non-serialized link-time overlay queried by TypeId; verify() reduces deterministically via min()"
+    )]
+    specialized_enum_reprs: std::collections::HashMap<TypeId, SpecializedEnumRepr>,
     /// Link-time private module-scope sentinel binding (`const $sn = {};`) used by
     /// [`SpecializedEnumRepr::SentinelNiche`], never serialized in `.o` files.
     sentinel_none: Option<String>,
@@ -1685,7 +1693,11 @@ impl TypeTable {
     /// Preserves the input order of unique entries, so deserializing a canonically sorted table
     /// keeps its sorted order without re-sorting.
     pub fn from_vec(mut entries: Vec<TypeDescriptor>) -> Self {
-        let mut by_id = HashMap::with_capacity(entries.len());
+        #[expect(
+            clippy::disallowed_types,
+            reason = "private O(1) TypeId lookup index into entries"
+        )]
+        let mut by_id = std::collections::HashMap::with_capacity(entries.len());
         let mut write = 0usize;
         for read in 0..entries.len() {
             let id = entries[read].id;
@@ -1698,10 +1710,15 @@ impl TypeTable {
             }
         }
         entries.truncate(write);
+        #[expect(
+            clippy::disallowed_types,
+            reason = "non-serialized link-time overlay queried by TypeId"
+        )]
+        let specialized_enum_reprs = std::collections::HashMap::new();
         Self {
             entries,
             by_id,
-            specialized_enum_reprs: HashMap::new(),
+            specialized_enum_reprs,
             sentinel_none: None,
         }
     }
@@ -2207,13 +2224,17 @@ impl TypeTable {
             }
             self.verify_descriptor(descriptor)?;
         }
-        for &id in self.specialized_enum_reprs.keys() {
-            if !self.by_id.contains_key(&id) {
-                return Err(VerifyError::missing_type(
-                    id,
-                    "specialized enum representation",
-                ));
-            }
+        if let Some(id) = self
+            .specialized_enum_reprs
+            .keys()
+            .copied()
+            .filter(|id| !self.by_id.contains_key(id))
+            .min()
+        {
+            return Err(VerifyError::missing_type(
+                id,
+                "specialized enum representation",
+            ));
         }
         Ok(())
     }

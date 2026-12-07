@@ -53,7 +53,7 @@ pub(in super::super) struct RawPtrExpr(Expr);
 #[repr(transparent)]
 pub(in super::super) struct RefExpr(Expr);
 
-#[allow(
+#[expect(
     dead_code,
     reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
 )]
@@ -171,10 +171,6 @@ impl SlotExpr {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
-)]
 impl ScaledSlotExpr {
     /// Wraps an expression already known to carry a scaled byte-view slot.
     pub(in super::super) fn from_expr(expr: Expr) -> Self {
@@ -275,7 +271,7 @@ impl ScaledSlotExpr {
     }
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
 )]
@@ -344,7 +340,7 @@ impl WindowSlotExpr {
     }
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
 )]
@@ -456,7 +452,7 @@ impl FatSliceExpr {
     }
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
 )]
@@ -541,7 +537,7 @@ impl RawPtrExpr {
     }
 }
 
-#[allow(
+#[expect(
     dead_code,
     reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
 )]

@@ -232,7 +232,7 @@ impl<'a> JsCx<'a> {
     /// an inline slot load/store (zero shim calls, zero slot-record allocations).
     pub(in super::super) fn can_inline_copy_one(&self, pointee: TypeId) -> bool {
         let heap = self.heap();
-        heap.typed_heap_enabled
+        heap.is_unregistered_typed_heap()
             && !heap.non_rc_raw_alloc_reachable
             && !self.byte_views.raw_byte_derefs()
             && self.byte_views.elide_scale_scalar()
@@ -376,7 +376,7 @@ impl<'a> JsCx<'a> {
         }
         if self.table.unsized_tail(pointee).is_some() {
             let heap = self.heap();
-            if heap.typed_heap_enabled
+            if heap.is_unregistered_typed_heap()
                 && !heap.raw_alloc_reachable
                 && !heap.needs_box_tracking(self.table, pointee)
             {
@@ -534,7 +534,7 @@ impl<'a> JsCx<'a> {
 
     /// Per-SSA-value entry point for [`Self::build_fat`], enabling per-value chunk-slice windowing
     /// and SSA provenance checks on `data_val` when called from `OpKind::SliceView`.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "extends build_fat with optional SSA result/data ValueIds without altering public signature"
     )]
@@ -593,7 +593,7 @@ impl<'a> JsCx<'a> {
         None
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "extends build_fat with optional SSA result/data ValueIds without altering public signature"
     )]
@@ -707,7 +707,9 @@ impl<'a> JsCx<'a> {
                         }
                         None => data,
                     };
-                    let (data_prefix, data) = if self.opts.is_optimized() && byte_tag.is_none() {
+                    let (data_prefix, data) = if self.opts.is_optimized()
+                        && (byte_tag.is_none() || self.byte_views.proxy_free())
+                    {
                         match self.try_inline_non_byte_slice_from_parts(&data, &meta) {
                             NonByteSliceInline::Direct(inlined) => return Ok(inlined),
                             NonByteSliceInline::Unwrapped(prefix, inner) => (prefix, inner),
@@ -716,7 +718,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         (Vec::new(), data)
                     };
-                    let use_sfp = self.heap().typed_heap_enabled && self.byte_views.proxy_free();
+                    let use_sfp = self.heap().has_typed_heap() && self.byte_views.proxy_free();
                     if use_sfp {
                         Ok(sequenced_vec(
                             data_prefix,
@@ -760,7 +762,7 @@ impl<'a> JsCx<'a> {
                     None => data,
                 };
                 if mutable {
-                    let use_sfp = self.heap().typed_heap_enabled && self.byte_views.proxy_free();
+                    let use_sfp = self.heap().has_typed_heap() && self.byte_views.proxy_free();
                     Ok(FatSliceExpr::from_parts(
                         RawPtrExpr::from_expr(data),
                         meta,
@@ -1061,8 +1063,91 @@ impl<'a> JsCx<'a> {
                 self.unique_ssa_ident_value(name)
                     .is_some_and(|v| self.is_proven_object_slice_val(v))
             }
+            Expr::Member(obj, prop) => self.is_proven_array_struct_field_expr(obj, prop, 0),
             _ => false,
         }
+    }
+
+    /// Resolves the peeled Rust struct/ADT type of a bare JS object expression (`obj` or `&obj`)
+    /// up to `depth`, returning `None` if `obj` may be a slot, union, or non-object.
+    fn resolve_bare_struct_ty(&self, expr: &Expr, depth: u8) -> Option<TypeId> {
+        if depth > 4 {
+            return None;
+        }
+        let table = self.table;
+        match expr {
+            Expr::Ident(name) => {
+                let raw_ty = if let Some(v) = self.unique_ssa_ident_value(name) {
+                    self.func.values[v].ty
+                } else {
+                    let mut found = None;
+                    for (&cell, cname) in &self.plan.cell_names {
+                        if cname == name {
+                            if found.is_some() || self.func.cells[cell].boxed {
+                                return None;
+                            }
+                            found = Some(self.func.cells[cell].ty);
+                        }
+                    }
+                    found?
+                };
+                if table.crosses_transparent_union(raw_ty) {
+                    return None;
+                }
+                let peeled = table.peeled(raw_ty);
+                match value::kind(table, peeled)? {
+                    TypeKind::Reference { pointee, .. } => {
+                        if table.crosses_transparent_union(*pointee) {
+                            return None;
+                        }
+                        let pt = table.peeled(*pointee);
+                        table.is_indirect(pt).then_some(pt)
+                    }
+                    TypeKind::Adt {
+                        kind: rcgjs_object::jir::types::AdtKind::Struct { .. },
+                        ..
+                    } if table.is_indirect(peeled) => Some(peeled),
+                    _ => None,
+                }
+            }
+            Expr::Member(parent, prop) => {
+                let parent_ty = self.resolve_bare_struct_ty(parent, depth + 1)?;
+                let fields = table.struct_fields(parent_ty)?;
+                let field = fields.iter().find(|f| {
+                    value::key_name(self.interns, f.key).as_deref() == Some(prop.as_str())
+                })?;
+                if table.crosses_transparent_union(field.ty) {
+                    return None;
+                }
+                let fty = table.peeled(field.ty);
+                table.is_indirect(fty).then_some(fty)
+            }
+            _ => None,
+        }
+    }
+
+    /// True iff `obj.prop` accesses a non-union `TypeKind::Array` field of a bare indirect struct
+    /// (guaranteed to hold a genuine JS `Array`/`TypedArray` buffer).
+    fn is_proven_array_struct_field_expr(&self, obj: &Expr, prop: &str, depth: u8) -> bool {
+        let Some(struct_ty) = self.resolve_bare_struct_ty(obj, depth) else {
+            return false;
+        };
+        let Some(fields) = self.table.struct_fields(struct_ty) else {
+            return false;
+        };
+        let Some(field) = fields
+            .iter()
+            .find(|f| value::key_name(self.interns, f.key).as_deref() == Some(prop))
+        else {
+            return false;
+        };
+        if self.table.crosses_transparent_union(field.ty) {
+            return false;
+        }
+        matches!(
+            value::kind(self.table, self.table.peeled(field.ty)),
+            Some(TypeKind::Array { .. })
+        )
     }
 
     /// True iff `v` traces through pure slice/pointer forwarding ops to a guaranteed object buffer

@@ -105,7 +105,7 @@ impl PassGroup {
     /// Every canonical [`PassGroup`] in declaration order.
     #[cfg_attr(
         not(test),
-        allow(
+        expect(
             dead_code,
             reason = "canonical registry of all toggleable optimization pass groups"
         )
@@ -126,7 +126,7 @@ impl PassGroup {
     /// Canonical snake_case identifier accepted by `JSC_DISABLE_PASSES`.
     #[cfg_attr(
         not(test),
-        allow(
+        expect(
             dead_code,
             reason = "canonical snake_case spelling exercised by PassGroup parser tests"
         )
@@ -692,6 +692,10 @@ pub struct LowerEnv<'a> {
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
     /// the `[k]` box array to be elided completely.
     unboxed_map_keys: (BTreeSet<CellId>, BTreeMap<ValueId, CellId>),
+    /// Whole-program set of peeled non-ZST target pointee types cast out of ZST pointers
+    /// (`*const/mut () -> *const/mut T`), used to elide `__rt.note_prefix` when no strict
+    /// offset-0 prefix field type is ever recovered across the program (`None` = conservative).
+    pub(crate) erased_cast_targets: Option<&'a BTreeSet<TypeId>>,
     /// Per-function typed `i64`/`u64` SSA analyses: non-escaping `[u64; N]`/`[i64; N]` pair-array
     /// scalarization, BigInt-native passthrough values, and same-block `Div`+`Rem` fusion.
     i64_analysis: i64_pair::I64FuncAnalysis,
@@ -779,7 +783,7 @@ impl EmitState {
     }
 
     /// Returns the scalarized SoA `bool` field reference for `v`, if any.
-    #[allow(
+    #[expect(
         dead_code,
         reason = "canonical typed accessor alongside soa_ref/soa_sub_ref on EmitState"
     )]
@@ -1227,14 +1231,11 @@ impl<'a> LowerEnv<'a> {
 
     /// Whether byte-slice references need the `__rt.byte_slice_ref` runtime barrier.
     ///
-    /// Under Tier A (`typed_heap_enabled`) with no non-RC raw heap allocations and no wide-to-byte
-    /// aliasing (`!raw_byte_derefs`), `_bv` is `null` and no fresh 1-byte raw `_blocks` entry can
-    /// ever be retyped, making `byte_slice_ref(p)` an identity no-op.
+    /// Under unregistered Tier A (`is_unregistered_typed_heap`) with no wide-to-byte aliasing
+    /// (`!raw_byte_derefs`), `_bv` is `null` and no fresh 1-byte raw `_blocks` entry can ever be
+    /// retyped, making `byte_slice_ref(p)` an identity no-op.
     pub(super) fn needs_byte_slice_ref(&self) -> bool {
-        let heap = self.heap();
-        !(heap.typed_heap_enabled
-            && !heap.non_rc_raw_alloc_reachable
-            && !self.byte_views.raw_byte_derefs())
+        !(self.heap().is_unregistered_typed_heap() && !self.byte_views.raw_byte_derefs())
     }
 
     /// Whether every value in this function uses the baseline carrier (no `NativeVec`,
@@ -1432,7 +1433,7 @@ impl<'a> LowerEnv<'a> {
     }
 
     /// The private module-scope sentinel expression (`$sn`) for [`EnumRepr::SentinelNiche`].
-    #[allow(
+    #[expect(
         dead_code,
         reason = "sentinel helper exposed for SentinelNiche lowering tests"
     )]
@@ -2257,6 +2258,52 @@ impl<'a> JsCx<'a> {
         summary: &'a ItemSummary,
         plans: ProgramPlans<'a>,
     ) -> Self {
+        Self::with_plans_inner(func, plan, table, interns, opts, summary, plans, false)
+    }
+
+    /// Constructs a lowering context for an explicit [`crate::lower::LoweringPhase`], skipping
+    /// `opt::range::nonneg_i31_u32_values` during throwaway
+    /// [`crate::lower::LoweringPhase::InlineSizingProbe`] measurements.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "phase-aware wrapper around with_plans until phase moves into ProgramPlans"
+    )]
+    pub(crate) fn with_plans_for_phase(
+        func: &'a Func,
+        plan: &'a Plan,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &'a Opts,
+        summary: &'a ItemSummary,
+        plans: ProgramPlans<'a>,
+        phase: crate::lower::LoweringPhase<'_>,
+    ) -> Self {
+        Self::with_plans_inner(
+            func,
+            plan,
+            table,
+            interns,
+            opts,
+            summary,
+            plans,
+            matches!(phase, crate::lower::LoweringPhase::InlineSizingProbe),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper shared by with_plans and with_plans_for_phase"
+    )]
+    fn with_plans_inner(
+        func: &'a Func,
+        plan: &'a Plan,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &'a Opts,
+        summary: &'a ItemSummary,
+        plans: ProgramPlans<'a>,
+        skip_smi_i31_u32: bool,
+    ) -> Self {
         let mut defs = IndexVec::from_elem(None, func.values.len());
         for (b, block) in func.blocks.iter().enumerate() {
             for (i, op) in block.all_ops().enumerate() {
@@ -2270,7 +2317,7 @@ impl<'a> JsCx<'a> {
         }
         let carried_pairs = rvalue::carried_overflow_pairs(func, table);
         let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
-        let smi_i31_u32 = if opts.is_optimized() {
+        let smi_i31_u32 = if opts.is_optimized() && !skip_smi_i31_u32 {
             crate::opt::range::nonneg_i31_u32_values(func, table, interns)
         } else {
             BTreeSet::new()
@@ -2359,10 +2406,17 @@ impl<'a> JsCx<'a> {
                 strict_i32_u32,
                 byte_string_views,
                 unboxed_map_keys,
+                erased_cast_targets: None,
                 i64_analysis,
             },
             state: EmitState::default(),
         }
+    }
+
+    /// Attaches whole-program ZST-to-non-ZST cast targets for selective `__rt.note_prefix`
+    /// elision (`None` restores the conservative default).
+    pub(crate) fn set_erased_cast_targets(&mut self, targets: Option<&'a BTreeSet<TypeId>>) {
+        self.env.erased_cast_targets = targets;
     }
 
     #[cfg(test)]
@@ -2433,10 +2487,7 @@ impl<'a> JsCx<'a> {
     /// non-RC raw allocations.
     pub(super) fn is_direct_ref_copy_cast(&mut self, value: ValueId) -> bool {
         let heap = self.env.heap();
-        if !heap.typed_heap_enabled
-            || heap.non_rc_raw_alloc_reachable
-            || !self.env.byte_views.proxy_free()
-        {
+        if !heap.is_unregistered_typed_heap() || !self.env.byte_views.proxy_free() {
             return false;
         }
         let env = &self.env;
@@ -2601,6 +2652,18 @@ impl<'a> JsCx<'a> {
     pub fn expr_of(&mut self, v: ValueId) -> Res<Expr> {
         if let Some(expr) = self.state.exprs.get(&v) {
             return Ok(expr.clone());
+        }
+        if let Some(&(source, signed)) = self.env.ptr_to_int.sunk_addrs.get(&v) {
+            let ptr_expr = self.expr_of(source.ptr)?;
+            let addr = shim_call(
+                ShimHelper::Addr,
+                vec![ptr_expr, jsast::num(source.stride as f64)],
+            );
+            return Ok(if signed || self.env.is_int32_only(v) {
+                jsast::i32_wrap(addr)
+            } else {
+                jsast::u32_wrap(addr)
+            });
         }
         if !self.env.is_bigint_native(v) {
             if let Some(signed) = self
@@ -2887,5 +2950,143 @@ impl<'a> JsCx<'a> {
 
     pub fn take_hoisted_consts(&mut self) -> BTreeMap<JsName, Expr> {
         std::mem::take(&mut self.state.hoisted_consts)
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use crate::jir::repr::{FuncBuilder, RTerm};
+    use crate::jir::semantic::{
+        AbiSignature, BinaryOp, ConstTree, DefinitionId, ItemId, Signature,
+    };
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::lower::LoweringPhase;
+
+    #[test]
+    fn with_plans_for_phase_skips_nonneg_i31_u32_on_inline_sizing_probe_only() {
+        const U32: TypeId = TypeId(1);
+        const O: OriginId = OriginId(0);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 42,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, O);
+        let mask_c = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            U32,
+            O,
+        );
+        let masked = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: mask_c,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            O,
+        );
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: masked,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let func = b.finish();
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            ..crate::opts::LinkOpts::default()
+        });
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+
+        let probe_cx = JsCx::with_plans_for_phase(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::for_opts(&opts),
+            LoweringPhase::InlineSizingProbe,
+        );
+        assert!(
+            !probe_cx.is_smi_i31_u32(sum),
+            "InlineSizingProbe must skip nonneg_i31_u32_values"
+        );
+
+        let final_cx = JsCx::with_plans_for_phase(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans::for_opts(&opts),
+            LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+        );
+        assert!(
+            final_cx.is_smi_i31_u32(sum),
+            "Final lowering must still compute nonneg_i31_u32_values"
+        );
     }
 }

@@ -834,7 +834,7 @@ impl<'a> DropPruner<'a> {
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "termination proof queries precomputed CFG, def-use, loop set, and backedges"
 )]

@@ -1935,7 +1935,7 @@ mod corpus {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::option_option,
         reason = "distinguishes agreement (None), inconclusive (Some(None)), and divergence (Some(Some(_)))"
     )]
@@ -1956,7 +1956,7 @@ mod corpus {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "constructs full arena-backed ProgramBoundsFacts IR fixture and executes TV cases"
 )]
@@ -3362,4 +3362,130 @@ fn mutated_ssa_native_vec_never_folds_bounds_check_to_false() {
         "mutated SSA NativeVec length must not retain stale Const(0) and fold `0 < len` to false"
     );
     func.verify(&tbl).expect("post verify");
+}
+
+#[test]
+fn affine_const_mul_bounds_elides_chunk_checks_and_rejects_overflow_boundary() {
+    let tbl = table();
+    let mut interns = Interns::new();
+    let wrapping_mul_name = interns.intern_str("wrapping_mul");
+
+    // 1. Positive: `off = 8 * h` hoisted BEFORE `if h < 16`, plus `wrapping_mul(h, 8)` + `7`,
+    //    both bounded against constant length 128 (`8 * 15 + 7 = 127 < 128`).
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let body = b.block();
+    let exit = b.block();
+    let h = b.param(U32, NO_ORIGIN);
+    let eight = constant(&mut b, entry, 8);
+    let seven = constant(&mut b, entry, 7);
+    let sixteen = constant(&mut b, entry, 16);
+    let len128 = constant(&mut b, entry, 128);
+
+    // Computed BEFORE `if h < 16`!
+    let prod_hoisted = compare(&mut b, entry, BinaryOp::Mul, eight, h);
+    let prod_wrap = b.op(
+        entry,
+        OpKind::Intrinsic {
+            name: wrapping_mul_name,
+            types: vec![U32],
+            fallback: None,
+            args: vec![h, eight],
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let guard = compare(&mut b, entry, BinaryOp::Lt, h, sixteen);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, exit)],
+            default: BlockTarget::bare(body),
+        },
+    );
+    let idx_hi = compare(&mut b, body, BinaryOp::Add, prod_hoisted, seven);
+    bounds_assert(&mut b, body, idx_hi, len128);
+    let idx_wrap = compare(&mut b, body, BinaryOp::Add, prod_wrap, seven);
+    bounds_assert(&mut b, body, idx_wrap, len128);
+    let zero = constant(&mut b, body, 0);
+    b.terminate(body, RTerm::Return(Some(zero)));
+    let one = constant(&mut b, exit, 1);
+    b.terminate(exit, RTerm::Return(Some(one)));
+
+    let mut func = finished(b);
+    let mut witnesses = Vec::new();
+    let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
+    assert_eq!(
+        stats.asserts_removed, 2,
+        "expected both 8*h+7 < 128 and wrapping_mul(h,8)+7 < 128 bounds checks eliminated"
+    );
+    assert_eq!(asserts(&func), 0);
+    super::super::witness::check_all(&witnesses, &func, &tbl).expect("witness checks");
+
+    // 2. Positive (SmiEstimate without Vec): `nonneg_i31_u32_values` proves `8 * h` (h < 16)
+    //    fits in `[0, i32::MAX]` while skipping VecLenTracker.
+    let smi_vals = nonneg_i31_u32_values(&func, &tbl, &interns);
+    assert!(
+        smi_vals.contains(&idx_hi) && smi_vals.contains(&idx_wrap),
+        "SmiEstimate must prove 8 * h + 7 <= i32::MAX"
+    );
+
+    // 3. Negative (overflow boundary): `h < 0x2000_0001` (`hi = 0x2000_0000`), `8 * h` wraps to
+    //    `0` mod 2^32 (overflows `u32::MAX`!). MUST NOT eliminate `8 * h < 128`!
+    let mut ovf = builder();
+    let oe = FuncBuilder::ENTRY;
+    let ob = ovf.block();
+    let ox = ovf.block();
+    let oh = ovf.param(U32, NO_ORIGIN);
+    let o8 = constant(&mut ovf, oe, 8);
+    let o_lim = constant(&mut ovf, oe, 0x2000_0001);
+    let o_len = constant(&mut ovf, oe, 128);
+    let o_guard = compare(&mut ovf, oe, BinaryOp::Lt, oh, o_lim);
+    ovf.terminate(
+        oe,
+        RTerm::Switch {
+            scrut: o_guard,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, ox)],
+            default: BlockTarget::bare(ob),
+        },
+    );
+    let o_prod = compare(&mut ovf, ob, BinaryOp::Mul, o8, oh);
+    bounds_assert(&mut ovf, ob, o_prod, o_len);
+    let oz = constant(&mut ovf, ob, 0);
+    ovf.terminate(ob, RTerm::Return(Some(oz)));
+    let o1 = constant(&mut ovf, ox, 1);
+    ovf.terminate(ox, RTerm::Return(Some(o1)));
+    let mut ovf_func = finished(ovf);
+    let mut ovf_w = Vec::new();
+    let ovf_stats = run(&mut ovf_func, &tbl, &mut ovf_w);
+    assert_eq!(
+        ovf_stats.asserts_removed, 0,
+        "overflowing 8 * h (hi = 0x2000_0000) MUST NOT elide bounds check"
+    );
+    assert_eq!(asserts(&ovf_func), 1);
+
+    // 4. Positive (same-block assert before `const * x`): `assert!(h < 16); off = 8 * h; assert!(off < 128)`.
+    let mut sb = builder();
+    let se = FuncBuilder::ENTRY;
+    let sh = sb.param(U32, NO_ORIGIN);
+    let s8 = constant(&mut sb, se, 8);
+    let s16 = constant(&mut sb, se, 16);
+    let s128 = constant(&mut sb, se, 128);
+    bounds_assert(&mut sb, se, sh, s16);
+    let s_prod = compare(&mut sb, se, BinaryOp::MulUnchecked, sh, s8);
+    bounds_assert(&mut sb, se, s_prod, s128);
+    let sz = constant(&mut sb, se, 0);
+    sb.terminate(se, RTerm::Return(Some(sz)));
+    let mut sb_func = finished(sb);
+    let mut sb_w = Vec::new();
+    let sb_stats = run(&mut sb_func, &tbl, &mut sb_w);
+    assert_eq!(
+        sb_stats.asserts_removed, 1,
+        "same-block dominating assert!(h < 16) must prove MulUnchecked(h, 8) < 128"
+    );
+    super::super::witness::check_all(&sb_w, &sb_func, &tbl).expect("same-block witness checks");
 }

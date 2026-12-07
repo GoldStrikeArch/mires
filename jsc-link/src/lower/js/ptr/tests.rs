@@ -464,7 +464,7 @@ fn mk_test_summary(name: &str) -> crate::lower::js::ItemSummary {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "self-contained MIR fixture covering windowed chunk slice, array_ref, and fail-closed escapes"
 )]
@@ -1017,10 +1017,6 @@ fn inline_unscale_scalar_read_write_and_array_overwrite_execute_in_node() {
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "end-to-end JIR fixture plus Node verification script for ptr.rs fast paths"
-)]
 fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::analysis::heap::HeapPlan;
@@ -1495,7 +1491,7 @@ fn typed_pointer_carriers_are_zero_cost_and_build_canonical_forms() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "covers owned-field read_array, per-value/nested chunk slices, identity-free array_ref, and non-byte slice_from_parts inlining"
 )]
@@ -2114,10 +2110,6 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained MIR fixture covering inter-procedural windowed chunk slice calls and abi_flat fail-closed checks"
-)]
 fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
     use crate::analysis::byte_views::ByteViewPlan;
     use crate::lower::js::ProgramPlans;
@@ -2344,5 +2336,666 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
     assert!(
         flat_js.contains("__rt.chunk_slice("),
         "abi_flat-flattened chunk slice param MUST fall back to __rt.chunk_slice: {flat_js}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "positive and negative Pass 4 branch-guarded PtrToInt sinking fixtures"
+)]
+fn ptr_to_int_pass4_sinks_branch_guarded_tagged_pointer_and_rejects_unsafe_cases() {
+    use mires_jir_ssa::repr::{
+        BlockTarget, Carrier, Func, RBlock, RBlockId, RTerm, SwitchCase, ValueDef,
+    };
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, ConstTree, ItemId, Signature};
+    use rcgjs_object::jir::types::PointerForm;
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let ptr_u32 = TypeId(2);
+    let bool_ty = TypeId(3);
+    let mut u32_desc = make_usize_desc(1);
+    u32_desc.js.int = Some(rcgjs_object::jir::types::IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.intern_type(u32_desc);
+    interns.intern_type(TypeDescriptor {
+        id: ptr_u32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: bool_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+        result,
+        origin: OriginId(0),
+        kind,
+    };
+    let c_u32 = |v: u128| OpKind::Const(ConstTree::Scalar { bits: v, bytes: 4 });
+    let item = ItemId {
+        definition: DefinitionId {
+            crate_id: 9,
+            local_hash: 401,
+        },
+        instantiation: 1,
+    };
+
+    // Case 1 (positive): `v = p as usize; m = v & 1; switch (m) { 0 => arm0(return 0), _ => arm1(return v >> 1) }`
+    let f_sink = Func {
+        item,
+        sig: Signature {
+            arguments: vec![ptr_u32],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(ptr_u32), // v0: p
+            vdef(u32_ty),  // v1: addr = p as usize
+            vdef(u32_ty),  // v2: const 1
+            vdef(u32_ty),  // v3: v1 & 1
+            vdef(u32_ty),  // v4: const 0 (arm0)
+            vdef(u32_ty),  // v5: const 1 (arm1 shift)
+            vdef(u32_ty),  // v6: v1 >> 1 (arm1)
+        ]),
+        blocks: IndexVec::from(vec![
+            RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(1)),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(0),
+                            from: ptr_u32,
+                            to: u32_ty,
+                        },
+                    ),
+                    mk_op(Some(ValueId(2)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Binary {
+                            op: BinaryOp::BitAnd,
+                            l: ValueId(1),
+                            r: ValueId(2),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId(3),
+                    scrut_ty: u32_ty,
+                    cases: vec![SwitchCase::new(0, BlockTarget::bare(RBlockId(1)))],
+                    default: BlockTarget::bare(RBlockId(2)),
+                },
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![mk_op(Some(ValueId(4)), c_u32(0))],
+                term: RTerm::Return(Some(ValueId(4))),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(Some(ValueId(5)), c_u32(1)),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Binary {
+                            op: BinaryOp::Shr,
+                            l: ValueId(1),
+                            r: ValueId(5),
+                            ty: u32_ty,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(6))),
+            },
+        ]),
+    };
+
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(rcgjs_object::opts::Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let run_p2i = |interns: &Interns, f: &Func| {
+        let plan = crate::lower::fuse::plan(f, None, &interns.types, interns, &opts);
+        let mut defs = IndexVec::from_elem(None, f.values.len());
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            for (oi, op) in blk.all_ops().enumerate() {
+                if let Some(r) = op.result {
+                    defs[r] = Some((bi as u32, oi as u32));
+                }
+            }
+        }
+        let empty_bv = BTreeMap::new();
+        let empty_cp = BTreeMap::new();
+        super::ptr_to_int::analyze_ptr_to_int(
+            f,
+            &plan,
+            &interns.types,
+            interns,
+            &defs,
+            &empty_bv,
+            &empty_cp,
+        )
+    };
+    let analysis = run_p2i(&interns, &f_sink);
+    assert!(
+        analysis.sunk_addrs.contains_key(&ValueId(1)),
+        "branch-guarded tagged pointer PtrToInt must sink into the single using arm"
+    );
+    assert!(
+        matches!(
+            analysis.roots.get(&ValueId(1)),
+            Some(super::ptr_to_int::PtrToIntRootPlan::Deferred(_))
+        ),
+        "root must be marked Deferred when sunk"
+    );
+
+    // Case 2 (negative): `v1` used in BOTH arms -> must NOT sink.
+    let mut f_both = f_sink.clone();
+    f_both.blocks[RBlockId(1)].plain_ops = vec![mk_op(
+        Some(ValueId(4)),
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: ValueId(1),
+            r: ValueId(2),
+            ty: u32_ty,
+        },
+    )];
+    let analysis_both = run_p2i(&interns, &f_both);
+    assert!(
+        !analysis_both.sunk_addrs.contains_key(&ValueId(1)),
+        "PtrToInt used in both arms must NOT sink"
+    );
+
+    // Case 3 (negative): mutating call in `root_blk` after `PtrToInt` -> must NOT sink.
+    let mut f_mut = f_sink;
+    let unit_ty = TypeId(4);
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: unit_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    f_mut.blocks[RBlockId(0)].plain_ops.insert(
+        1,
+        mk_op(
+            None,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 999,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: interns.intern_str("side_effect"),
+                },
+                semantic: CallSemantic::Ordinary,
+                args: Vec::new(),
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+            },
+        ),
+    );
+    let analysis_mut = run_p2i(&interns, &f_mut);
+    assert!(
+        !analysis_mut.sunk_addrs.contains_key(&ValueId(1)),
+        "PtrToInt followed by mutating call in root_blk must NOT sink"
+    );
+}
+
+#[test]
+fn outer1_array_wrap_cast_avoids_pod_unelem_view_and_read_byte_unwraps_offset_cond() {
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use rcgjs_object::jir::types::PointerForm;
+
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let arr4 = TypeId(2);
+    let arr1_arr4 = TypeId(3);
+    let ptr_arr4 = TypeId(4);
+    let ptr_arr1_arr4 = TypeId(5);
+    let unit_ty = TypeId(6);
+    interns.intern_type(TypeDescriptor {
+        id: u8_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: u8_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: true,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: arr4,
+        name: None,
+        kind: TypeKind::Array {
+            element: u8_ty,
+            length: 4,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: arr4,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: arr1_arr4,
+        name: None,
+        kind: TypeKind::Array {
+            element: arr4,
+            length: 1,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: arr1_arr4,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    for (id, pt) in [(ptr_arr4, arr4), (ptr_arr1_arr4, arr1_arr4)] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: pt,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(PointerForm::Slot),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: unit_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let func = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 402,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: Vec::new(),
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params: Vec::new(),
+            plain_ops: Vec::new(),
+            term: RTerm::Return(None),
+        }]),
+    };
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(rcgjs_object::opts::Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+    let mut cx = super::super::JsCx::with_plans(
+        &func,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        super::super::ProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+            ..super::super::ProgramPlans::default()
+        },
+    );
+
+    // 1. `[u8; 4] -> [[u8; 4]; 1]` must NOT emit `pod_unelem_view`.
+    let cast_expr = cx
+        .cast_pointer(arr4, arr1_arr4, jsast::id("p"))
+        .expect("cast ok");
+    let cast_js = jsast::expr_to_string(&cast_expr);
+    assert!(
+        !cast_js.contains("pod_unelem_view"),
+        "outer-1 array wrap [u8; 4] -> [[u8; 4]; 1] must never emit pod_unelem_view: {cast_js}"
+    );
+
+    // 2. `deref_read(u8, i === 0 ? p : { $b: p.$b, $o: p.$o + i })` unwraps to `read_byte_at`.
+    let plain_cond = jsast::cond(
+        jsast::binary(BinOp::StrictEq, jsast::id("i"), jsast::num(0)),
+        jsast::id("p"),
+        ptr::slot(
+            ptr::slot_buf(jsast::id("p")),
+            jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("p")), jsast::id("i")),
+        ),
+    );
+    let rb_plain = jsast::expr_to_string(&cx.deref_read(u8_ty, plain_cond));
+    assert_eq!(rb_plain, "__rt.read_byte_at(p.$b, p.$o + i)");
+
+    // 3. Scaled offset cond guards `$s === undefined` to use `read_byte_at` on the unscaled path.
+    let scaled_cond = jsast::cond(
+        jsast::binary(BinOp::StrictEq, jsast::id("i"), jsast::num(0)),
+        jsast::id("p"),
+        jsast::object_of(vec![
+            (ptr::BUF, ptr::slot_buf(jsast::id("p"))),
+            (
+                ptr::OFF,
+                jsast::binary(BinOp::Add, ptr::slot_off(jsast::id("p")), jsast::id("i")),
+            ),
+            (ptr::SCALE, ptr::slot_scale(jsast::id("p"))),
+        ]),
+    );
+    let rb_scaled = jsast::expr_to_string(&cx.deref_read(u8_ty, scaled_cond));
+    assert!(
+        rb_scaled.contains("p.$s === undefined ? __rt.read_byte_at(p.$b, p.$o + i)"),
+        "scaled offset cond must guard with read_byte_at fast path: {rb_scaled}"
+    );
+}
+
+#[test]
+fn compute_erased_cast_targets_elides_unreachable_note_prefix() {
+    use mires_jir_ssa::repr::{Carrier, Func, RBlock, RTerm, ValueDef};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+    use rcgjs_object::jir::types::PointerForm;
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let inner_name = interns.intern_str("Inner");
+    let outer_name = interns.intern_str("Outer");
+    let f_x = interns.intern_str("x");
+    let f_in = interns.intern_str("inner");
+    let f_y = interns.intern_str("y");
+    let inner_ty = TypeId(2);
+    let outer_ty = TypeId(3);
+    let unit_ty = TypeId(4);
+    let ptr_unit = TypeId(5);
+    let ptr_inner = TypeId(6);
+    let ptr_outer = TypeId(7);
+
+    interns.intern_type(make_usize_desc(1));
+    interns.intern_type(make_struct_desc(
+        2,
+        4,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(f_x),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        inner_name,
+    ));
+    interns.intern_type(make_struct_desc(
+        3,
+        8,
+        vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_in),
+                ty: inner_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_y),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ],
+        outer_name,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: unit_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    for (id, pt) in [
+        (ptr_unit, unit_ty),
+        (ptr_inner, inner_ty),
+        (ptr_outer, outer_ty),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: pt,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: Some(PointerForm::Slot),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+    }
+
+    let f_with_zst_cast = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 403,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![ptr_unit],
+            result: ptr_inner,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            ValueDef {
+                ty: ptr_unit,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ptr_inner,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![Op {
+                result: Some(ValueId(1)),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: ptr_unit,
+                    to: ptr_inner,
+                },
+            }],
+            term: RTerm::Return(Some(ValueId(1))),
+        }]),
+    };
+
+    let targets =
+        super::compute_erased_cast_targets(&interns.types, [&f_with_zst_cast].into_iter());
+    assert!(targets.contains(&inner_ty));
+    let empty_targets = std::collections::BTreeSet::new();
+
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let plan = crate::lower::fuse::plan(&f_with_zst_cast, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+
+    let run = |targets_opt: Option<&std::collections::BTreeSet<TypeId>>| {
+        let mut cx = super::super::JsCx::with_plans(
+            &f_with_zst_cast,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            super::super::ProgramPlans {
+                byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
+                ..super::super::ProgramPlans::default()
+            },
+        );
+        cx.set_erased_cast_targets(targets_opt);
+        jsast::expr_to_string(&cx.cast_pointer(outer_ty, unit_ty, jsast::id("p")).unwrap())
+    };
+
+    let js_with = run(Some(&targets));
+    let js_without = run(Some(&empty_targets));
+    assert!(
+        js_with.contains("note_prefix"),
+        "target in erased_cast_targets must keep note_prefix: {js_with}"
+    );
+    assert!(
+        !js_without.contains("note_prefix"),
+        "empty erased_cast_targets must elide note_prefix: {js_without}"
     );
 }

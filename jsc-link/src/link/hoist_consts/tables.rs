@@ -2724,7 +2724,7 @@ fn rewrite_pooled_slice_refs(
 ///   preserving exact `Array.isArray` and element semantics.
 ///
 /// Disabled on chunked builds so chunk-specific constants are never pulled into the shared chunk.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "whole-program slice pooling reads/updates table, lowered items, live/defined/const sets, exclusions, and opts"
 )]

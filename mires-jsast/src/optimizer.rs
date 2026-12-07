@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 use crate::jsast::{
-    self, try_walk_expr, try_walk_stmt, walk_expr_mut, ArrowBody, BinOp, Expr, Stmt, SwitchCase,
-    TryVisit, UnOp, VisitMut,
+    try_walk_assign_target, try_walk_expr, try_walk_stmt, walk_expr_mut, ArrowBody, AssignTarget,
+    BinOp, Expr, Stmt, SwitchCase, TryVisit, UnOp, VisitMut,
 };
 use rcgjs_object::opts::OptimizerMode;
 
@@ -100,6 +100,7 @@ fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx<'_>) -> 
     // unused-declaration cleanup may remove a binding only after seeing every use in the scope.
     let mut out = Vec::with_capacity(stmts.len());
     let mut pending_loc = None;
+    let mut has_decl = false;
     let mut iter = stmts.into_iter();
     while let Some(stmt) = iter.next() {
         if let Stmt::Loc(loc) = stmt {
@@ -117,6 +118,9 @@ fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx<'_>) -> 
             out.push(Stmt::Loc(loc));
         }
         let terminal = terminates(&stmt);
+        if matches!(stmt, Stmt::Let(..) | Stmt::Lets(..) | Stmt::Const(..)) {
+            has_decl = true;
+        }
         out.push(stmt);
         if terminal
             && !iter.as_slice().is_empty()
@@ -129,7 +133,7 @@ fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx<'_>) -> 
     if pending_loc.is_some() {
         ctx.changed = true;
     }
-    if locals {
+    if locals && has_decl {
         remove_unused_decls(out, ctx)
     } else {
         out
@@ -584,36 +588,83 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
 
 /// Removes unused declarations from one lexical block when evaluating the initializer is inert.
 fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
-    let mut unused: HashSet<String> = HashSet::new();
-    for stmt in &stmts {
-        match stmt {
-            Stmt::Let(name, None) => {
-                unused.insert(name.clone());
-            }
-            Stmt::Let(name, Some(init)) | Stmt::Const(name, init) if strictly_droppable(init) => {
-                unused.insert(name.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if init.as_ref().is_none_or(strictly_droppable) {
-                        unused.insert(name.clone());
+    let unused: HashSet<String> = {
+        let mut candidates: HashSet<&str> = HashSet::new();
+        for stmt in &stmts {
+            match stmt {
+                Stmt::Let(name, None) => {
+                    candidates.insert(name.as_str());
+                }
+                Stmt::Let(name, Some(init)) | Stmt::Const(name, init)
+                    if strictly_droppable(init) =>
+                {
+                    candidates.insert(name.as_str());
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        if init.as_ref().is_none_or(strictly_droppable) {
+                            candidates.insert(name.as_str());
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    if unused.is_empty() || stmts.iter().any(has_opaque_scope_use) {
-        return stmts;
-    }
-    for stmt in &stmts {
-        jsast::visit_idents(stmt, &mut |name| {
-            unused.remove(name);
-        });
-        if unused.is_empty() {
+        if candidates.is_empty() {
             return stmts;
         }
-    }
+        // Single fused walk: abort immediately on either an opaque scope construct (`raw`,
+        // `try`/`catch`, direct `eval`) or once every candidate binding has been observed as used.
+        struct UnusedScan<'a> {
+            candidates: HashSet<&'a str>,
+        }
+        impl TryVisit for UnusedScan<'_> {
+            type Break = ();
+
+            fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+                if matches!(stmt, Stmt::Raw(_) | Stmt::TryCatch { .. }) {
+                    return ControlFlow::Break(());
+                }
+                try_walk_stmt(self, stmt)
+            }
+
+            fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+                match expr {
+                    Expr::Raw(_) => ControlFlow::Break(()),
+                    Expr::Call(callee, _) if matches!(&**callee, Expr::Ident(name) if name == "eval") => {
+                        ControlFlow::Break(())
+                    }
+                    Expr::Ident(name) => {
+                        self.candidates.remove(name.as_str());
+                        if self.candidates.is_empty() {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    }
+                    _ => try_walk_expr(self, expr),
+                }
+            }
+
+            fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+                if let AssignTarget::Ident(name) = target {
+                    self.candidates.remove(name.as_str());
+                    if self.candidates.is_empty() {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                } else {
+                    try_walk_assign_target(self, target)
+                }
+            }
+        }
+        let mut scan = UnusedScan { candidates };
+        if scan.visit_stmts(&stmts).is_break() {
+            return stmts;
+        }
+        scan.candidates.into_iter().map(str::to_owned).collect()
+    };
     ctx.changed = true;
     let mut out = Vec::with_capacity(stmts.len());
     let mut pending_loc = None;
@@ -650,32 +701,6 @@ fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt>
         out.push(stmt);
     }
     out
-}
-
-/// Whether use analysis cannot see every binding this statement might read by name.
-fn has_opaque_scope_use(stmt: &Stmt) -> bool {
-    struct Check;
-    impl TryVisit for Check {
-        type Break = ();
-
-        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
-            if matches!(stmt, Stmt::Raw(_) | Stmt::TryCatch { .. }) {
-                return ControlFlow::Break(());
-            }
-            try_walk_stmt(self, stmt)
-        }
-
-        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-            match expr {
-                Expr::Raw(_) => ControlFlow::Break(()),
-                Expr::Call(callee, _) if matches!(&**callee, Expr::Ident(name) if name == "eval") => {
-                    ControlFlow::Break(())
-                }
-                _ => try_walk_expr(self, expr),
-            }
-        }
-    }
-    Check.visit_stmt(stmt).is_break()
 }
 
 /// Expressions whose evaluation cannot call user code, trigger a getter, throw, or mutate.
@@ -1123,5 +1148,52 @@ mod tests {
         let decl = function(vec![jsast::ret(Expr::Num(f64::NAN))]);
         let analysis = analyze(decl, OptimizerMode::On);
         assert!(!analysis.changed);
+    }
+
+    #[test]
+    fn nested_block_decls_and_opaque_scope_uses_remain_exact() {
+        let decl = function(vec![
+            jsast::if_(
+                jsast::id("cond"),
+                vec![
+                    jsast::let_("nested_dead", jsast::num(1)),
+                    jsast::let_("nested_live", jsast::num(2)),
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id("use_it"),
+                        vec![jsast::id("nested_live")],
+                    )),
+                ],
+            ),
+            Stmt::While(
+                jsast::id("cond"),
+                vec![
+                    jsast::const_("loop_dead", jsast::string("unused")),
+                    jsast::expr_stmt(jsast::call(jsast::id("step"), vec![])),
+                ],
+            ),
+            // Opaque scope via `eval(...)`: unused literal binding must be preserved.
+            Stmt::Block(vec![
+                jsast::let_("eval_visible", jsast::num(7)),
+                jsast::expr_stmt(jsast::call(
+                    jsast::id("eval"),
+                    vec![jsast::string("eval_visible")],
+                )),
+            ]),
+            // Opaque scope via `TryCatch`: unused literal binding must be preserved.
+            Stmt::Block(vec![
+                jsast::let_("try_visible", jsast::num(8)),
+                Stmt::TryCatch {
+                    body: vec![jsast::expr_stmt(jsast::call(jsast::id("work"), vec![]))],
+                    binding: "e".to_owned(),
+                    handler: vec![],
+                },
+            ]),
+        ]);
+        let text = jsast::stmt_to_string(&optimize(decl, OptimizerMode::On));
+        assert!(!text.contains("nested_dead"), "{text}");
+        assert!(text.contains("nested_live"), "{text}");
+        assert!(!text.contains("loop_dead"), "{text}");
+        assert!(text.contains("eval_visible"), "{text}");
+        assert!(text.contains("try_visible"), "{text}");
     }
 }

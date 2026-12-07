@@ -141,7 +141,7 @@ impl<'a> JsCx<'a> {
     /// The initialized sized-pointer cast rows after array windowing and 1-byte identity checks:
     /// sole-field reprojection, single- and multi-level offset-0 layout-prefix casts, equal-size
     /// POD pointer views (`*const Identifier -> *const NonZero<u64>`), and byte scale/unscale.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors PointerCast fields plus precomputed pointee sizes"
     )]
@@ -748,6 +748,7 @@ impl<'a> JsCx<'a> {
         let outer_size = size_of(table, outer)?;
         let mut current = outer;
         let mut items = vec![jsast::num(outer_size as f64)];
+        let mut prefix_types = Vec::new();
         for _ in 0..CAST_DEPTH {
             let desc = table.get(current)?;
             if desc.candidate().is_special_repr() {
@@ -769,6 +770,7 @@ impl<'a> JsCx<'a> {
             if fsize == 0 || fsize >= outer_size {
                 break;
             }
+            prefix_types.push(fty);
             items.push(self.field_key_expr(first.key));
             items.push(jsast::num(fsize as f64));
             if !table.is_indirect(fty) {
@@ -776,7 +778,28 @@ impl<'a> JsCx<'a> {
             }
             current = fty;
         }
-        (items.len() > 1).then(|| jsast::array(items))
+        if items.len() <= 1 {
+            return None;
+        }
+        if let Some(targets) = self.erased_cast_targets {
+            let needed = prefix_types.iter().any(|&fty| {
+                targets.contains(&fty)
+                    || table.is_zst(fty)
+                    || matches!(
+                        value::kind(table, fty),
+                        Some(
+                            TypeKind::Adt {
+                                kind: AdtKind::Opaque,
+                                ..
+                            } | TypeKind::Foreign(_)
+                        )
+                    )
+            });
+            if !needed {
+                return None;
+            }
+        }
+        Some(jsast::array(items))
     }
 
     /// The reshape of a heap block into a header plus an unsized tail (`ptr.rs::reshape_to_tail`).

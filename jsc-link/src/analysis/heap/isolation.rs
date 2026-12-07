@@ -263,8 +263,12 @@ fn is_raw_alloc_producer_shim(name: &str) -> bool {
         || name.contains("__rust_realloc")
 }
 
+fn is_raw_dealloc_shim(name: &str) -> bool {
+    name.contains("__rust_dealloc")
+}
+
 fn is_raw_dealloc_or_realloc_shim(name: &str) -> bool {
-    name.contains("__rust_dealloc") || name.contains("__rust_realloc")
+    is_raw_dealloc_shim(name) || name.contains("__rust_realloc")
 }
 
 /// Mirrors `lower/js/ptr.rs::scalar_view_kind`: types where `*const/mut u8 -> *const/mut To`
@@ -565,6 +569,68 @@ fn is_intercepted_tier_a_call(
     false
 }
 
+/// Three-state lattice for intra-function alias / field-view propagation across SSA edges
+/// (`Copy`, `Move`, same-pointee casts, `[Proj::Deref]` reborrows, and block parameters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasState<T: Copy + Eq> {
+    Bot,
+    Exact(T),
+    Top,
+}
+
+impl<T: Copy + Eq> AliasState<T> {
+    fn join(&mut self, other: Self) -> bool {
+        match (*self, other) {
+            (Self::Top, _) | (_, Self::Bot) => false,
+            (Self::Bot, x) => {
+                *self = x;
+                true
+            }
+            (Self::Exact(a), Self::Exact(b)) if a == b => false,
+            (Self::Exact(_), _) => {
+                *self = Self::Top;
+                true
+            }
+        }
+    }
+
+    const fn into_option(self) -> Option<T> {
+        match self {
+            Self::Exact(x) => Some(x),
+            Self::Bot | Self::Top => None,
+        }
+    }
+}
+
+/// Whether `path` on a pointer `rv` is a reborrow (`[Proj::Deref]`) or steps only through
+/// single-non-ZST-field wrapper fields (e.g. `&mut (*r).pointer` on `NonNull<u8>`).
+fn is_same_field_reborrow(func: &Func, table: &TypeTable, rv: ValueId, path: &[Proj]) -> bool {
+    let Some((Proj::Deref, rest)) = path.split_first() else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(mut cur) = func
+        .ty(rv)
+        .and_then(|t| value::pointee_of(table, table.peeled(t)))
+    else {
+        return false;
+    };
+    for proj in rest {
+        match proj {
+            Proj::Field { ty, .. } => {
+                if !struct_def_and_single_field(table, cur).is_some_and(|(_, single)| single) {
+                    return false;
+                }
+                cur = *ty;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Precomputed per-function RPO block order and direct (`path.is_empty()`) alias / field-view
 /// tables for intra-procedural [`PtrProv`] fixed-point evaluation.
 ///
@@ -576,18 +642,49 @@ struct FnProvInfo {
     cell_alias: Vec<Option<CellId>>,
     val_alias: Vec<Option<ValueId>>,
     view_field: Vec<Option<AdtField>>,
+    /// Cells whose mutable/raw view escapes past tracked in-function ops (requiring `Top` prov).
+    cell_addr_escaped: Vec<bool>,
+    /// Values whose mutable/raw empty-path view escapes past tracked in-function ops.
+    val_addr_escaped: Vec<bool>,
 }
 
 impl FnProvInfo {
-    fn build(func: &Func, table: &TypeTable) -> Self {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "cohesive RPO alias/field-view lattice closure and escape scan"
+    )]
+    fn build(func: &Func, interns: &Interns) -> Self {
+        let table = &interns.types;
         let reached = reachable_blocks(func, table);
         let rpo_blocks = SsaFlowGraph::build(func, &reached)
             .reached_blocks()
             .to_vec();
         let n_vals = func.values.len();
-        let mut cell_alias: Vec<Option<CellId>> = vec![None; n_vals];
-        let mut val_alias: Vec<Option<ValueId>> = vec![None; n_vals];
-        let mut view_field: Vec<Option<AdtField>> = vec![None; n_vals];
+        // Start every non-propagating SSA value at `Top` so mixed block-parameter merges
+        // (`phi(field_view, non_view)`) always collapse conservatively to `Top`.
+        let mut cell_state = vec![AliasState::<CellId>::Top; n_vals];
+        let mut val_state = vec![AliasState::<ValueId>::Top; n_vals];
+        let mut field_state = vec![AliasState::<AdtField>::Top; n_vals];
+
+        // Track mutable/raw views rooted at local cells/values so opaque escapes poison them.
+        let mut tracked_mut_cell: Vec<Option<(CellId, bool)>> = vec![None; n_vals];
+        let mut tracked_mut_val: Vec<Option<ValueId>> = vec![None; n_vals];
+
+        // Block parameters (excluding entry function parameters) start at `Bot` and join over
+        // all incoming reachable edges.
+        for &b_id in &rpo_blocks {
+            if b_id == RBlockId(0) {
+                continue;
+            }
+            if let Some(block) = func.blocks.get(b_id) {
+                for &p in &block.params {
+                    let pi = p.0 as usize;
+                    cell_state[pi] = AliasState::Bot;
+                    val_state[pi] = AliasState::Bot;
+                    field_state[pi] = AliasState::Bot;
+                }
+            }
+        }
 
         for &b_id in &rpo_blocks {
             let Some(block) = func.blocks.get(b_id) else {
@@ -595,23 +692,96 @@ impl FnProvInfo {
             };
             for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
-                if let OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } =
-                    &op.kind
-                {
-                    if path.is_empty() {
-                        match root {
-                            Root::Cell(c) => cell_alias[res.0 as usize] = Some(*c),
-                            Root::Value(v) => val_alias[res.0 as usize] = Some(*v),
+                let r = res.0 as usize;
+                match &op.kind {
+                    OpKind::BorrowView {
+                        root,
+                        path,
+                        mutable,
+                    } => {
+                        if path.is_empty() {
+                            match root {
+                                Root::Cell(c) => {
+                                    cell_state[r] = AliasState::Exact(*c);
+                                    if *mutable {
+                                        tracked_mut_cell[r] = Some((*c, true));
+                                    }
+                                }
+                                Root::Value(v) => {
+                                    val_state[r] = AliasState::Exact(*v);
+                                    if *mutable {
+                                        tracked_mut_val[r] = Some(*v);
+                                    }
+                                }
+                            }
+                        } else {
+                            if *mutable {
+                                if let Root::Cell(c) = root {
+                                    tracked_mut_cell[r] = Some((*c, false));
+                                }
+                            }
+                            if let Some(af) = view_adt_field_origin(func, table, root, path) {
+                                field_state[r] = AliasState::Exact(af);
+                            } else if let Root::Value(rv) = root {
+                                if is_same_field_reborrow(func, table, *rv, path) {
+                                    cell_state[r] = AliasState::Bot;
+                                    val_state[r] = AliasState::Bot;
+                                    field_state[r] = AliasState::Bot;
+                                }
+                            }
                         }
-                    } else {
-                        view_field[res.0 as usize] = view_adt_field_origin(func, table, root, path);
                     }
+                    OpKind::RawView { root, path, .. } => {
+                        if path.is_empty() {
+                            match root {
+                                Root::Cell(c) => {
+                                    cell_state[r] = AliasState::Exact(*c);
+                                    tracked_mut_cell[r] = Some((*c, true));
+                                }
+                                Root::Value(v) => {
+                                    val_state[r] = AliasState::Exact(*v);
+                                    tracked_mut_val[r] = Some(*v);
+                                }
+                            }
+                        } else {
+                            if let Root::Cell(c) = root {
+                                tracked_mut_cell[r] = Some((*c, false));
+                            }
+                            if let Some(af) = view_adt_field_origin(func, table, root, path) {
+                                field_state[r] = AliasState::Exact(af);
+                            } else if let Root::Value(rv) = root {
+                                if is_same_field_reborrow(func, table, *rv, path) {
+                                    cell_state[r] = AliasState::Bot;
+                                    val_state[r] = AliasState::Bot;
+                                    field_state[r] = AliasState::Bot;
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        cell_state[r] = AliasState::Bot;
+                        val_state[r] = AliasState::Bot;
+                        field_state[r] = AliasState::Bot;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        from,
+                        to,
+                        ..
+                    } if peel_ptr_pointee(table, *from)
+                        .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to)) =>
+                    {
+                        cell_state[r] = AliasState::Bot;
+                        val_state[r] = AliasState::Bot;
+                        field_state[r] = AliasState::Bot;
+                    }
+                    _ => {}
                 }
             }
         }
 
-        // Close empty-path aliases through `Copy`/`Move` to exact convergence so stores through
-        // copied local-cell borrows are always reflected in `cell_prov`/`val_prov`.
+        // Close empty-path aliases and `view_field` to exact convergence across `Copy`/`Move`,
+        // same-pointee pointer casts, `[Proj::Deref]` reborrows, and SSA block-parameter edges.
         loop {
             let mut changed = false;
             for &b_id in &rpo_blocks {
@@ -620,15 +790,76 @@ impl FnProvInfo {
                 };
                 for op in block.all_ops() {
                     let Some(res) = op.result else { continue };
-                    if let OpKind::Copy(v) | OpKind::Move(v) = &op.kind {
-                        let r = res.0 as usize;
+                    let r = res.0 as usize;
+                    let src_opt = match &op.kind {
+                        OpKind::Copy(v) | OpKind::Move(v) => Some(*v),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                            v,
+                            from,
+                            to,
+                        } if peel_ptr_pointee(table, *from)
+                            .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to)) =>
+                        {
+                            Some(*v)
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if is_same_field_reborrow(func, table, *rv, path)
+                            && view_adt_field_origin(func, table, &Root::Value(*rv), path)
+                                .is_none() =>
+                        {
+                            Some(*rv)
+                        }
+                        _ => None,
+                    };
+                    if let Some(v) = src_opt {
                         let vi = v.0 as usize;
-                        if cell_alias[r].is_none() && cell_alias[vi].is_some() {
-                            cell_alias[r] = cell_alias[vi];
+                        let cs = cell_state[vi];
+                        let vs = val_state[vi];
+                        let fs = field_state[vi];
+                        changed |= cell_state[r].join(cs);
+                        changed |= val_state[r].join(vs);
+                        changed |= field_state[r].join(fs);
+                        if tracked_mut_cell[r].is_none() && tracked_mut_cell[vi].is_some() {
+                            tracked_mut_cell[r] = tracked_mut_cell[vi];
                             changed = true;
                         }
-                        if val_alias[r].is_none() && val_alias[vi].is_some() {
-                            val_alias[r] = val_alias[vi];
+                        if tracked_mut_val[r].is_none() && tracked_mut_val[vi].is_some() {
+                            tracked_mut_val[r] = tracked_mut_val[vi];
+                            changed = true;
+                        }
+                    }
+                }
+                for (target, edge_args) in block.term.edges() {
+                    if !reached.contains(&target) {
+                        continue;
+                    }
+                    let Some(tblock) = func.blocks.get(target) else {
+                        continue;
+                    };
+                    for (param, arg) in tblock.params.iter().zip(edge_args) {
+                        let pi = param.0 as usize;
+                        let ai = arg.0 as usize;
+                        let cs = cell_state[ai];
+                        let vs = val_state[ai];
+                        let fs = field_state[ai];
+                        changed |= cell_state[pi].join(cs);
+                        changed |= val_state[pi].join(vs);
+                        changed |= field_state[pi].join(fs);
+                        if tracked_mut_cell[pi].is_none() && tracked_mut_cell[ai].is_some() {
+                            tracked_mut_cell[pi] = tracked_mut_cell[ai];
+                            changed = true;
+                        }
+                        if tracked_mut_val[pi].is_none() && tracked_mut_val[ai].is_some() {
+                            tracked_mut_val[pi] = tracked_mut_val[ai];
                             changed = true;
                         }
                     }
@@ -639,18 +870,160 @@ impl FnProvInfo {
             }
         }
 
+        let cell_alias: Vec<Option<CellId>> = cell_state
+            .into_iter()
+            .map(AliasState::into_option)
+            .collect();
+        let val_alias: Vec<Option<ValueId>> =
+            val_state.into_iter().map(AliasState::into_option).collect();
+        let view_field: Vec<Option<AdtField>> = field_state
+            .into_iter()
+            .map(AliasState::into_option)
+            .collect();
+
+        // Check whether any mutable/raw view of a local cell or value escapes to an untracked op
+        // or terminator (so `compute_func_ptr_prov` fails closed with `PtrProv::Top` on it).
+        let mut cell_addr_escaped = vec![false; func.cells.len()];
+        let mut val_addr_escaped = vec![false; n_vals];
+        for &b_id in &rpo_blocks {
+            let Some(block) = func.blocks.get(b_id) else {
+                continue;
+            };
+            let mut mark_term_escape = |u: ValueId| {
+                let is_mut_or_raw = func
+                    .ty(u)
+                    .is_some_and(|t| value::is_raw(table, t) || is_mut_ptr_or_ref(table, t));
+                if let Some((c, _)) = tracked_mut_cell[u.0 as usize] {
+                    cell_addr_escaped[c.0 as usize] = true;
+                } else if is_mut_or_raw {
+                    if let Some(c) = cell_alias[u.0 as usize] {
+                        cell_addr_escaped[c.0 as usize] = true;
+                    }
+                }
+                if let Some(v) = tracked_mut_val[u.0 as usize] {
+                    val_addr_escaped[v.0 as usize] = true;
+                } else if is_mut_or_raw {
+                    if let Some(v) = val_alias[u.0 as usize] {
+                        val_addr_escaped[v.0 as usize] = true;
+                    }
+                }
+            };
+            match &block.term {
+                RTerm::Return(Some(u)) | RTerm::Throw(Some(u)) => mark_term_escape(*u),
+                RTerm::Switch { scrut, .. } => mark_term_escape(*scrut),
+                _ => {}
+            }
+            for op in block.all_ops() {
+                for u in op.kind.uses() {
+                    let is_mut_or_raw = func
+                        .ty(u)
+                        .is_some_and(|t| value::is_raw(table, t) || is_mut_ptr_or_ref(table, t));
+                    let cell_info = tracked_mut_cell[u.0 as usize].or_else(|| {
+                        is_mut_or_raw
+                            .then(|| cell_alias[u.0 as usize].map(|c| (c, true)))
+                            .flatten()
+                    });
+                    let val_info = tracked_mut_val[u.0 as usize]
+                        .or_else(|| is_mut_or_raw.then(|| val_alias[u.0 as usize]).flatten());
+                    if cell_info.is_none() && val_info.is_none() {
+                        continue;
+                    }
+                    let is_propagated = match &op.kind {
+                        OpKind::Copy(x) | OpKind::Move(x) if *x == u && op.result.is_some() => true,
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                            v: x,
+                            from,
+                            to,
+                        } if *x == u
+                            && op.result.is_some()
+                            && peel_ptr_pointee(table, *from)
+                                .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to)) =>
+                        {
+                            true
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(rv),
+                            path,
+                            ..
+                        } if *rv == u
+                            && op.result.is_some()
+                            && is_same_field_reborrow(func, table, *rv, path) =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if is_propagated {
+                        continue;
+                    }
+                    let safe_read_or_noop = matches!(
+                        &op.kind,
+                        OpKind::Deref(ptr) if *ptr == u
+                    ) || matches!(
+                        &op.kind,
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        }
+                    ) || matches!(
+                        &op.kind,
+                        OpKind::Intrinsic { name, args, .. }
+                            if matches!(interns.str(*name), Some("read_via_copy" | "volatile_load"))
+                                && args.first() == Some(&u)
+                                && !args[1..].contains(&u)
+                    );
+                    if safe_read_or_noop {
+                        continue;
+                    }
+                    let safe_empty_path_write = match &op.kind {
+                        OpKind::StoreThrough { ptr, v } if *ptr == u && *v != u => true,
+                        OpKind::Intrinsic { name, args, .. }
+                            if interns.str(*name) == Some("typed_swap_nonoverlapping")
+                                && args.len() >= 2
+                                && (args[0] == u || args[1] == u)
+                                && !args[2..].contains(&u) =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    };
+                    if let Some((c, is_empty_path)) = cell_info {
+                        if !(safe_empty_path_write
+                            && is_empty_path
+                            && cell_alias[u.0 as usize] == Some(c))
+                        {
+                            cell_addr_escaped[c.0 as usize] = true;
+                        }
+                    }
+                    if let Some(v) = val_info {
+                        if !(safe_empty_path_write && val_alias[u.0 as usize] == Some(v)) {
+                            val_addr_escaped[v.0 as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+
         Self {
             rpo_blocks,
             cell_alias,
             val_alias,
             view_field,
+            cell_addr_escaped,
+            val_addr_escaped,
         }
     }
 }
 
 /// Intra-function pointer-provenance least-fixpoint solver over RPO reachable blocks of `func`,
 /// iterated to exact convergence over the finite-height [`PtrProv`] [`Lattice`].
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "single intra-function provenance transfer loop over all JIR OpKind variants"
 )]
@@ -661,7 +1034,7 @@ fn compute_func_ptr_prov(
     link_table: &BTreeMap<JsName, LinkItem>,
     policy: InterceptedOpPolicy,
     func_ret_prov: &BTreeMap<JsName, PtrProv>,
-) -> (Vec<PtrProv>, PtrProv) {
+) -> (Vec<PtrProv>, Vec<PtrProv>, PtrProv) {
     let table = &interns.types;
     let reached = &info.rpo_blocks;
     let cell_alias = &info.cell_alias;
@@ -672,6 +1045,16 @@ fn compute_func_ptr_prov(
 
     for (idx, param) in func.params().iter().enumerate() {
         val_prov[param.0 as usize] = PtrProv::param(idx);
+    }
+    for (ci, &escaped) in info.cell_addr_escaped.iter().enumerate() {
+        if escaped {
+            cell_prov[ci] = PtrProv::Top;
+        }
+    }
+    for (vi, &escaped) in info.val_addr_escaped.iter().enumerate() {
+        if escaped {
+            val_prov[vi] = PtrProv::Top;
+        }
     }
 
     loop {
@@ -700,6 +1083,37 @@ fn compute_func_ptr_prov(
                             if val_prov[base.0 as usize].join(&p) {
                                 changed = true;
                             }
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("typed_swap_nonoverlapping")
+                            && args.len() >= 2 =>
+                    {
+                        let pointee_prov =
+                            |ptr: ValueId, cp: &[PtrProv], vp: &[PtrProv]| -> PtrProv {
+                                if let Some(af) = view_field[ptr.0 as usize] {
+                                    PtrProv::field(af)
+                                } else if let Some(c) = cell_alias[ptr.0 as usize] {
+                                    cp[c.0 as usize].clone()
+                                } else if let Some(v) = val_alias[ptr.0 as usize] {
+                                    vp[v.0 as usize].clone()
+                                } else {
+                                    PtrProv::Top
+                                }
+                            };
+                        let pa = pointee_prov(args[0], &cell_prov, &val_prov);
+                        let pb = pointee_prov(args[1], &cell_prov, &val_prov);
+                        if let Some(c) = cell_alias[args[0].0 as usize] {
+                            changed |= cell_prov[c.0 as usize].join(&pb);
+                        }
+                        if let Some(v) = val_alias[args[0].0 as usize] {
+                            changed |= val_prov[v.0 as usize].join(&pb);
+                        }
+                        if let Some(c) = cell_alias[args[1].0 as usize] {
+                            changed |= cell_prov[c.0 as usize].join(&pa);
+                        }
+                        if let Some(v) = val_alias[args[1].0 as usize] {
+                            changed |= val_prov[v.0 as usize].join(&pa);
                         }
                     }
                     OpKind::SetField { base, v, .. } => {
@@ -927,7 +1341,7 @@ fn compute_func_ptr_prov(
             }
         }
     }
-    (val_prov, ret_prov)
+    (val_prov, cell_prov, ret_prov)
 }
 
 fn callee_is_raw_dealloc_or_realloc(callee: &RCallee, interns: &Interns) -> bool {
@@ -1034,24 +1448,83 @@ fn is_structural_same_element_cast(
     false
 }
 
-/// Whether `start` (the result of casting `*mut T -> *mut u8` / `*mut ()`) is NEVER written
-/// through, dereferenced, or escaped — only forwarded to intercepted `TypedDealloc*` /
-/// `TypedRealloc` hooks (e.g. `Box::<Node>::drop`) or pure null/equality checks.
-fn cast_result_only_non_mutating_dealloc(
+/// Result of verifying whether a `*mut T -> *mut u8` / `*mut ()` cast result (or direct-callee
+/// parameter receiving it) only flows into non-mutating dealloc / comparison sinks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NonMutatingCastFlow {
+    /// Only reaches non-mutating dealloc / comparison sinks and never flows to `Return`.
+    SinkOnly,
+    /// Never dereferences, mutates, or escapes memory, but may flow to the function's `Return`.
+    MayReturn,
+    /// May read/write memory, escape to an unverified call/term, or exceed recursion depth.
+    Escapes,
+}
+
+const MAX_DEALLOC_FLOW_DEPTH: u8 = 4;
+
+struct DeallocFlowCx<'a, F> {
+    link_table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    prov_info_map: &'a BTreeMap<JsName, FnProvInfo>,
+    policy: InterceptedOpPolicy,
+}
+
+/// Verifies whether `start` (the result of casting `*mut T -> *mut u8` / `*mut ()`, or a callee
+/// parameter receiving it at `depth > 0`) is NEVER written through, dereferenced, or escaped —
+/// only forwarded through pure pointer wrappers (`Unique`/`NonNull`/`From::from`) to
+/// `TypedDealloc*` / `__rust_dealloc` / `ManagedDealloc::deallocate_managed` or pure comparisons.
+#[expect(
+    clippy::too_many_lines,
+    reason = "bounded inter-procedural worklist verifier over all non-mutating pointer-forwarding ops"
+)]
+fn classify_non_mutating_dealloc_flow<F: std::borrow::Borrow<Func>>(
+    cx: &DeallocFlowCx<'_, F>,
     func: &Func,
     reached: &[RBlockId],
     interns: &Interns,
-    link_table: &BTreeMap<JsName, LinkItem>,
-    policy: InterceptedOpPolicy,
     start: ValueId,
-) -> bool {
+    depth: u8,
+) -> NonMutatingCastFlow {
+    if depth > MAX_DEALLOC_FLOW_DEPTH {
+        return NonMutatingCastFlow::Escapes;
+    }
     let table = &interns.types;
+    let mut cell_addr_taken = vec![false; func.cells.len()];
+    for &b_id in reached {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    cell_addr_taken[c.0 as usize] = true;
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    cell_addr_taken[c.0 as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut tracked: BTreeSet<ValueId> = BTreeSet::new();
     let mut queue: VecDeque<ValueId> = VecDeque::new();
     tracked.insert(start);
     queue.push_back(start);
 
     let mut tracked_cells: BTreeSet<CellId> = BTreeSet::new();
+    let mut may_return = false;
 
     while let Some(cur) = queue.pop_front() {
         for &b_id in reached {
@@ -1059,10 +1532,18 @@ fn cast_result_only_non_mutating_dealloc(
                 continue;
             };
             // Follow SSA block-parameter edges (`Goto`/`Switch`/`Invoke` normal/unwind args);
-            // reject `Return`/`Throw` escapes or `Switch` scrutinee uses.
+            // allow `Return` only for `depth > 0` (caller then keeps tracking `call.result`),
+            // and reject `Throw` escapes or `Switch` scrutinee uses.
             let mut escapes_term = false;
             match &block.term {
-                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) if *v == cur => {
+                RTerm::Return(Some(v)) if *v == cur => {
+                    if depth == 0 {
+                        escapes_term = true;
+                    } else {
+                        may_return = true;
+                    }
+                }
+                RTerm::Throw(Some(v)) if *v == cur => {
                     escapes_term = true;
                 }
                 RTerm::Switch { scrut, .. } if *scrut == cur => {
@@ -1081,7 +1562,7 @@ fn cast_result_only_non_mutating_dealloc(
                 }
             }
             if escapes_term {
-                return false;
+                return NonMutatingCastFlow::Escapes;
             }
             for op in block.all_ops() {
                 if !op.kind.uses().contains(&cur) {
@@ -1089,15 +1570,19 @@ fn cast_result_only_non_mutating_dealloc(
                 }
                 let ok = match &op.kind {
                     OpKind::CellStore { cell, v } if *v == cur => {
-                        if tracked_cells.insert(*cell) {
-                            for &cb_id in reached {
-                                if let Some(cblock) = func.blocks.get(cb_id) {
-                                    for cop in cblock.all_ops() {
-                                        if let OpKind::CellLoad(c) = &cop.kind {
-                                            if *c == *cell {
-                                                if let Some(res) = cop.result {
-                                                    if tracked.insert(res) {
-                                                        queue.push_back(res);
+                        if cell_addr_taken[cell.0 as usize] {
+                            false
+                        } else {
+                            if tracked_cells.insert(*cell) {
+                                for &cb_id in reached {
+                                    if let Some(cblock) = func.blocks.get(cb_id) {
+                                        for cop in cblock.all_ops() {
+                                            if let OpKind::CellLoad(c) = &cop.kind {
+                                                if *c == *cell {
+                                                    if let Some(res) = cop.result {
+                                                        if tracked.insert(res) {
+                                                            queue.push_back(res);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1105,8 +1590,8 @@ fn cast_result_only_non_mutating_dealloc(
                                     }
                                 }
                             }
+                            true
                         }
-                        true
                     }
                     OpKind::Copy(_) | OpKind::Move(_) => {
                         if let Some(res) = op.result {
@@ -1127,12 +1612,32 @@ fn cast_result_only_non_mutating_dealloc(
                         }
                         true
                     }
+                    OpKind::Field { base, .. }
+                        if *base == cur
+                            && func.ty(*base).is_some_and(|bt| {
+                                struct_def_and_single_field(table, bt)
+                                    .is_some_and(|(_, single)| single)
+                            }) =>
+                    {
+                        if let Some(res) = op.result {
+                            if tracked.insert(res) {
+                                queue.push_back(res);
+                            }
+                        }
+                        true
+                    }
                     OpKind::Cast {
-                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        kind:
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Transmute
+                            | CastKind::Subtype,
                         from,
                         to,
                         ..
-                    } if peel_ptr_pointee(table, *from) == peel_ptr_pointee(table, *to) => {
+                    } if peel_ptr_pointee(table, *from)
+                        .is_some_and(|fp| Some(fp) == peel_ptr_pointee(table, *to)) =>
+                    {
                         if let Some(res) = op.result {
                             if tracked.insert(res) {
                                 queue.push_back(res);
@@ -1161,35 +1666,142 @@ fn cast_result_only_non_mutating_dealloc(
                         true
                     }
                     OpKind::Call {
-                        callee, semantic, ..
+                        callee,
+                        args,
+                        semantic,
+                        ..
                     } => {
                         let std_op = match semantic {
                             CallSemantic::Standard(op) => Some(*op),
                             _ => match callee {
                                 RCallee::Direct { link_name, .. } => item_std_op(
-                                    interns.str(*link_name).and_then(|s| link_table.get(s)),
+                                    interns.str(*link_name).and_then(|s| cx.link_table.get(s)),
                                 ),
                                 _ => None,
                             },
                         };
-                        policy.typed_heap
+                        let is_direct_dealloc = (cx.policy.typed_heap
                             && matches!(
                                 std_op,
                                 Some(
                                     StandardOperation::TypedDealloc
                                         | StandardOperation::TypedDeallocRaw
                                 )
-                            )
+                            ))
+                            || match callee {
+                                RCallee::Direct { link_name, .. } => {
+                                    interns.str(*link_name).is_some_and(is_raw_dealloc_shim)
+                                }
+                                RCallee::Foreign { symbol, .. } => {
+                                    interns.str(*symbol).is_some_and(is_raw_dealloc_shim)
+                                }
+                                _ => false,
+                            };
+                        if is_direct_dealloc {
+                            true
+                        } else if let RCallee::Direct { link_name, .. } = callee {
+                            let Some(cname) = interns.str(*link_name) else {
+                                return NonMutatingCastFlow::Escapes;
+                            };
+                            let (Some(Ok(callee_f)), Some(callee_interns), Some(callee_info)) = (
+                                cx.funcs.get(cname),
+                                cx.link_table.get(cname).and_then(|i| i.jir.interns()),
+                                cx.prov_info_map.get(cname),
+                            ) else {
+                                return NonMutatingCastFlow::Escapes;
+                            };
+                            let callee_func: &Func = callee_f.borrow();
+                            let mut flows_to_ret = false;
+                            let mut all_args_ok = true;
+                            for (arg_idx, &arg) in args.iter().enumerate() {
+                                if arg != cur {
+                                    continue;
+                                }
+                                let Some(&param) = callee_func.params().get(arg_idx) else {
+                                    all_args_ok = false;
+                                    break;
+                                };
+                                match classify_non_mutating_dealloc_flow(
+                                    cx,
+                                    callee_func,
+                                    &callee_info.rpo_blocks,
+                                    callee_interns,
+                                    param,
+                                    depth + 1,
+                                ) {
+                                    NonMutatingCastFlow::SinkOnly => {}
+                                    NonMutatingCastFlow::MayReturn => flows_to_ret = true,
+                                    NonMutatingCastFlow::Escapes => {
+                                        all_args_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_args_ok && flows_to_ret {
+                                if let Some(res) = op.result {
+                                    if tracked.insert(res) {
+                                        queue.push_back(res);
+                                    }
+                                }
+                            }
+                            all_args_ok
+                        } else {
+                            false
+                        }
                     }
                     _ => false,
                 };
                 if !ok {
-                    return false;
+                    return NonMutatingCastFlow::Escapes;
                 }
             }
         }
     }
-    true
+    if may_return {
+        NonMutatingCastFlow::MayReturn
+    } else {
+        NonMutatingCastFlow::SinkOnly
+    }
+}
+
+fn cast_result_only_non_mutating_dealloc<F: std::borrow::Borrow<Func>>(
+    cx: &DeallocFlowCx<'_, F>,
+    func: &Func,
+    reached: &[RBlockId],
+    interns: &Interns,
+    start: ValueId,
+) -> bool {
+    classify_non_mutating_dealloc_flow(cx, func, reached, interns, start, 0)
+        == NonMutatingCastFlow::SinkOnly
+}
+
+/// Abstract tracking state for an intra-function mutable/raw view of an isolated ADT field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IsolatedFieldView {
+    None,
+    Single(AdtField),
+    Multi,
+}
+
+impl IsolatedFieldView {
+    fn join(&mut self, other: Self) -> bool {
+        match (*self, other) {
+            (_, Self::None) | (Self::Multi, _) => false,
+            (Self::None, x) => {
+                *self = x;
+                true
+            }
+            (Self::Single(a), Self::Single(b)) if a == b => false,
+            (Self::Single(_), _) => {
+                *self = Self::Multi;
+                true
+            }
+        }
+    }
+
+    const fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
 /// Audits whether every write and integrity constraint on `required_fields` holds across ALL
@@ -1197,7 +1809,7 @@ fn cast_result_only_non_mutating_dealloc(
 /// into every `(adt_def, field_idx)` in `required_fields` (transitively closed over field-to-field
 /// copies) originates exclusively from raw `__rust_alloc*` or compile-time `Const`/static/dangling
 /// pointers, with zero escaping mutable/raw views, transmutes, or type-punning casts.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     clippy::too_many_arguments,
     reason = "whole-program write/alias/cast integrity audit for isolated raw-alloc ADT fields"
@@ -1209,6 +1821,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
     policy: InterceptedOpPolicy,
     prov_info_map: &BTreeMap<JsName, FnProvInfo>,
     val_prov_map: &BTreeMap<JsName, Vec<PtrProv>>,
+    cell_prov_map: &BTreeMap<JsName, Vec<PtrProv>>,
     is_external: &impl Fn(&JsName) -> bool,
 ) -> Result<(), String> {
     let mut required = initial_fields.clone();
@@ -1256,10 +1869,11 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
             let func: &Func = func.borrow();
             let types = &interns.types;
             let val_prov = &val_prov_map[name];
+            let cell_prov = &cell_prov_map[name];
             let caller_ext = is_external(name);
 
             // Track mutable/raw views crossing any required field so we can verify every use.
-            let mut field_views: Vec<Option<AdtField>> = vec![None; func.values.len()];
+            let mut field_views = vec![IsolatedFieldView::None; func.values.len()];
             let mut any_field_views = false;
 
             for &b_id in reached {
@@ -1317,7 +1931,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                 place_crosses_any_adt_field(func, types, root, path, &required)
                             {
                                 if let Some(res) = op.result {
-                                    field_views[res.0 as usize] = Some(af);
+                                    field_views[res.0 as usize] = IsolatedFieldView::Single(af);
                                     any_field_views = true;
                                 }
                             }
@@ -1386,12 +2000,31 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                                         std_crate_ids
                                                             .contains(&b.item().definition.crate_id)
                                                     });
-                                                is_std_def
-                                                    && (item.debug_path.starts_with(
-                                                        "core::ptr::swap_nonoverlapping",
-                                                    ) || name.as_str().starts_with(
-                                                        "core$ptr$swap_nonoverlapping",
-                                                    ))
+                                                let is_swap_path = item.debug_path.starts_with(
+                                                    "core::ptr::swap_nonoverlapping",
+                                                ) || name.as_str().starts_with(
+                                                    "core$ptr$swap_nonoverlapping",
+                                                ) || item.debug_path.starts_with(
+                                                    "core::intrinsics::typed_swap_nonoverlapping",
+                                                ) || name.as_str().starts_with(
+                                                    "core$intrinsics$typed_swap_nonoverlapping",
+                                                );
+                                                let same_mut_ptr_params = func.params().len() >= 2
+                                                    && func
+                                                        .ty(func.params()[0])
+                                                        .zip(func.ty(func.params()[1]))
+                                                        .is_some_and(|(p0, p1)| {
+                                                            is_mut_ptr_or_ref(types, p0)
+                                                                && is_mut_ptr_or_ref(types, p1)
+                                                                && peel_ptr_pointee(types, p0)
+                                                                    .is_some_and(|t0| {
+                                                                        Some(t0)
+                                                                            == peel_ptr_pointee(
+                                                                                types, p1,
+                                                                            )
+                                                                    })
+                                                        });
+                                                is_std_def && is_swap_path && same_mut_ptr_params
                                             }) && value::size_of(types, types.peeled(to_pt))
                                                 == Some(1)
                                                 && !types.is_indirect(types.peeled(to_pt));
@@ -1400,8 +2033,18 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                             && ty_contains_adt_by_value(types, from_pt, def)
                                             && is_mut_ptr_or_ref(types, *from)
                                             && !op.result.is_some_and(|res| {
+                                                let dealloc_cx = DeallocFlowCx {
+                                                    link_table: table,
+                                                    funcs,
+                                                    prov_info_map,
+                                                    policy,
+                                                };
                                                 cast_result_only_non_mutating_dealloc(
-                                                    func, reached, interns, table, policy, res,
+                                                    &dealloc_cx,
+                                                    func,
+                                                    reached,
+                                                    interns,
+                                                    res,
                                                 )
                                             });
                                         if to_hits || from_mut_hits {
@@ -1553,23 +2196,119 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
             }
 
             if any_field_views {
+                let reached_set: BTreeSet<RBlockId> = reached.iter().copied().collect();
+                // Close intra-function `field_views` through `Copy`/`Move`, same-pointee pointer
+                // casts, `[Proj::Deref]` / single-field-wrapper reborrows, and SSA block edges.
+                loop {
+                    let mut fv_changed = false;
+                    for &b_id in reached {
+                        let Some(block) = func.blocks.get(b_id) else {
+                            continue;
+                        };
+                        for op in block.all_ops() {
+                            let Some(res) = op.result else { continue };
+                            let src_opt = match &op.kind {
+                                OpKind::Copy(x) | OpKind::Move(x) => Some(*x),
+                                OpKind::Cast {
+                                    kind:
+                                        CastKind::PtrToPtr
+                                        | CastKind::PointerCoercion
+                                        | CastKind::Subtype,
+                                    v: x,
+                                    from,
+                                    to,
+                                } if peel_ptr_pointee(types, *from)
+                                    .is_some_and(|fp| Some(fp) == peel_ptr_pointee(types, *to)) =>
+                                {
+                                    Some(*x)
+                                }
+                                OpKind::BorrowView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                } if is_same_field_reborrow(func, types, *rv, path) => Some(*rv),
+                                _ => None,
+                            };
+                            if let Some(src) = src_opt {
+                                let fv = field_views[src.0 as usize];
+                                fv_changed |= field_views[res.0 as usize].join(fv);
+                            }
+                        }
+                        for (target, edge_args) in block.term.edges() {
+                            if !reached_set.contains(&target) {
+                                continue;
+                            }
+                            let Some(tblock) = func.blocks.get(target) else {
+                                continue;
+                            };
+                            for (param, arg) in tblock.params.iter().zip(edge_args) {
+                                let fv = field_views[arg.0 as usize];
+                                fv_changed |= field_views[param.0 as usize].join(fv);
+                            }
+                        }
+                    }
+                    if !fv_changed {
+                        break;
+                    }
+                }
+
                 for &b_id in reached {
                     let Some(block) = func.blocks.get(b_id) else {
                         continue;
                     };
-                    for u in block.term.uses() {
-                        if field_views[u.0 as usize].is_some() {
+                    match &block.term {
+                        RTerm::Return(Some(u)) | RTerm::Throw(Some(u))
+                            if field_views[u.0 as usize].is_some() =>
+                        {
                             return Err(format!(
                                 "{name}: mutable/raw view of isolated field escapes term"
                             ));
                         }
+                        RTerm::Switch { scrut, .. } if field_views[scrut.0 as usize].is_some() => {
+                            return Err(format!(
+                                "{name}: mutable/raw view of isolated field escapes term"
+                            ));
+                        }
+                        _ => {}
                     }
                     for op in block.all_ops() {
                         for u in op.kind.uses() {
-                            if field_views[u.0 as usize].is_none() {
+                            if !field_views[u.0 as usize].is_some() {
                                 continue;
                             }
                             match &op.kind {
+                                OpKind::Copy(x) | OpKind::Move(x)
+                                    if *x == u && op.result.is_some() => {}
+                                OpKind::Cast {
+                                    kind:
+                                        CastKind::PtrToPtr
+                                        | CastKind::PointerCoercion
+                                        | CastKind::Subtype,
+                                    v: x,
+                                    from,
+                                    to,
+                                } if *x == u
+                                    && op.result.is_some()
+                                    && peel_ptr_pointee(types, *from).is_some_and(|fp| {
+                                        Some(fp) == peel_ptr_pointee(types, *to)
+                                    }) => {}
+                                OpKind::BorrowView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: Root::Value(rv),
+                                    path,
+                                    ..
+                                } if *rv == u
+                                    && op.result.is_some()
+                                    && is_same_field_reborrow(func, types, *rv, path) => {}
                                 OpKind::Deref(ptr) if *ptr == u => {}
                                 OpKind::Drop {
                                     glue: DropGlue::None,
@@ -1585,6 +2324,86 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
                                         mask,
                                         &format!("{name}: StoreThrough isolated field"),
                                     )?;
+                                }
+                                OpKind::Intrinsic {
+                                    name: iname, args, ..
+                                } if matches!(
+                                    interns.str(*iname),
+                                    Some("read_via_copy" | "volatile_load")
+                                ) && args.first() == Some(&u)
+                                    && !args[1..].contains(&u) => {}
+                                OpKind::Intrinsic {
+                                    name: iname, args, ..
+                                } if interns.str(*iname) == Some("write_via_move")
+                                    && args.len() >= 2
+                                    && args[0] == u
+                                    && args[1] != u =>
+                                {
+                                    let mask = param_writes.entry(name.clone()).or_insert(0);
+                                    check_prov_at_sink(
+                                        &val_prov[args[1].0 as usize],
+                                        false,
+                                        caller_ext,
+                                        &mut required,
+                                        mask,
+                                        &format!("{name}: write_via_move isolated field"),
+                                    )?;
+                                }
+                                OpKind::Intrinsic {
+                                    name: iname, args, ..
+                                } if interns.str(*iname) == Some("typed_swap_nonoverlapping")
+                                    && args.len() >= 2
+                                    && (args[0] == u || args[1] == u)
+                                    && !args[2..].contains(&u) =>
+                                {
+                                    let same_pointee = func
+                                        .ty(args[0])
+                                        .zip(func.ty(args[1]))
+                                        .is_some_and(|(t0, t1)| {
+                                            peel_ptr_pointee(types, t0).is_some_and(|p0| {
+                                                Some(p0) == peel_ptr_pointee(types, t1)
+                                            })
+                                        });
+                                    if !same_pointee {
+                                        return Err(format!(
+                                            "{name}: typed_swap_nonoverlapping pointee mismatch on isolated field"
+                                        ));
+                                    }
+                                    if args[0] != args[1] {
+                                        let other = if args[0] == u { args[1] } else { args[0] };
+                                        let other_prov = match field_views[other.0 as usize] {
+                                            IsolatedFieldView::Single(af) => PtrProv::field(af),
+                                            IsolatedFieldView::Multi => PtrProv::Top,
+                                            IsolatedFieldView::None => {
+                                                if let Some(af) =
+                                                    prov_info.view_field[other.0 as usize]
+                                                {
+                                                    PtrProv::field(af)
+                                                } else if let Some(c) =
+                                                    prov_info.cell_alias[other.0 as usize]
+                                                {
+                                                    cell_prov[c.0 as usize].clone()
+                                                } else if let Some(v) =
+                                                    prov_info.val_alias[other.0 as usize]
+                                                {
+                                                    val_prov[v.0 as usize].clone()
+                                                } else {
+                                                    PtrProv::Top
+                                                }
+                                            }
+                                        };
+                                        let mask = param_writes.entry(name.clone()).or_insert(0);
+                                        check_prov_at_sink(
+                                            &other_prov,
+                                            false,
+                                            caller_ext,
+                                            &mut required,
+                                            mask,
+                                            &format!(
+                                                "{name}: typed_swap_nonoverlapping isolated field"
+                                            ),
+                                        )?;
+                                    }
                                 }
                                 _ => {
                                     return Err(format!(
@@ -1609,7 +2428,7 @@ fn audit_isolated_raw_fields<F: std::borrow::Borrow<Func>>(
 /// `unscale_1_ind` / `retype`).
 ///
 /// 100% fail-closed: any non-isolated raw dealloc/realloc or unverified byte retype disables Tier A.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "cohesive inter-procedural Tier-A isolation verifier"
 )]
@@ -1641,17 +2460,10 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    if eff_non_rc_raw_alloc {
-        return TierAIsolation {
-            non_rc_raw_alloc_reachable: true,
-            byte_buf_retyped_on_tier_a: byte_buf_retyped,
-            debug_reason,
-        };
-    }
-
     // Pre-scan reachable non-RC JIR items for any Tier-A-incompatible byte retype casts.
-    // Fast path: if zero non-RC raw allocs AND zero byte-retype casts exist, Tier A is immediately
-    // sound with zero provenance work.
+    // Fast path: if zero non-RC raw allocs (or dealloc isolation already failed) AND zero
+    // byte-retype casts exist, skip the provenance fixpoint while keeping
+    // `byte_buf_retyped_on_tier_a` accurate for `TypedHeapMode::BlkRegistered`.
     let mut has_any_byte_retype_cast = false;
     for name in &reach.reachable_non_rc_jir {
         let (Some(Ok(func)), Some(interns)) = (
@@ -1682,11 +2494,12 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
         }
     }
 
-    if !reach.raw_alloc_reach.non_rc() && !has_any_byte_retype_cast {
+    if (!reach.raw_alloc_reach.non_rc() || eff_non_rc_raw_alloc) && !has_any_byte_retype_cast {
         return TierAIsolation {
-            non_rc_raw_alloc_reachable: false,
+            non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
             byte_buf_retyped_on_tier_a: byte_buf_retyped,
-            debug_reason: byte_buf_retyped.then(|| "fallback_fn_byte_retype".to_owned()),
+            debug_reason: debug_reason
+                .or_else(|| byte_buf_retyped.then(|| "fallback_fn_byte_retype".to_owned())),
         };
     }
 
@@ -1700,12 +2513,13 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             continue;
         };
         let func: &Func = func.borrow();
-        prov_info_map.insert(name.clone(), FnProvInfo::build(func, &interns.types));
+        prov_info_map.insert(name.clone(), FnProvInfo::build(func, interns));
     }
 
     // Inter-procedural return-provenance least-fixpoint across reachable JIR functions.
     let mut func_ret_prov: BTreeMap<JsName, PtrProv> = BTreeMap::new();
     let mut val_prov_map: BTreeMap<JsName, Vec<PtrProv>> = BTreeMap::new();
+    let mut cell_prov_map: BTreeMap<JsName, Vec<PtrProv>> = BTreeMap::new();
     loop {
         let mut changed = false;
         for (name, prov_info) in &prov_info_map {
@@ -1716,9 +2530,10 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
                 continue;
             };
             let func: &Func = func.borrow();
-            let (vprov, rprov) =
+            let (vprov, cprov, rprov) =
                 compute_func_ptr_prov(func, interns, prov_info, table, policy, &func_ret_prov);
             val_prov_map.insert(name.clone(), vprov);
+            cell_prov_map.insert(name.clone(), cprov);
             let entry = func_ret_prov
                 .entry(name.clone())
                 .or_insert_with(PtrProv::bottom);
@@ -1950,6 +2765,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             policy,
             &prov_info_map,
             &val_prov_map,
+            &cell_prov_map,
             &is_external,
         ) {
             eff_non_rc_raw_alloc = true;
@@ -1964,6 +2780,7 @@ pub(super) fn verify_tier_a_isolation<F: std::borrow::Borrow<Func>>(
             policy,
             &prov_info_map,
             &val_prov_map,
+            &cell_prov_map,
             &is_external,
         ) {
             byte_buf_retyped = true;

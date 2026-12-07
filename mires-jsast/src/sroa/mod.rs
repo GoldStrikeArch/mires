@@ -33,6 +33,7 @@ use crate::jsast::{self, Stmt};
 use rcgjs_object::opts::{EcmaTarget, OptimizerMode, StrRepr};
 
 use self::alias::{forward_stable_aliases_in_place, rewrite_stmt, FreshAllocations};
+use self::analyze::TryCatchOpaqueCache;
 use self::box_sink::sink_boxed_array_inits_in_place;
 use self::pod_slot::scalarize_pod_init_slots_in_place;
 use self::rewrite::split_locals_in_place;
@@ -204,19 +205,38 @@ fn optimize_jir_with_mode(
     }
 
     let mut rewritten = rewrite_stmt(decl);
+    let mut try_cache = TryCatchOpaqueCache::for_decl(&rewritten);
     let mut best = BestState::Initial;
     let mut any_accepted = false;
     for _ in 0..sroa_mode.max_rounds() {
         let mut snapshot = best.snapshot_sink();
-        let pod_changed = scalarize_pod_init_slots_in_place(&mut rewritten, &mut snapshot);
-        let alias_changed = forward_stable_aliases_in_place(
+        let pod_changed =
+            scalarize_pod_init_slots_in_place(&mut rewritten, &mut try_cache, &mut snapshot);
+        if pod_changed {
+            try_cache.invalidate();
+        }
+        let alias_outcome = forward_stable_aliases_in_place(
             &mut rewritten,
             target,
             str_repr,
             sroa_mode.allow_copy_components(),
+            &mut try_cache,
             &mut snapshot,
         );
-        let split_changed = split_locals_in_place(&mut rewritten, true, &mut snapshot);
+        let alias_changed = alias_outcome.changed;
+        if alias_changed {
+            try_cache.invalidate();
+        }
+        let split_changed = if alias_outcome.known_no_split {
+            false
+        } else {
+            let changed =
+                split_locals_in_place(&mut rewritten, true, &mut try_cache, &mut snapshot);
+            if changed {
+                try_cache.invalidate();
+            }
+            changed
+        };
         if !pod_changed && !alias_changed && !split_changed {
             break;
         }
@@ -259,8 +279,12 @@ fn optimize_jir_with_mode(
             }
         }
     }
+    let rolled_back = matches!(best, BestState::SavedBest { .. });
     let mut result = best.finish(rewritten);
-    sink_boxed_array_inits_in_place(&mut result);
+    if rolled_back {
+        try_cache.invalidate();
+    }
+    sink_boxed_array_inits_in_place(&mut result, &mut try_cache);
     // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
     // fresh-literal copies even when no iterative round accepted; report `true` unless the pass
     // ran zero rounds of local splitting AND we only skip post-SROA cleanup when we know neither
@@ -293,24 +317,20 @@ struct SroaCost {
 
 fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
     crate::minify::shorten_locals_for_measurement(&mut decl);
-    jsast::program_to_string_with_str_repr(
-        std::slice::from_ref(&decl),
-        jsast::Style::Compact,
-        target,
-        str_repr,
-    )
-    .len() as u64
+    jsast::decl_compact_len_with_str_repr(&decl, target, str_repr) as u64
+}
+
+pub(super) fn sroa_compact_len_consumed(decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+    if let Some(delta) = crate::minify::shorten_locals_len_delta(&decl, target) {
+        let raw_len = jsast::decl_compact_len_with_str_repr(&decl, target, str_repr) as isize;
+        return (raw_len + delta).max(0) as u64;
+    }
+    sroa_compact_len_owned(decl, target, str_repr)
 }
 
 pub(super) fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
     if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
-        let raw_len = jsast::program_to_string_with_str_repr(
-            std::slice::from_ref(decl),
-            jsast::Style::Compact,
-            target,
-            str_repr,
-        )
-        .len() as isize;
+        let raw_len = jsast::decl_compact_len_with_str_repr(decl, target, str_repr) as isize;
         return (raw_len + delta).max(0) as u64;
     }
     sroa_compact_len_owned(decl.clone(), target, str_repr)

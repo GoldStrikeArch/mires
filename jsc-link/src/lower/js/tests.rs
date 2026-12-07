@@ -526,7 +526,7 @@ fn lower(
     )
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "test helper threads explicit fixture overrides"
 )]
@@ -3674,10 +3674,6 @@ fn unsupported_ops_decline_with_a_class() {
 }
 
 /// Keeps the unused imports honest.
-#[allow(
-    dead_code,
-    reason = "anchor keeping test helper import used across cfg splits"
-)]
 fn _unused(_: BTreeMap<u32, u32>) {}
 
 // -------------------------------------------------------------------------------------------
@@ -3696,7 +3692,7 @@ fn one_fact(
 }
 
 /// Lowers a function with an item index and a vtable index behind it.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "test helper threads explicit fixture overrides"
 )]
@@ -10034,6 +10030,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
 
     let tier_a = crate::analysis::heap::HeapPlan {
         typed_heap_enabled: true,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: false,
@@ -10332,6 +10329,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
 
     let tier_a = crate::analysis::heap::HeapPlan {
         typed_heap_enabled: true,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: false,
@@ -11602,6 +11600,7 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
 
     let clean_heap = crate::analysis::heap::HeapPlan {
         typed_heap_enabled: true,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: false,
@@ -11787,11 +11786,13 @@ fn inline_read_array_window_folds_from_le_bytes_when_clean() {
         "dirty byte_views must keep __rt.read_array while stripping redundant .slice():\n{js_dirty_bv}"
     );
 
-    // Negative 2: `non_rc_raw_alloc_reachable` keeps `__rt.read_array` (and strips `.slice()`).
+    // Clean byte views still inline `read_array` even when `non_rc_raw_alloc_reachable` is true:
+    // `_split_init` requires both byte stores/offsets and a wide cast on the same raw allocation,
+    // which always marks `ByteViewPlan::RawByteDerefs`.
     let js_dirty_heap = lower_case("read_u16_dirty_heap", &f2, &pl2, clean_bv, &dirty_heap);
     assert!(
-        js_dirty_heap.contains("__rt.read_array") && !js_dirty_heap.contains(".slice()"),
-        "raw-alloc heap must keep __rt.read_array while stripping redundant .slice():\n{js_dirty_heap}"
+        !js_dirty_heap.contains("__rt.read_array") && !js_dirty_heap.contains(".slice()"),
+        "clean byte_views with raw-alloc heap should inline read_array:\n{js_dirty_heap}"
     );
 
     // Un-inlined single-write window local `$t0 = { $b, $o, $w: 2 }` also strips `.slice()`.
@@ -11894,6 +11895,7 @@ fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
     // while `HeapPlan::needs_box_tracking` distinguishes untracked ADTs from `boxed_defs`.
     let raw_alloc_heap = crate::analysis::heap::HeapPlan {
         typed_heap_enabled: false,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::Off,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: true,
@@ -12205,6 +12207,7 @@ fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
 
     let raw_alloc_heap = crate::analysis::heap::HeapPlan {
         typed_heap_enabled: false,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::Off,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: true,
@@ -13514,6 +13517,117 @@ fn smi_range_demotion_uses_bitor_zero_for_bounded_loops_and_keeps_ushr_for_unbou
             "x | 0x8000_0000 must keep `>>> 0`:\n{js}"
         );
     }
+}
+
+#[test]
+fn bytes_expr_to_i64_pair_peels_seq_array_and_elides_known_u8_masks() {
+    let mut interns = world();
+    let slice_u8 = TypeId(601);
+    let ref_slice_u8 = TypeId(602);
+    interns.intern_type(TypeDescriptor {
+        id: slice_u8,
+        name: None,
+        kind: TypeKind::Slice(U8),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: slice_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_slice_u8,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: slice_u8,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ref_slice_u8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: Some(PointerForm::FatSlice),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let e = FuncBuilder::ENTRY;
+    let mut b = FuncBuilder::new(item(240), signature(vec![ref_slice_u8], UNIT));
+    let _s = b.param(ref_slice_u8, NO_ORIGIN);
+    b.terminate(e, RTerm::Return(None));
+    let f = b.finish();
+    let plan = plan_of(&f, &[(0, "s")]);
+    let opts = crate::opts::Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+    let mut cx = super::JsCx::with_plans(
+        &f,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        super::ProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            ..super::ProgramPlans::default()
+        },
+    );
+
+    // `($t0 = s.$b, $t1 = s.$o, [$t0[$t1], $t0[$t1 + 1], ..., $t0[$t1 + 7]])`
+    let seq_arr = mires_jsast::jsast::Expr::Seq(vec![
+        jsast::assign(
+            jsast::AssignTarget::ident("$t0"),
+            mires_jsast::ptr::slot_buf(jsast::id("s")),
+        ),
+        jsast::assign(
+            jsast::AssignTarget::ident("$t1"),
+            mires_jsast::ptr::slot_off(jsast::id("s")),
+        ),
+        jsast::array(
+            (0..8)
+                .map(|i| {
+                    let idx = if i == 0 {
+                        jsast::id("$t1")
+                    } else {
+                        jsast::binary(jsast::BinOp::Add, jsast::id("$t1"), jsast::num(i as f64))
+                    };
+                    jsast::index(jsast::id("$t0"), idx)
+                })
+                .collect(),
+        ),
+    ]);
+    let mut stmts = Vec::new();
+    let (lo, hi) = super::i64_pair::bytes_expr_to_i64_pair(&mut cx, &mut stmts, seq_arr);
+    let stmts_js = jsast::program_to_string(&stmts);
+    let lo_js = jsast::expr_to_string(&lo);
+    let hi_js = jsast::expr_to_string(&hi);
+    assert!(
+        stmts_js.contains("$t0 = s.$b;")
+            && stmts_js.contains("$t1 = s.$o;")
+            && !stmts_js.contains('['),
+        "must emit prefix without allocating an 8-element array:\n{stmts_js}"
+    );
+    assert!(
+        !lo_js.contains("& 255") && !hi_js.contains("& 255"),
+        "known &[u8] bytes must omit redundant & 255 masks: lo={lo_js}, hi={hi_js}"
+    );
 }
 
 mod invoke;

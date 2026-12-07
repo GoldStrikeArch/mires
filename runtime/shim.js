@@ -184,7 +184,14 @@ globalThis.__rt.overwrite = (target, value) => {
 // `{ ...obj }`, `Object.assign`, and `assert.deepStrictEqual`. Checking
 // `v.$b[v.$o] === k` on reads avoids `hasOwnProperty` on the hot path while
 // keeping prototype children and stale slots distinct.
+// Symbol property mode for `_boxes` and `_offset0_of`: `false` uses non-enumerable
+// `Object.defineProperty` (invisible to `assert.deepStrictEqual` / `{ ...obj }`);
+// `true` uses direct strict-mode `k[_sym] = v` (~28x faster when no identity-exported
+// aggregate can be boxed). Specialized by `jsc-runtime` under `BoxSymMode::FastDirect`.
+globalThis.__rt._fast_sym = false;
+
 globalThis.__rt._boxes = (() => {
+  "use strict";
   const _sym = Symbol("mires.box");
   const _has = Object.prototype.hasOwnProperty;
   const _desc = { value: undefined, writable: true, configurable: true };
@@ -208,20 +215,29 @@ globalThis.__rt._boxes = (() => {
     },
     set(k, v) {
       if (k === null || (typeof k !== "object" && typeof k !== "function")) return this;
-      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+      if (globalThis.__rt._fast_sym) {
         try {
           k[_sym] = v;
           if (_fb !== null) _fb.delete(k);
           return this;
         } catch (_) {}
-      } else {
-        try {
-          _desc.value = v;
-          Object.defineProperty(k, _sym, _desc);
-          _desc.value = undefined;
-          return this;
-        } catch (_) {
-          _desc.value = undefined;
+      }
+      if (!globalThis.__rt._fast_sym) {
+        if (k[_sym] !== undefined && _has.call(k, _sym)) {
+          try {
+            k[_sym] = v;
+            if (_fb !== null) _fb.delete(k);
+            return this;
+          } catch (_) {}
+        } else {
+          try {
+            _desc.value = v;
+            Object.defineProperty(k, _sym, _desc);
+            _desc.value = undefined;
+            return this;
+          } catch (_) {
+            _desc.value = undefined;
+          }
         }
       }
       if (_fb === null) _fb = new WeakMap();
@@ -381,43 +397,34 @@ globalThis.__rt._bv = null;
 
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
+// Kept tiny so V8 TurboFan inlines the common object-buffer fast path and can
+// escape-analyze the returned `{ $b, $o, $l }` record.
 globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
-    if (b !== null && typeof b === "object") {
-      if (p.$s !== undefined) {
-        if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
-        return { $b: b, $o: p.$o, $l: 0, $s: p.$s };
-      }
-      if (globalThis.__rt._unscale_refuse_of !== null) {
-        const ur = globalThis.__rt._unscale_refuse_of.get(b);
-        if (ur !== undefined) {
-          if (len > 0) {
-            throw __rt.abort_error(new Error(
-              ur.origScale !== undefined
-                ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
-                    "-byte elements, not of " + ur.size + "-byte ones"
-                : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
-                    "-byte elements, so it cannot be cast back to one",
-            ));
-          }
-          return { $b: b, $o: p.$o, $l: 0 };
-        }
-      }
-      if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))) {
-        return globalThis.__rt._bv.slice(p, len, byte);
-      }
-      if (typeof p.$o === "string") {
-        return { $b: globalThis.__rt._field_view(b, p.$o), $o: 0, $l: len };
+    if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
+      if (globalThis.__rt._unscale_refuse_of !== null) return _slice_from_parts_slow(p, len, byte);
+      if (
+        globalThis.__rt._bv !== null &&
+        byte !== undefined &&
+        (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))
+      ) {
+        return _slice_from_parts_slow(p, len, byte);
       }
       return { $b: b, $o: p.$o, $l: len };
     }
-  } else if (p === undefined && len === 0) {
+  }
+  return _slice_from_parts_slow(p, len, byte);
+};
+function _slice_from_parts_slow(p, len, byte) {
+  if (p === undefined && len === 0) {
     return { $b: Object.freeze([]), $o: 0, $l: 0 };
   }
   if (typeof p === "number") {
     if (p > 0 && p < 4096) {
-      if (byte === undefined || globalThis.__rt._bv === null) {
+      if (globalThis.__rt._bv !== null && byte !== undefined) {
+        p = globalThis.__rt._dangling(p);
+      } else {
         let buf = globalThis.__rt._dangling_bufs[p];
         if (buf === undefined) {
           buf = Object.freeze([]);
@@ -427,7 +434,6 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
         }
         return { $b: buf, $o: 0, $l: len };
       }
-      p = globalThis.__rt._dangling(p);
     } else if (len > 0 && globalThis.__rt._live_addrs !== null && p >= 4096) {
       const resolved = globalThis.__rt.resolve_addr(p, byte !== undefined ? 1 : undefined);
       if (typeof resolved === "object" && resolved !== null) p = resolved;
@@ -468,7 +474,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
     return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $l: len };
   }
   return { $b: p.$b, $o: p.$o, $l: len };
-};
+}
 
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
@@ -3557,6 +3563,7 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
 // bundles that never call `note_prefix` still prune `_offset0_of` completely.
 globalThis.__rt._offset0_of = null;
 globalThis.__rt.note_prefix = (obj, chain) => {
+  "use strict";
   if (obj !== null && typeof obj === "object") {
     let store = globalThis.__rt._offset0_of;
     if (store === null) {
@@ -3576,22 +3583,31 @@ globalThis.__rt.note_prefix = (obj, chain) => {
           return undefined;
         },
         set: (k, v) => {
-          const cur = k[_sym];
-          if (cur !== undefined && _has.call(k, _sym)) {
-            if (cur === v && (_fb === null || !_fb.has(k))) return;
+          if (globalThis.__rt._fast_sym) {
             try {
               k[_sym] = v;
               if (_fb !== null) _fb.delete(k);
               return;
             } catch (_) {}
-          } else {
-            try {
-              _desc.value = v;
-              Object.defineProperty(k, _sym, _desc);
-              _desc.value = undefined;
-              return;
-            } catch (_) {
-              _desc.value = undefined;
+          }
+          if (!globalThis.__rt._fast_sym) {
+            const cur = k[_sym];
+            if (cur !== undefined && _has.call(k, _sym)) {
+              if (cur === v && (_fb === null || !_fb.has(k))) return;
+              try {
+                k[_sym] = v;
+                if (_fb !== null) _fb.delete(k);
+                return;
+              } catch (_) {}
+            } else {
+              try {
+                _desc.value = v;
+                Object.defineProperty(k, _sym, _desc);
+                _desc.value = undefined;
+                return;
+              } catch (_) {
+                _desc.value = undefined;
+              }
             }
           }
           if (_fb === null) _fb = new WeakMap();
@@ -5007,13 +5023,25 @@ globalThis.__rt._bv_enable = (() => {
 })();
 
 globalThis.__rt.read_byte = (p, signed) => {
-  if (p.$s === undefined && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
-    const blk = globalThis.__rt._blk_get(p.$b);
-    if (blk === undefined || blk.es === 1) {
-      const v = p.$b[p.$o];
-      if (v !== undefined) return v;
+  if (p.$s === undefined) {
+    const b = p.$b;
+    if (b instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
+      const v = b[p.$o];
+      if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+    } else if (
+      !(_has_retyped && b[globalThis.__rt._retyped] === true) &&
+      !(_has_freed_ta && b[globalThis.__rt._freed] === true)
+    ) {
+      const blk = globalThis.__rt._blocks !== null ? b[globalThis.__rt._blk] : undefined;
+      if (blk === undefined || blk.es === 1) {
+        const v = b[p.$o];
+        if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+      }
     }
   }
+  return _read_byte_slow(p, signed);
+};
+function _read_byte_slow(p, signed) {
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
     if (hit !== undefined) {
@@ -5022,7 +5050,7 @@ globalThis.__rt.read_byte = (p, signed) => {
     }
   }
   return globalThis.__rt._bv_read(p.$b, p.$o, p.$s, !!signed);
-};
+}
 
 globalThis.__rt.write_byte = (p, value) => {
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
@@ -5044,11 +5072,17 @@ globalThis.__rt.write_byte = (p, value) => {
 };
 
 globalThis.__rt.read_byte_at = (buf, off, signed) => {
-  if (buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
-    const blk = globalThis.__rt._blk_get(buf);
+  if (buf instanceof Uint8Array && !_has_retyped && !_has_freed_ta) {
+    const v = buf[off];
+    if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
+  } else if (
+    !(_has_retyped && buf[globalThis.__rt._retyped] === true) &&
+    !(_has_freed_ta && buf[globalThis.__rt._freed] === true)
+  ) {
+    const blk = globalThis.__rt._blocks !== null ? buf[globalThis.__rt._blk] : undefined;
     if (blk === undefined || blk.es === 1) {
       const v = buf[off];
-      if (v !== undefined) return v;
+      if (v !== undefined) return signed ? ((v << 24) >> 24) : v;
     }
   }
   return globalThis.__rt._bv_read(buf, off, undefined, !!signed);
@@ -8421,17 +8455,17 @@ globalThis.__rt._bstr_memo_clear = () => {
 };
 
 // _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
-// 4-slot child ring) and 8-entry short subslice/short-string ring caches outside
+// 4-slot child ring) and 32-slot direct-mapped short-string caches outside
 // `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
 globalThis.__rt._bstr_sub_reset = () => {
   _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
   _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = undefined;
   _bsub_i = 0;
-  _bshort_k0 = _bshort_k1 = _bshort_k2 = _bshort_k3 = "";
-  _bshort_k4 = _bshort_k5 = _bshort_k6 = _bshort_k7 = "";
-  _bshort_v0 = _bshort_v1 = _bshort_v2 = _bshort_v3 = undefined;
-  _bshort_v4 = _bshort_v5 = _bshort_v6 = _bshort_v7 = undefined;
-  _bshort_i = 0;
+  if (_bshort_dirty) {
+    _bshort_k.fill("");
+    _bshort_v.fill(undefined);
+    _bshort_dirty = false;
+  }
   if (globalThis.__rt._bstr_memo.map.size === 0) globalThis.__rt._bsub_prop = null;
 };
 let _bsub_k0 = "";
@@ -8445,44 +8479,16 @@ let _bsub_v3;
 let _bsub_k4 = "";
 let _bsub_v4;
 let _bsub_i = 0;
-let _bshort_k0 = "";
-let _bshort_v0;
-let _bshort_k1 = "";
-let _bshort_v1;
-let _bshort_k2 = "";
-let _bshort_v2;
-let _bshort_k3 = "";
-let _bshort_v3;
-let _bshort_k4 = "";
-let _bshort_v4;
-let _bshort_k5 = "";
-let _bshort_v5;
-let _bshort_k6 = "";
-let _bshort_v6;
-let _bshort_k7 = "";
-let _bshort_v7;
-let _bshort_i = 0;
-function _bshort_set(k, v) {
-  if (_bshort_i === 0) { _bshort_k0 = k; _bshort_v0 = v; }
-  else if (_bshort_i === 1) { _bshort_k1 = k; _bshort_v1 = v; }
-  else if (_bshort_i === 2) { _bshort_k2 = k; _bshort_v2 = v; }
-  else if (_bshort_i === 3) { _bshort_k3 = k; _bshort_v3 = v; }
-  else if (_bshort_i === 4) { _bshort_k4 = k; _bshort_v4 = v; }
-  else if (_bshort_i === 5) { _bshort_k5 = k; _bshort_v5 = v; }
-  else if (_bshort_i === 6) { _bshort_k6 = k; _bshort_v6 = v; }
-  else { _bshort_k7 = k; _bshort_v7 = v; }
-  _bshort_i = (_bshort_i + 1) & 7;
-}
+const _bshort_k = new Array(32).fill("");
+const _bshort_v = new Array(32).fill(undefined);
+let _bshort_dirty = false;
 function _bshort_put(k, v) {
-  if (k === _bshort_k0) { _bshort_v0 = v; return; }
-  if (k === _bshort_k1) { _bshort_v1 = v; return; }
-  if (k === _bshort_k2) { _bshort_v2 = v; return; }
-  if (k === _bshort_k3) { _bshort_v3 = v; return; }
-  if (k === _bshort_k4) { _bshort_v4 = v; return; }
-  if (k === _bshort_k5) { _bshort_v5 = v; return; }
-  if (k === _bshort_k6) { _bshort_v6 = v; return; }
-  if (k === _bshort_k7) { _bshort_v7 = v; return; }
-  _bshort_set(k, v);
+  const n = k.length;
+  if (n === 0) return;
+  const h = (n ^ k.charCodeAt(0) ^ k.charCodeAt(n - 1)) & 31;
+  _bshort_k[h] = k;
+  _bshort_v[h] = v;
+  _bshort_dirty = true;
 }
 function _bsub_set(k, v, child) {
   if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length === _bsub_k0.length)) {
@@ -8514,26 +8520,21 @@ function _bsub_put(k, v, child) {
 // `Uint8Array` of its code units, memoized for the operation like `str_bytes`.
 //
 // Empty strings share `_bstr_empty`; short strings (`1..=64` bytes) hit the
-// dedicated 8-entry `_bshort_*` ring (populated by `bstr_bytes`, `bstr_of`, and
-// `_bstr_sub_propagate`) without evicting longer parent slices in `_bsub_*`.
+// dedicated 32-slot direct-mapped `_bshort_*` cache (populated by `bstr_bytes`,
+// `bstr_of`, and `_bstr_sub_propagate`) without evicting longer parent slices
+// in `_bsub_*`.
 globalThis.__rt.bstr_bytes = (s) => {
   const n = s.length;
   if (n === 0) return _bstr_empty;
   if (n > 64) return _bstr_bytes_long(s, n);
-  if (_bshort_k0 !== "") {
-    if (s === _bshort_k0) return _bshort_v0;
-    if (s === _bshort_k1) return _bshort_v1;
-    if (s === _bshort_k2) return _bshort_v2;
-    if (s === _bshort_k3) return _bshort_v3;
-    if (s === _bshort_k4) return _bshort_v4;
-    if (s === _bshort_k5) return _bshort_v5;
-    if (s === _bshort_k6) return _bshort_v6;
-    if (s === _bshort_k7) return _bshort_v7;
-  }
+  const h = (n ^ s.charCodeAt(0) ^ s.charCodeAt(n - 1)) & 31;
+  if (_bshort_k[h] === s) return _bshort_v[h];
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
   if (record !== undefined) {
-    _bshort_set(s, record);
+    _bshort_k[h] = s;
+    _bshort_v[h] = record;
+    _bshort_dirty = true;
     if (globalThis.__rt._bsub_prop === null) {
       _bsub_clear = globalThis.__rt._bstr_sub_reset;
       globalThis.__rt._bsub_prop = _bstr_sub_propagate;
@@ -8547,13 +8548,17 @@ globalThis.__rt.bstr_bytes = (s) => {
     bytes = new Uint8Array(n);
     for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
   }
-  if (globalThis.__rt._str_memo_tag !== null) bytes[globalThis.__rt._str_memo_tag] = true;
+  if (globalThis.__rt._str_memo_tag !== null) {
+    (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+  }
   record = { $b: bytes, $o: 0, $l: n };
   (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
   _bsrc_k = bytes;
   _bsrc_v = s;
   _bstr_memo_put(memo.map, s, record, n);
-  _bshort_set(s, record);
+  _bshort_k[h] = s;
+  _bshort_v[h] = record;
+  _bshort_dirty = true;
   if (globalThis.__rt._bsub_prop === null) {
     _bsub_clear = globalThis.__rt._bstr_sub_reset;
     globalThis.__rt._bsub_prop = _bstr_sub_propagate;
@@ -8611,17 +8616,12 @@ const _bstr_buf_from =
 
 function _bstr_sub_propagate(s, start, sub) {
   let parent;
-  if (s.length <= 64) {
-    if (_bshort_k0 === "") return;
-    if (s === _bshort_k0) parent = _bshort_v0;
-    else if (s === _bshort_k1) parent = _bshort_v1;
-    else if (s === _bshort_k2) parent = _bshort_v2;
-    else if (s === _bshort_k3) parent = _bshort_v3;
-    else if (s === _bshort_k4) parent = _bshort_v4;
-    else if (s === _bshort_k5) parent = _bshort_v5;
-    else if (s === _bshort_k6) parent = _bshort_v6;
-    else if (s === _bshort_k7) parent = _bshort_v7;
-    else return;
+  const sn = s.length;
+  if (sn <= 64) {
+    if (sn === 0 || !_bshort_dirty) return;
+    const h = (sn ^ s.charCodeAt(0) ^ s.charCodeAt(sn - 1)) & 31;
+    if (_bshort_k[h] !== s) return;
+    parent = _bshort_v[h];
   } else {
     if (_bsub_k0 !== "") {
       if (s === _bsub_k0) parent = _bsub_v0;
@@ -8648,7 +8648,8 @@ function _bstr_sub_propagate(s, start, sub) {
 }
 
 // bstr_bytes_const(s): read-only static byte-string view with bounded memoization
-// (tagged with `_str_memo_tag` so `detach_str_memo` still isolates any `*mut str` cast).
+// (registered in `_str_memo_bufs` when `detach_str_memo` is reachable so `*mut str`
+// casts isolate writes without mutating the `Uint8Array` hidden class).
 globalThis.__rt.bstr_bytes_const = (s) => {
   const n = s.length;
   if (n === 0) return _bconst_empty;
@@ -8663,7 +8664,9 @@ globalThis.__rt.bstr_bytes_const = (s) => {
       bytes = new Uint8Array(n);
       for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
     }
-    if (globalThis.__rt._str_memo_tag !== null) bytes[globalThis.__rt._str_memo_tag] = true;
+    if (globalThis.__rt._str_memo_tag !== null) {
+      (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+    }
     rec = { $b: bytes, $o: 0, $l: n };
     if (_bconst_map === null) _bconst_map = new Map();
     if (_bconst_map.size < 512) _bconst_map.set(s, rec);
@@ -8777,9 +8780,18 @@ globalThis.__rt.bstr_boundary = (text, index) =>
   Number.isInteger(index) && index >= 0 && index <= text.length &&
   (index === text.length || (text.charCodeAt(index) & 0xc0) !== 0x80);
 
-// Set lazily by `bstr_bytes` so `bstr_get*` does not pull `_bstr_memo` or
-// `_bstr_sub_propagate` when a bundle never calls `bstr_bytes`.
+// Set lazily by `bstr_bytes` so `bstr_get*`/`bstr_slice` do not pull `_bstr_memo`
+// or `_bstr_sub_propagate` when a bundle never calls `bstr_bytes`.
 globalThis.__rt._bsub_prop = null;
+
+// bstr_slice(s, start, end): unchecked byte-string slice used when char-boundary
+// checks are statically proven or omitted; propagates parent byte views only for
+// long slices (> 64 bytes) when `_bsub_prop` is active.
+globalThis.__rt.bstr_slice = (s, start, end) => {
+  const sub = s.slice(start, end);
+  if (sub.length > 64 && globalThis.__rt._bsub_prop !== null) globalThis.__rt._bsub_prop(s, start, sub);
+  return sub;
+};
 
 // bstr_get*, shared `str::get` / `&s[a..b]` slice-and-boundary helpers: return
 // the substring when valid, or `undefined` otherwise.

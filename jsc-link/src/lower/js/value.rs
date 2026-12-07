@@ -1,10 +1,6 @@
-//! How Rust values are spelled in JavaScript, answered from the type table: the JS half of v1
-//! `backend/src/value.rs`.
-//!
-//! Every question v1 asked `tcx` here is a stored fact on the [`TypeTable`] (`is_indirect`,
-//! `needs_clone`, `enum_repr`, `int_info`, `peeled`, `field`); what is left is the spelling —
-//! masks, literals, tags, the structural clone — and that is what this module holds. See the
-//! baseline-carrier spec in `rcgjs-object/README.md` for the shapes.
+//! Baseline JavaScript value spellings (masks, literals, tags, structural clones) derived from
+//! [`TypeTable`] facts (`is_indirect`, `needs_clone`, `enum_repr`, `int_info`, `peeled`, `field`).
+//! See `CONTRACT.md` ("JavaScript Value Representation") for canonical shapes.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
@@ -1516,7 +1512,7 @@ pub fn clone_expr_with_policy(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "shared struct/union clone builder parameterized by policy and nested carrier flags"
 )]
@@ -1921,7 +1917,7 @@ fn uniform_shallow_clone_object(src: Expr, union_keys: &[String]) -> Expr {
     jsast::object(entries)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "uniform variant clone helper shares context with clone_enum and clone helper builder"
 )]
@@ -2433,10 +2429,6 @@ pub fn size_of(table: &TypeTable, ty: TypeId) -> Option<u64> {
 }
 
 /// The alignment of `ty` in bytes (a W8 seam: `min_align_of`).
-#[allow(
-    dead_code,
-    reason = "alignment helper exposed for intrinsic lowering tests"
-)]
 pub fn align_of(table: &TypeTable, ty: TypeId) -> Option<u64> {
     table.get(ty)?.layout.align()
 }

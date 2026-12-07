@@ -65,7 +65,10 @@ impl<'a> ProgramIndex<'a> {
     }
 
     /// Whether the index contains no functions.
-    #[allow(dead_code, reason = "standard collection query paired with len()")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "standard collection query paired with len()")
+    )]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -76,9 +79,12 @@ impl<'a> ProgramIndex<'a> {
     }
 
     /// Returns the `(&JsName, &Func)` pair at `idx`.
-    #[allow(
-        dead_code,
-        reason = "shared ProgramIndex entry accessor for whole-program analyses"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared ProgramIndex entry accessor for whole-program analyses"
+        )
     )]
     pub fn get(&self, idx: FuncIdx) -> (&'a JsName, &'a Func) {
         self.entries[idx]
@@ -102,9 +108,12 @@ impl<'a> ProgramIndex<'a> {
     }
 
     /// Iterates over all dense indices `FuncIdx(0)..FuncIdx(len)` in deterministic order.
-    #[allow(
-        dead_code,
-        reason = "shared dense function-index iterator for whole-program analyses"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared dense function-index iterator for whole-program analyses"
+        )
     )]
     pub fn indices(&self) -> impl DoubleEndedIterator<Item = FuncIdx> + ExactSizeIterator {
         (0..self.entries.len()).map(FuncIdx::new)

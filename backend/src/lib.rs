@@ -1,10 +1,11 @@
-//! `rustc_codegen_js` — an out-of-tree rustc codegen backend that lowers monomorphized MIR to
-//! JavaScript.
+//! `rustc_codegen_mires` — an out-of-tree rustc codegen backend that encodes monomorphized MIR
+//! into JIR-S binary objects (`rcgjs-object`) for whole-program linking and JavaScript emission
+//! by `jsc-link`.
 //!
-//! Plug-in mechanics are modeled on `rustc_codegen_cranelift` (`src/lib.rs`): the crate is a
-//! `dylib` exposing `__rustc_codegen_backend`, and `codegen_crate` delegates to
-//! `rustc_codegen_ssa::base::codegen_crate` so rustc drives monomorphization, partitioning and
-//! output-file bookkeeping for us. The "object file" we write is the JavaScript text.
+//! Plug-in mechanics are modeled on `rustc_codegen_cranelift`: the crate is a `dylib` exposing
+//! `__rustc_codegen_backend`, and `codegen_crate` delegates to
+//! `rustc_codegen_ssa::base::codegen_crate` so rustc drives monomorphization, partitioning, and
+//! output-file bookkeeping.
 
 #![feature(rustc_private)]
 
@@ -28,7 +29,7 @@ extern crate rustc_type_ir;
 
 // Linking against rustc_driver prevents duplicating functions and statics that are already part of
 // the host rustc process (cg_clif src/lib.rs:29-31).
-#[allow(
+#[expect(
     unused_extern_crates,
     reason = "links against rustc_driver in the host rustc process"
 )]
@@ -300,7 +301,7 @@ impl CodegenBackend for JsCodegenBackend {
 
 /// Entry point for the hot-plugged backend (`-Zcodegen-backend=<this dylib>`).
 // The single exported symbol rustc loads; the attribute is the only unsafe in the crate.
-#[allow(
+#[expect(
     unsafe_code,
     reason = "rustc loads this unmangled entry point via dlsym"
 )]

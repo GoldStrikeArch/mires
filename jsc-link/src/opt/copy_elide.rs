@@ -853,7 +853,7 @@ struct CopyForwardPlan {
     rewrite_move: bool,
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "copy forwarding analysis takes precomputed use tables and CFG"
 )]

@@ -12,8 +12,9 @@ use super::super::ast_util::is_one_num;
 use super::super::value::{self, is_slot_pointee, size_of};
 use super::super::{match_shim_member, shim_call, JsCx, Res};
 use super::{
-    is_non_object_literal, parse_slot_literal, peel_seq_ref, peel_seq_stmts, prop_access,
-    sequenced_vec, slot_element_unwrapped, unwrap_rt_box, RawPtrExpr, SlotExpr, SlotLiteralKind,
+    is_non_object_literal, parse_slot_literal, peel_seq, peel_seq_ref, peel_seq_stmts, prop_access,
+    sequenced_vec, slot_element_unwrapped, unwrap_offset_cond, unwrap_rt_box, RawPtrExpr, SlotExpr,
+    SlotLiteralKind,
 };
 
 impl<'a> JsCx<'a> {
@@ -54,17 +55,105 @@ impl<'a> JsCx<'a> {
                     width: IntWidth::W8,
                 }) = value::kind(table, table.peeled(pointee))
                 {
-                    let mut args = vec![pointer.into_expr()];
-                    if *signed {
-                        args.push(Expr::Bool(true));
-                    }
-                    return shim_call(ShimHelper::ReadByte, args);
+                    return self.emit_read_byte(pointer.into_expr(), *signed);
                 }
             }
             pointer.into_slot_unchecked().read(self)
         } else {
             pointer.into_expr()
         }
+    }
+
+    /// Emits a byte read through `pointer`, unwrapping zero-offset guards (`i === 0 ? p : { $b, $o, ... }`)
+    /// and synthetic slot object literals directly to `__rt.read_byte_at(buf, off[, true])` (or
+    /// `scale === undefined ? __rt.read_byte_at(buf, off[, true]) : __rt.read_byte(...)` when an
+    /// explicit `$s` field is present) to eliminate per-byte throwaway slot allocations.
+    pub(in super::super) fn emit_read_byte(&mut self, pointer: Expr, signed: bool) -> Expr {
+        let read_byte_at = |buf: Expr, off: Expr| {
+            let mut args = vec![buf, off];
+            if signed {
+                args.push(Expr::Bool(true));
+            }
+            shim_call(ShimHelper::ReadByteAt, args)
+        };
+        let read_byte_slot = |slot: Expr| {
+            let mut args = vec![slot];
+            if signed {
+                args.push(Expr::Bool(true));
+            }
+            shim_call(ShimHelper::ReadByte, args)
+        };
+        let unwrapped = unwrap_offset_cond(pointer);
+        let (prefix, tail) = peel_seq(unwrapped);
+        if let Expr::Object(entries) = &tail {
+            let mut buf: Option<&Expr> = None;
+            let mut off: Option<&Expr> = None;
+            let mut scale: Option<&Expr> = None;
+            let mut valid = true;
+            for (k, v) in entries {
+                match k.as_str() {
+                    ptr::BUF if buf.is_none() => buf = Some(v),
+                    ptr::OFF if off.is_none() => off = Some(v),
+                    ptr::SCALE if scale.is_none() => scale = Some(v),
+                    ptr::BUF | ptr::OFF | ptr::SCALE => {
+                        valid = false;
+                        break;
+                    }
+                    _ => {
+                        if !jsast::is_droppable(v) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if valid {
+                if let (Some(buf), Some(off)) = (buf, off) {
+                    match scale {
+                        None | Some(Expr::Undefined) => {
+                            return sequenced_vec(prefix, read_byte_at(buf.clone(), off.clone()));
+                        }
+                        Some(s)
+                            if self.byte_views.elide_scale_scalar() && jsast::is_droppable(s) =>
+                        {
+                            return sequenced_vec(prefix, read_byte_at(buf.clone(), off.clone()));
+                        }
+                        Some(s)
+                            if super::super::ast_util::is_side_effect_free_expr(buf)
+                                && super::super::ast_util::is_side_effect_free_expr(off)
+                                && super::super::ast_util::is_side_effect_free_expr(s) =>
+                        {
+                            let mut seq = prefix;
+                            let scale_ref = if matches!(s, Expr::Ident(_))
+                                || matches!(s, Expr::Member(obj, _) if matches!(obj.as_ref(), Expr::Ident(_)))
+                            {
+                                s.clone()
+                            } else {
+                                let name = self.alloc_temp();
+                                seq.push(jsast::assign(
+                                    jsast::AssignTarget::ident(name.clone()),
+                                    s.clone(),
+                                ));
+                                jsast::id(name)
+                            };
+                            let fallback_slot = jsast::object_of(vec![
+                                (ptr::BUF, buf.clone()),
+                                (ptr::OFF, off.clone()),
+                                (ptr::SCALE, scale_ref.clone()),
+                            ]);
+                            let cond = jsast::cond(
+                                jsast::binary(BinOp::StrictEq, scale_ref, jsast::undefined()),
+                                read_byte_at(buf.clone(), off.clone()),
+                                read_byte_slot(fallback_slot),
+                            );
+                            return sequenced_vec(seq, cond);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        read_byte_slot(sequenced_vec(prefix, tail))
     }
 
     /// The statements that store `value` through `pointer`, a **raw** pointer to `pointee`
@@ -221,7 +310,7 @@ impl<'a> JsCx<'a> {
                     value::kind(self.table, pointee),
                     Some(TypeKind::Array { .. })
                 ));
-        let put_helper = if heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable {
+        let put_helper = if heap.is_unregistered_typed_heap() && !heap.non_rc_raw_alloc_reachable {
             ShimHelper::PutTracked
         } else {
             ShimHelper::Put
@@ -801,7 +890,6 @@ impl<'a> JsCx<'a> {
             return Some(sequenced_vec(prefix.to_vec(), arr));
         }
         if self.byte_views.raw_byte_derefs()
-            || self.heap().non_rc_raw_alloc_reachable
             || !(1..=8).contains(&length)
             || self.table.is_indirect(element)
         {
@@ -964,10 +1052,6 @@ impl<'a> JsCx<'a> {
     /// lowers inline `__rt.unscale_scalar(src, size, mk, "u16"|"i16"|"u32"|"i32"|"u64"|"i64"[, tfp])`
     /// reads to guarded bitwise LE loads on flat byte buffers before falling back to
     /// [`slot_element_unwrapped`].
-    #[allow(
-        dead_code,
-        reason = "cross-track hook ready for place.rs::read_place; also exercised directly by unit tests"
-    )]
     pub(in super::super) fn slot_element_read_scalar(&mut self, pointer: Expr) -> Expr {
         if self.opts.is_optimized() {
             if let Some(inlined) = self.try_inline_unscale_scalar_read_from_ast(&pointer) {

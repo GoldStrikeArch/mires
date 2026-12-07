@@ -1064,7 +1064,10 @@ fn coalesces_disjoint_switch_locals_while_preserving_overlapping_try_and_entry_l
         },
         _ => panic!("expected FunctionDecl"),
     };
-    assert_eq!(non_rec_count, 230);
+    assert!(
+        non_rec_count <= 2,
+        "expected 230 disjoint locals (>= 64) in non-recursive Speed fn to coalesce to <= 2 slots (got {non_rec_count})"
+    );
 
     let mut mutual = make_giant_mutual();
     coalesce_disjoint_locals_decl(&mut mutual, CoalescePolicy::Speed { is_recursive: true });
@@ -1961,8 +1964,27 @@ fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let
         }
     };
 
-    // Speed mode must NOT touch small non-recursive functions.
+    // Speed mode prunes dead uninitialized `let`s (`dead_tmp`: 7 -> 6) even in small functions,
+    // without coalescing the 6 live locals (< 64 threshold).
     let mut speed_decl = mk_small();
+    assert!(
+        coalesce_disjoint_locals_decl(
+            &mut speed_decl,
+            CoalescePolicy::Speed {
+                is_recursive: false
+            }
+        ),
+        "Speed policy must prune dead uninitialized `let`s even in small functions"
+    );
+    assert_eq!(
+        count_leading_lets(&speed_decl),
+        6,
+        "Speed policy must prune only dead_tmp and leave all 6 live locals (< 64) untouched"
+    );
+    assert!(
+        !jsast::stmt_to_string(&speed_decl).contains("dead_tmp"),
+        "Speed policy must prune dead_tmp"
+    );
     assert!(
         !coalesce_disjoint_locals_decl(
             &mut speed_decl,
@@ -1970,9 +1992,8 @@ fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let
                 is_recursive: false
             }
         ),
-        "Speed policy must skip small functions (< 400 locals)"
+        "second Speed pass on 6 live locals (< 64) with zero dead lets must be a no-op"
     );
-    assert_eq!(count_leading_lets(&speed_decl), 7);
 
     // Size mode coalesces across Bool/Number/String/Object buckets into 2 slots (`lo` & `hi`
     // overlap; the 4 disjoint phases share those 2 slots) and strips `dead_tmp`.
@@ -2050,7 +2071,7 @@ fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let
         "Size policy must coalesce disjoint Bool and Number locals into 1 slot"
     );
 
-    // 3. Single dead uninitialized `let` (1 local total) is pruned under Size, untouched under Speed.
+    // 3. Single dead uninitialized `let` (1 local total) is pruned under BOTH Speed and Size.
     let mk_single_dead = || Stmt::FunctionDecl {
         name: "single_dead".to_owned(),
         params: vec!["x".to_owned()],
@@ -2060,13 +2081,18 @@ fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let
         ],
     };
     let mut speed_single = mk_single_dead();
-    assert!(!coalesce_disjoint_locals_decl(
-        &mut speed_single,
-        CoalescePolicy::Speed {
-            is_recursive: false
-        }
-    ));
-    assert_eq!(count_leading_lets(&speed_single), 1);
+    assert!(
+        coalesce_disjoint_locals_decl(
+            &mut speed_single,
+            CoalescePolicy::Speed {
+                is_recursive: false
+            }
+        ),
+        "Speed policy must prune a single dead uninitialized `let`"
+    );
+    assert_eq!(count_leading_lets(&speed_single), 0);
+    verify_decl(&speed_single, &VerifyConfig::default())
+        .expect("Speed-pruned single-dead function must satisfy verify_ast invariants");
 
     let mut size_single = mk_single_dead();
     assert!(coalesce_disjoint_locals_decl(
@@ -2080,6 +2106,83 @@ fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let
     );
     verify_decl(&size_single, &VerifyConfig::default())
         .expect("pruned single-dead function must satisfy verify_ast invariants");
+
+    // 4. Speed policy boundary at 64 locals: 63 live locals stay uncoalesced, while 64 live
+    //    locals across 2 ValueBuckets (32 Bool + 32 Number) coalesce to 2 slots without merging
+    //    distinct ValueBuckets.
+    let mk_k_two_buckets = |pairs: usize, extra_num: bool| {
+        let mut decls = Vec::new();
+        let mut stmts = Vec::new();
+        for i in 0..pairs {
+            let b_name = format!("b{i}");
+            let n_name = format!("n{i}");
+            decls.push((b_name.clone(), None));
+            decls.push((n_name.clone(), None));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(b_name.as_str()),
+                jsast::binary(BinOp::StrictEq, jsast::id("p"), jsast::num(i as f64)),
+            ));
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id("use_b"),
+                vec![jsast::id(b_name.as_str())],
+            )));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(n_name.as_str()),
+                jsast::binary(BinOp::Sub, jsast::id("p"), jsast::num(i as f64)),
+            ));
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id("use_n"),
+                vec![jsast::id(n_name.as_str())],
+            )));
+        }
+        if extra_num {
+            decls.push(("extra".to_owned(), None));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("extra"),
+                jsast::binary(BinOp::Sub, jsast::id("p"), jsast::num(99.0)),
+            ));
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id("use_n"),
+                vec![jsast::id("extra")],
+            )));
+        }
+        let mut body = vec![Stmt::Lets(decls)];
+        body.extend(stmts);
+        Stmt::FunctionDecl {
+            name: "threshold_64".to_owned(),
+            params: vec!["p".to_owned()],
+            body,
+        }
+    };
+    let mut below_64 = mk_k_two_buckets(31, true); // 63 live locals
+    assert!(
+        !coalesce_disjoint_locals_decl(
+            &mut below_64,
+            CoalescePolicy::Speed {
+                is_recursive: false
+            }
+        ),
+        "Speed policy must not coalesce 63 live locals (< 64)"
+    );
+    assert_eq!(count_leading_lets(&below_64), 63);
+
+    let mut at_64 = mk_k_two_buckets(32, false); // 64 live locals: 32 Bool + 32 Number
+    assert!(
+        coalesce_disjoint_locals_decl(
+            &mut at_64,
+            CoalescePolicy::Speed {
+                is_recursive: false
+            }
+        ),
+        "Speed policy must coalesce >= 64 live locals"
+    );
+    assert_eq!(
+        count_leading_lets(&at_64),
+        2,
+        "Speed policy must coalesce 32 Bool + 32 Number into 2 slots, never merging across ValueBuckets"
+    );
+    verify_decl(&at_64, &VerifyConfig::default())
+        .expect("Speed-coalesced 64-local function must satisfy verify_ast invariants");
 }
 
 #[test]
@@ -2281,4 +2384,800 @@ fn strips_redundant_else_after_terminating_then_and_guards_scope_and_labels() {
     );
     verify_decl(&label_and_switch_guard, &VerifyConfig::default())
         .expect("guarded label/switch AST must satisfy verify_ast invariants");
+}
+
+#[test]
+fn post_opt_elides_dead_source_slices_simplifies_u32_store_ushr_and_folds_zero_offsets() {
+    use super::super::verify_ast::{verify_decl, VerifyConfig};
+
+    let ushr0 = |e: Expr| jsast::binary(BinOp::UShr, e, Expr::Num(0.0));
+
+    // 1. Dead-source `.slice()` elision + `Uint32Array` store `>>> 0` fold + constant-0 offset
+    //    folding (`q = 0` used 10 times in `r[q + 1]..r[q + 10]` + `let q2 = 0` top-level).
+    let mut body = vec![
+        jsast::lets(vec![
+            ("x".to_owned(), None),
+            ("y".to_owned(), None),
+            ("q".to_owned(), None),
+            ("q2".to_owned(), Some(Expr::Num(0.0))),
+            ("acc".to_owned(), Some(Expr::Num(0.0))),
+        ]),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("x"),
+            jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(16.0)]),
+        ),
+        jsast::assign_stmt(jsast::AssignTarget::ident("q"), Expr::Num(0.0)),
+        // `x[q + 0] = (a ^ b) >>> 0;` -> `x[0] = a ^ b;`
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(
+                jsast::id("x"),
+                jsast::binary(BinOp::Add, jsast::id("q"), Expr::Num(0.0)),
+            ),
+            ushr0(jsast::binary(BinOp::BitXor, jsast::id("a"), jsast::id("b"))),
+        ),
+        // `x[q2 + 1] = (a + b) >>> 0;` -> `x[1] = (a + b) | 0;`
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(
+                jsast::id("x"),
+                jsast::binary(BinOp::Add, jsast::id("q2"), Expr::Num(1.0)),
+            ),
+            ushr0(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+        ),
+        // `x[2] = a >>> 0;` -> `x[2] = a;`
+        jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id("x"), Expr::Num(2.0)),
+            ushr0(jsast::id("a")),
+        ),
+    ];
+    // 10 reads of `q` (> old threshold 6) in `r[q + k]`.
+    for k in 1..=10 {
+        body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("acc"),
+            jsast::binary(
+                BinOp::Add,
+                jsast::id("acc"),
+                jsast::index(
+                    jsast::id("r"),
+                    jsast::binary(BinOp::Add, jsast::id("q"), Expr::Num(k as f64)),
+                ),
+            ),
+        ));
+    }
+    body.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident("y"),
+        jsast::method_call(jsast::id("x"), "slice", Vec::new()),
+    ));
+    body.push(Stmt::Return(Some(jsast::array(vec![
+        jsast::id("y"),
+        jsast::id("acc"),
+    ]))));
+
+    let mut pos = Stmt::FunctionDecl {
+        name: "peepholes".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned(), "r".to_owned()],
+        body,
+    };
+    run_speed_post_opts(&mut pos);
+    let printed = jsast::stmt_to_string(&pos);
+    assert!(
+        !printed.contains(".slice()"),
+        "expected dead-source x.slice() elided to x:\n{printed}"
+    );
+    assert!(
+        printed.contains("y = x;"),
+        "expected y = x after dead-source .slice() elision:\n{printed}"
+    );
+    assert!(
+        printed.contains("x[0] = a ^ b;"),
+        "expected i32 expr >>> 0 stripped on Uint32Array store:\n{printed}"
+    );
+    assert!(
+        printed.contains("x[1] = a + b | 0;"),
+        "expected (a + b) >>> 0 simplified to a + b | 0 on Uint32Array store:\n{printed}"
+    );
+    assert!(
+        printed.contains("x[2] = a;"),
+        "expected ident >>> 0 stripped on Uint32Array store:\n{printed}"
+    );
+    assert!(
+        !printed.contains("q + ") && !printed.contains("q2 + ") && printed.contains("r[10]"),
+        "expected q = 0 and let q2 = 0 offset additions folded:\n{printed}"
+    );
+    verify_decl(&pos, &VerifyConfig::default())
+        .expect("peepholed function must satisfy verify_ast invariants");
+
+    // 2. Negative soundness cases:
+    //    - `live_x` read after `live_x.slice()` -> MUST keep `.slice()`.
+    //    - `esc_x` passed to `observe(esc_x)` -> MUST keep `.slice()`.
+    //    - `buf_view = new Uint32Array(ab)` (ArrayBuffer param, not numeric length) -> MUST keep `.slice()`.
+    //    - `obs_res = (u[0] = (a + b) >>> 0)` (observed assignment value) -> MUST keep `>>> 0`.
+    //    - `clamped = new Uint8ClampedArray(4); clamped[0] = (a - b) >>> 0` -> MUST keep `>>> 0`.
+    //    - `flt = new Float64Array(4); flt[0] = (a + b) >>> 0` -> MUST keep `>>> 0`.
+    //    - `p[0] = (a + b) >>> 0` (unknown parameter `p`) -> MUST keep `>>> 0`.
+    let mut neg = Stmt::FunctionDecl {
+        name: "peephole_guards".to_owned(),
+        params: vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "ab".to_owned(),
+            "p".to_owned(),
+        ],
+        body: vec![
+            jsast::lets(vec![
+                ("live_x".to_owned(), None),
+                ("live_y".to_owned(), None),
+                ("esc_x".to_owned(), None),
+                ("esc_y".to_owned(), None),
+                ("buf_view".to_owned(), None),
+                ("buf_copy".to_owned(), None),
+                ("u".to_owned(), None),
+                ("obs_res".to_owned(), None),
+                ("clamped".to_owned(), None),
+                ("flt".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("live_x"),
+                jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("live_y"),
+                jsast::method_call(jsast::id("live_x"), "slice", Vec::new()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("live_x"), Expr::Num(0.0)),
+                Expr::Num(7.0),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("esc_x"),
+                jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(4.0)]),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("observe"), vec![jsast::id("esc_x")])),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("esc_y"),
+                jsast::method_call(jsast::id("esc_x"), "slice", Vec::new()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("buf_view"),
+                jsast::new(jsast::id("Uint32Array"), vec![jsast::id("ab")]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("buf_copy"),
+                jsast::method_call(jsast::id("buf_view"), "slice", Vec::new()),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("u"),
+                jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("obs_res"),
+                jsast::assign(
+                    jsast::AssignTarget::index(jsast::id("u"), Expr::Num(0.0)),
+                    ushr0(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("clamped"),
+                jsast::new(jsast::id("Uint8ClampedArray"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("clamped"), Expr::Num(0.0)),
+                ushr0(jsast::binary(BinOp::Sub, jsast::id("a"), jsast::id("b"))),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("flt"),
+                jsast::new(jsast::id("Float64Array"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("flt"), Expr::Num(0.0)),
+                ushr0(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("p"), Expr::Num(0.0)),
+                ushr0(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("live_y"),
+                jsast::id("esc_y"),
+                jsast::id("buf_copy"),
+                jsast::id("obs_res"),
+                jsast::id("clamped"),
+                jsast::id("flt"),
+            ]))),
+        ],
+    };
+    run_speed_post_opts(&mut neg);
+    let neg_js = jsast::stmt_to_string(&neg);
+    assert_eq!(
+        neg_js.matches(".slice()").count(),
+        3,
+        "live, escaped, and ArrayBuffer-backed .slice() must all be preserved:\n{neg_js}"
+    );
+    assert_eq!(
+        neg_js.matches(">>> 0").count(),
+        4,
+        "observed assign, Uint8ClampedArray, Float64Array, and unknown param must all preserve >>> 0:\n{neg_js}"
+    );
+    verify_decl(&neg, &VerifyConfig::default())
+        .expect("guarded negative peepholes must satisfy verify_ast invariants");
+}
+
+#[test]
+fn straight_line_outliner_uses_shortened_sizes_and_pre_coalesces_disjoint_locals() {
+    use super::super::verify_ast::{verify_decl, VerifyConfig};
+    use rcgjs_object::item::JsName;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let verify_all = |decl: &Stmt, hoisted: &BTreeMap<JsName, Expr>| {
+        let known_globals: BTreeSet<&str> = hoisted.keys().map(JsName::as_str).collect();
+        let cfg = VerifyConfig {
+            known_globals,
+            ..Default::default()
+        };
+        verify_decl(decl, &cfg).expect("outlined parent must satisfy verify_ast");
+        for (name, expr) in hoisted {
+            verify_decl(&jsast::const_(name.as_str(), expr.clone()), &cfg)
+                .expect("outlined helper must satisfy verify_ast");
+        }
+    };
+
+    // 1. Medium function (~18 KB shortened, but > 35 KB with 12-char SSA local names):
+    //    must stay completely unsplit and unmutated!
+    let mk_long_name_kernel = |rounds: usize| -> Stmt {
+        let mut body: Vec<Stmt> = vec![
+            jsast::lets(vec![
+                ("_v1000_state0".to_owned(), None),
+                ("_v1001_state1".to_owned(), None),
+                ("_v1002_state2".to_owned(), None),
+                ("_v1003_state3".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1000_state0"),
+                jsast::binary(BinOp::BitOr, jsast::id("_p0_seed_val"), Expr::Num(0.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1001_state1"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::id("_v1000_state0"),
+                    Expr::Num(0x1357_9bdf as f64),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1002_state2"),
+                jsast::binary(BinOp::Shl, jsast::id("_v1001_state1"), Expr::Num(3.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1003_state3"),
+                jsast::imul(jsast::id("_v1002_state2"), Expr::Num(7.0)),
+            ),
+        ];
+        for r in 0..rounds {
+            let idx = (r & 15) as f64;
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1000_state0"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(
+                            BinOp::BitXor,
+                            jsast::id("_v1000_state0"),
+                            jsast::id("_v1001_state1"),
+                        ),
+                        jsast::index(jsast::id("_p1_data_buf"), Expr::Num(idx)),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1001_state1"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::binary(BinOp::Shl, jsast::id("_v1000_state0"), Expr::Num(5.0)),
+                    jsast::binary(BinOp::UShr, jsast::id("_v1003_state3"), Expr::Num(7.0)),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1002_state2"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("_v1001_state1"),
+                        jsast::id("_v1003_state3"),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("_v1003_state3"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::id("_v1002_state2"),
+                    jsast::id("_v1000_state0"),
+                ),
+            ));
+        }
+        body.push(Stmt::Return(Some(jsast::binary(
+            BinOp::BitXor,
+            jsast::id("_v1000_state0"),
+            jsast::id("_v1003_state3"),
+        ))));
+        Stmt::FunctionDecl {
+            name: "long_ssa_kernel".to_owned(),
+            params: vec!["_p0_seed_val".to_owned(), "_p1_data_buf".to_owned()],
+            body,
+        }
+    };
+
+    let mut medium = mk_long_name_kernel(360);
+    let raw_medium = jsast::stmt_to_string_styled(&medium, jsast::Style::Compact).len();
+    assert!(
+        raw_medium > 35_000,
+        "fixture must exceed 35 KB raw before shortening (got {raw_medium} B)"
+    );
+    let mut hoisted_medium = BTreeMap::new();
+    outline_large_switch_arms(&mut medium, "long_ssa_kernel", &mut hoisted_medium);
+    assert!(
+        hoisted_medium.is_empty(),
+        "~18 KB shortened function with long SSA names must NOT be split (got {} helpers)",
+        hoisted_medium.len()
+    );
+
+    // 2. Large function (~34 KB shortened, > 75 KB raw) must split into 3 chunks (not 6!).
+    let mut large = mk_long_name_kernel(750);
+    let raw_large = jsast::stmt_to_string_styled(&large, jsast::Style::Compact).len();
+    assert!(
+        raw_large > 75_000,
+        "large fixture must exceed 75 KB raw (got {raw_large} B)"
+    );
+    let mut hoisted_large = BTreeMap::new();
+    outline_large_switch_arms(&mut large, "long_ssa_large", &mut hoisted_large);
+    let chunk_count = hoisted_large
+        .keys()
+        .filter(|k| k.as_str().starts_with("$ol_long_ssa_large_"))
+        .count();
+    assert!(
+        (2..=4).contains(&chunk_count),
+        "expected ~34 KB shortened function to split into 2..=4 chunks (got {chunk_count}, raw={raw_large} B)"
+    );
+    verify_all(&large, &hoisted_large);
+
+    // 3. Pre-coalescing: 120 disjoint uninitialized SSA `i32` locals across 600 rounds (> 28 KB
+    //    shortened) must coalesce BEFORE cutting so the module-level `Int32Array` scratch has
+    //    <= 12 slots instead of >= 60, and a dead pre-run `>>> 0` loop counter coalesced into an
+    //    `i32` temp inside the run stays in `Int32Array` without allocating `$ol_v_0`.
+    let n_temps = 120usize;
+    let mut decls: Vec<(String, Option<Expr>)> = vec![
+        ("_loop_cnt".to_owned(), None),
+        ("_acc0".to_owned(), None),
+        ("_acc1".to_owned(), None),
+        ("_acc2".to_owned(), None),
+        ("_acc3".to_owned(), None),
+    ];
+    for t in 0..n_temps {
+        decls.push((format!("_ssa_tmp_{t:03}_lo"), None));
+    }
+    let mut pre_body: Vec<Stmt> = vec![
+        jsast::lets(decls),
+        // Pre-run loop with an unsigned `>>> 0` counter dead after the loop.
+        jsast::assign_stmt(jsast::AssignTarget::ident("_loop_cnt"), Expr::Num(0.0)),
+        Stmt::While(
+            jsast::binary(BinOp::Lt, jsast::id("_loop_cnt"), Expr::Num(16.0)),
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident("_loop_cnt"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, jsast::id("_loop_cnt"), Expr::Num(1.0)),
+                    Expr::Num(0.0),
+                ),
+            )],
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc0"),
+            jsast::binary(BinOp::BitOr, jsast::id("seed"), Expr::Num(0.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc1"),
+            jsast::binary(BinOp::BitXor, jsast::id("_acc0"), Expr::Num(12345.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc2"),
+            jsast::binary(BinOp::Shl, jsast::id("_acc1"), Expr::Num(3.0)),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc3"),
+            jsast::imul(jsast::id("_acc2"), Expr::Num(9.0)),
+        ),
+    ];
+    for r in 0..600usize {
+        let tname = format!("_ssa_tmp_{:03}_lo", r % n_temps);
+        pre_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(&tname),
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::binary(BinOp::BitXor, jsast::id("_acc0"), jsast::id("_acc1")),
+                    jsast::index(jsast::id("buf"), Expr::Num((r & 15) as f64)),
+                ),
+                Expr::Num(0.0),
+            ),
+        ));
+        pre_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc0"),
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::Add, jsast::id(&tname), jsast::id("_acc2")),
+                Expr::Num(0.0),
+            ),
+        ));
+        pre_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc1"),
+            jsast::binary(
+                BinOp::BitXor,
+                jsast::binary(BinOp::Shl, jsast::id("_acc0"), Expr::Num(5.0)),
+                jsast::binary(BinOp::UShr, jsast::id("_acc3"), Expr::Num(7.0)),
+            ),
+        ));
+        pre_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc2"),
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(BinOp::Add, jsast::id("_acc1"), jsast::id("_acc3")),
+                Expr::Num(0.0),
+            ),
+        ));
+        pre_body.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident("_acc3"),
+            jsast::binary(BinOp::BitXor, jsast::id("_acc2"), jsast::id("_acc0")),
+        ));
+    }
+    pre_body.push(Stmt::Return(Some(jsast::binary(
+        BinOp::BitXor,
+        jsast::id("_acc0"),
+        jsast::id("_acc3"),
+    ))));
+    let mut coalesced_fn = Stmt::FunctionDecl {
+        name: "many_disjoint_ssa".to_owned(),
+        params: vec!["seed".to_owned(), "buf".to_owned()],
+        body: pre_body,
+    };
+    let mut hoisted_coal = BTreeMap::new();
+    outline_large_switch_arms(&mut coalesced_fn, "many_disjoint_ssa", &mut hoisted_coal);
+
+    let i32_scratch = hoisted_coal
+        .iter()
+        .find(|(k, _)| k.as_str().starts_with("$ol_i32_"))
+        .expect("expected module-level Int32Array scratch after pre-coalescing");
+    let scratch_len = match i32_scratch.1 {
+        Expr::New(_, args) => match args.as_slice() {
+            [jsast::ArgOrElem::Value(Expr::Num(n))] => *n as usize,
+            other => panic!("unexpected Int32Array args: {other:?}"),
+        },
+        other => panic!("expected `new Int32Array(N)`, got {other:?}"),
+    };
+    assert!(
+        scratch_len <= 12,
+        "pre-coalescing must collapse 120 disjoint SSA locals into <= 12 Int32Array slots (got {scratch_len})"
+    );
+    let parent_js = jsast::stmt_to_string(&coalesced_fn);
+    assert!(
+        !parent_js.contains("new Int32Array") && !parent_js.contains("$ol_v_"),
+        "expected zero per-call allocations in parent:\n{parent_js}"
+    );
+    verify_all(&coalesced_fn, &hoisted_coal);
+}
+
+#[test]
+fn straight_line_outliner_hoists_pure_bigint_math_builtins_and_guards_impure_or_shadowed() {
+    use super::super::verify_ast::{verify_decl, VerifyConfig};
+    use rcgjs_object::item::JsName;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let verify_all = |decl: &Stmt, hoisted: &BTreeMap<JsName, Expr>| {
+        let known_globals: BTreeSet<&str> = hoisted.keys().map(JsName::as_str).collect();
+        let cfg = VerifyConfig {
+            known_globals,
+            ..Default::default()
+        };
+        verify_decl(decl, &cfg).expect("outlined parent must satisfy verify_ast");
+        for (name, expr) in hoisted {
+            verify_decl(&jsast::const_(name.as_str(), expr.clone()), &cfg)
+                .expect("outlined helper must satisfy verify_ast");
+        }
+    };
+
+    let bigint_as_n = |method: &str, bits: f64, val: Expr| {
+        jsast::call(
+            jsast::member(jsast::id("BigInt"), method),
+            vec![Expr::Num(bits), val],
+        )
+    };
+    let num_as_n = |method: &str, bits: f64, val: Expr| {
+        jsast::call(jsast::id("Number"), vec![bigint_as_n(method, bits, val)])
+    };
+
+    #[derive(Clone, Copy)]
+    enum Variant {
+        PureBuiltins,
+        ImpureNumberObj,
+        ImpureBigIntObj,
+        ShadowedBigInt,
+    }
+
+    let build = |variant: Variant| -> Stmt {
+        let mut decls = vec![
+            ("d".to_owned(), None),
+            ("lo".to_owned(), None),
+            ("hi".to_owned(), None),
+            ("s2".to_owned(), None),
+            ("s3".to_owned(), None),
+            ("u32_v".to_owned(), None),
+            ("big_tmp".to_owned(), None),
+        ];
+        if matches!(variant, Variant::ShadowedBigInt) {
+            decls.push(("BigInt".to_owned(), None));
+        }
+        let mut body: Vec<Stmt> = vec![
+            jsast::lets(decls),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("d"),
+                jsast::index(jsast::id("state"), Expr::Num(0.0)),
+            ),
+            // `Number(BigInt.asIntN(32, d))` -> strictly signed `i32` (unless `BigInt` shadowed).
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("lo"),
+                num_as_n("asIntN", 32.0, jsast::id("d")),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("hi"),
+                num_as_n(
+                    "asIntN",
+                    32.0,
+                    jsast::binary(BinOp::Shr, jsast::id("d"), Expr::BigInt("32".to_owned())),
+                ),
+            ),
+            // `Number(BigInt.asUintN(32, d))` -> unsigned u32, MUST NOT enter `Int32Array`!
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("u32_v"),
+                num_as_n("asUintN", 32.0, jsast::id("d")),
+            ),
+            // `d >> 32n` -> BigInt, MUST NOT enter `Int32Array`!
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("big_tmp"),
+                jsast::binary(BinOp::Shr, jsast::id("d"), Expr::BigInt("32".to_owned())),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("s2"),
+                jsast::call(
+                    jsast::member(jsast::id("Math"), "clz32"),
+                    vec![jsast::id("lo")],
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("s3"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::call(
+                        jsast::member(jsast::id("Math"), "trunc"),
+                        vec![jsast::call(
+                            jsast::member(jsast::id("Math"), "sqrt"),
+                            vec![jsast::call(
+                                jsast::member(jsast::id("Math"), "abs"),
+                                vec![jsast::id("hi")],
+                            )],
+                        )],
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ),
+        ];
+
+        for r in 0..460usize {
+            let idx = (r & 7) as f64;
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("lo"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(BinOp::BitXor, jsast::id("lo"), jsast::id("hi")),
+                        jsast::imul(jsast::id("s2"), Expr::Num((r as f64) + 3.0)),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("hi"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::binary(BinOp::Shl, jsast::id("lo"), Expr::Num(5.0)),
+                    jsast::binary(BinOp::UShr, jsast::id("s3"), Expr::Num(7.0)),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("s2"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::id("hi"),
+                        jsast::index(jsast::id("buf"), Expr::Num(idx)),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident("s3"),
+                jsast::binary(BinOp::BitXor, jsast::id("s2"), jsast::id("lo")),
+            ));
+            if r == 230 {
+                match variant {
+                    Variant::PureBuiltins | Variant::ShadowedBigInt => {
+                        body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident("s3"),
+                            jsast::binary(
+                                BinOp::BitOr,
+                                jsast::call(
+                                    jsast::member(jsast::id("Math"), "min"),
+                                    vec![
+                                        jsast::call(
+                                            jsast::member(jsast::id("Math"), "floor"),
+                                            vec![jsast::id("lo")],
+                                        ),
+                                        jsast::call(
+                                            jsast::member(jsast::id("Math"), "ceil"),
+                                            vec![jsast::id("hi")],
+                                        ),
+                                    ],
+                                ),
+                                Expr::Num(0.0),
+                            ),
+                        ));
+                    }
+                    Variant::ImpureNumberObj => {
+                        body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident("s3"),
+                            jsast::binary(
+                                BinOp::BitOr,
+                                jsast::call(jsast::id("Number"), vec![jsast::id("obj")]),
+                                Expr::Num(0.0),
+                            ),
+                        ));
+                    }
+                    Variant::ImpureBigIntObj => {
+                        body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident("big_tmp"),
+                            jsast::call(jsast::id("BigInt"), vec![jsast::id("obj")]),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Pack final `(hi, lo)` back into `state[0]` using `BigInt(expr >>> 0) << 32n | BigInt(lo >>> 0)`
+        // (matching SHA-512's compress_block epilogue).
+        let packed = jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::Shl,
+                jsast::call(
+                    jsast::id("BigInt"),
+                    vec![jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Add, jsast::id("hi"), jsast::id("s2")),
+                        Expr::Num(0.0),
+                    )],
+                ),
+                Expr::BigInt("32".to_owned()),
+            ),
+            jsast::call(
+                jsast::id("BigInt"),
+                vec![jsast::binary(BinOp::UShr, jsast::id("lo"), Expr::Num(0.0))],
+            ),
+        );
+        body.push(jsast::assign_stmt(
+            jsast::AssignTarget::index(jsast::id("state"), Expr::Num(0.0)),
+            packed,
+        ));
+        body.push(Stmt::Return(Some(jsast::array(vec![
+            jsast::id("lo"),
+            jsast::id("hi"),
+            jsast::id("u32_v"),
+            jsast::id("big_tmp"),
+        ]))));
+
+        Stmt::FunctionDecl {
+            name: "sha512_like".to_owned(),
+            params: vec!["state".to_owned(), "buf".to_owned(), "obj".to_owned()],
+            body,
+        }
+    };
+
+    // 1. Positive: pure `BigInt.asIntN` / `Number(BigInt.asIntN(32, ...))` / `BigInt(expr >>> 0)`
+    //    / `Math.*` hoists module-level `$ol_i32_*` with zero per-call allocation, classifies `lo`
+    //    and `hi` as strict signed `i32`, and keeps `u32_v` (`asUintN(32, ...)`) and `big_tmp`
+    //    (`d >> 32n`) OUT of `Int32Array`!
+    let mut pure = build(Variant::PureBuiltins);
+    let mut hoisted_pure = BTreeMap::new();
+    outline_large_switch_arms(&mut pure, "sha512_pure", &mut hoisted_pure);
+    let i32_global = hoisted_pure
+        .keys()
+        .find(|k| k.as_str().starts_with("$ol_i32_"))
+        .expect(
+            "pure BigInt.asIntN / Number / BigInt / Math run must hoist module-level Int32Array",
+        )
+        .as_str()
+        .to_owned();
+    let pure_parent = jsast::stmt_to_string(&pure);
+    assert!(
+        !pure_parent.contains("new Int32Array"),
+        "pure builtin run must have zero per-call Int32Array allocation:\n{pure_parent}"
+    );
+    let helpers_js: String = hoisted_pure
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("$ol_sha512_pure_"))
+        .map(|(_, e)| jsast::expr_to_string(e))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        helpers_js.contains(&format!("{i32_global}["))
+            && (helpers_js.contains("= lo;") || helpers_js.contains("lo ="))
+            && (helpers_js.contains("= hi;") || helpers_js.contains("hi =")),
+        "Number(BigInt.asIntN(32, ...)) vars `lo`/`hi` must transport via {i32_global}:\n{helpers_js}"
+    );
+    for bad_var in ["u32_v", "big_tmp"] {
+        assert!(
+            !helpers_js
+                .lines()
+                .any(|line| line.contains(&i32_global) && line.contains(bad_var)),
+            "`{bad_var}` must NEVER round-trip through Int32Array `{i32_global}`:\n{helpers_js}"
+        );
+    }
+    verify_all(&pure, &hoisted_pure);
+
+    // 2. Negative A: `Number(obj)` (could invoke `obj.valueOf`) MUST stay function-local!
+    let mut imp_num = build(Variant::ImpureNumberObj);
+    let mut hoisted_num = BTreeMap::new();
+    outline_large_switch_arms(&mut imp_num, "sha512_imp_num", &mut hoisted_num);
+    assert!(
+        !hoisted_num
+            .keys()
+            .any(|k| k.as_str().starts_with("$ol_i32_")),
+        "Number(obj) may call valueOf and must NOT hoist module-level Int32Array"
+    );
+    assert!(
+        jsast::stmt_to_string(&imp_num).contains("const $ol_s_0 = new Int32Array("),
+        "Number(obj) run must use function-local Int32Array"
+    );
+    verify_all(&imp_num, &hoisted_num);
+
+    // 3. Negative B: `BigInt(obj)` (could invoke `obj.valueOf`) MUST stay function-local!
+    let mut imp_bi = build(Variant::ImpureBigIntObj);
+    let mut hoisted_bi = BTreeMap::new();
+    outline_large_switch_arms(&mut imp_bi, "sha512_imp_bi", &mut hoisted_bi);
+    assert!(
+        !hoisted_bi
+            .keys()
+            .any(|k| k.as_str().starts_with("$ol_i32_")),
+        "BigInt(obj) may call valueOf and must NOT hoist module-level Int32Array"
+    );
+    assert!(
+        jsast::stmt_to_string(&imp_bi).contains("const $ol_s_0 = new Int32Array("),
+        "BigInt(obj) run must use function-local Int32Array"
+    );
+    verify_all(&imp_bi, &hoisted_bi);
+
+    // 4. Negative C: shadowed `let BigInt;` MUST stay function-local!
+    let mut shad_bi = build(Variant::ShadowedBigInt);
+    let mut hoisted_shad = BTreeMap::new();
+    outline_large_switch_arms(&mut shad_bi, "sha512_shad_bi", &mut hoisted_shad);
+    assert!(
+        !hoisted_shad
+            .keys()
+            .any(|k| k.as_str().starts_with("$ol_i32_")),
+        "shadowed BigInt local must NOT hoist module-level Int32Array"
+    );
+    verify_all(&shad_bi, &hoisted_shad);
 }

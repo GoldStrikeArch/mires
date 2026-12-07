@@ -19,7 +19,9 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 # Every `unsafe` block must carry an explicit `// SAFETY:` justification.
 undocumented_unsafe_blocks = "deny"
-# Every lint suppression (`#[allow(...)]`) must explain why it is needed.
+# Prefer `#[expect(..., reason = "...")]` over `#[allow(...)]` so stale
+# suppressions fail CI automatically.
+allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 # Keep functions focused and prefer sum types / context structs over bool bags
 # (thresholds configured in `clippy.toml`).

@@ -110,6 +110,16 @@ impl FuncUseIndex {
     }
 }
 
+fn ty_needs_i64_analysis(table: &TypeTable, ty: rcgjs_object::jir::types::TypeId) -> bool {
+    if is_i64(table, ty) || super::null_niche_i64_info(table, ty).is_some() {
+        return true;
+    }
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Array { element, .. }) if is_i64(table, *element)
+    )
+}
+
 /// Runs the four typed `i64`/`u64` SSA analyses in dependency order:
 /// 1. Non-escaping `[u64; N]` / `[i64; N]` array scalarization,
 /// 2. 64-bit `NullNiche` enum `(lo, hi)` pair scalarization (`Option<NonZero<u64|i64>>`),
@@ -124,6 +134,18 @@ pub(in super::super) fn analyze_i64_function(
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
 ) -> I64FuncAnalysis {
+    if carried_pairs.is_empty()
+        && !func
+            .values
+            .iter()
+            .any(|v| ty_needs_i64_analysis(table, v.ty))
+        && !func
+            .cells
+            .iter()
+            .any(|c| ty_needs_i64_analysis(table, c.ty))
+    {
+        return I64FuncAnalysis::default();
+    }
     let uses = FuncUseIndex::build(func);
     let pair_arrays = analyze_pair_arrays(func, plan, table, defs, &uses);
     let null_niche_i64 = compute_null_niche_i64(func, plan, table, defs, &uses, &pair_arrays);

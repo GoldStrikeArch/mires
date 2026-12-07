@@ -380,10 +380,10 @@ impl JsCx<'_> {
             }
         }
 
-        // Tier A typed managed heap (`opts.is_optimized() && Default allocator && !byte_views`): lower
-        // `Global` `RawVec`/`Box`/`BTreeMap`/`Rc` allocation hooks directly to zero-WeakMap
-        // TypedArrays / plain Arrays and no-op deallocations.
-        if operation.is_typed_heap() && self.heap().typed_heap_enabled {
+        // Tier A typed managed heap (`Unregistered` or `BlkRegistered`): lower `Global`
+        // `RawVec`/`Box`/`BTreeMap`/`Rc` allocation hooks directly to TypedArrays / plain Arrays
+        // (`_blk`-registered whenever `BlkRegistered` is active) and no-op/checked deallocations.
+        if operation.is_typed_heap() && self.heap().has_typed_heap() {
             if let Some(lowered) = self.lower_typed_heap_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
@@ -454,11 +454,12 @@ impl JsCx<'_> {
                 self.expr_of(*arg)?
             };
             if slice_positions.contains(&position) {
-                // `member` folds these reads through an inline `{buf,off,len}` literal. A chain
-                // of private slice-lane calls therefore never creates the fat-pointer object;
-                // canonical or indirect calls do not consult the physical signature.
+                // `reread` preserves inline `{ $b, $o, $l }` literals with zero temp when each
+                // extracted property is duplicable while materializing calls/impure expressions
+                // once before reading `$b`, `$o`, `$l` (preventing 3x call evaluation).
+                let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF, ptr::LEN]);
                 arguments.extend([
-                    ptr::slot_buf(value.clone()),
+                    sequenced(setup, ptr::slot_buf(value.clone())),
                     ptr::slot_off(value.clone()),
                     ptr::slot_len(value),
                 ]);

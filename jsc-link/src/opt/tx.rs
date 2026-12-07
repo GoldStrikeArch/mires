@@ -9,7 +9,7 @@ use super::witness;
 
 /// Reason a transactional per-function rewrite attempt rolled back.
 #[derive(Debug)]
-#[allow(
+#[expect(
     dead_code,
     reason = "VerifyError payload is preserved for diagnostics and callers inspecting rollback causes"
 )]
@@ -22,10 +22,6 @@ pub(crate) enum RollbackReason {
 
 /// Outcome of a transactional per-function rewrite attempt.
 #[derive(Debug)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Committed is the dominant short-lived return variant; avoiding Box eliminates a heap allocation per rewritten function"
-)]
 pub(crate) enum TxOutcome<T, S = AnyStage> {
     /// The mutation closure (or read-only planner) made no changes; the original function is
     /// untouched.

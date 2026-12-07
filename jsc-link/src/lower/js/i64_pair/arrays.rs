@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use mires_jir_ssa::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use rcgjs_object::index_vec::IndexVec;
-use rcgjs_object::jir::semantic::{ConstTree, DropGlue};
+use rcgjs_object::jir::semantic::{CastKind, ConstTree, DropGlue};
 use rcgjs_object::jir::types::{FieldKey, TypeId, TypeKind, TypeTable};
 
 use crate::lower::plan::Plan;
@@ -355,6 +355,11 @@ impl PairArrayWorklist {
                             root: Root::Cell(c),
                             path,
                             ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
                         } if *c == cell => {
                             self.record_borrow(cx, op.result?, path)?;
                         }
@@ -387,6 +392,11 @@ impl PairArrayWorklist {
                         glue: DropGlue::None,
                     } if *r == w && path.is_empty() => {}
                     OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
                         root: Root::Value(r),
                         path,
                         ..
@@ -431,11 +441,38 @@ impl PairArrayWorklist {
                         root: Root::Value(r),
                         path,
                         ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
                     } if *r == p => {
                         let (Proj::Deref, rest) = path.split_first()? else {
                             return None;
                         };
                         self.record_borrow(cx, op.result?, rest)?;
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: src,
+                        to,
+                        ..
+                    } if *src == p => {
+                        let to_pointee = value::pointee_of(cx.table, cx.table.peeled(*to))?;
+                        let (_, to_len, _) =
+                            pair_array_ty_info(cx.table, cx.table.peeled(to_pointee))?;
+                        if to_len != self.len {
+                            return None;
+                        }
+                        let res = op.result?;
+                        if cx.plan.physical_slots.contains(&res)
+                            || cx.plan.physical_slices.contains(&res)
+                        {
+                            return None;
+                        }
+                        if self.whole_ptrs.insert(res) {
+                            self.q_whole_ptrs.push(res);
+                        }
                     }
                     _ => return None,
                 }
@@ -479,6 +516,11 @@ impl PairArrayWorklist {
                         root: Root::Value(r),
                         path,
                         ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(r),
+                        path,
+                        ..
                     } if *r == ep => {
                         let (Proj::Deref, rest) = path.split_first()? else {
                             return None;
@@ -494,8 +536,31 @@ impl PairArrayWorklist {
                         {
                             return None;
                         }
-                        self.elem_ptrs.insert(res, next_origin);
-                        self.q_elem_ptrs.push(res);
+                        if self.elem_ptrs.insert(res, next_origin).is_none() {
+                            self.q_elem_ptrs.push(res);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                        v: src,
+                        to,
+                        ..
+                    } if *src == ep => {
+                        let to_pointee = value::pointee_of(cx.table, cx.table.peeled(*to))?;
+                        if cx.table.crosses_transparent_union(to_pointee)
+                            || !is_i64(cx.table, to_pointee)
+                        {
+                            return None;
+                        }
+                        let res = op.result?;
+                        if cx.plan.physical_slots.contains(&res)
+                            || cx.plan.physical_slices.contains(&res)
+                        {
+                            return None;
+                        }
+                        if self.elem_ptrs.insert(res, next_origin).is_none() {
+                            self.q_elem_ptrs.push(res);
+                        }
                     }
                     OpKind::Deref(ptr) if *ptr == ep => {
                         if !is_i64(cx.table, cx.func.values[op.result?].ty) {

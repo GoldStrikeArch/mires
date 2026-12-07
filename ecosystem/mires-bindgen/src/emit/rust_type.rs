@@ -1,0 +1,305 @@
+//! Intermediate Rust type representation and `mires-web` DOM type mappings.
+
+use std::fmt;
+
+/// Syntactic context in which a TypeScript type is being mapped to a Rust type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TypePos {
+    /// Function, method, or setter parameter (`&str` allowed).
+    Param,
+    /// Function, method, or getter return (`JsString`, `()` for void, `Option<T>` sets `nullable`).
+    Return,
+    /// `#[js_interface]` struct field (`JsString`, no `&str`, no `()`).
+    Field,
+    /// Type argument inside `JsArray<T>`, `TypedPromise<T>`, or user generics (`JsString`, no `&str`).
+    GenericArg,
+    /// Argument inside `JsFn<(Args...), Ret>` (must be a `HostValue`; nullable degrades to `JsValue`).
+    FnArg,
+    /// Return type inside `JsFn<(Args...), Ret>` (`()` for void; nullable degrades to `JsValue`).
+    FnReturn,
+}
+
+/// Built-in non-generic host types imported from `mires::prelude` (or `mires::JsUint8Array`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MiresBuiltin {
+    JsValue,
+    JsString,
+    JsObject,
+    JsUint8Array,
+    Promise,
+}
+
+impl MiresBuiltin {
+    pub(super) fn ident(self) -> &'static str {
+        match self {
+            Self::JsValue => "JsValue",
+            Self::JsString => "JsString",
+            Self::JsObject => "JsObject",
+            Self::JsUint8Array => "JsUint8Array",
+            Self::Promise => "Promise",
+        }
+    }
+}
+
+/// Rust primitive scalar types produced by `.d.ts` lowering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RustPrimitive {
+    F64,
+    Bool,
+    I64,
+}
+
+impl RustPrimitive {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::F64 => "f64",
+            Self::Bool => "bool",
+            Self::I64 => "i64",
+        }
+    }
+}
+
+/// Typed Rust type IR constructed during `.d.ts` → Rust lowering and rendered at emission time.
+///
+/// Replaces stringly-typed prefix/suffix matching (`Option<`, `JsArray<`, `TypedPromise<`, `()`)
+/// and raw byte-scanning identifier checks with exact structural queries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RustType {
+    /// `()`
+    Unit,
+    /// `Self`
+    SelfTy,
+    /// `&str`
+    StrRef,
+    /// `&[T]` (variadic rest parameter)
+    SliceRef(Box<RustType>),
+    /// Rust primitive scalar (`f64`, `bool`, `i64`).
+    Primitive(RustPrimitive),
+    /// Non-generic `mires` host type (`JsValue`, `JsString`, `JsObject`, `JsUint8Array`, `Promise`).
+    Mires(MiresBuiltin),
+    /// `Option<T>` (or `::core::option::Option<T>` when `Option` is shadowed).
+    Option(Box<RustType>),
+    /// `JsArray<T>` (or `::mires::JsArray<T>` when `JsArray` is shadowed).
+    JsArray(Box<RustType>),
+    /// `TypedPromise<T>` (or `::mires::TypedPromise<T>` when `TypedPromise` is shadowed).
+    TypedPromise(Box<RustType>),
+    /// `JsFn<(Args...), Ret>` (or `::mires::JsFn<...>` when `JsFn` is shadowed).
+    JsFn {
+        args: Vec<RustType>,
+        ret: Box<RustType>,
+    },
+    /// User-defined or `mires_web::*` named type path with optional generic arguments.
+    Named { path: String, args: Vec<RustType> },
+    /// Active generic type parameter in scope (e.g. `T`, `TData`).
+    GenericParam(String),
+}
+
+impl RustType {
+    pub(super) fn js_value() -> Self {
+        Self::Mires(MiresBuiltin::JsValue)
+    }
+
+    pub(super) fn js_string() -> Self {
+        Self::Mires(MiresBuiltin::JsString)
+    }
+
+    pub(super) fn js_object() -> Self {
+        Self::Mires(MiresBuiltin::JsObject)
+    }
+
+    pub(super) fn js_uint8_array() -> Self {
+        Self::Mires(MiresBuiltin::JsUint8Array)
+    }
+
+    pub(super) fn promise() -> Self {
+        Self::Mires(MiresBuiltin::Promise)
+    }
+
+    pub(super) fn is_unit(&self) -> bool {
+        matches!(self, Self::Unit)
+    }
+
+    pub(super) fn is_option(&self) -> bool {
+        matches!(self, Self::Option(_))
+    }
+
+    pub(super) fn is_js_array(&self) -> bool {
+        matches!(self, Self::JsArray(_))
+    }
+
+    pub(super) fn is_typed_promise(&self) -> bool {
+        matches!(self, Self::TypedPromise(_))
+    }
+
+    pub(super) fn is_named(&self, expected: &str) -> bool {
+        matches!(self, Self::Named { path, .. } if path == expected)
+    }
+
+    /// Exact structural check for whether generic type parameter `param` appears anywhere inside
+    /// this type (never falsely matching type names or path segments).
+    pub(super) fn mentions_param(&self, param: &str) -> bool {
+        match self {
+            Self::Unit | Self::SelfTy | Self::StrRef | Self::Primitive(_) | Self::Mires(_) => false,
+            Self::GenericParam(name) => name == param,
+            Self::SliceRef(inner)
+            | Self::Option(inner)
+            | Self::JsArray(inner)
+            | Self::TypedPromise(inner) => inner.mentions_param(param),
+            Self::JsFn { args, ret } => {
+                args.iter().any(|a| a.mentions_param(param)) || ret.mentions_param(param)
+            }
+            Self::Named { args, .. } => args.iter().any(|a| a.mentions_param(param)),
+        }
+    }
+
+    pub(super) fn non_unit_or_js_value(self) -> Self {
+        if self.is_unit() {
+            Self::js_value()
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn option_wrap(self) -> Self {
+        if self.is_option() {
+            return self;
+        }
+        Self::Option(Box::new(self.non_unit_or_js_value()))
+    }
+
+    /// Renders this Rust type into valid Rust source, qualifying prelude / `mires` types when
+    /// `is_shadowed(ident)` reports a colliding local type name in the active scope.
+    pub(super) fn render(&self, is_shadowed: &impl Fn(&str) -> bool) -> String {
+        let mut out = String::new();
+        self.write_rendered(&mut out, is_shadowed);
+        out
+    }
+
+    pub(super) fn write_rendered(&self, out: &mut String, is_shadowed: &impl Fn(&str) -> bool) {
+        match self {
+            Self::Unit => out.push_str("()"),
+            Self::SelfTy => out.push_str("Self"),
+            Self::StrRef => out.push_str("&str"),
+            Self::SliceRef(elem) => {
+                out.push_str("&[");
+                elem.write_rendered(out, is_shadowed);
+                out.push(']');
+            }
+            Self::Primitive(prim) => out.push_str(prim.as_str()),
+            Self::Mires(builtin) => {
+                let ident = builtin.ident();
+                if is_shadowed(ident) {
+                    out.push_str("::mires::");
+                }
+                out.push_str(ident);
+            }
+            Self::Option(inner) => {
+                if is_shadowed("Option") {
+                    out.push_str("::core::option::Option<");
+                } else {
+                    out.push_str("Option<");
+                }
+                inner.write_rendered(out, is_shadowed);
+                out.push('>');
+            }
+            Self::JsArray(elem) => {
+                if is_shadowed("JsArray") {
+                    out.push_str("::mires::JsArray<");
+                } else {
+                    out.push_str("JsArray<");
+                }
+                elem.write_rendered(out, is_shadowed);
+                out.push('>');
+            }
+            Self::TypedPromise(inner) => {
+                if is_shadowed("TypedPromise") {
+                    out.push_str("::mires::TypedPromise<");
+                } else {
+                    out.push_str("TypedPromise<");
+                }
+                inner.write_rendered(out, is_shadowed);
+                out.push('>');
+            }
+            Self::JsFn { args, ret } => {
+                if is_shadowed("JsFn") {
+                    out.push_str("::mires::JsFn<(");
+                } else {
+                    out.push_str("JsFn<(");
+                }
+                match args.as_slice() {
+                    [] => {}
+                    [single] => {
+                        single.write_rendered(out, is_shadowed);
+                        out.push(',');
+                    }
+                    many => {
+                        for (i, arg) in many.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            arg.write_rendered(out, is_shadowed);
+                        }
+                    }
+                }
+                out.push_str("), ");
+                ret.write_rendered(out, is_shadowed);
+                out.push('>');
+            }
+            Self::Named { path, args } => {
+                out.push_str(path);
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        arg.write_rendered(out, is_shadowed);
+                    }
+                    out.push('>');
+                }
+            }
+            Self::GenericParam(name) => out.push_str(name),
+        }
+    }
+}
+
+impl fmt::Display for RustType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render(&|_| false))
+    }
+}
+
+/// Explicit active lexical scope (top-level or inside a TypeScript namespace).
+pub(super) fn map_mires_web_type(ts_name: &str) -> Option<&'static str> {
+    Some(match ts_name {
+        "Window" => "mires_web::Window",
+        "Location" => "mires_web::Location",
+        "Document" => "mires_web::Document",
+        "Node" => "mires_web::Node",
+        "Text" => "mires_web::Text",
+        "Comment" => "mires_web::Comment",
+        "Element" | "HTMLElement" | "SVGElement" => "mires_web::Element",
+        "HTMLInputElement" | "HtmlInputElement" => "mires_web::HtmlInputElement",
+        "HTMLTextAreaElement" | "HtmlTextAreaElement" => "mires_web::HtmlTextAreaElement",
+        "HTMLSelectElement" | "HtmlSelectElement" => "mires_web::HtmlSelectElement",
+        "HTMLFormElement" | "HtmlFormElement" => "mires_web::HtmlFormElement",
+        "HTMLCanvasElement" | "HtmlCanvasElement" => "mires_web::HtmlCanvasElement",
+        "CanvasRenderingContext2D" => "mires_web::CanvasRenderingContext2D",
+        "ImageData" => "mires_web::ImageData",
+        "DOMTokenList" | "DomTokenList" => "mires_web::DomTokenList",
+        "CSSStyleDeclaration" | "CssStyleDeclaration" => "mires_web::CssStyleDeclaration",
+        "DOMRect" | "DOMRectReadOnly" | "DomRect" => "mires_web::DomRect",
+        "NodeList" | "NodeListOf" => "mires_web::NodeList",
+        "HTMLCollection" | "HTMLCollectionOf" | "HtmlCollection" => "mires_web::HtmlCollection",
+        "Event" => "mires_web::Event",
+        "MouseEvent" => "mires_web::MouseEvent",
+        "PointerEvent" => "mires_web::PointerEvent",
+        "KeyboardEvent" => "mires_web::KeyboardEvent",
+        "InputEvent" => "mires_web::InputEvent",
+        "Response" => "mires_web::Response",
+        "Headers" => "mires_web::Headers",
+        "Storage" => "mires_web::Storage",
+        "History" => "mires_web::History",
+        _ => return None,
+    })
+}

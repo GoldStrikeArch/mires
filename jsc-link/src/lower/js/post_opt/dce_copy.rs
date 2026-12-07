@@ -10,11 +10,12 @@ use mires_jsast::jsast::{
 
 use super::super::ast_util::{
     any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, expr_has_side_effect, expr_mentions_ident, has_unlabeled_switch_break,
-    rt_shim_call, rt_shim_member, scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts,
-    visit_local_blocks_mut, visit_local_writes_stmts, LocalWrite,
+    count_ident_reads_stmts, exact_u32, expr_has_side_effect, expr_mentions_ident,
+    has_unlabeled_switch_break, rt_shim_call, rt_shim_member, scan_local_rw_usage,
+    subst_ident_stmts, tally_ident_reads_stmts, visit_local_blocks_mut, visit_local_writes_stmts,
+    LocalWrite, TypedArrayKind,
 };
-use super::fold::{fold_stmt_list, SimpleLit};
+use super::fold::{fold_stmt_list, is_guaranteed_int_expr, SimpleLit};
 
 // =============================================================================================
 // Single-assign literal propagation & constant / switch folding
@@ -22,6 +23,9 @@ use super::fold::{fold_stmt_list, SimpleLit};
 
 fn is_lit_worth_inlining(lit: &SimpleLit, total_reads: usize) -> bool {
     match lit {
+        // `+0.0` is 1 byte (never larger than an identifier) and unlocks `0 + k -> k` and
+        // `arr[0 + i] -> arr[i]` across unrolled offset tables.
+        SimpleLit::Num(n) if *n == 0.0 && !n.is_sign_negative() => true,
         // Only duplicate strings when single-use or very short (avoids bundle bloat).
         SimpleLit::Str(s) => total_reads <= 2 || s.len() <= 8,
         _ => total_reads <= 6,
@@ -123,6 +127,7 @@ pub(super) fn fold_constants_and_switches(
 ) {
     for _ in 0..3 {
         let mut changed = strip_redundant_read_array_slices(body, local_names);
+        changed |= elide_dead_source_slices(body, local_names);
         changed |= fold_stmt_list(body, local_names);
         changed |= strip_dead_else_in_stmts(body);
         if !uninit_locals.is_empty() {
@@ -639,6 +644,297 @@ fn strip_redundant_read_array_slices(body: &mut [Stmt], local_names: &HashSet<St
         v.visit_stmt_mut(stmt);
     }
     v.changed
+}
+
+fn is_fresh_unaliased_array_alloc(expr: &Expr, local_names: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Array(_) => true,
+        Expr::New(callee, args) => {
+            let Expr::Ident(ctor) = callee.as_ref() else {
+                return false;
+            };
+            if TypedArrayKind::from_ctor_name(ctor).is_none() || local_names.contains(ctor) {
+                return false;
+            }
+            match args.as_slice() {
+                [] => true,
+                // Only accept guaranteed-numeric lengths or fresh array literals — never an
+                // arbitrary identifier/expression that could be a shared `ArrayBuffer`!
+                [ArgOrElem::Value(arg0)] => {
+                    matches!(arg0, Expr::Array(_))
+                        || exact_u32(arg0).is_some()
+                        || is_guaranteed_int_expr(arg0)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_zero_arg_ident_slice(expr: &Expr, ident: &str) -> bool {
+    matches!(
+        expr,
+        Expr::Call(callee, args)
+            if args.is_empty()
+                && matches!(
+                    callee.as_ref(),
+                    Expr::Member(obj, prop)
+                        if prop == "slice" && matches!(obj.as_ref(), Expr::Ident(id) if id == ident)
+                )
+    )
+}
+
+fn is_flat_non_looping_stmt(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::ExprStmt(_)
+            | Stmt::Return(Some(_))
+            | Stmt::Let(_, Some(_))
+            | Stmt::Lets(_)
+            | Stmt::Const(_, _)
+            | Stmt::Throw(_)
+    )
+}
+
+fn stmt_defines_fresh_alloc_local<'a>(
+    stmt: &'a Stmt,
+    candidates: &HashSet<String>,
+    local_names: &HashSet<String>,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs))
+            if candidates.contains(name) && is_fresh_unaliased_array_alloc(rhs, local_names) =>
+        {
+            out.push(name.as_str());
+        }
+        Stmt::Let(name, Some(rhs)) | Stmt::Const(name, rhs)
+            if candidates.contains(name) && is_fresh_unaliased_array_alloc(rhs, local_names) =>
+        {
+            out.push(name.as_str());
+        }
+        Stmt::Lets(decls) => {
+            for (name, init) in decls {
+                if let Some(rhs) = init {
+                    if candidates.contains(name) && is_fresh_unaliased_array_alloc(rhs, local_names)
+                    {
+                        out.push(name.as_str());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn replace_ident_slice_in_stmt(stmt: &mut Stmt, target: &str) -> bool {
+    struct Replacer<'a> {
+        target: &'a str,
+        replaced: bool,
+    }
+    impl VisitMut for Replacer<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if is_zero_arg_ident_slice(expr, self.target) {
+                *expr = Expr::Ident(self.target.to_owned());
+                self.replaced = true;
+                return;
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    let mut r = Replacer {
+        target,
+        replaced: false,
+    };
+    r.visit_stmt_mut(stmt);
+    r.replaced
+}
+
+/// Elides 0-arg `.slice()` calls on freshly allocated local TypedArrays or Array literals
+/// (`x = new Uint32Array(N); ... x[i] = v; ... y = x.slice();` -> `y = x;`) whenever `x` is
+/// written once, never escapes before `.slice()`, and has no reads after `.slice()`.
+fn elide_dead_source_slices(body: &mut Vec<Stmt>, local_names: &HashSet<String>) -> bool {
+    if local_names.is_empty()
+        || !any_local_expr_in_stmts(body, |e| {
+            matches!(
+                e,
+                Expr::Call(callee, args)
+                    if args.is_empty()
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Member(obj, prop)
+                                if prop == "slice" && matches!(obj.as_ref(), Expr::Ident(_))
+                        )
+            )
+        })
+    {
+        return false;
+    }
+
+    let rw = scan_local_rw_usage(body, Some(local_names));
+    if rw.has_raw {
+        return false;
+    }
+
+    let mut candidates: HashSet<String> = HashSet::new();
+    let mut total_decls: HashMap<String, usize> = HashMap::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !ctx.scope.is_direct() {
+            return;
+        }
+        if matches!(
+            kind,
+            LocalWrite::LetUninit | LocalWrite::LetInit(_) | LocalWrite::ConstInit(_)
+        ) {
+            *total_decls.entry(name.to_owned()).or_default() += 1;
+        }
+        let Some(u) = rw.usage.get(name) else {
+            return;
+        };
+        if u.writes != 1 || u.reads == 0 || u.in_closure || u.shadowed {
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => e,
+            _ => return,
+        };
+        if is_fresh_unaliased_array_alloc(rhs, local_names) {
+            candidates.insert(name.to_owned());
+        }
+    });
+    candidates.retain(|n| total_decls.get(n).copied().unwrap_or(0) <= 1);
+    if candidates.is_empty() {
+        return false;
+    }
+
+    // Verify globally that every candidate is strictly non-escaping and has exactly one 0-arg
+    // `.slice()` call across the entire function.
+    struct EscapeCheck<'a> {
+        candidates: &'a mut HashSet<String>,
+        slice_calls: HashMap<String, usize>,
+    }
+    impl Visit for EscapeCheck<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::ExprStmt(Expr::Call(callee, args))
+                    if matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, prop)
+                            if (prop == "fill" || prop == "set")
+                                && matches!(obj.as_ref(), Expr::Ident(id) if self.candidates.contains(id))
+                    ) =>
+                {
+                    for a in args {
+                        self.visit_expr(a.expr());
+                    }
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            match target {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Index(base, idx) if matches!(base.as_ref(), Expr::Ident(id) if self.candidates.contains(id)) =>
+                {
+                    self.visit_expr(idx);
+                }
+                _ => jsast::walk_assign_target(self, target),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    self.visit_assign_target(lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::Index(base, idx) if matches!(base.as_ref(), Expr::Ident(id) if self.candidates.contains(id)) =>
+                {
+                    self.visit_expr(idx);
+                }
+                Expr::Member(obj, prop)
+                    if (prop == "length" || prop == "byteLength")
+                        && matches!(obj.as_ref(), Expr::Ident(id) if self.candidates.contains(id)) =>
+                    {}
+                Expr::Call(callee, args)
+                    if args.is_empty()
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Member(obj, prop)
+                                if prop == "slice"
+                                    && matches!(obj.as_ref(), Expr::Ident(id) if self.candidates.contains(id))
+                        ) =>
+                {
+                    if let Expr::Member(obj, _) = callee.as_ref() {
+                        if let Expr::Ident(id) = obj.as_ref() {
+                            *self.slice_calls.entry(id.clone()).or_default() += 1;
+                        }
+                    }
+                }
+                Expr::Ident(id) => {
+                    self.candidates.remove(id);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut check = EscapeCheck {
+        candidates: &mut candidates,
+        slice_calls: HashMap::new(),
+    };
+    check.visit_stmts(body);
+    let slice_calls = check.slice_calls;
+    candidates.retain(|name| slice_calls.get(name).copied() == Some(1));
+    if candidates.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    visit_local_blocks_mut(body, false, |stmts| {
+        for i in 0..stmts.len() {
+            let defined: Vec<String> =
+                stmt_defines_fresh_alloc_local(&stmts[i], &candidates, local_names)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            for name in defined {
+                let total_reads = rw.usage[&name].reads;
+                if count_ident_reads_stmts(&stmts[i..=i], &name) != 0 {
+                    continue;
+                }
+                let Some(slice_j) = (i + 1..stmts.len()).find(|&j| {
+                    is_flat_non_looping_stmt(&stmts[j])
+                        && any_local_expr_in_stmts(&stmts[j..=j], |e| {
+                            is_zero_arg_ident_slice(e, &name)
+                        })
+                }) else {
+                    continue;
+                };
+                if count_ident_reads_stmts(&stmts[slice_j..=slice_j], &name) != 1 {
+                    continue;
+                }
+                let mid_reads = count_ident_reads_stmts(&stmts[i + 1..slice_j], &name);
+                if mid_reads + 1 != total_reads {
+                    continue;
+                }
+                if replace_ident_slice_in_stmt(&mut stmts[slice_j], &name) {
+                    changed = true;
+                }
+            }
+        }
+    });
+    changed
 }
 
 // =============================================================================================

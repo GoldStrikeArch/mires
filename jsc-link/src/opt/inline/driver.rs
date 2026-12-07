@@ -1,0 +1,2326 @@
+//! Dynamic ready-queue DAG scheduling, metadata pooling, and whole-program inlining orchestration.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+use rcgjs_object::index_vec::IndexVec;
+
+use crate::item::JsName;
+use crate::jir::decline::Decline;
+use crate::jir::interns::Interns;
+use crate::jir::origin::{CallerLocation, OriginId};
+use crate::jir::repr::{Func, OpKind, PreAbi, RBlockId, RCallee, RTerm, VerifiedFunc};
+
+use super::super::cfg::Cfg;
+use super::super::observed_carriers;
+use super::cost::{CostModel, CostPolicy};
+use super::eligibility::{
+    count_direct_sites, has_param_carrier_mismatch, trivial_pure_leaf, virtualizable,
+};
+use super::remap::{InternsPool, Metadata, PreImportedCallee, UniverseKey};
+use super::sites::SiteCollector;
+use super::worker::CallerWorker;
+use super::{
+    caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site, SHARED_CALLEE_FOOTPRINT,
+    SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_CALLEE_FOOTPRINT,
+};
+
+/// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
+/// so multi-threaded inlining never has less stack headroom than `RCGJS_THREADS=1`).
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Program budget threshold below which bounded topological wave commits are used instead of
+/// speculating the entire DAG against round-start growth.
+const SIZE_WAVE_BUDGET_THRESHOLD: u64 = 8_192;
+
+/// Fixed deterministic chunk size for large topological levels in wave-commit mode (independent of
+/// worker thread count so `RCGJS_THREADS=1` and `RCGJS_THREADS=N` produce bit-for-bit identical IR).
+const SIZE_WAVE_CHUNK: usize = 256;
+
+/// Per-caller overlay holding only modified hard-dependency callees visible to one DAG worker.
+#[derive(Default)]
+pub(super) struct LookupOverlay<'m> {
+    pub(super) funcs: BTreeMap<JsName, Arc<VerifiedFunc<PreAbi>>>,
+    pub(super) metadata: BTreeMap<JsName, Metadata<'m>>,
+    pub(super) sizes: BTreeMap<JsName, u64>,
+}
+
+/// Read-only view of the function and metadata tables shared across site collection and splicing.
+#[derive(Clone, Copy)]
+pub(super) struct SiteLookup<'a, 'm> {
+    pub(super) funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    pub(super) metadata: &'a BTreeMap<JsName, Metadata<'m>>,
+    pub(super) overlay: Option<&'a LookupOverlay<'m>>,
+}
+
+impl<'a, 'm> SiteLookup<'a, 'm> {
+    pub(super) const fn plain(
+        funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &'a BTreeMap<JsName, Metadata<'m>>,
+    ) -> Self {
+        Self {
+            funcs,
+            metadata,
+            overlay: None,
+        }
+    }
+
+    pub(super) fn func(&self, name: &JsName) -> Option<&'a VerifiedFunc<PreAbi>> {
+        if let Some(overlay) = self.overlay {
+            if let Some(func) = overlay.funcs.get(name) {
+                return Some(func.as_ref());
+            }
+        }
+        self.funcs.get(name).and_then(|res| res.as_ref().ok())
+    }
+
+    pub(super) fn metadata(&self, name: &JsName) -> Option<&'a Metadata<'m>> {
+        if let Some(overlay) = self.overlay {
+            if let Some(meta) = overlay.metadata.get(name) {
+                return Some(meta);
+            }
+        }
+        self.metadata.get(name)
+    }
+
+    pub(super) fn orig_universe(&self, name: &JsName) -> Option<&'m Interns> {
+        self.metadata.get(name).map(|meta| meta.universe)
+    }
+
+    pub(super) fn size(&self, base_sizes: &BTreeMap<JsName, u64>, name: &JsName) -> Option<u64> {
+        if let Some(overlay) = self.overlay {
+            if let Some(&bytes) = overlay.sizes.get(name) {
+                return Some(bytes);
+            }
+        }
+        base_sizes.get(name).copied()
+    }
+}
+
+/// ABI facts of one call site passed to `body_decline` and `prepare_callee_for_site`.
+#[derive(Clone, Copy)]
+pub(super) struct CallSiteAbi {
+    pub(super) args_len: usize,
+    pub(super) caller_caller_location: bool,
+    pub(super) track_caller: CallerLocation,
+}
+
+/// Mutable state for the caller currently being processed.
+pub(super) struct CallerState<'a, 'm> {
+    pub(super) caller: &'a JsName,
+    pub(super) current: Func,
+    pub(super) initial_metadata: Metadata<'m>,
+    pub(super) entry_bytes: u64,
+    pub(super) limit: u64,
+    pub(super) looping: IndexVec<RBlockId, bool>,
+    pub(super) cold_diverging: IndexVec<RBlockId, bool>,
+    pub(super) probes: u32,
+    pub(super) start_growth: i64,
+    pub(super) peak_budget_checked_delta: Option<i64>,
+    pub(super) max_rejected_budget_delta: i64,
+    pub(super) accepted: Option<AcceptedCaller<'m>>,
+}
+
+pub(super) struct AcceptedUpdate<'m> {
+    pub(super) current: Func,
+    pub(super) func: VerifiedFunc<PreAbi>,
+    pub(super) metadata: Metadata<'m>,
+    pub(super) bytes: u64,
+    pub(super) refs: BTreeSet<JsName>,
+    pub(super) sites_applied: u32,
+    pub(super) used_pool_interns: bool,
+    pub(super) inlined_non_leaf: bool,
+}
+
+impl<'m> CallerState<'_, 'm> {
+    pub(super) fn metadata(&self) -> &Metadata<'m> {
+        self.accepted
+            .as_ref()
+            .map_or(&self.initial_metadata, |acc| &acc.metadata)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.accepted
+            .as_ref()
+            .map_or(self.entry_bytes, |acc| acc.bytes)
+    }
+
+    pub(super) fn applied_here(&self) -> u32 {
+        self.accepted.as_ref().map_or(0, |acc| acc.applied_here)
+    }
+
+    pub(super) fn used_pool_interns(&self) -> bool {
+        self.accepted
+            .as_ref()
+            .is_some_and(|acc| acc.used_pool_interns)
+    }
+
+    pub(super) fn is_looping(&self, block: RBlockId) -> bool {
+        self.looping.get(block).copied().unwrap_or(false)
+    }
+
+    pub(super) fn is_cold_diverging(&self, block: RBlockId) -> bool {
+        self.cold_diverging.get(block).copied().unwrap_or(false)
+    }
+
+    pub(super) fn record_rejected_budget_delta(&mut self, delta: i64) {
+        if delta > self.max_rejected_budget_delta {
+            self.max_rejected_budget_delta = delta;
+        }
+    }
+
+    pub(super) fn probe_budget_exhausted(&self) -> bool {
+        caller_probe_budget(self.current.blocks.len(), self.bytes())
+            .is_some_and(|cap| self.probes >= cap)
+    }
+
+    pub(super) fn speed_exempt_limit(&self) -> u64 {
+        self.entry_bytes
+            .max(SPEED_HOT_LOOP_CALLER_CAP)
+            .saturating_add(SPEED_EXEMPT_GROWTH_CAP)
+    }
+
+    pub(super) fn record_accepted(&mut self, update: AcceptedUpdate<'m>) {
+        let (prev_applied, prev_pool, prev_non_leaf) =
+            self.accepted.as_ref().map_or((0, false, false), |acc| {
+                (
+                    acc.applied_here,
+                    acc.used_pool_interns,
+                    acc.inlined_non_leaf,
+                )
+            });
+        self.current = update.current;
+        self.accepted = Some(AcceptedCaller {
+            func: update.func,
+            metadata: update.metadata,
+            bytes: update.bytes,
+            refs: update.refs,
+            used_pool_interns: prev_pool || update.used_pool_interns,
+            applied_here: prev_applied + update.sites_applied,
+            inlined_non_leaf: prev_non_leaf || update.inlined_non_leaf,
+        });
+    }
+}
+
+/// Verified result of atomically inlining every remaining call site to a sole-caller callee.
+pub(super) struct InlinedBatch<'m> {
+    pub(super) candidate: VerifiedFunc<PreAbi>,
+    pub(super) metadata: Metadata<'m>,
+    pub(super) after_bytes: u64,
+    pub(super) refs: BTreeSet<JsName>,
+    pub(super) sites_applied: u32,
+    pub(super) cross_object: u32,
+    pub(super) used_pool_interns: bool,
+}
+
+pub(super) struct ImportBackend<'p>(pub(super) &'p mut InternsPool);
+
+impl ImportBackend<'_> {
+    pub(super) fn pool(&self) -> &InternsPool {
+        self.0
+    }
+
+    pub(super) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
+        self.0.interns_of(meta)
+    }
+
+    pub(super) fn import<'m>(
+        &mut self,
+        caller: &Metadata<'m>,
+        provider: &Metadata<'m>,
+        _callee: &JsName,
+        body: &Func,
+        call: OriginId,
+    ) -> Result<(Func, Metadata<'m>, bool), InlineDecline> {
+        self.0.import_into(caller, provider, body, call)
+    }
+}
+
+pub(super) struct AcceptedCaller<'m> {
+    pub(super) func: VerifiedFunc<PreAbi>,
+    pub(super) metadata: Metadata<'m>,
+    pub(super) bytes: u64,
+    pub(super) refs: BTreeSet<JsName>,
+    pub(super) used_pool_interns: bool,
+    pub(super) applied_here: u32,
+    pub(super) inlined_non_leaf: bool,
+}
+
+pub(super) struct CallerWorkResult<'m> {
+    pub(super) accepted: Option<AcceptedCaller<'m>>,
+    pub(super) entry_bytes: u64,
+    pub(super) net_growth_charged: i64,
+    pub(super) peak_budget_checked_delta: Option<i64>,
+    pub(super) max_rejected_budget_delta: i64,
+    pub(super) stats: InlineStats,
+    pub(super) mutual_inlined: Vec<JsName>,
+}
+
+/// Completed hard-dependency snapshot handed from a finished callee SCC to dependent callers.
+#[derive(Clone)]
+struct ModifiedSnapshot<'m> {
+    func: Arc<VerifiedFunc<PreAbi>>,
+    metadata: Metadata<'m>,
+    /// `Some` iff the callee accepted a cross-universe inline and its `Func` indexes into this
+    /// worker-built `Interns` table rather than its original object universe.
+    interns: Option<Arc<Interns>>,
+    bytes: u64,
+}
+
+#[derive(Clone)]
+struct CompletedSnapshot<'m> {
+    was_modified: bool,
+    modified: Option<ModifiedSnapshot<'m>>,
+    mutual_inlined: Vec<JsName>,
+}
+
+struct MemberOutcome<'m> {
+    node_i: usize,
+    work_res: CallerWorkResult<'m>,
+    worker_interns: Option<Arc<Interns>>,
+}
+
+struct SccOutcome<'m> {
+    members: Vec<MemberOutcome<'m>>,
+    peak_budget_checked_delta: Option<i64>,
+}
+
+impl SccOutcome<'_> {
+    fn has_budget_conflict(&self, current_growth: i64, budget_limit: i64) -> bool {
+        self.peak_budget_checked_delta
+            .is_some_and(|peak| current_growth + peak > budget_limit)
+    }
+}
+
+/// Observable summary of one sequential caller commit, used to verify whether a conflict rerun
+/// diverged from the snapshot a speculative DAG worker published to dependent SCCs.
+#[derive(Default)]
+struct SeqCommitSummary {
+    modified: bool,
+    used_pool_interns: bool,
+    bytes: Option<u64>,
+    mutual_inlined: Vec<JsName>,
+}
+
+struct InlineDag {
+    nodes: Vec<JsName>,
+    hard_edges: Vec<Vec<usize>>,
+    sccs: Vec<Vec<usize>>,
+    scc_of: Vec<usize>,
+    scc_deps: Vec<Vec<usize>>,
+    dependents: Vec<Vec<usize>>,
+    /// Exact count of distinct external dependent SCCs that read `completed_nodes[node_i]`.
+    node_ext_consumers: Vec<usize>,
+    scc_priority: Vec<(usize, usize, std::cmp::Reverse<usize>)>,
+}
+
+struct DagQueueState<'m> {
+    ready: BinaryHeap<(usize, usize, std::cmp::Reverse<usize>)>,
+    remaining_deps: Vec<usize>,
+    remaining_consumers: Vec<usize>,
+    completed_nodes: Vec<Option<CompletedSnapshot<'m>>>,
+    scc_outcomes: Vec<Option<SccOutcome<'m>>>,
+    unfinished_sccs: usize,
+}
+
+struct DagSharedCx<'a, 'w, 'm> {
+    config: &'a InlineConfig<'a>,
+    policy: CostPolicy,
+    budget: u64,
+    base_growth: i64,
+    sizes: &'a BTreeMap<JsName, u64>,
+    recursive: &'a HashSet<JsName>,
+    base_mutual_callees: &'a BTreeSet<JsName>,
+    initial_eligible: Option<&'a BTreeSet<JsName>>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    metadata: &'a BTreeMap<JsName, Metadata<'w>>,
+    orig_metadata: &'a BTreeMap<JsName, Metadata<'m>>,
+    dag: &'a InlineDag,
+}
+
+/// Shared execution context across callers for one inliner pass.
+pub(super) struct InlineCx<'a> {
+    pub(super) config: InlineConfig<'a>,
+    pub(super) sizes: BTreeMap<JsName, u64>,
+    pub(super) cost: CostModel,
+    /// Precomputed set of recursive call-graph nodes (`O(1)` lookup replacing `Callgraph::recursive`'s
+    /// linear scan over all SCCs).
+    pub(super) recursive: HashSet<JsName>,
+    /// Mutually-recursive sole-caller helpers already spliced into their sole caller (now dead).
+    pub(super) inlined_mutual_callees: BTreeSet<JsName>,
+    pub(super) pool: InternsPool,
+    pub(super) share_interns: bool,
+    pub(super) committed_universes: BTreeSet<UniverseKey>,
+    pub(super) pool_updated_callers: Vec<(JsName, UniverseKey)>,
+    /// Optional round-2 caller filter: when `Some`, only callers in this set are evaluated, and
+    /// committing a modified caller dynamically inserts its direct callers from `callers_of`.
+    pub(super) active_eligible: Option<BTreeSet<JsName>>,
+    pub(super) callers_of: BTreeMap<JsName, Vec<JsName>>,
+    /// Callers whose edge to a large shared callee was speculatively omitted from the dependency
+    /// DAG; re-queued into `fixup_callers` if that callee ever shrinks below the qualifying
+    /// footprint.
+    pub(super) deferred_callers_of: BTreeMap<JsName, Vec<JsName>>,
+    pub(super) fixup_callers: BTreeSet<JsName>,
+    pub(super) stats: InlineStats,
+}
+
+impl<'a> InlineCx<'a> {
+    pub(super) fn new(
+        config: InlineConfig<'a>,
+        share_interns: bool,
+        eligible_callers: Option<BTreeSet<JsName>>,
+    ) -> Self {
+        // Run aggressive speed-first inlining only in the post-representation O pass for non-size
+        // optimized profiles (`ReleaseSpeed`), keeping `ReleaseSize` on the compact size-first
+        // `CostModel` (tight shared-callee cap, net <= 0 growth rule, small program budget) and
+        // keeping pre-repr carrier analysis (`NativeVec`/`NativeMap`/`HostString`) clean.
+        let policy = if config.allow_std_post_repr
+            && config.profile != Some(crate::opts::Profile::ReleaseSize)
+        {
+            CostPolicy::SpeedFirst
+        } else {
+            CostPolicy::SizeFirst
+        };
+        let sizes = config.sizes.clone();
+        let cost = CostModel::new(policy, config.program_bytes);
+        let mut recursive = HashSet::new();
+        if config.graph.sccs.len() <= 1 {
+            if let Some(scc) = config.graph.sccs.first() {
+                for name in scc {
+                    if config.graph.recursive(name) {
+                        recursive.insert(name.clone());
+                    }
+                }
+            }
+        } else {
+            for scc in &config.graph.sccs {
+                if scc.len() > 1 {
+                    for name in scc {
+                        recursive.insert(name.clone());
+                    }
+                }
+            }
+            for (caller, callees) in &config.graph.callees {
+                if callees.contains(caller) {
+                    recursive.insert(caller.clone());
+                }
+            }
+        }
+        let mut callers_of: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+        if eligible_callers.is_some() {
+            for (caller, callees) in &config.graph.callees {
+                for callee in callees {
+                    callers_of
+                        .entry(callee.clone())
+                        .or_default()
+                        .push(caller.clone());
+                }
+            }
+        }
+        Self {
+            config,
+            sizes,
+            cost,
+            recursive,
+            inlined_mutual_callees: BTreeSet::new(),
+            pool: InternsPool::new(),
+            share_interns,
+            committed_universes: BTreeSet::new(),
+            pool_updated_callers: Vec::new(),
+            active_eligible: eligible_callers,
+            callers_of,
+            deferred_callers_of: BTreeMap::new(),
+            fixup_callers: BTreeSet::new(),
+            stats: InlineStats::default(),
+        }
+    }
+
+    pub(super) fn collect_sites(
+        &mut self,
+        caller: &JsName,
+        func: &Func,
+        caller_metadata: &Metadata<'_>,
+        lookup: SiteLookup<'_, '_>,
+    ) -> Vec<Site> {
+        let collector = SiteCollector {
+            config: &self.config,
+            policy: self.cost.policy,
+            pool: &self.pool,
+            recursive: &self.recursive,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            local_mutual_callees: &[],
+        };
+        collector.collect_sites(caller, func, caller_metadata, lookup, Some(&mut self.stats))
+    }
+
+    pub(super) fn collect_sites_silent(
+        &self,
+        caller: &JsName,
+        func: &Func,
+        caller_metadata: &Metadata<'_>,
+        lookup: SiteLookup<'_, '_>,
+    ) -> Vec<Site> {
+        let collector = SiteCollector {
+            config: &self.config,
+            policy: self.cost.policy,
+            pool: &self.pool,
+            recursive: &self.recursive,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            local_mutual_callees: &[],
+        };
+        collector.collect_sites(caller, func, caller_metadata, lookup, None)
+    }
+
+    /// Collects hard inlining dependency edges for `caller` (filtering out non-inlinable indirect,
+    /// drop, standard-op, recursive, and `#[inline(never)]` edges) and records speculatively
+    /// deferred large-shared edges into `self.deferred_callers_of`.
+    pub(super) fn collect_inline_dep_edges(
+        &mut self,
+        caller: &JsName,
+        nodes: &[JsName],
+        node_idx: &HashMap<&str, usize>,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &BTreeMap<JsName, Metadata<'_>>,
+    ) -> Vec<usize> {
+        let (Some(Ok(func)), Some(caller_meta)) = (funcs.get(caller), metadata.get(caller)) else {
+            return Vec::new();
+        };
+        let speed = self.cost.is_speed();
+        let defer_margin: u64 = if speed { 2_048 } else { 512 };
+        let caller_interns = self.pool.interns_of(caller_meta);
+        let caller_retargets = self.config.call_retargets.and_then(|map| map.get(caller));
+        let direct_site_counts = if speed {
+            count_direct_sites(func, caller_interns)
+        } else {
+            BTreeMap::new()
+        };
+        let mut lazy_looping: Option<IndexVec<RBlockId, bool>> = None;
+        let mut seen_hard: HashSet<usize> = HashSet::new();
+        let mut seen_deferred: HashSet<usize> = HashSet::new();
+        let mut hard = Vec::new();
+        let collector = SiteCollector {
+            config: &self.config,
+            policy: self.cost.policy,
+            pool: &self.pool,
+            recursive: &self.recursive,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            local_mutual_callees: &[],
+        };
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            for op_index in 0..block.op_count() {
+                let Some(op) = block.op(op_index) else {
+                    continue;
+                };
+                let OpKind::Call {
+                    callee: RCallee::Direct { item, link_name },
+                    args,
+                    track_caller,
+                    semantic,
+                } = &op.kind
+                else {
+                    continue;
+                };
+                if semantic.is_host() {
+                    continue;
+                }
+                if caller_retargets.is_some_and(|retargets| retargets.contains_key(item)) {
+                    continue;
+                }
+                if block.is_invoke_op(op_index) {
+                    let unwind_uses_result = matches!(
+                        &block.term,
+                        RTerm::Invoke { unwind, .. }
+                            if op.result.is_some_and(|r| unwind.args.contains(&r))
+                    );
+                    if !speed || unwind_uses_result {
+                        continue;
+                    }
+                }
+                if !collector.call_semantic_allowed(func, caller_interns, semantic, args) {
+                    continue;
+                }
+                let Some(callee_str) = caller_interns.str(*link_name) else {
+                    continue;
+                };
+                if callee_str == caller.as_str() {
+                    continue;
+                }
+                let Some(&callee_i) = node_idx.get(callee_str) else {
+                    continue;
+                };
+                if seen_hard.contains(&callee_i) {
+                    continue;
+                }
+                if self
+                    .config
+                    .call_retargets
+                    .and_then(|map| map.get(callee_str))
+                    .is_some_and(|retargets| !retargets.is_empty())
+                {
+                    continue;
+                }
+                let callee = &nodes[callee_i];
+                let is_sole = (self.config.sole_referrer)(callee, caller);
+                if self.recursive.contains(callee)
+                    && !(speed
+                        && is_sole
+                        && direct_site_counts.get(callee_str).copied().unwrap_or(0) == 1)
+                {
+                    continue;
+                }
+                if !(self.config.zombie_free)(callee) {
+                    continue;
+                }
+                let Some(callee_meta) = metadata.get(callee) else {
+                    continue;
+                };
+                if !caller_meta.compatible(callee_meta) {
+                    continue;
+                }
+                let Some(Ok(callee_func)) = funcs.get(callee) else {
+                    continue;
+                };
+                if callee_func.sig.abi.inline.is_never()
+                    || (!speed && callee_func.sig.abi.spread.is_some())
+                    || (callee_func.sig.abi.caller_location && track_caller.is_not_tracked())
+                    || (!callee_func.sig.abi.caller_location && track_caller.is_tracked())
+                {
+                    continue;
+                }
+                let callee_interns = self.pool.interns_of(callee_meta);
+                if collector.is_protected_callee(callee, callee_func, callee_interns)
+                    || collector.is_protected_const_encode_utf8_site(
+                        func,
+                        block_id,
+                        callee.as_str(),
+                        callee_func,
+                        args,
+                    )
+                {
+                    continue;
+                }
+                if has_param_carrier_mismatch(func, callee_func, args) {
+                    continue;
+                }
+                let is_hard = self.sizes.get(callee).is_none_or(|&b| b <= defer_margin)
+                    || is_sole
+                    || trivial_pure_leaf(callee_func)
+                    || {
+                        let looping = lazy_looping
+                            .get_or_insert_with(|| IndexVec::from(Cfg::of(func).looping_blocks()));
+                        looping.get(block_id).copied().unwrap_or(false)
+                            && args
+                                .iter()
+                                .map(|arg| func.values[*arg].ty)
+                                .chain(op.result.map(|r| func.values[r].ty))
+                                .any(|ty| virtualizable(&caller_interns.types, ty))
+                    };
+                if is_hard {
+                    seen_hard.insert(callee_i);
+                    hard.push(callee_i);
+                } else if seen_deferred.insert(callee_i) {
+                    self.deferred_callers_of
+                        .entry(callee.clone())
+                        .or_default()
+                        .push(caller.clone());
+                }
+            }
+        }
+        hard.sort_unstable();
+        hard
+    }
+
+    /// Builds the inlining dependency DAG over only genuinely inlinable call edges, breaking fake
+    /// SCCs and sequential chains caused by indirect calls, drop glue, non-inlinable standard ops,
+    /// and large shared callees.
+    fn build_inline_dag(
+        &mut self,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &BTreeMap<JsName, Metadata<'_>>,
+    ) -> InlineDag {
+        let nodes: Vec<JsName> = self
+            .config
+            .graph
+            .sccs
+            .iter()
+            .flat_map(|scc| scc.iter().cloned())
+            .collect();
+        if nodes.is_empty() {
+            return InlineDag {
+                nodes,
+                hard_edges: Vec::new(),
+                sccs: Vec::new(),
+                scc_of: Vec::new(),
+                scc_deps: Vec::new(),
+                dependents: Vec::new(),
+                node_ext_consumers: Vec::new(),
+                scc_priority: Vec::new(),
+            };
+        }
+        let node_idx: HashMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut hard_edges: Vec<Vec<usize>> = Vec::with_capacity(nodes.len());
+        for caller in &nodes {
+            hard_edges
+                .push(self.collect_inline_dep_edges(caller, &nodes, &node_idx, funcs, metadata));
+        }
+        let sccs =
+            crate::analysis::graph::tarjan_scc(nodes.len(), |i| hard_edges[i].iter().copied());
+        let mut scc_of = vec![0usize; nodes.len()];
+        for (scc_idx, members) in sccs.iter().enumerate() {
+            for &node_i in members {
+                scc_of[node_i] = scc_idx;
+            }
+        }
+        let mut scc_deps: Vec<Vec<usize>> = vec![Vec::new(); sccs.len()];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); sccs.len()];
+        let mut node_ext_consumers = vec![0usize; nodes.len()];
+        let mut scc_priority: Vec<(usize, usize, std::cmp::Reverse<usize>)> =
+            Vec::with_capacity(sccs.len());
+        for (scc_idx, members) in sccs.iter().enumerate() {
+            let mut deps: Vec<usize> = Vec::new();
+            let mut seen_ext_callees: BTreeSet<usize> = BTreeSet::new();
+            let mut total_blocks = 0usize;
+            let mut total_hard_edges = 0usize;
+            for &node_i in members {
+                if let Some(Ok(func)) = funcs.get(&nodes[node_i]) {
+                    total_blocks += func.blocks.len();
+                }
+                total_hard_edges += hard_edges[node_i].len();
+                for &callee_i in &hard_edges[node_i] {
+                    let callee_scc = scc_of[callee_i];
+                    if callee_scc != scc_idx {
+                        deps.push(callee_scc);
+                        if seen_ext_callees.insert(callee_i) {
+                            node_ext_consumers[callee_i] += 1;
+                        }
+                    }
+                }
+            }
+            deps.sort_unstable();
+            deps.dedup();
+            for &callee_scc in &deps {
+                dependents[callee_scc].push(scc_idx);
+            }
+            scc_deps[scc_idx] = deps;
+            scc_priority.push((total_blocks, total_hard_edges, std::cmp::Reverse(scc_idx)));
+        }
+        InlineDag {
+            nodes,
+            hard_edges,
+            sccs,
+            scc_of,
+            scc_deps,
+            dependents,
+            node_ext_consumers,
+            scc_priority,
+        }
+    }
+
+    pub(super) fn run_caller_fixup<'m>(
+        &mut self,
+        caller: &JsName,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        if self.inlined_mutual_callees.contains(caller)
+            || self
+                .active_eligible
+                .as_ref()
+                .is_some_and(|set| !set.contains(caller))
+        {
+            return;
+        }
+        let Some(current_metadata) = metadata.get(caller) else {
+            return;
+        };
+        let Some(Ok(func)) = funcs.get(caller) else {
+            return;
+        };
+        let lookup = SiteLookup::plain(funcs, metadata);
+        let sites = self.collect_sites_silent(caller, func, current_metadata, lookup);
+        if sites.is_empty() {
+            return;
+        }
+        self.run_prepared_caller_sequential(caller, &sites, funcs, metadata);
+    }
+
+    pub(super) fn run<'m>(
+        self,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
+        self.run_with_workers(funcs, metadata, crate::par::num_threads())
+    }
+
+    pub(super) fn run_with_workers<'m>(
+        mut self,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+        workers: usize,
+    ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
+        let total_nodes: usize = self.config.graph.sccs.iter().map(Vec::len).sum();
+        if total_nodes == 1 {
+            if let Some(only) = self
+                .config
+                .graph
+                .sccs
+                .iter()
+                .find_map(|scc| scc.first())
+                .cloned()
+            {
+                self.run_caller_sequential(&only, funcs, metadata);
+            }
+        } else if total_nodes > 1 {
+            let dag = crate::profile::time("inline.build_dag", || {
+                self.build_inline_dag(funcs, metadata)
+            });
+            self.run_inline_dag(&dag, funcs, metadata, workers.max(1));
+            // Soundness fixup for the rare case where a deferred >2 KB shared callee shrank below
+            // the qualifying footprint and was omitted from the dependency DAG.
+            for _ in 0..2 {
+                if self.fixup_callers.is_empty() {
+                    break;
+                }
+                let batch: Vec<JsName> = std::mem::take(&mut self.fixup_callers)
+                    .into_iter()
+                    .collect();
+                for caller in &batch {
+                    self.run_caller_fixup(caller, funcs, metadata);
+                }
+            }
+        }
+        let mut shared_interns: BTreeMap<usize, Arc<Interns>> = BTreeMap::new();
+        if self.share_interns {
+            for uk in self.committed_universes {
+                if let Some(interns) = self.pool.finalize_universe(uk) {
+                    shared_interns.insert(uk.as_raw(), Arc::new(interns));
+                }
+            }
+        } else if !self.committed_universes.is_empty() {
+            let mut finalized: BTreeMap<UniverseKey, Interns> = BTreeMap::new();
+            for uk in self.committed_universes {
+                if let Some(interns) = self.pool.finalize_universe(uk) {
+                    finalized.insert(uk, interns);
+                }
+            }
+            for (caller, uk) in self.pool_updated_callers {
+                if let (Some(meta), Some(interns)) = (metadata.get_mut(&caller), finalized.get(&uk))
+                {
+                    meta.interns = Cow::Owned(interns.clone());
+                }
+            }
+        }
+        self.stats.hit_program_budget |= self.cost.growth >= self.cost.budget as i64;
+        (self.stats, shared_interns)
+    }
+
+    /// Executes the condensation DAG, choosing bounded topological wave commits under tight
+    /// size-first budgets (so `CostModel::growth` updates after every wave and never cascades
+    /// conflicts across thousands of SCCs) and the barrier-free dynamic ready-queue DAG under
+    /// generous speed-first budgets. Both modes are bit-for-bit identical across `workers`
+    /// (`1` vs `N`).
+    fn run_inline_dag<'m>(
+        &mut self,
+        dag: &InlineDag,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+        workers: usize,
+    ) {
+        if dag.sccs.is_empty() {
+            return;
+        }
+        if self.cost.policy == CostPolicy::SizeFirst
+            || self.cost.budget < SIZE_WAVE_BUDGET_THRESHOLD
+        {
+            self.run_inline_dag_waves(dag, funcs, metadata, workers);
+        } else {
+            self.run_inline_dag_full(dag, funcs, metadata, workers);
+        }
+    }
+
+    /// Groups the condensation DAG by topological levels (chunked deterministically at
+    /// [`SIZE_WAVE_CHUNK`]) and commits each wave in canonical order before starting the next.
+    ///
+    /// Because every hard dependency of an SCC lives in a strictly earlier level, intra-wave
+    /// dependencies and `completed_nodes` snapshots do not exist and `self.cost.growth` stays
+    /// fresh across waves.
+    fn run_inline_dag_waves<'m>(
+        &mut self,
+        dag: &InlineDag,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+        workers: usize,
+    ) {
+        let mut levels: Vec<Vec<usize>> = Vec::new();
+        let mut scc_level = vec![0usize; dag.sccs.len()];
+        for scc_idx in 0..dag.sccs.len() {
+            let lvl = dag.scc_deps[scc_idx]
+                .iter()
+                .map(|&dep| {
+                    debug_assert!(
+                        dep < scc_idx,
+                        "Tarjan condensation DAG must place callee SCCs before caller SCCs"
+                    );
+                    scc_level[dep] + 1
+                })
+                .max()
+                .unwrap_or(0);
+            scc_level[scc_idx] = lvl;
+            if lvl == levels.len() {
+                levels.push(Vec::new());
+            }
+            levels[lvl].push(scc_idx);
+        }
+
+        for level in &levels {
+            let active_sccs: Vec<usize> = level
+                .iter()
+                .copied()
+                .filter(|&scc_idx| {
+                    dag.sccs[scc_idx].iter().any(|&node_i| {
+                        let caller = &dag.nodes[node_i];
+                        !self.inlined_mutual_callees.contains(caller)
+                            && self
+                                .active_eligible
+                                .as_ref()
+                                .is_none_or(|set| set.contains(caller))
+                    })
+                })
+                .collect();
+            for chunk in active_sccs.chunks(SIZE_WAVE_CHUNK) {
+                if chunk.len() == 1 {
+                    let scc_idx = chunk[0];
+                    for &node_i in &dag.sccs[scc_idx] {
+                        self.run_caller_sequential(&dag.nodes[node_i], funcs, metadata);
+                    }
+                    continue;
+                }
+                let mut wave_outcomes = crate::profile::time("inline.dag_exec", || {
+                    self.execute_wave_chunk(chunk, dag, funcs, metadata, workers)
+                });
+                crate::profile::time("inline.dag_commit", || {
+                    let budget_limit = self.cost.budget as i64;
+                    for (slot, &scc_idx) in chunk.iter().enumerate() {
+                        let outcome = wave_outcomes[slot]
+                            .take()
+                            .expect("every wave SCC produced an outcome");
+                        if outcome.has_budget_conflict(self.cost.growth, budget_limit) {
+                            drop(outcome);
+                            crate::profile::time("inline.dag_conflict_rerun", || {
+                                for &node_i in &dag.sccs[scc_idx] {
+                                    self.run_caller_sequential(&dag.nodes[node_i], funcs, metadata);
+                                }
+                            });
+                            continue;
+                        }
+                        self.commit_speculative_scc(
+                            scc_idx,
+                            outcome,
+                            dag,
+                            funcs,
+                            metadata,
+                            budget_limit,
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    fn execute_wave_chunk<'m>(
+        &self,
+        chunk: &[usize],
+        dag: &InlineDag,
+        funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
+        workers: usize,
+    ) -> Vec<Option<SccOutcome<'m>>> {
+        let wave_meta_storage = (!self.committed_universes.is_empty())
+            .then(|| wave_metadata_view(metadata, &self.pool, &self.committed_universes));
+        let active_metadata: &BTreeMap<JsName, Metadata<'_>> =
+            wave_meta_storage.as_ref().unwrap_or(metadata);
+        let shared = DagSharedCx {
+            config: &self.config,
+            policy: self.cost.policy,
+            budget: self.cost.budget,
+            base_growth: self.cost.growth,
+            sizes: &self.sizes,
+            recursive: &self.recursive,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            initial_eligible: self.active_eligible.as_ref(),
+            funcs,
+            metadata: active_metadata,
+            orig_metadata: metadata,
+            dag,
+        };
+        let mut exec_order: Vec<usize> = (0..chunk.len()).collect();
+        exec_order.sort_by(|&a, &b| dag.scc_priority[chunk[b]].cmp(&dag.scc_priority[chunk[a]]));
+        let worker_count = workers.min(chunk.len()).max(1);
+        let mut outcomes: Vec<Option<SccOutcome<'m>>> = (0..chunk.len()).map(|_| None).collect();
+        if worker_count <= 1 {
+            let mut worker_pool = InternsPool::new();
+            let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
+            for &slot in &exec_order {
+                let (_, outcome) = execute_dag_scc(
+                    chunk[slot],
+                    &[],
+                    &shared,
+                    &empty_committed,
+                    &mut worker_pool,
+                    false,
+                );
+                outcomes[slot] = Some(outcome);
+            }
+        } else {
+            let next_pos = AtomicUsize::new(0);
+            let batches: Vec<Vec<(usize, SccOutcome<'m>)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..worker_count)
+                    .map(|_| {
+                        std::thread::Builder::new()
+                            .stack_size(WORKER_STACK_SIZE)
+                            .spawn_scoped(scope, || {
+                                let mut worker_pool = InternsPool::new();
+                                let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
+                                let mut local = Vec::new();
+                                loop {
+                                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                                    if pos >= exec_order.len() {
+                                        break;
+                                    }
+                                    let slot = exec_order[pos];
+                                    let (_, outcome) = execute_dag_scc(
+                                        chunk[slot],
+                                        &[],
+                                        &shared,
+                                        &empty_committed,
+                                        &mut worker_pool,
+                                        false,
+                                    );
+                                    local.push((slot, outcome));
+                                }
+                                local
+                            })
+                            .expect("spawn inliner wave worker thread")
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("inliner wave worker thread panicked"))
+                    .collect()
+            });
+            for batch in batches {
+                for (slot, outcome) in batch {
+                    outcomes[slot] = Some(outcome);
+                }
+            }
+        }
+        outcomes
+    }
+
+    /// Executes the entire condensation DAG with a barrier-free dynamic ready-queue scheduler
+    /// (heaviest-first work-stealing across `workers` threads inside one `std::thread::scope`),
+    /// then commits all SCC outcomes in exact canonical Tarjan topological order (`0..sccs.len()`),
+    /// producing bit-for-bit identical results regardless of `workers` (`1` vs `N`).
+    fn run_inline_dag_full<'m>(
+        &mut self,
+        dag: &InlineDag,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+        workers: usize,
+    ) {
+        let mut scc_outcomes = crate::profile::time("inline.dag_exec", || {
+            let mut ready = BinaryHeap::new();
+            let mut remaining_deps = Vec::with_capacity(dag.sccs.len());
+            for (scc_idx, deps) in dag.scc_deps.iter().enumerate() {
+                remaining_deps.push(deps.len());
+                if deps.is_empty() {
+                    ready.push(dag.scc_priority[scc_idx]);
+                }
+            }
+            let state_lock = Mutex::new(DagQueueState {
+                ready,
+                remaining_deps,
+                remaining_consumers: dag.node_ext_consumers.clone(),
+                completed_nodes: (0..dag.nodes.len()).map(|_| None).collect(),
+                scc_outcomes: (0..dag.sccs.len()).map(|_| None).collect(),
+                unfinished_sccs: dag.sccs.len(),
+            });
+            let cvar = Condvar::new();
+            let shared = DagSharedCx {
+                config: &self.config,
+                policy: self.cost.policy,
+                budget: self.cost.budget,
+                base_growth: self.cost.growth,
+                sizes: &self.sizes,
+                recursive: &self.recursive,
+                base_mutual_callees: &self.inlined_mutual_callees,
+                initial_eligible: self.active_eligible.as_ref(),
+                funcs: &*funcs,
+                metadata: &*metadata,
+                orig_metadata: &*metadata,
+                dag,
+            };
+            let worker_count = workers.min(dag.sccs.len()).max(1);
+            if worker_count <= 1 {
+                dag_worker_loop(&state_lock, &cvar, &shared);
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..worker_count)
+                        .map(|_| {
+                            std::thread::Builder::new()
+                                .stack_size(WORKER_STACK_SIZE)
+                                .spawn_scoped(scope, || {
+                                    dag_worker_loop(&state_lock, &cvar, &shared);
+                                })
+                                .expect("spawn inliner DAG worker thread")
+                        })
+                        .collect();
+                    for handle in handles {
+                        handle.join().expect("inliner DAG worker thread panicked");
+                    }
+                });
+            }
+            let DagQueueState {
+                remaining_consumers,
+                completed_nodes,
+                scc_outcomes,
+                ..
+            } = state_lock
+                .into_inner()
+                .expect("inliner DAG queue lock poisoned");
+            debug_assert!(
+                remaining_consumers.iter().all(|&c| c == 0),
+                "every DAG hard-dependency consumer must release its snapshot"
+            );
+            debug_assert!(
+                completed_nodes.iter().all(Option::is_none),
+                "every completed_nodes snapshot must be released once all consumers read it"
+            );
+            scc_outcomes
+        });
+
+        // Deterministic canonical commit in exact bottom-up Tarjan topological order (`0..sccs.len()`).
+        crate::profile::time("inline.dag_commit", || {
+            let budget_limit = self.cost.budget as i64;
+            let mut rerun_changed = vec![false; dag.sccs.len()];
+            for scc_idx in 0..dag.sccs.len() {
+                let outcome = scc_outcomes[scc_idx]
+                    .take()
+                    .expect("every DAG SCC produced an outcome");
+                let dep_reran = dag.scc_deps[scc_idx].iter().any(|&dep| rerun_changed[dep]);
+                let budget_conflict = outcome.has_budget_conflict(self.cost.growth, budget_limit);
+                if dep_reran || budget_conflict {
+                    if self.rerun_dag_scc_checked(scc_idx, outcome, dag, funcs, metadata) {
+                        rerun_changed[scc_idx] = true;
+                    }
+                    continue;
+                }
+                if self.commit_speculative_scc(scc_idx, outcome, dag, funcs, metadata, budget_limit)
+                {
+                    rerun_changed[scc_idx] = true;
+                }
+            }
+        });
+    }
+
+    /// Reruns `scc_idx` sequentially after a dependency change or budget conflict, returning
+    /// `true` iff any member's committed result diverged from what the speculative worker
+    /// published to dependent SCCs (or `false` immediately when `scc_idx` has no dependents).
+    fn rerun_dag_scc_checked<'m>(
+        &mut self,
+        scc_idx: usize,
+        mut outcome: SccOutcome<'m>,
+        dag: &InlineDag,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) -> bool {
+        for member in &mut outcome.members {
+            member.worker_interns = None;
+        }
+        if dag.dependents[scc_idx].is_empty() {
+            drop(outcome);
+            crate::profile::time("inline.dag_conflict_rerun", || {
+                for &node_i in &dag.sccs[scc_idx] {
+                    self.run_caller_sequential(&dag.nodes[node_i], funcs, metadata);
+                }
+            });
+            return false;
+        }
+        let mut diverged = false;
+        crate::profile::time("inline.dag_conflict_rerun", || {
+            debug_assert_eq!(outcome.members.len(), dag.sccs[scc_idx].len());
+            for member in &outcome.members {
+                let caller = &dag.nodes[member.node_i];
+                let seq = self.run_caller_sequential(caller, funcs, metadata);
+                if !diverged
+                    && !sequential_matches_speculative(caller, member, &seq, funcs, metadata)
+                {
+                    diverged = true;
+                }
+            }
+        });
+        diverged
+    }
+
+    /// Commits a conflict-free speculative SCC outcome into canonical state, falling back to
+    /// sequential execution from the first member whose pool remap declines. Returns `true` iff
+    /// a remap fallback occurred.
+    fn commit_speculative_scc<'m>(
+        &mut self,
+        scc_idx: usize,
+        outcome: SccOutcome<'m>,
+        dag: &InlineDag,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+        budget_limit: i64,
+    ) -> bool {
+        let mut fallback_from: Option<usize> = None;
+        for (pos, member) in outcome.members.into_iter().enumerate() {
+            let caller = &dag.nodes[member.node_i];
+            let mut work_res = member.work_res;
+            if work_res.max_rejected_budget_delta > 0
+                && self.cost.growth + work_res.max_rejected_budget_delta > budget_limit
+            {
+                self.stats.hit_program_budget = true;
+            }
+            let remap_failed = if let (Some(acc), Some(worker_interns)) =
+                (work_res.accepted.as_mut(), member.worker_interns)
+            {
+                if acc.used_pool_interns {
+                    !self.remap_worker_accepted_into_pool(caller, acc, worker_interns, metadata)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if remap_failed {
+                fallback_from = Some(pos);
+                break;
+            }
+            self.commit_caller_result(caller, work_res, funcs, metadata);
+        }
+        if let Some(start_pos) = fallback_from {
+            for &node_i in &dag.sccs[scc_idx][start_pos..] {
+                self.run_caller_sequential(&dag.nodes[node_i], funcs, metadata);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Remaps an accepted worker `Func` and its `OriginTable` from the worker's private `Interns`
+    /// into canonical `self.pool` in deterministic commit order. Returns `false` if remapping or
+    /// re-verification declines, signalling the caller to fall back to sequential execution.
+    fn remap_worker_accepted_into_pool<'m>(
+        &mut self,
+        caller: &JsName,
+        acc: &mut AcceptedCaller<'m>,
+        worker_interns: Arc<Interns>,
+        metadata: &BTreeMap<JsName, Metadata<'m>>,
+    ) -> bool {
+        let Some(base_meta) = metadata.get(caller) else {
+            return false;
+        };
+        let owned_interns = Arc::try_unwrap(worker_interns).unwrap_or_else(|arc| (*arc).clone());
+        let provider_meta = Metadata {
+            universe: base_meta.universe,
+            interns: Cow::Owned(owned_interns),
+            origins: acc.metadata.origins.as_deref().map(Cow::Borrowed),
+            header: base_meta.header,
+            summary: acc.metadata.summary.as_deref().map(Cow::Borrowed),
+        };
+        let import_res = self
+            .pool
+            .pre_import_callee(base_meta, &provider_meta, acc.func.as_func());
+        // Evict source-pointer cache entries BEFORE `provider_meta` drops so glibc tcache address
+        // reuse cannot trigger ABA while keeping peak RSS bounded to one worker `Interns` at once.
+        self.pool
+            .evict_source_interns(provider_meta.interns.as_ref());
+        drop(provider_meta);
+        match import_res {
+            Ok(Some(PreImportedCallee { func, origins })) => {
+                let carriers = observed_carriers(&func);
+                let table = &self.pool.interns_of(base_meta).types;
+                let Ok(verified) = func.into_verified_carriers::<PreAbi>(table, carriers) else {
+                    return false;
+                };
+                acc.func = verified;
+                acc.metadata.interns = Cow::Borrowed(base_meta.universe);
+                acc.metadata.origins = origins.map(Cow::Owned);
+                true
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn run_caller_sequential<'m>(
+        &mut self,
+        caller: &JsName,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) -> SeqCommitSummary {
+        if self.inlined_mutual_callees.contains(caller)
+            || self
+                .active_eligible
+                .as_ref()
+                .is_some_and(|set| !set.contains(caller))
+        {
+            return SeqCommitSummary::default();
+        }
+        let Some(current_metadata) = metadata.get(caller) else {
+            return SeqCommitSummary::default();
+        };
+        let Some(Ok(func)) = funcs.get(caller) else {
+            return SeqCommitSummary::default();
+        };
+        let lookup = SiteLookup::plain(funcs, metadata);
+        let sites = self.collect_sites(caller, func, current_metadata, lookup);
+        if sites.is_empty() {
+            return SeqCommitSummary::default();
+        }
+        self.run_prepared_caller_sequential(caller, &sites, funcs, metadata)
+    }
+
+    fn run_prepared_caller_sequential<'m>(
+        &mut self,
+        caller: &JsName,
+        sites: &[Site],
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) -> SeqCommitSummary {
+        let Some(current_metadata) = metadata.get(caller).cloned() else {
+            return SeqCommitSummary::default();
+        };
+        let Some(Ok(func)) = funcs.get(caller) else {
+            return SeqCommitSummary::default();
+        };
+        let lookup = SiteLookup::plain(funcs, metadata);
+        let backend = ImportBackend(&mut self.pool);
+        let worker = CallerWorker {
+            config: &self.config,
+            sizes: &self.sizes,
+            committed_universes: &self.committed_universes,
+            recursive: &self.recursive,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            cost: CostModel {
+                policy: self.cost.policy,
+                budget: self.cost.budget,
+                growth: self.cost.growth,
+            },
+            backend,
+            stats: InlineStats::default(),
+            mutual_inlined: Vec::new(),
+        };
+        let res = worker.process_caller(caller, func, current_metadata, sites, lookup);
+        self.commit_caller_result(caller, res, funcs, metadata)
+    }
+
+    fn commit_caller_result<'m>(
+        &mut self,
+        caller: &JsName,
+        res: CallerWorkResult<'m>,
+        funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) -> SeqCommitSummary {
+        self.cost.growth += res.net_growth_charged;
+        self.stats.merge(res.stats);
+        let mutual_inlined = res.mutual_inlined;
+        self.inlined_mutual_callees
+            .extend(mutual_inlined.iter().cloned());
+        if let Some(accepted) = res.accepted {
+            let used_pool_interns = accepted.used_pool_interns;
+            let bytes = accepted.bytes;
+            if let Some(eligible) = self.active_eligible.as_mut() {
+                if let Some(parents) = self.callers_of.get(caller) {
+                    for parent in parents {
+                        eligible.insert(parent.clone());
+                    }
+                }
+            }
+            let caller_uk = InternsPool::universe_key(&accepted.metadata);
+            if used_pool_interns || self.committed_universes.contains(&caller_uk) {
+                self.committed_universes.insert(caller_uk);
+                self.pool_updated_callers.push((caller.clone(), caller_uk));
+            }
+            self.stats.applied += accepted.applied_here;
+            self.stats.bytes_before += res.entry_bytes;
+            self.stats.bytes_after += bytes;
+            self.stats.items.insert(caller.clone());
+            self.stats
+                .measurements
+                .insert(caller.clone(), (bytes, accepted.refs));
+            if accepted.inlined_non_leaf || bytes < res.entry_bytes {
+                self.stats.recheck_next_round.insert(caller.clone());
+            }
+            let shrink_threshold = if self.cost.is_speed() {
+                SPEED_LOOP_CALLEE_FOOTPRINT
+            } else {
+                SHARED_CALLEE_FOOTPRINT
+            };
+            if bytes <= shrink_threshold || trivial_pure_leaf(&accepted.func) {
+                if let Some(parents) = self.deferred_callers_of.get(caller) {
+                    for parent in parents {
+                        if let Some(eligible) = self.active_eligible.as_mut() {
+                            eligible.insert(parent.clone());
+                        }
+                        self.fixup_callers.insert(parent.clone());
+                        self.stats.recheck_next_round.insert(parent.clone());
+                    }
+                }
+            }
+            self.sizes.insert(caller.clone(), bytes);
+            funcs.insert(caller.clone(), Ok(accepted.func));
+            metadata.insert(caller.clone(), accepted.metadata);
+            return SeqCommitSummary {
+                modified: true,
+                used_pool_interns,
+                bytes: Some(bytes),
+                mutual_inlined,
+            };
+        }
+        SeqCommitSummary {
+            modified: false,
+            used_pool_interns: false,
+            bytes: None,
+            mutual_inlined,
+        }
+    }
+}
+
+/// Returns `true` when the sequential commit produced the exact same state that the speculative
+/// worker published to dependent SCCs via `CompletedSnapshot`.
+fn sequential_matches_speculative(
+    caller: &JsName,
+    spec: &MemberOutcome<'_>,
+    seq: &SeqCommitSummary,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    metadata: &BTreeMap<JsName, Metadata<'_>>,
+) -> bool {
+    if spec.work_res.mutual_inlined != seq.mutual_inlined {
+        return false;
+    }
+    match (&spec.work_res.accepted, seq.modified) {
+        (None, false) => true,
+        (Some(acc), true) => {
+            if acc.used_pool_interns || seq.used_pool_interns || seq.bytes != Some(acc.bytes) {
+                return false;
+            }
+            let func_matches = funcs
+                .get(caller)
+                .and_then(|res| res.as_ref().ok())
+                .is_some_and(|committed| committed.as_func() == acc.func.as_func());
+            if !func_matches {
+                return false;
+            }
+            metadata.get(caller).is_some_and(|committed_meta| {
+                committed_meta.origins.as_deref() == acc.metadata.origins.as_deref()
+                    && committed_meta.summary.as_deref() == acc.metadata.summary.as_deref()
+            })
+        }
+        (Some(_), false) | (None, true) => false,
+    }
+}
+
+/// Builds a wave-scoped read-only `Metadata` view redirecting every committed universe to its
+/// canonical pooled `Interns` table with zero table cloning.
+fn wave_metadata_view<'w>(
+    metadata: &'w BTreeMap<JsName, Metadata<'_>>,
+    pool: &'w InternsPool,
+    committed_universes: &BTreeSet<UniverseKey>,
+) -> BTreeMap<JsName, Metadata<'w>> {
+    metadata
+        .iter()
+        .map(|(name, orig)| {
+            let uk = InternsPool::universe_key(orig);
+            let view =
+                if matches!(orig.interns, Cow::Borrowed(_)) && committed_universes.contains(&uk) {
+                    let active = pool.interns_of(orig);
+                    Metadata {
+                        universe: active,
+                        interns: Cow::Borrowed(active),
+                        origins: orig.origins.as_deref().map(Cow::Borrowed),
+                        header: orig.header,
+                        summary: orig.summary.as_deref().map(Cow::Borrowed),
+                    }
+                } else {
+                    Metadata {
+                        universe: orig.universe,
+                        interns: match &orig.interns {
+                            Cow::Borrowed(b) => Cow::Borrowed(*b),
+                            Cow::Owned(o) => Cow::Owned(o.clone()),
+                        },
+                        origins: orig.origins.as_deref().map(Cow::Borrowed),
+                        header: orig.header,
+                        summary: orig.summary.as_deref().map(Cow::Borrowed),
+                    }
+                };
+            (name.clone(), view)
+        })
+        .collect()
+}
+
+/// Rebinds a worker `Metadata` produced against a wave-scoped borrow back to the caller's outer
+/// `'m` lifetime so wave borrows of `self.pool` end before canonical commit.
+fn rebind_metadata<'m>(meta: Metadata<'_>, orig: &Metadata<'m>) -> Metadata<'m> {
+    Metadata {
+        universe: orig.universe,
+        interns: match meta.interns {
+            Cow::Owned(owned) => Cow::Owned(owned),
+            Cow::Borrowed(_) => match &orig.interns {
+                Cow::Borrowed(b) => Cow::Borrowed(*b),
+                Cow::Owned(o) => Cow::Owned(o.clone()),
+            },
+        },
+        origins: match meta.origins {
+            Some(Cow::Owned(owned)) => Some(Cow::Owned(owned)),
+            Some(Cow::Borrowed(_)) => orig.origins.clone(),
+            None => None,
+        },
+        header: orig.header,
+        summary: match meta.summary {
+            Some(Cow::Owned(owned)) => Some(Cow::Owned(owned)),
+            Some(Cow::Borrowed(_)) => orig.summary.clone(),
+            None => None,
+        },
+    }
+}
+
+fn rebind_work_result<'m>(res: CallerWorkResult<'_>, orig: &Metadata<'m>) -> CallerWorkResult<'m> {
+    CallerWorkResult {
+        accepted: res.accepted.map(|acc| AcceptedCaller {
+            func: acc.func,
+            metadata: rebind_metadata(acc.metadata, orig),
+            bytes: acc.bytes,
+            refs: acc.refs,
+            used_pool_interns: acc.used_pool_interns,
+            applied_here: acc.applied_here,
+            inlined_non_leaf: acc.inlined_non_leaf,
+        }),
+        entry_bytes: res.entry_bytes,
+        net_growth_charged: res.net_growth_charged,
+        peak_budget_checked_delta: res.peak_budget_checked_delta,
+        max_rejected_budget_delta: res.max_rejected_budget_delta,
+        stats: res.stats,
+        mutual_inlined: res.mutual_inlined,
+    }
+}
+
+fn dag_worker_loop<'m>(
+    state_lock: &Mutex<DagQueueState<'m>>,
+    cvar: &Condvar,
+    shared: &DagSharedCx<'_, 'm, 'm>,
+) {
+    let mut worker_pool = InternsPool::new();
+    let empty_committed: BTreeSet<UniverseKey> = BTreeSet::new();
+    loop {
+        let (scc_idx, dep_snapshots) = {
+            let mut guard = state_lock.lock().expect("inliner DAG queue lock poisoned");
+            let idx = loop {
+                if let Some((_, _, std::cmp::Reverse(idx))) = guard.ready.pop() {
+                    break idx;
+                }
+                if guard.unfinished_sccs == 0 {
+                    return;
+                }
+                guard = cvar
+                    .wait(guard)
+                    .expect("inliner DAG queue condvar poisoned");
+            };
+            let DagQueueState {
+                completed_nodes,
+                remaining_consumers,
+                ..
+            } = &mut *guard;
+            let snaps =
+                take_external_dep_snapshots(idx, shared.dag, completed_nodes, remaining_consumers);
+            (idx, snaps)
+        };
+
+        let (node_snaps, outcome) = execute_dag_scc(
+            scc_idx,
+            &dep_snapshots,
+            shared,
+            &empty_committed,
+            &mut worker_pool,
+            true,
+        );
+        drop(dep_snapshots);
+
+        {
+            let mut guard = state_lock.lock().expect("inliner DAG queue lock poisoned");
+            for (node_i, snap) in node_snaps {
+                if guard.remaining_consumers[node_i] > 0 {
+                    guard.completed_nodes[node_i] = Some(snap);
+                }
+            }
+            guard.scc_outcomes[scc_idx] = Some(outcome);
+            guard.unfinished_sccs -= 1;
+            let mut pushed = 0usize;
+            for &dep_scc in &shared.dag.dependents[scc_idx] {
+                guard.remaining_deps[dep_scc] -= 1;
+                if guard.remaining_deps[dep_scc] == 0 {
+                    guard.ready.push(shared.dag.scc_priority[dep_scc]);
+                    pushed += 1;
+                }
+            }
+            if guard.unfinished_sccs == 0 || pushed > 1 {
+                cvar.notify_all();
+            } else if pushed == 1 {
+                cvar.notify_one();
+            }
+        }
+    }
+}
+
+fn take_external_dep_snapshots<'m>(
+    scc_idx: usize,
+    dag: &InlineDag,
+    completed_nodes: &mut [Option<CompletedSnapshot<'m>>],
+    remaining_consumers: &mut [usize],
+) -> Vec<(usize, CompletedSnapshot<'m>)> {
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut snaps: Vec<(usize, CompletedSnapshot<'m>)> = Vec::new();
+    for &node_i in &dag.sccs[scc_idx] {
+        for &callee_i in &dag.hard_edges[node_i] {
+            if dag.scc_of[callee_i] != scc_idx && seen.insert(callee_i) {
+                debug_assert!(
+                    remaining_consumers[callee_i] > 0,
+                    "external consumer count underflow for DAG node {callee_i}"
+                );
+                remaining_consumers[callee_i] -= 1;
+                let snap = if remaining_consumers[callee_i] == 0 {
+                    completed_nodes[callee_i]
+                        .take()
+                        .expect("hard-dependency callee completed before dependent")
+                } else {
+                    completed_nodes[callee_i]
+                        .as_ref()
+                        .expect("hard-dependency callee completed before dependent")
+                        .clone()
+                };
+                snaps.push((callee_i, snap));
+            }
+        }
+    }
+    snaps
+}
+
+fn overlay_metadata_for<'w, 'm: 'w>(
+    orig_meta: &Metadata<'w>,
+    modified: &ModifiedSnapshot<'m>,
+) -> (Metadata<'w>, bool) {
+    match &modified.interns {
+        Some(arc) => (
+            Metadata {
+                universe: orig_meta.universe,
+                interns: Cow::Owned((**arc).clone()),
+                origins: modified.metadata.origins.clone(),
+                header: orig_meta.header,
+                summary: modified.metadata.summary.clone(),
+            },
+            true,
+        ),
+        None => (
+            Metadata {
+                universe: orig_meta.universe,
+                interns: Cow::Borrowed(orig_meta.universe),
+                origins: modified.metadata.origins.clone(),
+                header: orig_meta.header,
+                summary: modified.metadata.summary.clone(),
+            },
+            false,
+        ),
+    }
+}
+
+fn empty_work_result<'m>() -> CallerWorkResult<'m> {
+    CallerWorkResult {
+        accepted: None,
+        entry_bytes: 0,
+        net_growth_charged: 0,
+        peak_budget_checked_delta: None,
+        max_rejected_budget_delta: 0,
+        stats: InlineStats::default(),
+        mutual_inlined: Vec::new(),
+    }
+}
+
+fn execute_dag_scc<'w, 'm: 'w>(
+    scc_idx: usize,
+    dep_snapshots: &[(usize, CompletedSnapshot<'m>)],
+    shared: &DagSharedCx<'_, 'w, 'm>,
+    empty_committed: &BTreeSet<UniverseKey>,
+    worker_pool: &mut InternsPool,
+    track_snapshots: bool,
+) -> (Vec<(usize, CompletedSnapshot<'m>)>, SccOutcome<'m>) {
+    let members = &shared.dag.sccs[scc_idx];
+    let is_cyclic = members.len() > 1;
+
+    let mut overlay: LookupOverlay<'w> = LookupOverlay::default();
+    let mut overlay_has_owned_interns = false;
+    let mut any_dep_modified = false;
+    let mut local_mutual = shared.base_mutual_callees.clone();
+    for (callee_i, snap) in dep_snapshots {
+        any_dep_modified |= snap.was_modified;
+        local_mutual.extend(snap.mutual_inlined.iter().cloned());
+        if let Some(modified) = &snap.modified {
+            let callee_name = &shared.dag.nodes[*callee_i];
+            if let Some(orig_meta) = shared.metadata.get(callee_name) {
+                let (ov_meta, is_owned) = overlay_metadata_for(orig_meta, modified);
+                overlay_has_owned_interns |= is_owned;
+                overlay
+                    .funcs
+                    .insert(callee_name.clone(), Arc::clone(&modified.func));
+                overlay.metadata.insert(callee_name.clone(), ov_meta);
+                overlay.sizes.insert(callee_name.clone(), modified.bytes);
+            }
+        }
+    }
+
+    let mut running_growth = shared.base_growth;
+    let mut scc_peak: Option<i64> = None;
+    let mut member_outcomes = Vec::with_capacity(members.len());
+    let mut node_snaps = Vec::new();
+    let mut any_member_modified = false;
+
+    for &node_i in members {
+        let caller = &shared.dag.nodes[node_i];
+        let has_ext_consumers = track_snapshots && shared.dag.node_ext_consumers[node_i] > 0;
+        let eligible = shared
+            .initial_eligible
+            .is_none_or(|set| set.contains(caller))
+            || any_dep_modified
+            || any_member_modified;
+        if !eligible || local_mutual.contains(caller) {
+            if has_ext_consumers {
+                node_snaps.push((
+                    node_i,
+                    CompletedSnapshot {
+                        was_modified: false,
+                        modified: None,
+                        mutual_inlined: Vec::new(),
+                    },
+                ));
+            }
+            member_outcomes.push(MemberOutcome {
+                node_i,
+                work_res: empty_work_result(),
+                worker_interns: None,
+            });
+            continue;
+        }
+        let (Some(Ok(func)), Some(current_metadata), Some(orig_metadata)) = (
+            shared.funcs.get(caller),
+            shared.metadata.get(caller),
+            shared.orig_metadata.get(caller),
+        ) else {
+            if has_ext_consumers {
+                node_snaps.push((
+                    node_i,
+                    CompletedSnapshot {
+                        was_modified: false,
+                        modified: None,
+                        mutual_inlined: Vec::new(),
+                    },
+                ));
+            }
+            member_outcomes.push(MemberOutcome {
+                node_i,
+                work_res: empty_work_result(),
+                worker_interns: None,
+            });
+            continue;
+        };
+
+        let lookup = SiteLookup {
+            funcs: shared.funcs,
+            metadata: shared.metadata,
+            overlay: (!overlay.funcs.is_empty()).then_some(&overlay),
+        };
+        let caller_uk = InternsPool::universe_key(current_metadata);
+
+        // When `overlay` contains transient `Cow::Owned` worker `Interns`, run this caller on a
+        // fresh `InternsPool` so its `cross_univ_verified` cache never outlives `overlay` (zero
+        // ABA address-reuse hazard). Otherwise reuse the worker thread's `same_univ_cache` and
+        // unconditionally `finalize_universe(caller_uk)` after the caller finishes so callers
+        // never share cross-universe `Interns` state across worker invocations.
+        let mut isolated_pool: Option<InternsPool> =
+            overlay_has_owned_interns.then(InternsPool::new);
+        let active_pool: &mut InternsPool = isolated_pool.as_mut().unwrap_or(worker_pool);
+
+        let mut collect_stats = InlineStats::default();
+        let sites = {
+            let collector = SiteCollector {
+                config: shared.config,
+                policy: shared.policy,
+                pool: active_pool,
+                recursive: shared.recursive,
+                base_mutual_callees: &local_mutual,
+                local_mutual_callees: &[],
+            };
+            collector.collect_sites(
+                caller,
+                func,
+                current_metadata,
+                lookup,
+                Some(&mut collect_stats),
+            )
+        };
+
+        let (work_res, worker_interns) = if sites.is_empty() {
+            let mut empty = empty_work_result();
+            empty.stats = collect_stats;
+            (empty, None)
+        } else {
+            let worker = CallerWorker {
+                config: shared.config,
+                sizes: shared.sizes,
+                committed_universes: empty_committed,
+                recursive: shared.recursive,
+                base_mutual_callees: &local_mutual,
+                cost: CostModel {
+                    policy: shared.policy,
+                    budget: shared.budget,
+                    growth: running_growth,
+                },
+                backend: ImportBackend(active_pool),
+                stats: collect_stats,
+                mutual_inlined: Vec::new(),
+            };
+            let res = worker.process_caller(caller, func, current_metadata.clone(), &sites, lookup);
+            let extracted = active_pool.finalize_universe(caller_uk);
+            let interns_arc = if res
+                .accepted
+                .as_ref()
+                .is_some_and(|acc| acc.used_pool_interns)
+            {
+                extracted.map(Arc::new)
+            } else {
+                drop(extracted);
+                None
+            };
+            (rebind_work_result(res, orig_metadata), interns_arc)
+        };
+
+        if let Some(peak) = work_res.peak_budget_checked_delta {
+            let peak_from_base = (running_growth - shared.base_growth) + peak;
+            scc_peak = Some(scc_peak.map_or(peak_from_base, |cur| cur.max(peak_from_base)));
+        }
+        running_growth += work_res.net_growth_charged;
+        local_mutual.extend(work_res.mutual_inlined.iter().cloned());
+
+        if let Some(acc) = &work_res.accepted {
+            any_member_modified = true;
+            if has_ext_consumers || is_cyclic {
+                let m = ModifiedSnapshot {
+                    func: Arc::new(acc.func.clone()),
+                    metadata: Metadata {
+                        universe: orig_metadata.universe,
+                        interns: Cow::Borrowed(orig_metadata.universe),
+                        origins: acc.metadata.origins.clone(),
+                        header: orig_metadata.header,
+                        summary: acc.metadata.summary.clone(),
+                    },
+                    interns: worker_interns.clone(),
+                    bytes: acc.bytes,
+                };
+                if is_cyclic {
+                    let (ov_meta, is_owned) = overlay_metadata_for(current_metadata, &m);
+                    overlay_has_owned_interns |= is_owned;
+                    overlay.funcs.insert(caller.clone(), Arc::clone(&m.func));
+                    overlay.metadata.insert(caller.clone(), ov_meta);
+                    overlay.sizes.insert(caller.clone(), m.bytes);
+                }
+                if has_ext_consumers {
+                    node_snaps.push((
+                        node_i,
+                        CompletedSnapshot {
+                            was_modified: true,
+                            modified: Some(m),
+                            mutual_inlined: work_res.mutual_inlined.clone(),
+                        },
+                    ));
+                }
+            }
+        } else if has_ext_consumers {
+            node_snaps.push((
+                node_i,
+                CompletedSnapshot {
+                    was_modified: false,
+                    modified: None,
+                    mutual_inlined: work_res.mutual_inlined.clone(),
+                },
+            ));
+        }
+
+        member_outcomes.push(MemberOutcome {
+            node_i,
+            work_res,
+            worker_interns,
+        });
+    }
+
+    (
+        node_snaps,
+        SccOutcome {
+            members: member_outcomes,
+            peak_budget_checked_delta: scc_peak,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::callgraph;
+    use crate::jir::repr::{FuncBuilder, RTerm};
+    use crate::jir::semantic::{
+        AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+    };
+    use crate::jir::types::{IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeKind};
+    use crate::lower::js::host::ItemIndex;
+    use rcgjs_object::object::Header;
+
+    const O: OriginId = OriginId(0);
+    const I32: TypeId = TypeId(1);
+
+    fn make_i32_interns() -> Interns {
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::unknown(true),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: I32,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns
+    }
+
+    fn make_item(id: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: id,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn make_sig(args: usize) -> Signature {
+        Signature {
+            arguments: vec![I32; args],
+            result: I32,
+            abi: AbiSignature {
+                parameters: args as u16,
+                ..AbiSignature::default()
+            },
+        }
+    }
+
+    fn make_leaf(id: u64, k: u64) -> Func {
+        let mut b = FuncBuilder::new(make_item(id), make_sig(1));
+        let p = b.param(I32, O);
+        let c = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(k),
+                bytes: 4,
+            }),
+            I32,
+            O,
+        );
+        let s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p,
+                r: c,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(s)));
+        b.finish()
+    }
+
+    fn make_caller(interns: &mut Interns, id: u64, callees: &[(u64, &str)]) -> Func {
+        let mut b = FuncBuilder::new(make_item(id), make_sig(1));
+        let mut cur = b.param(I32, O);
+        for &(cid, cname) in callees {
+            let sym = interns.intern_str(cname);
+            cur = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item(cid),
+                        link_name: sym,
+                    },
+                    args: vec![cur],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cur)));
+        b.finish()
+    }
+
+    fn make_header(crate_name: &str) -> Header {
+        Header {
+            jir_schema: crate::jir::JIR_SCHEMA,
+            rustc_version_hash: 17,
+            data_layout: "wasm32".to_owned(),
+            emit_args: "faithful".to_owned(),
+            crate_name: crate_name.to_owned(),
+            codec: crate::jir::codec::Codec::Deflate,
+            hash: crate::jir::hash::HashAlgorithm::SipHash13x128,
+        }
+    }
+
+    #[test]
+    fn size_first_wave_commits_cross_universe_determinism_across_workers() {
+        let header_a = make_header("crate_a");
+        let header_b = make_header("crate_b");
+
+        let run_once = |workers: usize| -> (InlineStats, BTreeMap<JsName, Func>) {
+            let mut interns_a = make_i32_interns();
+            let interns_b = make_i32_interns();
+            let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> =
+                BTreeMap::new();
+            let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+            let mut is_a: BTreeSet<JsName> = BTreeSet::new();
+
+            // Level 0 leaves in crate_b (`b_0..b_2`) so Level 1 callers in crate_a trigger
+            // cross-universe imports and Level 2 callers in crate_a exercise `wave_metadata_view`
+            // over already-committed universes.
+            let mut raw_a: Vec<(String, Func)> = Vec::new();
+            let mut raw_b: Vec<(String, Func)> = Vec::new();
+            for i in 0..3u64 {
+                raw_b.push((format!("b_{i}"), make_leaf(200 + i, i + 1)));
+            }
+            for i in 0..6u64 {
+                let target = format!("b_{}", i % 3);
+                raw_a.push((
+                    format!("a_mid_{i}"),
+                    make_caller(&mut interns_a, 100 + i, &[(200 + (i % 3), &target)]),
+                ));
+            }
+            for i in 0..4u64 {
+                let m1 = format!("a_mid_{i}");
+                let m2 = format!("a_mid_{}", (i + 1) % 6);
+                raw_a.push((
+                    format!("a_top_{i}"),
+                    make_caller(
+                        &mut interns_a,
+                        150 + i,
+                        &[(100 + i, &m1), (100 + ((i + 1) % 6), &m2)],
+                    ),
+                ));
+            }
+
+            for (name, f) in raw_a {
+                let jn = JsName::new(name);
+                let v = f.into_verified::<PreAbi>(&interns_a.types).expect("a ok");
+                sizes.insert(jn.clone(), 200);
+                funcs.insert(jn.clone(), Ok(v));
+                is_a.insert(jn);
+            }
+            for (name, f) in raw_b {
+                let jn = JsName::new(name);
+                let v = f.into_verified::<PreAbi>(&interns_b.types).expect("b ok");
+                sizes.insert(jn.clone(), 120);
+                funcs.insert(jn, Ok(v));
+            }
+
+            let interns_map: BTreeMap<JsName, &Interns> = funcs
+                .keys()
+                .map(|n| {
+                    (
+                        n.clone(),
+                        if is_a.contains(n) {
+                            &interns_a
+                        } else {
+                            &interns_b
+                        },
+                    )
+                })
+                .collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|n| {
+                    let (u, h) = if is_a.contains(n) {
+                        (&interns_a, &header_a)
+                    } else {
+                        (&interns_b, &header_b)
+                    };
+                    (
+                        n.clone(),
+                        Metadata {
+                            universe: u,
+                            interns: Cow::Borrowed(u),
+                            origins: None,
+                            header: Some(h),
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+
+            let (stats, _) = InlineCx::new(
+                InlineConfig {
+                    graph: &graph,
+                    items: &ItemIndex::new(),
+                    measure: &|_, func, meta| {
+                        let calls = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                            .count() as u64;
+                        let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
+                        let refs = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter_map(|op| match op.kind {
+                                OpKind::Call {
+                                    callee: RCallee::Direct { link_name, .. },
+                                    ..
+                                } => meta
+                                    .interns
+                                    .str(link_name)
+                                    .map(|s| JsName::new(s.to_owned())),
+                                _ => None,
+                            })
+                            .collect();
+                        Some((120 + ops * 8 + calls * 60, refs))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: 2_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: false,
+                    profile: None,
+                    call_retargets: None,
+                    fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
+                },
+                false,
+                None,
+            )
+            .run_with_workers(&mut funcs, &mut metadata, workers);
+
+            for (name, res) in &funcs {
+                let f = res.as_ref().expect("verified");
+                let meta = &metadata[name];
+                f.verify(&meta.interns.types)
+                    .expect("final committed func verifies against its finalized interns");
+            }
+            let out = funcs
+                .into_iter()
+                .map(|(k, v)| (k, v.expect("ok").as_func().clone()))
+                .collect();
+            (stats, out)
+        };
+
+        let (stats_1, funcs_1) = run_once(1);
+        let (stats_8, funcs_8) = run_once(8);
+        assert!(stats_1.applied > 0);
+        assert!(stats_1.cross_object_applied > 0);
+        assert_eq!(stats_1, stats_8);
+        assert_eq!(funcs_1, funcs_8);
+    }
+
+    #[test]
+    fn sequential_matches_speculative_prevents_unnecessary_rerun_cascade() {
+        let interns = make_i32_interns();
+        let caller = JsName::new("caller".to_owned());
+        let leaf_a = make_leaf(1, 1)
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("leaf_a ok");
+        let leaf_b = make_leaf(1, 2)
+            .into_verified::<PreAbi>(&interns.types)
+            .expect("leaf_b ok");
+        let meta = Metadata {
+            universe: &interns,
+            interns: Cow::Borrowed(&interns),
+            origins: None,
+            header: None,
+            summary: None,
+        };
+        let funcs = BTreeMap::from([(caller.clone(), Ok(leaf_a.clone()))]);
+        let metadata = BTreeMap::from([(caller.clone(), meta.clone())]);
+
+        // Both unmodified: no cascade.
+        let unmod_spec = MemberOutcome {
+            node_i: 0,
+            work_res: empty_work_result(),
+            worker_interns: None,
+        };
+        assert!(sequential_matches_speculative(
+            &caller,
+            &unmod_spec,
+            &SeqCommitSummary::default(),
+            &funcs,
+            &metadata,
+        ));
+
+        // Same-universe identical accepted body & bytes: no cascade.
+        let same_spec = MemberOutcome {
+            node_i: 0,
+            work_res: CallerWorkResult {
+                accepted: Some(AcceptedCaller {
+                    func: leaf_a,
+                    metadata: meta.clone(),
+                    bytes: 120,
+                    refs: BTreeSet::new(),
+                    used_pool_interns: false,
+                    applied_here: 1,
+                    inlined_non_leaf: false,
+                }),
+                ..empty_work_result()
+            },
+            worker_interns: None,
+        };
+        let same_seq = SeqCommitSummary {
+            modified: true,
+            used_pool_interns: false,
+            bytes: Some(120),
+            mutual_inlined: Vec::new(),
+        };
+        assert!(sequential_matches_speculative(
+            &caller, &same_spec, &same_seq, &funcs, &metadata,
+        ));
+
+        // Modified vs unmodified: must propagate.
+        assert!(!sequential_matches_speculative(
+            &caller,
+            &same_spec,
+            &SeqCommitSummary::default(),
+            &funcs,
+            &metadata,
+        ));
+
+        // Body changed: must propagate.
+        let diff_funcs = BTreeMap::from([(caller.clone(), Ok(leaf_b))]);
+        assert!(!sequential_matches_speculative(
+            &caller,
+            &same_spec,
+            &same_seq,
+            &diff_funcs,
+            &metadata,
+        ));
+
+        // Cross-universe pool interns: conservatively propagate.
+        let pool_seq = SeqCommitSummary {
+            used_pool_interns: true,
+            ..same_seq
+        };
+        assert!(!sequential_matches_speculative(
+            &caller, &same_spec, &pool_seq, &funcs, &metadata,
+        ));
+    }
+
+    #[test]
+    fn dag_node_ext_consumers_counts_distinct_dependent_sccs_and_leaves_roots_zero() {
+        let mut interns = make_i32_interns();
+        let leaf = make_leaf(1, 7);
+        let mid_a = make_caller(&mut interns, 2, &[(1, "leaf"), (1, "leaf")]);
+        let mid_b = make_caller(&mut interns, 3, &[(1, "leaf")]);
+        let root = make_caller(&mut interns, 4, &[(2, "mid_a"), (3, "mid_b")]);
+
+        let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+        let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+        for (name, f, sz) in [
+            ("leaf", leaf, 80u64),
+            ("mid_a", mid_a, 160),
+            ("mid_b", mid_b, 160),
+            ("root", root, 240),
+        ] {
+            let jn = JsName::new(name.to_owned());
+            let v = f.into_verified::<PreAbi>(&interns.types).expect("ok");
+            funcs.insert(jn.clone(), Ok(v));
+            sizes.insert(jn, sz);
+        }
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|n| (n.clone(), &interns)).collect();
+        let graph = callgraph::build(&funcs, &interns_map);
+        let metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: &interns,
+                        interns: Cow::Borrowed(&interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+        let items = ItemIndex::new();
+        let mut cx = InlineCx::new(
+            InlineConfig {
+                graph: &graph,
+                items: &items,
+                measure: &|_, _, _| Some((100, BTreeSet::new())),
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
+            },
+            false,
+            None,
+        );
+        let dag = cx.build_inline_dag(&funcs, &metadata);
+        let count_of = |name: &str| {
+            let idx = dag
+                .nodes
+                .iter()
+                .position(|n| n.as_str() == name)
+                .expect("node present");
+            dag.node_ext_consumers[idx]
+        };
+        assert_eq!(count_of("leaf"), 2, "mid_a (deduped) + mid_b consume leaf");
+        assert_eq!(count_of("mid_a"), 1);
+        assert_eq!(count_of("mid_b"), 1);
+        assert_eq!(count_of("root"), 0, "top-level root has zero consumers");
+    }
+}

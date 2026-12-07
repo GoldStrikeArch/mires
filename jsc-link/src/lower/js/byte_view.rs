@@ -642,6 +642,43 @@ pub(super) fn analyze(
     analyze_with(func, Some(plan), table, interns, &[], false, &|_, _| None)
 }
 
+fn func_may_have_byte_view_seed(
+    func: &Func,
+    table: &TypeTable,
+    param_roots: &[(usize, ByteStrParam)],
+) -> bool {
+    if !param_roots.is_empty()
+        && param_roots.iter().any(|&(pos, _)| {
+            func.params()
+                .get(pos)
+                .and_then(|p| func.ty(*p))
+                .is_some_and(|ty| is_immutable_byte_slice(table, ty))
+        })
+    {
+        return true;
+    }
+    if func.values.iter().any(|v| {
+        is_immutable_str_ref(table, v.ty)
+            || is_immutable_byte_slice(table, v.ty)
+            || is_const_str_raw(table, v.ty)
+    }) {
+        return true;
+    }
+    func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| match &op.kind {
+            OpKind::Cast {
+                kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                from,
+                ..
+            } => is_immutable_str_ref(table, *from),
+            OpKind::Intrinsic { types, .. } => types
+                .first()
+                .is_some_and(|from| is_immutable_str_ref(table, *from)),
+            _ => false,
+        })
+    })
+}
+
 pub(crate) fn analyze_with(
     func: &Func,
     plan: Option<&Plan>,
@@ -651,7 +688,7 @@ pub(crate) fn analyze_with(
     treat_slice_phi_as_var_slice: bool,
     call_accepts: &dyn Fn(&Op, usize) -> Option<ByteStrParam>,
 ) -> BTreeMap<ValueId, ByteView> {
-    if func.values.is_empty() {
+    if func.values.is_empty() || !func_may_have_byte_view_seed(func, table, param_roots) {
         return BTreeMap::new();
     }
     ByteViewAnalyzer::new(
@@ -672,7 +709,6 @@ struct ByteViewAnalyzer<'a> {
     interns: &'a Interns,
     treat_slice_phi_as_var_slice: bool,
     call_accepts: &'a dyn Fn(&Op, usize) -> Option<ByteStrParam>,
-    block_index: BTreeMap<RBlockId, RBlockId>,
     uf: UnionFind,
     slice_uf: UnionFind,
     roots: Vec<Option<ByteViewRoot>>,
@@ -712,7 +748,6 @@ impl<'a> ByteViewAnalyzer<'a> {
     ) -> Self {
         let n = func.values.len();
         let cells = func.cells.len();
-        let block_index = func.blocks.indices().map(|idx| (idx, idx)).collect();
         Self {
             func,
             plan,
@@ -720,7 +755,6 @@ impl<'a> ByteViewAnalyzer<'a> {
             interns,
             treat_slice_phi_as_var_slice,
             call_accepts,
-            block_index,
             uf: UnionFind::new(n),
             slice_uf: UnionFind::new(n),
             roots: vec![None; n],
@@ -1080,12 +1114,12 @@ impl<'a> ByteViewAnalyzer<'a> {
     }
 
     fn propagate_agg_edge(&mut self, target: RBlockId, args: &[ValueId]) -> bool {
-        let Some(&bi) = self.block_index.get(&target) else {
+        let Some(target_blk) = self.func.blocks.get(target) else {
             return false;
         };
         let mut changed = false;
         for (pos, &arg) in args.iter().enumerate() {
-            let Some(&param) = self.func.blocks[bi].params.get(pos) else {
+            let Some(&param) = target_blk.params.get(pos) else {
                 continue;
             };
             let (ai, pi) = (arg.0 as usize, param.0 as usize);
@@ -1159,35 +1193,35 @@ impl<'a> ByteViewAnalyzer<'a> {
         let is_safe_agg_deref =
             matches!(&op.kind, OpKind::Deref(p) if self.agg_ref[p.0 as usize].is_some());
         if !is_agg_field_op && !is_safe_agg_borrow && !is_safe_agg_store && !is_safe_agg_deref {
-            for u in op.kind.uses() {
+            op.kind.for_each_use(|u| {
                 if let Some(orig) = self.agg_origin[u.0 as usize].or(self.agg_ref[u.0 as usize]) {
                     self.agg_escaped[orig] = true;
                 }
-            }
+            });
         }
         if !matches!(
             &op.kind,
             OpKind::Deref(_) | OpKind::Copy(_) | OpKind::Move(_)
         ) {
-            for u in op.kind.uses() {
+            op.kind.for_each_use(|u| {
                 if self.ref_to_val[u.0 as usize].is_some() {
                     self.ref_to_val_escaped[u.0 as usize] = true;
                 }
-            }
+            });
         }
     }
 
     fn check_agg_term_escapes(&mut self, term: &RTerm) {
         for (target, args) in term.edges() {
-            let bi = self.block_index.get(&target).copied();
+            let target_blk = self.func.blocks.get(target);
             for (pos, &arg) in args.iter().enumerate() {
                 let ai = arg.0 as usize;
                 if self.ref_to_val[ai].is_some() {
                     self.ref_to_val_escaped[ai] = true;
                 }
                 if let Some(orig) = self.agg_origin[ai] {
-                    let ok = bi
-                        .and_then(|bi| self.func.blocks[bi].params.get(pos))
+                    let ok = target_blk
+                        .and_then(|blk| blk.params.get(pos))
                         .is_some_and(|p| {
                             let pi = p.0 as usize;
                             !self.agg_param_conflict[pi] && self.agg_origin[pi] == Some(orig)
@@ -1197,8 +1231,8 @@ impl<'a> ByteViewAnalyzer<'a> {
                     }
                 }
                 if let Some(orig) = self.agg_ref[ai] {
-                    let ok = bi
-                        .and_then(|bi| self.func.blocks[bi].params.get(pos))
+                    let ok = target_blk
+                        .and_then(|blk| blk.params.get(pos))
                         .is_some_and(|p| {
                             let pi = p.0 as usize;
                             !self.agg_param_conflict[pi] && self.agg_ref[pi] == Some(orig)
@@ -1303,18 +1337,18 @@ impl<'a> ByteViewAnalyzer<'a> {
                     _ => false,
                 };
                 if !safe_ref_use {
-                    for u in op.kind.uses() {
+                    op.kind.for_each_use(|u| {
                         if let Some(ci) = self.ref_to_cell[u.0 as usize] {
                             self.cell_has_escaping_view[ci] = true;
                         }
-                    }
+                    });
                 }
             }
-            for u in block.term.uses() {
+            block.term.for_each_use(|u| {
                 if let Some(ci) = self.ref_to_cell[u.0 as usize] {
                     self.cell_has_escaping_view[ci] = true;
                 }
-            }
+            });
         }
     }
 
@@ -1340,13 +1374,13 @@ impl<'a> ByteViewAnalyzer<'a> {
                 if let Some(res) = op.result {
                     self.def_block[res.0 as usize] = Some(block_id);
                 }
-                for u in op.kind.uses() {
+                op.kind.for_each_use(|u| {
                     self.use_blocks[u.0 as usize].push(block_id);
-                }
+                });
             }
-            for u in block.term.uses() {
+            block.term.for_each_use(|u| {
                 self.use_blocks[u.0 as usize].push(block_id);
-            }
+            });
         }
 
         for &(pos, bs_mode) in param_roots {
@@ -1409,11 +1443,11 @@ impl<'a> ByteViewAnalyzer<'a> {
     }
 
     fn poison_candidate_uses(&mut self, op: &Op) {
-        for u in op.kind.uses() {
+        op.kind.for_each_use(|u| {
             if is_byte_view_candidate(self.func, self.table, u) {
                 self.poisoned[u.0 as usize] = true;
             }
-        }
+        });
     }
 
     fn union_void_op(&mut self, op: &Op) {
@@ -2161,7 +2195,7 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn union_term_edges(&mut self, term: &RTerm) {
         for (target, args) in term.edges() {
-            let Some(&bi) = self.block_index.get(&target) else {
+            let Some(target_blk) = self.func.blocks.get(target) else {
                 for &arg in args {
                     if is_byte_view_candidate(self.func, self.table, arg) {
                         self.poisoned[arg.0 as usize] = true;
@@ -2170,7 +2204,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 continue;
             };
             for (pos, &arg) in args.iter().enumerate() {
-                let Some(&param) = self.func.blocks[bi].params.get(pos) else {
+                let Some(&param) = target_blk.params.get(pos) else {
                     if is_byte_view_candidate(self.func, self.table, arg) {
                         self.poisoned[arg.0 as usize] = true;
                     }
@@ -2503,12 +2537,12 @@ impl<'a> ByteViewAnalyzer<'a> {
         args: &[ValueId],
         bs_state: &mut [BaseSliceState],
     ) -> bool {
-        let Some(&bi) = self.block_index.get(&target) else {
+        let Some(target_blk) = self.func.blocks.get(target) else {
             return false;
         };
         let mut changed = false;
         for (pos, &arg) in args.iter().enumerate() {
-            let Some(&param) = self.func.blocks[bi].params.get(pos) else {
+            let Some(&param) = target_blk.params.get(pos) else {
                 continue;
             };
             let Some(pk) = self

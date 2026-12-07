@@ -8,8 +8,8 @@ use crate::jsast::{
 };
 
 use super::analyze::{
-    collect_stmts, const_array_index, declared_locals, identifiers, pointer_eq_args, split_shapes,
-    LocalUse, RawShape,
+    collect_stmts_with_try_opaque, const_array_index, declared_locals, identifiers,
+    pointer_eq_args, split_shapes, LocalUse, RawShape, TryCatchOpaqueCache,
 };
 use super::SnapshotSink;
 
@@ -25,13 +25,20 @@ use super::SnapshotSink;
 /// binding out of the block it belongs to.
 #[cfg(test)]
 pub(super) fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
-    split_locals_in_place(&mut decl, allow_extended, &mut SnapshotSink::Skip);
+    let mut try_cache = TryCatchOpaqueCache::for_decl(&decl);
+    split_locals_in_place(
+        &mut decl,
+        allow_extended,
+        &mut try_cache,
+        &mut SnapshotSink::Skip,
+    );
     decl
 }
 
 pub(super) fn split_locals_in_place(
     decl: &mut Stmt,
     allow_extended: bool,
+    try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
 ) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
@@ -45,7 +52,7 @@ pub(super) fn split_locals_in_place(
     if uses.is_empty() {
         return false;
     }
-    collect_stmts(body, &mut uses);
+    collect_stmts_with_try_opaque(body, &mut uses, try_cache.get(body));
 
     let shapes = split_shapes(body, &uses, allow_extended);
     if shapes.values().all(RawShape::is_empty) {

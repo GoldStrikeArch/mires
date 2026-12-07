@@ -25,7 +25,14 @@
 // `{ ...obj }`, `Object.assign`, and `assert.deepStrictEqual`. Checking
 // `v.$b[v.$o] === k` on reads avoids `hasOwnProperty` on the hot path while
 // keeping prototype children and stale slots distinct.
+// Symbol property mode for `_boxes` and `_offset0_of`: `false` uses non-enumerable
+// `Object.defineProperty` (invisible to `assert.deepStrictEqual` / `{ ...obj }`);
+// `true` uses direct strict-mode `k[_sym] = v` (~28x faster when no identity-exported
+// aggregate can be boxed). Specialized by `jsc-runtime` under `BoxSymMode::FastDirect`.
+globalThis.__rt._fast_sym = false;
+
 globalThis.__rt._boxes = (() => {
+  "use strict";
   const _sym = Symbol("mires.box");
   const _has = Object.prototype.hasOwnProperty;
   const _desc = { value: undefined, writable: true, configurable: true };
@@ -49,20 +56,29 @@ globalThis.__rt._boxes = (() => {
     },
     set(k, v) {
       if (k === null || (typeof k !== "object" && typeof k !== "function")) return this;
-      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+      if (globalThis.__rt._fast_sym) {
         try {
           k[_sym] = v;
           if (_fb !== null) _fb.delete(k);
           return this;
         } catch (_) {}
-      } else {
-        try {
-          _desc.value = v;
-          Object.defineProperty(k, _sym, _desc);
-          _desc.value = undefined;
-          return this;
-        } catch (_) {
-          _desc.value = undefined;
+      }
+      if (!globalThis.__rt._fast_sym) {
+        if (k[_sym] !== undefined && _has.call(k, _sym)) {
+          try {
+            k[_sym] = v;
+            if (_fb !== null) _fb.delete(k);
+            return this;
+          } catch (_) {}
+        } else {
+          try {
+            _desc.value = v;
+            Object.defineProperty(k, _sym, _desc);
+            _desc.value = undefined;
+            return this;
+          } catch (_) {
+            _desc.value = undefined;
+          }
         }
       }
       if (_fb === null) _fb = new WeakMap();
@@ -222,43 +238,34 @@ globalThis.__rt._bv = null;
 
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
+// Kept tiny so V8 TurboFan inlines the common object-buffer fast path and can
+// escape-analyze the returned `{ $b, $o, $l }` record.
 globalThis.__rt.slice_from_parts = (p, len, byte) => {
   if (p !== null && typeof p === "object") {
     const b = p.$b;
-    if (b !== null && typeof b === "object") {
-      if (p.$s !== undefined) {
-        if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
-        return { $b: b, $o: p.$o, $l: 0, $s: p.$s };
-      }
-      if (globalThis.__rt._unscale_refuse_of !== null) {
-        const ur = globalThis.__rt._unscale_refuse_of.get(b);
-        if (ur !== undefined) {
-          if (len > 0) {
-            throw __rt.abort_error(new Error(
-              ur.origScale !== undefined
-                ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
-                    "-byte elements, not of " + ur.size + "-byte ones"
-                : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
-                    "-byte elements, so it cannot be cast back to one",
-            ));
-          }
-          return { $b: b, $o: p.$o, $l: 0 };
-        }
-      }
-      if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))) {
-        return globalThis.__rt._bv.slice(p, len, byte);
-      }
-      if (typeof p.$o === "string") {
-        return { $b: globalThis.__rt._field_view(b, p.$o), $o: 0, $l: len };
+    if (b !== null && typeof b === "object" && typeof p.$o === "number" && p.$s === undefined) {
+      if (globalThis.__rt._unscale_refuse_of !== null) return _slice_from_parts_slow(p, len, byte);
+      if (
+        globalThis.__rt._bv !== null &&
+        byte !== undefined &&
+        (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))
+      ) {
+        return _slice_from_parts_slow(p, len, byte);
       }
       return { $b: b, $o: p.$o, $l: len };
     }
-  } else if (p === undefined && len === 0) {
+  }
+  return _slice_from_parts_slow(p, len, byte);
+};
+function _slice_from_parts_slow(p, len, byte) {
+  if (p === undefined && len === 0) {
     return { $b: Object.freeze([]), $o: 0, $l: 0 };
   }
   if (typeof p === "number") {
     if (p > 0 && p < 4096) {
-      if (byte === undefined || globalThis.__rt._bv === null) {
+      if (globalThis.__rt._bv !== null && byte !== undefined) {
+        p = globalThis.__rt._dangling(p);
+      } else {
         let buf = globalThis.__rt._dangling_bufs[p];
         if (buf === undefined) {
           buf = Object.freeze([]);
@@ -268,7 +275,6 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
         }
         return { $b: buf, $o: 0, $l: len };
       }
-      p = globalThis.__rt._dangling(p);
     } else if (len > 0 && globalThis.__rt._live_addrs !== null && p >= 4096) {
       const resolved = globalThis.__rt.resolve_addr(p, byte !== undefined ? 1 : undefined);
       if (typeof resolved === "object" && resolved !== null) p = resolved;
@@ -309,7 +315,7 @@ globalThis.__rt.slice_from_parts = (p, len, byte) => {
     return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $l: len };
   }
   return { $b: p.$b, $o: p.$o, $l: len };
-};
+}
 
 // Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
 // statically absent: TurboFan inlines this and can escape-analyze the returned slice record.

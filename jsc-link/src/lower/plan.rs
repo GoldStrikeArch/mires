@@ -260,9 +260,12 @@ pub struct Plan {
 
 /// The structurizer's output for one function.
 #[derive(Debug)]
-#[allow(
-    dead_code,
-    reason = "stats field is report-only until the lane report reads it"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "stats field is report-only until the lane report reads it"
+    )
 )]
 pub struct Structured {
     pub region: structurizer::Region<BlockPayload, RScrut>,

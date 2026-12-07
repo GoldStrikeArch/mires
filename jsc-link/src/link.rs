@@ -56,7 +56,7 @@ pub(crate) mod lane;
 /// The initialization order of module level bindings, and the two-step form of a cycle of statics.
 mod statics;
 
-#[allow(
+#[expect(
     unused_imports,
     reason = "preserves crate::link::has_discovered_chunks crate-level helper"
 )]

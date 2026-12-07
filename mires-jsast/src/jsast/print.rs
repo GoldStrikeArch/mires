@@ -113,6 +113,50 @@ pub fn program_to_string_with_options(stmts: &[Stmt], options: PrintOptions) -> 
     printer.out
 }
 
+/// Returns the exact UTF-8 byte length that [`program_to_string_with_options`] would produce,
+/// without allocating an output buffer.
+pub fn program_printed_len_with_options(stmts: &[Stmt], options: PrintOptions) -> usize {
+    let mut printer = Printer::new_counting(options);
+    print_program(&mut printer, stmts);
+    printer.out.len()
+}
+
+/// Returns the exact UTF-8 byte length that [`program_to_string_with_str_repr`] would produce,
+/// without allocating an output buffer.
+pub fn program_printed_len_with_str_repr(
+    stmts: &[Stmt],
+    style: Style,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> usize {
+    program_printed_len_with_options(
+        stmts,
+        PrintOptions {
+            style,
+            target,
+            str_repr,
+        },
+    )
+}
+
+/// Returns the exact compact UTF-8 byte length of `stmts` (matching
+/// `program_to_string_with_str_repr(stmts, Style::Compact, target, str_repr).len()`), without
+/// allocating an output buffer.
+pub fn program_compact_len_with_str_repr(
+    stmts: &[Stmt],
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> usize {
+    program_printed_len_with_str_repr(stmts, Style::Compact, target, str_repr)
+}
+
+/// Returns the exact compact UTF-8 byte length of a single top-level declaration (matching
+/// `program_to_string_with_str_repr(std::slice::from_ref(decl), Style::Compact, target, str_repr).len()`),
+/// without cloning `decl` or allocating an output buffer.
+pub fn decl_compact_len_with_str_repr(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> usize {
+    program_compact_len_with_str_repr(std::slice::from_ref(decl), target, str_repr)
+}
+
 /// Renders a program and the source map entries for it.
 ///
 /// `names` maps an emitted JavaScript name to the Rust name it stands for; an entry is what turns
@@ -332,7 +376,7 @@ fn render_mapped<S: Borrow<Stmt>>(
     (printer.out, mappings)
 }
 
-fn print_program<S: Borrow<Stmt>>(printer: &mut Printer, items: &[S]) {
+fn print_program<S: Borrow<Stmt>, W: PrintSink>(printer: &mut Printer<W>, items: &[S]) {
     for (i, item) in items.iter().enumerate() {
         let item = item.borrow();
         // Compact output has no blank lines to give, but it does keep one newline per top level
@@ -340,8 +384,8 @@ fn print_program<S: Borrow<Stmt>>(printer: &mut Printer, items: &[S]) {
         // a finished program is a concatenation of item texts that must not fuse at the seams.
         if printer.compact() {
             printer.stmt(item);
-            if !printer.out.is_empty() && !printer.out.ends_with('\n') {
-                printer.out.push('\n');
+            if !printer.out.is_empty() && !printer.out.ends_with_newline() {
+                printer.out.push_char('\n');
             }
             continue;
         }
@@ -350,7 +394,7 @@ fn print_program<S: Borrow<Stmt>>(printer: &mut Printer, items: &[S]) {
         // ... and never inside one: a comment and the declaration it introduces are one unit.
         let inside_group = i > 0 && introduces_decl(items, i - 1);
         if i > 0 && (starts_group || ends_group) && !inside_group {
-            printer.out.push('\n');
+            printer.out.push_char('\n');
         }
         printer.stmt(item);
     }
@@ -397,6 +441,14 @@ pub fn stmt_to_string_with_options(stmt: &Stmt, options: PrintOptions) -> String
     printer.out
 }
 
+/// Returns the exact UTF-8 byte length that [`stmt_to_string_with_options`] would produce,
+/// without allocating an output buffer.
+pub fn stmt_printed_len_with_options(stmt: &Stmt, options: PrintOptions) -> usize {
+    let mut printer = Printer::new_counting(options);
+    printer.stmt(stmt);
+    printer.out.len()
+}
+
 /// Renders a single expression.
 pub fn expr_to_string(expr: &Expr) -> String {
     expr_to_string_styled(expr, Style::Readable)
@@ -439,9 +491,385 @@ struct MapState {
     raw: Vec<(usize, Loc, Option<String>)>,
 }
 
-/// The rendering state: an output buffer and the current indentation depth.
-struct Printer {
-    out: String,
+/// Output sink for [`Printer`], specialized for either building a [`String`] or counting exact
+/// UTF-8 byte lengths with zero heap allocations via [`CountingSink`].
+trait PrintSink: fmt::Write {
+    type GlueMark;
+    type ParensMark;
+
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push_str(&mut self, s: &str);
+    fn push_char(&mut self, c: char);
+    fn push_js_string(&mut self, s: &str, str_repr: StrRepr);
+    fn ends_with_newline(&self) -> bool;
+    fn pop_if_semi(&mut self);
+
+    fn begin_glue(&mut self) -> Self::GlueMark;
+    fn end_glue(&mut self, mark: Self::GlueMark);
+
+    fn begin_stmt_parens(&mut self) -> Self::ParensMark;
+    fn end_stmt_parens(&mut self, mark: Self::ParensMark);
+
+    /// Returns the written slice starting at `start` when backed by a contiguous buffer.
+    fn debug_slice_from(&self, _start: usize) -> Option<&str> {
+        None
+    }
+}
+
+impl PrintSink for String {
+    type GlueMark = usize;
+    type ParensMark = usize;
+
+    #[inline]
+    fn len(&self) -> usize {
+        String::len(self)
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        String::push(self, c);
+    }
+
+    #[inline]
+    fn push_js_string(&mut self, s: &str, str_repr: StrRepr) {
+        write_js_string(self, s, str_repr);
+    }
+
+    #[inline]
+    fn ends_with_newline(&self) -> bool {
+        self.ends_with('\n')
+    }
+
+    #[inline]
+    fn pop_if_semi(&mut self) {
+        if self.ends_with(';') {
+            self.pop();
+        }
+    }
+
+    #[inline]
+    fn begin_glue(&mut self) -> usize {
+        String::len(self)
+    }
+
+    #[inline]
+    fn end_glue(&mut self, start: usize) {
+        if start == 0 || start >= self.len() {
+            return;
+        }
+        let before = self[..start]
+            .chars()
+            .next_back()
+            .expect("start is past a character");
+        let after = self[start..]
+            .chars()
+            .next()
+            .expect("start is a character boundary");
+        if need_space(before, after) {
+            self.insert(start, ' ');
+        }
+    }
+
+    #[inline]
+    fn begin_stmt_parens(&mut self) -> usize {
+        String::len(self)
+    }
+
+    #[inline]
+    fn end_stmt_parens(&mut self, start: usize) {
+        if needs_stmt_parens(&self[start..]) {
+            self.insert(start, '(');
+            self.push(')');
+        }
+    }
+
+    #[inline]
+    fn debug_slice_from(&self, start: usize) -> Option<&str> {
+        Some(&self[start..])
+    }
+}
+
+/// Active boundary watch for [`PrintSink::begin_glue`] / [`PrintSink::end_glue`] on
+/// [`CountingSink`].
+#[derive(Clone, Copy, Debug)]
+struct GlueWatch {
+    start: usize,
+    after: Option<char>,
+}
+
+/// Saved state across a [`CountingSink::begin_glue`] / [`CountingSink::end_glue`] pair.
+#[derive(Clone, Copy, Debug)]
+struct CountingGlueMark {
+    before: Option<char>,
+    prev: Option<GlueWatch>,
+}
+
+/// Streaming DFA equivalent to [`needs_stmt_parens`] over the leading characters of an expression
+/// statement without buffering the expression text.
+#[derive(Clone, Copy, Debug)]
+enum StmtParensState {
+    Start,
+    /// Matched `n` ASCII bytes of `"function"` (`1 <= n <= 8`).
+    Function(u8),
+    /// Matched `n` ASCII bytes of `"class"` (`1 <= n <= 5`).
+    Class(u8),
+    Decided(bool),
+}
+
+impl StmtParensState {
+    #[inline]
+    fn feed_char(&mut self, c: char) {
+        match *self {
+            Self::Decided(_) => {}
+            Self::Start => {
+                *self = match c {
+                    '{' => Self::Decided(true),
+                    'f' => Self::Function(1),
+                    'c' => Self::Class(1),
+                    _ => Self::Decided(false),
+                };
+            }
+            Self::Function(n) => {
+                const WORD: &[u8] = b"function";
+                if (n as usize) < WORD.len() {
+                    if c.is_ascii() && c as u8 == WORD[n as usize] {
+                        *self = Self::Function(n + 1);
+                    } else {
+                        *self = Self::Decided(false);
+                    }
+                } else {
+                    *self = Self::Decided(!(c.is_alphanumeric() || c == '_' || c == '$'));
+                }
+            }
+            Self::Class(n) => {
+                const WORD: &[u8] = b"class";
+                if (n as usize) < WORD.len() {
+                    if c.is_ascii() && c as u8 == WORD[n as usize] {
+                        *self = Self::Class(n + 1);
+                    } else {
+                        *self = Self::Decided(false);
+                    }
+                } else {
+                    *self = Self::Decided(!(c.is_alphanumeric() || c == '_' || c == '$'));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn feed_str(&mut self, s: &str) {
+        if matches!(self, Self::Decided(_)) {
+            return;
+        }
+        for c in s.chars() {
+            self.feed_char(c);
+            if matches!(self, Self::Decided(_)) {
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn needs_parens(self) -> bool {
+        match self {
+            Self::Decided(b) => b,
+            Self::Function(8) | Self::Class(5) => true,
+            Self::Start | Self::Function(_) | Self::Class(_) => false,
+        }
+    }
+}
+
+/// Saved state across a [`CountingSink::begin_stmt_parens`] / [`CountingSink::end_stmt_parens`]
+/// pair.
+#[derive(Clone, Copy, Debug)]
+struct CountingParensMark {
+    start: usize,
+    prev: Option<StmtParensState>,
+}
+
+/// Zero-allocation [`PrintSink`] that tracks only exact UTF-8 byte count, the trailing character
+/// needed for token-separation and trailing-semicolon checks, and O(1) streaming boundary watches.
+#[derive(Default)]
+struct CountingSink {
+    len: usize,
+    last_char: Option<char>,
+    glue_watch: Option<GlueWatch>,
+    parens_watch: Option<StmtParensState>,
+}
+
+impl fmt::Write for CountingSink {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        PrintSink::push_str(self, s);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        PrintSink::push_char(self, c);
+        Ok(())
+    }
+}
+
+impl PrintSink for CountingSink {
+    type GlueMark = CountingGlueMark;
+    type ParensMark = CountingParensMark;
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        self.len += s.len();
+        if let Some(gw) = &mut self.glue_watch {
+            if gw.after.is_none() {
+                gw.after = s.chars().next();
+            }
+        }
+        if let Some(pw) = &mut self.parens_watch {
+            pw.feed_str(s);
+        }
+        let last_byte = s.as_bytes()[s.len() - 1];
+        self.last_char = if last_byte.is_ascii() {
+            Some(last_byte as char)
+        } else {
+            s.chars().next_back()
+        };
+    }
+
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        self.len += c.len_utf8();
+        if let Some(gw) = &mut self.glue_watch {
+            if gw.after.is_none() {
+                gw.after = Some(c);
+            }
+        }
+        if let Some(pw) = &mut self.parens_watch {
+            pw.feed_char(c);
+        }
+        self.last_char = Some(c);
+    }
+
+    #[inline]
+    fn push_js_string(&mut self, s: &str, str_repr: StrRepr) {
+        self.push_char('"');
+        let bytes = str_repr == StrRepr::Bytes;
+        let inner_len: usize = if s.is_ascii() {
+            s.as_bytes()
+                .iter()
+                .map(|&b| match b {
+                    b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0b | 0x0c => 2,
+                    0x00..=0x1f | 0x7f => 4,
+                    _ => 1,
+                })
+                .sum()
+        } else {
+            s.chars()
+                .map(|ch| match ch {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' | '\u{b}' => 2,
+                    '\u{2028}' | '\u{2029}' => 6,
+                    c if (c as u32) < 0x20
+                        || c as u32 == 0x7f
+                        || (bytes && (0x80..0x100).contains(&(c as u32))) =>
+                    {
+                        4
+                    }
+                    c => c.len_utf8(),
+                })
+                .sum()
+        };
+        self.len += inner_len;
+        self.push_char('"');
+    }
+
+    #[inline]
+    fn ends_with_newline(&self) -> bool {
+        self.last_char == Some('\n')
+    }
+
+    #[inline]
+    fn pop_if_semi(&mut self) {
+        if self.last_char == Some(';') {
+            self.len -= 1;
+            self.last_char = None;
+        }
+    }
+
+    #[inline]
+    fn begin_glue(&mut self) -> CountingGlueMark {
+        let before = self.last_char;
+        let prev = self.glue_watch.replace(GlueWatch {
+            start: self.len,
+            after: None,
+        });
+        debug_assert!(prev.as_ref().is_none_or(|w| w.after.is_some()));
+        CountingGlueMark { before, prev }
+    }
+
+    #[inline]
+    fn end_glue(&mut self, mark: CountingGlueMark) {
+        let watch = self.glue_watch.take();
+        self.glue_watch = mark.prev;
+        if let (
+            Some(before),
+            Some(GlueWatch {
+                after: Some(after), ..
+            }),
+        ) = (mark.before, watch)
+        {
+            if need_space(before, after) {
+                self.len += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn begin_stmt_parens(&mut self) -> CountingParensMark {
+        let prev = self.parens_watch.replace(StmtParensState::Start);
+        debug_assert!(prev.is_none_or(|p| matches!(p, StmtParensState::Decided(_))));
+        CountingParensMark {
+            start: self.len,
+            prev,
+        }
+    }
+
+    #[inline]
+    fn end_stmt_parens(&mut self, mark: CountingParensMark) {
+        let state = self.parens_watch.take().expect("paired begin_stmt_parens");
+        self.parens_watch = mark.prev;
+        if state.needs_parens() {
+            // Inserting `'('` at `mark.start` shifts the first character seen by any enclosing
+            // `glue` whose boundary is right at `mark.start` (e.g., `else (function(){});`).
+            self.len += 1;
+            if let Some(gw) = &mut self.glue_watch {
+                if gw.start == mark.start {
+                    gw.after = Some('(');
+                }
+            }
+            self.push_char(')');
+        }
+    }
+}
+
+/// The rendering state: an output sink and the current indentation depth.
+struct Printer<W: PrintSink = String> {
+    out: W,
     indent: usize,
     maps: Option<MapState>,
     style: Style,
@@ -449,7 +877,7 @@ struct Printer {
     str_repr: StrRepr,
 }
 
-impl Printer {
+impl Printer<String> {
     fn new(options: PrintOptions) -> Self {
         Printer {
             out: String::new(),
@@ -460,7 +888,22 @@ impl Printer {
             str_repr: options.str_repr,
         }
     }
+}
 
+impl Printer<CountingSink> {
+    fn new_counting(options: PrintOptions) -> Self {
+        Printer {
+            out: CountingSink::default(),
+            indent: 0,
+            maps: None,
+            style: options.style,
+            target: options.target,
+            str_repr: options.str_repr,
+        }
+    }
+}
+
+impl<W: PrintSink> Printer<W> {
     fn compact(&self) -> bool {
         self.style == Style::Compact
     }
@@ -468,11 +911,11 @@ impl Printer {
     /// Writes `text`, and the space after it that only readable output wants.
     ///
     /// The space is what separates a keyword from what follows it (`return x`, `case 1`); in
-    /// compact output [`Printer::glue`] puts one back only where the two tokens would fuse.
+    /// compact output [`Printer::end_glue`] puts one back only where the two tokens would fuse.
     fn spaced(&mut self, text: &str) {
         self.out.push_str(text);
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
     }
 
@@ -481,45 +924,38 @@ impl Printer {
         if self.compact() {
             self.out.push_str(text);
         } else {
-            self.out.push(' ');
+            self.out.push_char(' ');
             self.out.push_str(text);
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
     }
 
-    /// Separates two tokens that met at `start` and must not fuse.
+    /// Marks the boundary between two tokens that may require a separating space once the second
+    /// token is written.
+    fn begin_glue(&mut self) -> W::GlueMark {
+        self.out.begin_glue()
+    }
+
+    /// Separates two tokens that met at `mark` and must not fuse.
     ///
     /// Called *after* the second one is written, so the characters compared are the ones that
     /// actually ended up next to each other — the second token's first character is not knowable
     /// from its AST node (`-1`, `(a + b)`, `!0` all start differently). A no-op in readable output,
     /// where the space is already there.
-    fn glue(&mut self, start: usize) {
-        if start == 0 || start >= self.out.len() {
-            return;
-        }
-        let before = self.out[..start]
-            .chars()
-            .next_back()
-            .expect("start is past a character");
-        let after = self.out[start..]
-            .chars()
-            .next()
-            .expect("start is a character boundary");
-        if need_space(before, after) {
-            self.out.insert(start, ' ');
-        }
+    fn end_glue(&mut self, mark: W::GlueMark) {
+        self.out.end_glue(mark);
     }
 
     /// A newline, unless the style has none.
     fn newline(&mut self) {
         if !self.compact() {
-            self.out.push('\n');
+            self.out.push_char('\n');
         }
     }
 
     /// The `;` and the newline that end a statement.
     fn end_stmt(&mut self) {
-        self.out.push(';');
+        self.out.push_char(';');
         self.newline();
     }
 
@@ -527,8 +963,8 @@ impl Printer {
     ///
     /// Only ever called immediately before a `}`, where the grammar inserts the semicolon back.
     fn drop_final_semi(&mut self) {
-        if self.compact() && self.out.ends_with(';') {
-            self.out.pop();
+        if self.compact() {
+            self.out.pop_if_semi();
         }
     }
 
@@ -600,11 +1036,11 @@ impl Printer {
     fn expr(&mut self, expr: &Expr, min_prec: u8) {
         let parens = self.prec_of(expr) < min_prec;
         if parens {
-            self.out.push('(');
+            self.out.push_char('(');
         }
         self.expr_bare(expr);
         if parens {
-            self.out.push(')');
+            self.out.push_char(')');
         }
     }
 
@@ -613,7 +1049,7 @@ impl Printer {
             Expr::Num(n) => write_number(&mut self.out, *n),
             Expr::RawNum(s) => self.out.push_str(s),
             Expr::BigInt(digits) => self.bigint_expr(digits),
-            Expr::Str(s) => write_js_string(&mut self.out, s, self.str_repr),
+            Expr::Str(s) => self.out.push_js_string(s, self.str_repr),
             // `!0`/`!1` are the shortest spellings of the booleans, and `void 0` of `undefined`,
             // which is also how this backend spells unit and every zero sized type.
             Expr::Bool(b) => self.out.push_str(match (self.compact(), b) {
@@ -632,9 +1068,9 @@ impl Printer {
             Expr::Member(obj, name) => self.member_expr(obj, name),
             Expr::Index(obj, index) => {
                 self.object_of_access(obj);
-                self.out.push('[');
+                self.out.push_char('[');
                 self.expr(index, 0);
-                self.out.push(']');
+                self.out.push_char(']');
             }
             Expr::Call(callee, args) => {
                 self.object_of_access(callee);
@@ -669,23 +1105,23 @@ impl Printer {
     fn bigint_expr(&mut self, digits: &str) {
         if self.target == EcmaTarget::Es2018 {
             self.out.push_str("BigInt(");
-            write_js_string(&mut self.out, digits, self.str_repr);
-            self.out.push(')');
+            self.out.push_js_string(digits, self.str_repr);
+            self.out.push_char(')');
         } else {
             self.out.push_str(digits);
-            self.out.push('n');
+            self.out.push_char('n');
         }
     }
 
     fn member_expr(&mut self, obj: &Expr, name: &str) {
         self.object_of_access(obj);
         if is_plain_ident(name) {
-            self.out.push('.');
+            self.out.push_char('.');
             self.out.push_str(name);
         } else {
-            self.out.push('[');
-            write_js_string(&mut self.out, name, self.str_repr);
-            self.out.push(']');
+            self.out.push_char('[');
+            self.out.push_js_string(name, self.str_repr);
+            self.out.push_char(']');
         }
     }
 
@@ -695,9 +1131,9 @@ impl Printer {
             AssignTarget::Member(obj, name) => self.member_expr(obj, name),
             AssignTarget::Index(obj, index) => {
                 self.object_of_access(obj);
-                self.out.push('[');
+                self.out.push_char('[');
                 self.expr(index, 0);
-                self.out.push(']');
+                self.out.push_char(']');
             }
         }
     }
@@ -714,15 +1150,15 @@ impl Printer {
 
     fn new_expr(&mut self, callee: &Expr, args: &[ArgOrElem]) {
         self.spaced("new");
-        let start = self.out.len();
+        let mark = self.begin_glue();
         if callee.head_is_call() {
-            self.out.push('(');
+            self.out.push_char('(');
             self.expr_bare(callee);
-            self.out.push(')');
+            self.out.push_char(')');
         } else {
             self.object_of_access(callee);
         }
-        self.glue(start);
+        self.end_glue(mark);
         self.args(args);
     }
 
@@ -733,20 +1169,20 @@ impl Printer {
         } else {
             self.out.push_str(symbol);
         }
-        let start = self.out.len();
+        let mark = self.begin_glue();
         self.expr(operand, PREC_UNARY);
         // `- -x` and `+ +x` need the space, otherwise they read as `--` and `++`; so does
         // `typeof x`, once the word operator has lost its trailing space.
-        self.glue(start);
+        self.end_glue(mark);
     }
 
     fn binary_expr(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) {
         let prec = op.prec();
         self.expr(lhs, prec);
         self.spaced_around(op.symbol());
-        let start = self.out.len();
+        let mark = self.begin_glue();
         self.expr(rhs, prec + 1);
-        self.glue(start);
+        self.end_glue(mark);
     }
 
     fn compound_assign_expr(&mut self, op: CompoundOp, target: &AssignTarget, value: &Expr) {
@@ -757,13 +1193,13 @@ impl Printer {
         }
         self.assign_target(target);
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
         self.out.push_str(op.symbol());
         self.spaced("=");
-        let start = self.out.len();
+        let mark = self.begin_glue();
         self.expr(value, PREC_ASSIGN);
-        self.glue(start);
+        self.end_glue(mark);
     }
 
     fn object_expr(&mut self, entries: &[(String, Expr)]) {
@@ -771,9 +1207,9 @@ impl Printer {
             self.out.push_str("{}");
             return;
         }
-        self.out.push('{');
+        self.out.push_char('{');
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
         for (i, (key, value)) in entries.iter().enumerate() {
             if i > 0 {
@@ -787,26 +1223,26 @@ impl Printer {
             } else if is_plain_ident(key) {
                 self.out.push_str(key);
             } else {
-                write_js_string(&mut self.out, key, self.str_repr);
+                self.out.push_js_string(key, self.str_repr);
             }
             self.spaced(":");
             self.expr(value, PREC_ASSIGN);
         }
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
-        self.out.push('}');
+        self.out.push_char('}');
     }
 
     fn array_expr(&mut self, items: &[ArgOrElem]) {
-        self.out.push('[');
+        self.out.push_char('[');
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.separator();
             }
             self.arg_or_elem(item);
         }
-        self.out.push(']');
+        self.out.push_char(']');
     }
 
     fn arrow_expr(&mut self, params: &[String], body: &ArrowBody) {
@@ -821,9 +1257,9 @@ impl Printer {
             // An object literal body would read as a block, so it needs parens.
             ArrowBody::Expr(value) if matches!(**value, Expr::Object(_)) => {
                 self.spaced_around("=>");
-                self.out.push('(');
+                self.out.push_char('(');
                 self.expr_bare(value);
-                self.out.push(')');
+                self.out.push_char(')');
             }
             ArrowBody::Expr(value) => {
                 self.spaced_around("=>");
@@ -850,9 +1286,9 @@ impl Printer {
     /// parentheses so that `1 .toString()` never comes out as `1.toString()`.
     fn object_of_access(&mut self, obj: &Expr) {
         if matches!(obj, Expr::Num(_) | Expr::RawNum(_) | Expr::BigInt(_)) {
-            self.out.push('(');
+            self.out.push_char('(');
             self.expr_bare(obj);
-            self.out.push(')');
+            self.out.push_char(')');
         } else {
             self.expr(obj, PREC_CALL);
         }
@@ -864,25 +1300,25 @@ impl Printer {
     }
 
     fn args(&mut self, args: &[ArgOrElem]) {
-        self.out.push('(');
+        self.out.push_char('(');
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {
                 self.separator();
             }
             self.arg_or_elem(arg);
         }
-        self.out.push(')');
+        self.out.push_char(')');
     }
 
     fn params(&mut self, params: &[String]) {
-        self.out.push('(');
+        self.out.push_char('(');
         for (i, param) in params.iter().enumerate() {
             if i > 0 {
                 self.separator();
             }
             self.out.push_str(param);
         }
-        self.out.push(')');
+        self.out.push_char(')');
     }
 
     /// Writes ` { .. }` for a statement body, leaving the cursor after the closing brace.
@@ -899,7 +1335,7 @@ impl Printer {
         self.indent -= 1;
         self.drop_final_semi();
         self.write_indent();
-        self.out.push('}');
+        self.out.push_char('}');
     }
 
     /// Writes the body of an `if`, a `while` or a `for (;;)`, dropping the braces when compact
@@ -985,9 +1421,9 @@ impl Printer {
             }
             Stmt::While(test, body) => {
                 self.spaced("while");
-                self.out.push('(');
+                self.out.push_char('(');
                 self.expr(test, 0);
-                self.out.push(')');
+                self.out.push_char(')');
                 self.branch_body(body);
                 self.newline();
             }
@@ -1012,12 +1448,9 @@ impl Printer {
     }
 
     fn expr_stmt_bare(&mut self, expr: &Expr) {
-        let start = self.out.len();
+        let mark = self.out.begin_stmt_parens();
         self.expr(expr, 0);
-        if needs_stmt_parens(&self.out[start..]) {
-            self.out.insert(start, '(');
-            self.out.push(')');
-        }
+        self.out.end_stmt_parens(mark);
         self.end_stmt();
     }
 
@@ -1025,20 +1458,20 @@ impl Printer {
         self.out.push_str("return");
         if let Some(value) = value {
             if !self.compact() {
-                self.out.push(' ');
+                self.out.push_char(' ');
             }
-            let start = self.out.len();
+            let mark = self.begin_glue();
             self.expr(value, 0);
-            self.glue(start);
+            self.end_glue(mark);
         }
         self.end_stmt();
     }
 
     fn switch_stmt(&mut self, disc: &Expr, cases: &[SwitchCase]) {
         self.spaced("switch");
-        self.out.push('(');
+        self.out.push_char('(');
         self.expr(disc, 0);
-        self.out.push(')');
+        self.out.push_char(')');
         self.out.push_str(if self.compact() { "{" } else { " {\n" });
         self.indent += 1;
         for case in cases {
@@ -1057,10 +1490,10 @@ impl Printer {
                     for test in std::iter::once(first).chain(rest.iter()) {
                         self.write_indent();
                         self.spaced("case");
-                        let start = self.out.len();
+                        let mark = self.begin_glue();
                         self.expr(test, PREC_ASSIGN);
-                        self.glue(start);
-                        self.out.push(':');
+                        self.end_glue(mark);
+                        self.out.push_char(':');
                         self.newline();
                     }
                     self.indent += 1;
@@ -1074,14 +1507,14 @@ impl Printer {
         self.indent -= 1;
         self.drop_final_semi();
         self.write_indent();
-        self.out.push('}');
+        self.out.push_char('}');
         self.newline();
     }
 
     fn jump_stmt(&mut self, keyword: &str, label: Option<&str>) {
         self.out.push_str(keyword);
         if let Some(label) = label {
-            self.out.push(' ');
+            self.out.push_char(' ');
             self.out.push_str(label);
         }
         self.end_stmt();
@@ -1090,11 +1523,11 @@ impl Printer {
     fn throw_stmt(&mut self, value: &Expr) {
         self.out.push_str("throw");
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
-        let start = self.out.len();
+        let mark = self.begin_glue();
         self.expr(value, 0);
-        self.glue(start);
+        self.end_glue(mark);
         self.end_stmt();
     }
 
@@ -1106,7 +1539,7 @@ impl Printer {
         let start = self.out.len();
         self.out.push_str(binding);
         self.name_mapping(binding, start, self.out.len());
-        self.out.push(')');
+        self.out.push_char(')');
         self.body(handler);
         self.newline();
     }
@@ -1134,27 +1567,27 @@ impl Printer {
         match specifiers {
             ImportSpecifiers::Namespace(name) => {
                 if !self.compact() {
-                    self.out.push(' ');
+                    self.out.push_char(' ');
                 }
-                self.out.push('*');
+                self.out.push_char('*');
                 if !self.compact() {
-                    self.out.push(' ');
+                    self.out.push_char(' ');
                 }
                 self.out.push_str("as ");
                 self.out.push_str(name);
-                self.out.push(' ');
+                self.out.push_char(' ');
             }
             ImportSpecifiers::Named(names) => {
                 if !self.compact() {
-                    self.out.push(' ');
+                    self.out.push_char(' ');
                 }
-                self.out.push('{');
+                self.out.push_char('{');
                 for (i, (exported, local)) in names.iter().enumerate() {
                     if i > 0 {
-                        self.out.push(',');
+                        self.out.push_char(',');
                     }
                     if !self.compact() {
-                        self.out.push(' ');
+                        self.out.push_char(' ');
                     }
                     self.out.push_str(exported);
                     if exported != local {
@@ -1167,9 +1600,9 @@ impl Printer {
         }
         self.out.push_str("from");
         if !self.compact() {
-            self.out.push(' ');
+            self.out.push_char(' ');
         }
-        write_js_string(&mut self.out, source, self.str_repr);
+        self.out.push_js_string(source, self.str_repr);
         self.end_stmt();
     }
 
@@ -1179,7 +1612,7 @@ impl Printer {
             self.newline();
             return;
         }
-        self.out.push('{');
+        self.out.push_char('{');
         self.newline();
         self.indent += 1;
         for stmt in stmts {
@@ -1188,7 +1621,7 @@ impl Printer {
         self.indent -= 1;
         self.drop_final_semi();
         self.write_indent();
-        self.out.push('}');
+        self.out.push_char('}');
         self.newline();
     }
 
@@ -1196,13 +1629,13 @@ impl Printer {
         self.out.push_str("// ");
         for ch in text.chars() {
             self.out
-                .push(if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                .push_char(if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
                     ' '
                 } else {
                     ch
                 });
         }
-        self.out.push('\n');
+        self.out.push_char('\n');
     }
 
     fn raw_stmt(&mut self, text: &str) {
@@ -1211,7 +1644,7 @@ impl Printer {
                 self.write_indent();
             }
             self.out.push_str(line);
-            self.out.push('\n');
+            self.out.push_char('\n');
         }
     }
 
@@ -1221,7 +1654,7 @@ impl Printer {
         decls: impl IntoIterator<Item = (&'a str, Option<&'a Expr>)>,
     ) {
         self.out.push_str(keyword);
-        self.out.push(' ');
+        self.out.push_char(' ');
         for (i, (name, init)) in decls.into_iter().enumerate() {
             if i > 0 {
                 self.separator();
@@ -1242,9 +1675,9 @@ impl Printer {
     /// [`Printer::branch_body`] refuses those anyway — this is the second lock on the same door.
     fn if_chain(&mut self, test: &Expr, then: &[Stmt], els: Option<&[Stmt]>) {
         self.spaced("if");
-        self.out.push('(');
+        self.out.push_char('(');
         self.expr(test, 0);
-        self.out.push(')');
+        self.out.push_char(')');
         match els {
             None => self.branch_body(then),
             Some(_) => self.body(then),
@@ -1259,7 +1692,7 @@ impl Printer {
             })) => {
                 self.spaced_around("else");
                 if self.compact() {
-                    self.out.push(' ');
+                    self.out.push_char(' ');
                 }
                 // The markers print nothing; running them here is what puts the `if` they
                 // describe on the mapping it deserves instead of breaking the chain in two.
@@ -1271,12 +1704,12 @@ impl Printer {
             }
             Some(None) => {
                 if !self.compact() {
-                    self.out.push(' ');
+                    self.out.push_char(' ');
                 }
                 self.out.push_str("else");
-                let start = self.out.len();
+                let mark = self.begin_glue();
                 self.branch_body(els.unwrap_or_default());
-                self.glue(start);
+                self.end_glue(mark);
             }
         }
     }
@@ -1436,7 +1869,7 @@ fn decimal_i32_len(v: i32) -> i32 {
 /// Writes a finite, strictly positive `f64` using the shortest exact IEEE-754 round-trip
 /// JavaScript numeric literal (plain decimal vs integer-mantissa scientific notation
 /// `<digits>e<exp>`).
-fn write_positive_finite_number(out: &mut String, abs: f64) {
+fn write_positive_finite_number<W: PrintSink>(out: &mut W, abs: f64) {
     let start = out.len();
     let mut exp_buf = StackBuf::<32>::new();
     if write!(exp_buf, "{abs:e}").is_err() {
@@ -1481,36 +1914,37 @@ fn write_positive_finite_number(out: &mut String, abs: f64) {
 
     if pow10 != 0 && sci_len < plain_len {
         out.push_str(digits);
-        out.push('e');
+        out.push_char('e');
         let _ = write!(out, "{pow10}");
     } else if pow10 >= 0 {
         out.push_str(digits);
         for _ in 0..pow10 {
-            out.push('0');
+            out.push_char('0');
         }
     } else if -pow10 < k {
         let split = (k + pow10) as usize;
         out.push_str(&digits[..split]);
-        out.push('.');
+        out.push_char('.');
         out.push_str(&digits[split..]);
     } else {
         out.push_str("0.");
         for _ in 0..(-pow10 - k) {
-            out.push('0');
+            out.push_char('0');
         }
         out.push_str(digits);
     }
 
-    debug_assert_eq!(
-        out[start..].parse::<f64>().map(f64::to_bits),
-        Ok(abs.to_bits()),
-        "formatted f64 `{}` must round-trip bit-exactly to {abs:?}",
-        &out[start..]
-    );
+    if let Some(slice) = out.debug_slice_from(start) {
+        debug_assert_eq!(
+            slice.parse::<f64>().map(f64::to_bits),
+            Ok(abs.to_bits()),
+            "formatted f64 `{slice}` must round-trip bit-exactly to {abs:?}",
+        );
+    }
 }
 
 /// Writes a number as a JavaScript literal.
-fn write_number(out: &mut String, n: f64) {
+fn write_number<W: PrintSink>(out: &mut W, n: f64) {
     if n.is_nan() {
         out.push_str("NaN");
     } else if n.is_infinite() {
@@ -1519,7 +1953,7 @@ fn write_number(out: &mut String, n: f64) {
         out.push_str(if n.is_sign_negative() { "-0" } else { "0" });
     } else {
         if n.is_sign_negative() {
-            out.push('-');
+            out.push_char('-');
         }
         write_positive_finite_number(out, n.abs());
     }
@@ -1644,5 +2078,264 @@ mod str_repr_tests {
             StrRepr::Utf16,
         );
         assert_eq!(mapped_utf16, "let s=\"caf\u{e9} \u{1f600}\";\n");
+    }
+
+    #[test]
+    fn counting_sink_matches_string_printer_across_tricky_edge_cases() {
+        let assert_exact_all_modes = |stmts: &[Stmt]| {
+            for style in [Style::Readable, Style::Compact] {
+                for target in [EcmaTarget::Es2018, EcmaTarget::Latest] {
+                    for str_repr in [StrRepr::Bytes, StrRepr::Utf16] {
+                        let opts = PrintOptions {
+                            style,
+                            target,
+                            str_repr,
+                        };
+                        let printed = program_to_string_with_options(stmts, opts);
+                        let counted = program_printed_len_with_options(stmts, opts);
+                        assert_eq!(
+                            counted,
+                            printed.len(),
+                            "program len mismatch for {opts:?}:\n{printed}"
+                        );
+                        if style == Style::Compact {
+                            assert_eq!(
+                                program_compact_len_with_str_repr(stmts, target, str_repr),
+                                printed.len(),
+                                "program_compact_len mismatch for {opts:?}"
+                            );
+                        }
+                        for stmt in stmts {
+                            let s_printed = stmt_to_string_with_options(stmt, opts);
+                            let s_counted = stmt_printed_len_with_options(stmt, opts);
+                            assert_eq!(
+                                s_counted,
+                                s_printed.len(),
+                                "stmt len mismatch for {opts:?}:\n{s_printed}"
+                            );
+                            if style == Style::Compact {
+                                let d_printed = program_to_string_with_str_repr(
+                                    std::slice::from_ref(stmt),
+                                    Style::Compact,
+                                    target,
+                                    str_repr,
+                                );
+                                assert_eq!(
+                                    decl_compact_len_with_str_repr(stmt, target, str_repr),
+                                    d_printed.len(),
+                                    "decl_compact_len mismatch for {opts:?}:\n{d_printed}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // 1. Token fusion & glue edge cases (`+ +`, `- -`, `/ /`, `- >`, `< !`, keywords, `new`,
+        //    `typeof`, `void`, `return`, `throw`, `case`, `else`).
+        let fusion_fn = jsast::function(
+            "fusion",
+            vec!["a".into(), "b".into()],
+            vec![
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Add,
+                    jsast::id("a"),
+                    Expr::Unary(UnOp::Pos, Box::new(jsast::id("b"))),
+                )),
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Sub,
+                    jsast::id("a"),
+                    Expr::Unary(UnOp::Neg, Box::new(jsast::id("b"))),
+                )),
+                jsast::expr_stmt(jsast::binary(BinOp::Sub, jsast::id("a"), jsast::num(-1.0))),
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Div,
+                    jsast::id("a"),
+                    Expr::Raw("/re/".into()),
+                )),
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Sub,
+                    jsast::id("a"),
+                    Expr::Raw(">b".into()),
+                )),
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Lt,
+                    jsast::id("a"),
+                    jsast::boolean(true),
+                )),
+                jsast::expr_stmt(Expr::Unary(
+                    UnOp::Neg,
+                    Box::new(Expr::Unary(UnOp::Neg, Box::new(jsast::id("a")))),
+                )),
+                jsast::expr_stmt(Expr::Unary(UnOp::TypeOf, Box::new(jsast::id("a")))),
+                jsast::expr_stmt(Expr::Unary(UnOp::Void, Box::new(jsast::num(0.0)))),
+                jsast::expr_stmt(Expr::New(Box::new(jsast::id("Foo")), vec![])),
+                jsast::expr_stmt(Expr::New(
+                    Box::new(jsast::call(jsast::id("getCtor"), vec![])),
+                    vec![],
+                )),
+                Stmt::Switch(
+                    jsast::id("a"),
+                    vec![
+                        SwitchCase::Cases {
+                            first: jsast::id("x"),
+                            rest: vec![jsast::num(-1.0), jsast::string("k")],
+                            body: vec![Stmt::Return(Some(Expr::Unary(
+                                UnOp::Neg,
+                                Box::new(Expr::Unary(UnOp::Neg, Box::new(jsast::id("b")))),
+                            )))],
+                        },
+                        SwitchCase::Default {
+                            body: vec![Stmt::Throw(jsast::id("b"))],
+                        },
+                    ],
+                ),
+                // `else` followed by expression statements needing vs not needing parens.
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw("function(){}".into()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw("function_name".into()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw("function\u{00e9}".into()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw("class".into()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw("classA".into()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Object(vec![(
+                        "k".into(),
+                        jsast::num(1.0),
+                    )]))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Raw(String::new()))]),
+                ),
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![Stmt::Return(Some(Expr::Raw(String::new())))]),
+                ),
+                // Nested arrow block with inner object-literal expression statement inside `else`.
+                Stmt::If(
+                    jsast::id("a"),
+                    vec![jsast::expr_stmt(jsast::id("a"))],
+                    Some(vec![jsast::expr_stmt(Expr::Arrow(
+                        vec!["f".into()],
+                        ArrowBody::Block(vec![jsast::expr_stmt(Expr::Object(vec![]))]),
+                    ))]),
+                ),
+                // `function` identifier followed by `- -a` (tests `parens_watch` + inner `glue`).
+                jsast::expr_stmt(jsast::binary(
+                    BinOp::Sub,
+                    jsast::id("function"),
+                    Expr::Unary(UnOp::Neg, Box::new(jsast::id("a"))),
+                )),
+            ],
+        );
+
+        // 2. Strings (ASCII, control chars, escapes, Latin-1 `0x80..0x100`, line separators
+        //    U+2028/U+2029, astral emoji), BigInts, edge numbers, `__proto__`, logical compound
+        //    assignments, TryCatch, Imports, Comments, Raw, Loc.
+        let mut all_ctrl = String::new();
+        for cp in 0u32..=0x105 {
+            if let Some(ch) = char::from_u32(cp) {
+                all_ctrl.push(ch);
+            }
+        }
+        all_ctrl.push_str("\u{2028}\u{2029}\u{1f600}\"'\\");
+
+        let rich_fn = jsast::function(
+            "rich",
+            vec!["obj".into()],
+            vec![
+                Stmt::Comment("header\nwith\u{2028}breaks".into()),
+                jsast::loc("src/test.rs", 10, 2),
+                jsast::let_("s", jsast::string(all_ctrl)),
+                jsast::let_("bi", Expr::BigInt("18446744073709551615".into())),
+                jsast::let_(
+                    "nums",
+                    jsast::array(vec![
+                        Expr::Num(0.0),
+                        Expr::Num(-0.0),
+                        Expr::Num(f64::NAN),
+                        Expr::Num(f64::INFINITY),
+                        Expr::Num(f64::NEG_INFINITY),
+                        Expr::Num(1e-300),
+                        Expr::Num(f64::from_bits(1)),
+                        Expr::Num(f64::MAX),
+                        Expr::Num(1_230_000.0),
+                        Expr::RawNum("0xff".into()),
+                    ]),
+                ),
+                jsast::let_(
+                    "o",
+                    Expr::Object(vec![
+                        ("__proto__".into(), Expr::Null),
+                        ("caf\u{e9}".into(), Expr::Undefined),
+                        ("plain".into(), Expr::Bool(false)),
+                    ]),
+                ),
+                jsast::expr_stmt(Expr::CompoundAssign(
+                    CompoundOp::And,
+                    AssignTarget::member(jsast::id("obj"), "flag"),
+                    Box::new(Expr::Unary(UnOp::Neg, Box::new(jsast::id("x")))),
+                )),
+                jsast::expr_stmt(Expr::CompoundAssign(
+                    CompoundOp::Or,
+                    AssignTarget::ident("x"),
+                    Box::new(jsast::num(42.0)),
+                )),
+                Stmt::TryCatch {
+                    body: vec![Stmt::Block(vec![jsast::expr_stmt(jsast::id("s"))])],
+                    binding: "err".into(),
+                    handler: vec![Stmt::Raw("/* raw */\nlet r = 1;".into())],
+                },
+                Stmt::Return(Some(jsast::id("o"))),
+            ],
+        );
+
+        let import_ns = Stmt::Import {
+            specifiers: ImportSpecifiers::Namespace("ns".into()),
+            source: "./mod\u{e9}.js".into(),
+        };
+        let import_named = Stmt::Import {
+            specifiers: ImportSpecifiers::Named(vec![
+                ("a".into(), "a".into()),
+                ("b".into(), "c".into()),
+            ]),
+            source: "./named.js".into(),
+        };
+
+        assert_exact_all_modes(&[]);
+        assert_exact_all_modes(&[Stmt::Comment("only comment".into())]);
+        assert_exact_all_modes(&[Stmt::Raw(String::new())]);
+        assert_exact_all_modes(&[import_ns.clone(), import_named.clone(), fusion_fn.clone()]);
+        assert_exact_all_modes(&[
+            Stmt::Comment("intro".into()),
+            fusion_fn,
+            rich_fn,
+            import_ns,
+            import_named,
+        ]);
     }
 }

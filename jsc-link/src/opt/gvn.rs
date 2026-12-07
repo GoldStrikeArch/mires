@@ -47,7 +47,7 @@ use super::witness::{IntBytes, Witness};
 /// output. Production callers use [`run_with_interns_and_effects`].
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "default-interns GVN wrapper used by unit tests")
+    expect(dead_code, reason = "default-interns GVN wrapper used by unit tests")
 )]
 pub fn run(func: &mut Func, table: &TypeTable, effects: Option<&EffectsSummaries>) -> bool {
     run_with_interns_and_effects(func, table, None, effects, &mut Vec::new())

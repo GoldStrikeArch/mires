@@ -1880,3 +1880,323 @@ const $_cb = [1, 2, 3].map((elementVal) => {
     assert!(status.success(), "IIFE/arrow local mangler failed in node");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave_1a_box_sym_mode_pruning_and_node_execution() {
+    let dir = temp_dir("wave1a-box-sym-mode");
+    let box_only = set(&["box", "note_prefix", "_boxes"]);
+    let box_with_thin = set(&["box", "note_prefix", "thin", "_boxes"]);
+
+    let unmin_non_enum = emit_minimal_shim_with_options(
+        &box_only,
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit unmin NonEnumerable");
+    assert!(
+        unmin_non_enum.contains("const $rt__fast_sym = false;"),
+        "{unmin_non_enum}"
+    );
+    let unmin_fast = emit_minimal_shim_with_options(
+        &box_only,
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::FastDirect,
+        },
+    )
+    .expect("emit unmin FastDirect");
+    assert!(
+        unmin_fast.contains("const $rt__fast_sym = true;"),
+        "{unmin_fast}"
+    );
+    let script_fast = emit_minimal_shim_with_options(
+        &box_only,
+        RuntimeFormat::Script,
+        RuntimeBundleOptions {
+            minify: false,
+            box_sym_mode: BoxSymMode::FastDirect,
+        },
+    )
+    .expect("emit script FastDirect");
+    assert!(
+        script_fast.contains("globalThis.__rt._fast_sym = true;"),
+        "{script_fast}"
+    );
+
+    let min_non_enum_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &box_only,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit min NonEnumerable");
+    assert!(
+        !min_non_enum_only.names.iter().any(|n| n == "_fast_sym"),
+        "minified NonEnumerable must prune `_fast_sym`: {:?}",
+        min_non_enum_only.names
+    );
+    assert!(
+        min_non_enum_only.source.contains("Object.defineProperty"),
+        "minified NonEnumerable must keep Object.defineProperty:\n{}",
+        min_non_enum_only.source
+    );
+
+    let min_fast_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &box_only,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+        },
+    )
+    .expect("emit min FastDirect");
+    assert!(
+        !min_fast_only.names.iter().any(|n| n == "_fast_sym"),
+        "minified FastDirect must prune `_fast_sym`: {:?}",
+        min_fast_only.names
+    );
+    assert!(
+        !min_fast_only.source.contains("Object.defineProperty"),
+        "minified FastDirect must prune Object.defineProperty completely:\n{}",
+        min_fast_only.source
+    );
+
+    let min_non_enum = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &box_with_thin,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit min NonEnumerable with thin");
+    let min_fast = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &box_with_thin,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::FastDirect,
+        },
+    )
+    .expect("emit min FastDirect with thin");
+
+    let direct_fast = emit_inline_direct_prelude_with_box_sym(
+        &set(&["box", "note_prefix"]),
+        &HashSet::new(),
+        BoxSymMode::FastDirect,
+    )
+    .expect("emit direct inline FastDirect");
+    assert!(
+        !direct_fast.source.contains("Object.defineProperty"),
+        "direct inline FastDirect must prune Object.defineProperty:\n{}",
+        direct_fast.source
+    );
+    let box_ident = &direct_fast.member_idents["box"];
+    let note_ident = &direct_fast.member_idents["note_prefix"];
+
+    let check_non_enum = dir.join("check_non_enum.mjs");
+    fs::write(
+        &check_non_enum,
+        format!(
+            "import assert from 'node:assert/strict';\n{}\n\
+             const o = {{ x: 1 }};\n\
+             const s = __rt.box(o);\n\
+             assert.deepStrictEqual(o, {{ x: 1 }});\n\
+             assert.equal(__rt._boxes.get(o), s);\n\
+             __rt.note_prefix(o, [16, 'x', 8]);\n\
+             assert.deepStrictEqual(o, {{ x: 1 }});\n\
+             const proj = __rt.thin(o, 8);\n\
+             assert.equal(proj.$b, o);\n\
+             assert.equal(proj.$o, 'x');\n",
+            min_non_enum.source,
+        ),
+    )
+    .expect("write check_non_enum.mjs");
+
+    // Run FastDirect inside sloppy-mode `.cjs` scripts to verify internal `"use strict";`
+    // catches frozen/sealed/non-extensible assignments even outside ES modules.
+    let check_fast = dir.join("check_fast.cjs");
+    fs::write(
+        &check_fast,
+        format!(
+            "const assert = require('node:assert/strict');\n{}\n\
+             const o = {{ x: 7 }};\n\
+             const s = __rt.box(o);\n\
+             assert.equal(__rt._boxes.get(o), s);\n\
+             const syms = Object.getOwnPropertySymbols(o);\n\
+             assert.equal(syms.length, 1);\n\
+             assert.equal(Object.getOwnPropertyDescriptor(o, syms[0]).enumerable, true);\n\
+             for (const locked of [Object.freeze({{ a: 1 }}), Object.seal({{ a: 2 }}), Object.preventExtensions({{ a: 3 }})]) {{\n\
+               const ls = __rt.box(locked);\n\
+               assert.equal(__rt._boxes.get(locked), ls);\n\
+               __rt.note_prefix(locked, [16, 'a', 8]);\n\
+               const lp = __rt.thin(locked, 8);\n\
+               assert.equal(lp.$b, locked);\n\
+               assert.equal(lp.$o, 'a');\n\
+             }}\n",
+            min_fast.source,
+        ),
+    )
+    .expect("write check_fast.cjs");
+
+    let check_direct = dir.join("check_direct_fast.cjs");
+    fs::write(
+        &check_direct,
+        format!(
+            "const assert = require('node:assert/strict');\n{}\n\
+             const obj = {{ y: 9 }};\n\
+             const s1 = {box_ident}(obj);\n\
+             const s2 = {box_ident}(obj);\n\
+             assert.equal(s1, s2);\n\
+             const fz = Object.freeze({{ z: 5 }});\n\
+             const f1 = {box_ident}(fz);\n\
+             const f2 = {box_ident}(fz);\n\
+             assert.equal(f1, f2);\n\
+             assert.equal({note_ident}(fz, ['z']), fz);\n",
+            direct_fast.source,
+        ),
+    )
+    .expect("write check_direct_fast.cjs");
+
+    for path in [&check_non_enum, &check_fast, &check_direct] {
+        let status = std::process::Command::new("node")
+            .arg(path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "node check failed for {}", path.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave_1a_fast_wrappers_slice_read_byte_and_bstr_slice_in_node() {
+    let dir = temp_dir("wave1a-fast-wrappers");
+
+    let sfp_min = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["slice_from_parts"]),
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit minified slice_from_parts");
+    for dead in [
+        "_unscale_refuse_of",
+        "_bv",
+        "_bv_enable",
+        "_live_addrs",
+        "resolve_addr",
+    ] {
+        assert!(
+            !sfp_min.names.iter().any(|n| n == dead),
+            "minified `slice_from_parts` must prune `{dead}`: {:?}",
+            sfp_min.names
+        );
+    }
+
+    let slice_only = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["bstr_slice"]),
+        RuntimeFormat::EsmModule,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit bstr_slice only");
+    assert!(
+        !slice_only.names.iter().any(|n| n == "_bsub_prop"),
+        "bstr_slice without bstr_bytes must prune `_bsub_prop`: {:?}",
+        slice_only.names
+    );
+    let slice_with_bytes = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["bstr_slice", "bstr_bytes", "detach_str_memo"]),
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit bstr_slice with bstr_bytes");
+    assert!(slice_with_bytes.names.iter().any(|n| n == "_bsub_prop"));
+
+    let rb_no_heap = bundle::emit_minimal_shim_from_with_options(
+        runtime_shim::shim(),
+        &set(&["read_byte", "read_byte_at"]),
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: true,
+            box_sym_mode: BoxSymMode::NonEnumerable,
+        },
+    )
+    .expect("emit read_byte without heap");
+    for dead in ["_blocks", "_blk", "_bv_enable", "_bv"] {
+        assert!(
+            !rb_no_heap.names.iter().any(|n| n == dead),
+            "read_byte without alloc must prune `{dead}`: {:?}",
+            rb_no_heap.names
+        );
+    }
+
+    let check_helpers = dir.join("check_wave1a_helpers.mjs");
+    fs::write(
+        &check_helpers,
+        format!(
+            "import assert from 'node:assert/strict';\n\
+             (() => {{\n{}\n\
+               const u8 = new Uint8Array([1, 2, 3, 4]);\n\
+               const s = __rt.slice_from_parts({{ $b: u8, $o: 1 }}, 2);\n\
+               assert.equal(s.$b, u8); assert.equal(s.$o, 1); assert.equal(s.$l, 2);\n\
+               const d = __rt.slice_from_parts(4, 0);\n\
+               assert.equal(d.$l, 0); assert.equal(Object.isFrozen(d.$b), true);\n\
+               const f = __rt.slice_from_parts({{ $b: {{ k: 11 }}, $o: 'k' }}, 1);\n\
+               assert.equal(f.$b[0], 11);\n\
+             }})();\n\
+             (() => {{\n{}\n\
+               const doc = 'abcdefghij'.repeat(12);\n\
+               const dv = __rt.bstr_bytes(doc);\n\
+               const sub = __rt.bstr_slice(doc, 10, 90);\n\
+               assert.equal(__rt.bstr_bytes(sub).$b, dv.$b);\n\
+               assert.equal(__rt.bstr_bytes(sub).$o, 10);\n\
+               const sh = __rt.bstr_slice(doc, 0, 12);\n\
+               assert.notEqual(__rt.bstr_bytes(sh).$b, dv.$b);\n\
+               assert.deepEqual(Object.getOwnPropertySymbols(__rt.bstr_bytes(sh).$b), []);\n\
+               const det = __rt.detach_str_memo(__rt.bstr_bytes(sh));\n\
+               assert.notEqual(det.$b, __rt.bstr_bytes(sh).$b);\n\
+             }})();\n\
+             (() => {{\n{}\n\
+               const u8 = new Uint8Array([10, 250]);\n\
+               assert.equal(__rt.read_byte({{ $b: u8, $o: 1 }}), 250);\n\
+               assert.equal(__rt.read_byte({{ $b: u8, $o: 1 }}, true), -6);\n\
+               assert.equal(__rt.read_byte_at(u8, 1), 250);\n\
+               assert.equal(__rt.read_byte_at(u8, 1, true), -6);\n\
+             }})();\n",
+            sfp_min.source, slice_with_bytes.source, rb_no_heap.source,
+        ),
+    )
+    .expect("write check_wave1a_helpers.mjs");
+
+    let status = std::process::Command::new("node")
+        .arg(&check_helpers)
+        .status()
+        .expect("spawn node");
+    assert!(
+        status.success(),
+        "node check failed for {}",
+        check_helpers.display()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

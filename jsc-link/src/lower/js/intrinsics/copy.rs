@@ -98,8 +98,7 @@ impl Intrinsic<'_, '_> {
     ) -> bool {
         let table = self.cx.table;
         let heap = self.cx.heap();
-        if !(heap.typed_heap_enabled
-            && !heap.non_rc_raw_alloc_reachable
+        if !(heap.has_typed_heap()
             && !self.cx.byte_views.raw_byte_derefs()
             && self.cx.byte_views.elide_scale_scalar())
         {
@@ -246,8 +245,32 @@ impl Intrinsic<'_, '_> {
             ))
         };
 
-        let fast_cond =
-            build_ta_copy_fast_cond(&db, &sb, &n, const_count, dst_scale_guard, src_scale_guard);
+        let heap = self.cx.heap();
+        let needs_blk_check = heap.is_blk_registered_typed_heap() || heap.raw_alloc_reachable;
+        let is_byte_scalar = value::size_of(self.cx.table, pointee) == Some(1);
+        let blk_guards = if needs_blk_check {
+            let (db_blk_bind, db_blk) = self
+                .cx
+                .temp(shim_call(ShimHelper::BlkGet, vec![db.clone()]));
+            let (sb_blk_bind, sb_blk) = self
+                .cx
+                .temp(shim_call(ShimHelper::BlkGet, vec![sb.clone()]));
+            body.push(db_blk_bind);
+            body.push(sb_blk_bind);
+            Some((db_blk, sb_blk))
+        } else {
+            None
+        };
+
+        let fast_cond = build_ta_copy_fast_cond(
+            &db,
+            &sb,
+            &n,
+            const_count,
+            dst_scale_guard.clone(),
+            src_scale_guard.clone(),
+            blk_guards.as_ref(),
+        );
 
         let fast_branch = match const_count {
             Some(c) if c <= 4 => build_unrolled(c),
@@ -263,7 +286,25 @@ impl Intrinsic<'_, '_> {
             ShimHelper::CopyNonoverlapping,
             vec![dst_fallback, src_fallback, n.clone()],
         ))];
-        body.push(jsast::if_else(fast_cond, fast_branch, fallback_branch));
+        let else_branch = if is_byte_scalar && const_count.is_none_or(|c| c <= 128) {
+            let plain_cond = build_plain_byte_array_copy_cond(
+                &db,
+                &sb,
+                &n,
+                const_count,
+                dst_scale_guard,
+                src_scale_guard,
+                blk_guards.as_ref(),
+            );
+            let plain_branch = match const_count {
+                Some(c) if c <= 4 => build_unrolled(c),
+                _ => build_loop(self.cx),
+            };
+            vec![jsast::if_else(plain_cond, plain_branch, fallback_branch)]
+        } else {
+            fallback_branch
+        };
+        body.push(jsast::if_else(fast_cond, fast_branch, else_branch));
 
         if const_count.is_some() {
             Ok(Outcome::Done(body))
@@ -337,6 +378,7 @@ fn build_ta_copy_fast_cond(
     const_count: Option<u32>,
     dst_scale_guard: Option<Expr>,
     src_scale_guard: Option<Expr>,
+    blk_guards: Option<&(Expr, Expr)>,
 ) -> Expr {
     let is_view = |buf: Expr| jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![buf]);
     let is_array = |buf: Expr| jsast::method_call(jsast::id("Array"), "isArray", vec![buf]);
@@ -349,8 +391,39 @@ fn build_ta_copy_fast_cond(
             jsast::member(sb.clone(), "constructor"),
         ),
     );
+    let same_ta_src = if let Some((_, sb_blk)) = blk_guards {
+        let sb_ok = jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictEq, sb_blk.clone(), jsast::undefined()),
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(sb_blk.clone(), "typed"),
+                    jsast::undefined(),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(sb_blk.clone(), "typed"),
+                    sb.clone(),
+                ),
+            ),
+        );
+        jsast::binary(BinOp::And, same_ta_src, sb_ok)
+    } else {
+        same_ta_src
+    };
+    let arr_src = if let Some((_, sb_blk)) = blk_guards {
+        jsast::binary(
+            BinOp::And,
+            is_array(sb.clone()),
+            jsast::binary(BinOp::StrictEq, sb_blk.clone(), jsast::undefined()),
+        )
+    } else {
+        is_array(sb.clone())
+    };
     let src_ok = match const_count {
-        Some(c) if c <= 32 => jsast::binary(BinOp::Or, same_ta_src, is_array(sb.clone())),
+        Some(c) if c <= 32 => jsast::binary(BinOp::Or, same_ta_src, arr_src),
         Some(_) => same_ta_src,
         None => jsast::binary(
             BinOp::Or,
@@ -358,11 +431,36 @@ fn build_ta_copy_fast_cond(
             jsast::binary(
                 BinOp::And,
                 jsast::binary(BinOp::Le, n.clone(), jsast::num(32)),
-                is_array(sb.clone()),
+                arr_src,
             ),
         ),
     };
-    let mut fast_cond = jsast::binary(BinOp::And, is_view(db.clone()), src_ok);
+    let mut dst_ok = is_view(db.clone());
+    if let Some((db_blk, _)) = blk_guards {
+        let db_ok = jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictEq, db_blk.clone(), jsast::undefined()),
+            jsast::binary(
+                BinOp::And,
+                jsast::unary(jsast::UnOp::Not, jsast::member(db_blk.clone(), "fresh")),
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(db_blk.clone(), "typed"),
+                        jsast::undefined(),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(db_blk.clone(), "typed"),
+                        db.clone(),
+                    ),
+                ),
+            ),
+        );
+        dst_ok = jsast::binary(BinOp::And, dst_ok, db_ok);
+    }
+    let mut fast_cond = jsast::binary(BinOp::And, dst_ok, src_ok);
     if let Some(slot) = src_scale_guard {
         fast_cond = jsast::binary(
             BinOp::And,
@@ -386,6 +484,62 @@ fn build_ta_copy_fast_cond(
         );
     }
     fast_cond
+}
+
+/// Condition for the inline non-`_blk` plain JS byte-array copy fast path (`[MaybeUninit<u8>; N]` /
+/// `[u8; N]` stack buffers with `n <= 128`).
+fn build_plain_byte_array_copy_cond(
+    db: &Expr,
+    sb: &Expr,
+    n: &Expr,
+    const_count: Option<u32>,
+    dst_scale_guard: Option<Expr>,
+    src_scale_guard: Option<Expr>,
+    blk_guards: Option<&(Expr, Expr)>,
+) -> Expr {
+    let is_array = |buf: Expr| jsast::method_call(jsast::id("Array"), "isArray", vec![buf]);
+    let mut cond = jsast::binary(BinOp::And, is_array(db.clone()), is_array(sb.clone()));
+    if const_count.is_none() {
+        cond = jsast::binary(
+            BinOp::And,
+            cond,
+            jsast::binary(BinOp::Le, n.clone(), jsast::num(128)),
+        );
+    }
+    if let Some((db_blk, sb_blk)) = blk_guards {
+        cond = jsast::binary(
+            BinOp::And,
+            cond,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictEq, db_blk.clone(), jsast::undefined()),
+                jsast::binary(BinOp::StrictEq, sb_blk.clone(), jsast::undefined()),
+            ),
+        );
+    }
+    if let Some(slot) = src_scale_guard {
+        cond = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(slot, ptr::SCALE),
+                jsast::undefined(),
+            ),
+            cond,
+        );
+    }
+    if let Some(slot) = dst_scale_guard {
+        cond = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(slot, ptr::SCALE),
+                jsast::undefined(),
+            ),
+            cond,
+        );
+    }
+    cond
 }
 
 /// Unwraps an inlined zero-guarded pointer-offset ternary `d === 0 ? k : { $b: k.$b, $o: k.$o + d }`

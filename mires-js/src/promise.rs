@@ -19,7 +19,6 @@ use crate::{
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct Promise {
-    #[allow(dead_code, reason = "opaque host handle lowered by backend")]
     handle: HostHandle,
 }
 

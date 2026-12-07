@@ -85,8 +85,8 @@ impl JsCx<'_> {
         v
     }
 
-    /// Lowers the five Phase 3 Tier A typed-heap `Global` hooks (`StandardOperation::is_typed_heap`)
-    /// directly at call sites when `self.heap().typed_heap_enabled` holds.
+    /// Lowers the Tier A typed-heap `Global` hooks (`StandardOperation::is_typed_heap`) directly
+    /// at call sites when `self.heap().has_typed_heap()` holds (`Unregistered` or `BlkRegistered`).
     pub(super) fn lower_typed_heap_call(
         &mut self,
         op: &Op,
@@ -95,6 +95,8 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         let table = self.table;
         let heap = self.heap();
+        let blk_registered =
+            heap.is_blk_registered_typed_heap() || !heap.is_unregistered_typed_heap();
 
         let result_pointee = || -> Option<TypeId> {
             let res = op.result?;
@@ -113,7 +115,7 @@ impl JsCx<'_> {
                 let peeled = table.peeled(elem);
                 let tracked =
                     heap.needs_box_tracking(table, elem) && value::is_slot_pointee(table, peeled);
-                if heap.non_rc_raw_alloc_reachable {
+                if blk_registered {
                     let Some(size) = table.get(peeled).and_then(|d| d.layout.size()) else {
                         return Ok(None);
                     };
@@ -184,7 +186,7 @@ impl JsCx<'_> {
                 let Some(&ptr_v) = args.first() else {
                     return Ok(None);
                 };
-                if !heap.non_rc_raw_alloc_reachable {
+                if !blk_registered {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
@@ -197,7 +199,7 @@ impl JsCx<'_> {
                 let Some(&ptr_v) = args.first() else {
                     return Ok(None);
                 };
-                if !heap.raw_alloc_reachable {
+                if !blk_registered && !heap.raw_alloc_reachable {
                     return Ok(Some(Lowered::Done(Vec::new())));
                 }
                 let p = self.expr_of(self.unwrap_dealloc_ptr(ptr_v))?;
@@ -207,6 +209,11 @@ impl JsCx<'_> {
                 ))])))
             }
             StandardOperation::RcAllocSlice | StandardOperation::ArcAllocSlice => {
+                // `lower_rc_alloc_slice` emits an unregistered record/tail buffer; under
+                // `BlkRegistered`, decline to the standard `retype_rc` path so `_blk` stays sound.
+                if blk_registered {
+                    return Ok(None);
+                }
                 let Some(rc_inner_ty) = result_pointee() else {
                     return Ok(None);
                 };
@@ -222,6 +229,8 @@ impl JsCx<'_> {
         };
         let table = self.table;
         let heap = self.heap();
+        let blk_registered =
+            heap.is_blk_registered_typed_heap() || !heap.is_unregistered_typed_heap();
         let peeled = table.peeled(elem);
         if let Some(ta) = crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
             .and_then(|(k, _)| TypedArrayKind::from_raw_kind(k))
@@ -230,7 +239,7 @@ impl JsCx<'_> {
                 || crate::analysis::heap::ta_zero_is_numeric_zero(table, self.interns, elem)
             {
                 let cap = self.expr_of(*cap_v)?;
-                if heap.non_rc_raw_alloc_reachable {
+                if blk_registered {
                     let mut call_args = vec![cap, jsast::num(f64::from(ta.raw_tag()))];
                     if ta.raw_tag() >= 2 {
                         call_args.push(jsast::string(ta.suffix()));
@@ -247,7 +256,7 @@ impl JsCx<'_> {
         let tracked = heap.needs_box_tracking(table, elem) && value::is_slot_pointee(table, peeled);
         let needs_shell = table.is_indirect(peeled)
             || matches!(value::kind(table, peeled), Some(TypeKind::Array { .. }));
-        if heap.non_rc_raw_alloc_reachable {
+        if blk_registered {
             if self.const_scalar_u128(*zeroed_v) != Some(0) {
                 return Ok(None);
             }
@@ -400,7 +409,7 @@ impl JsCx<'_> {
         let p = self.expr_of(*ptr_v)?;
         let old_cap = self.expr_of(*old_cap_v)?;
         let new_cap = self.expr_of(*new_cap_v)?;
-        let checked = heap.non_rc_raw_alloc_reachable;
+        let checked = heap.is_blk_registered_typed_heap() || !heap.is_unregistered_typed_heap();
         if let Some((k, _)) =
             crate::analysis::heap::peeled_typed_array_kind(table, self.interns, elem)
         {
@@ -839,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "unit test builds multi-op lowering fixture inline"
     )]
@@ -947,7 +956,8 @@ mod tests {
             local_hash: 101,
         });
         let heap = HeapPlan {
-            typed_heap_enabled: true,
+            typed_heap_enabled: false,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
             native_string_enabled: false,
             native_vec_enabled: false,
             raw_alloc_reachable: true,
@@ -1226,10 +1236,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "unit test builds multi-op lowering fixture inline"
-    )]
     fn unused_btree_map_insert_and_remove_pass_trailing_sentinel_when_native_map_committed() {
         let mut interns = Interns::new();
         let insert_sym = interns.intern_str("map_insert");

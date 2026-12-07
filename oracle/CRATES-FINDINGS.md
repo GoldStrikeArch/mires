@@ -65,10 +65,9 @@ all with `RCGJS_WITNESS_CHECK=1`:
 |---|---|---|
 | `serde_yaml_ng` | `0.10` | `unsafe-libyaml` performs C-style `#[repr(C)]` flattened struct-prefix inheritance casts (`*const yaml_parser_t -> *const yaml_parser_t_prefix` and `yaml_emitter_t -> yaml_emitter_t_prefix`). (Note: `yaml-rust2 = "0.10"` passes 100% across all 3 profiles, including all 165 upstream tests with 0 skips!) |
 | `comrak` | `0.38` | Unconditional `slug` dependency pulls in `wasm-bindgen` external JS imports on `wasm32` targets. |
-| `nalgebra` | `0.34.2` | Compile refusal (`MIRES-ECO-015`): `MaybeUninit<f64> -> [[f64; N]; M]` (`default_allocator.rs:58`) and `type_id`-guarded `Matrix<Dyn, Dyn> -> Matrix<Const<2>, Const<2>>` / SVD pointer casts (`linalg/svd.rs:132-140`). (`glam`, `euclid`, `kurbo`, `geo`, `lyon`, `spade` all onboarded cleanly.) |
 | `bumpalo` | `3.20.4` | Compile refusal (`MIRES-ECO-016`): `bumpalo-3.20.4/src/lib.rs:436`: `JIR encoding declined: a pointer into part of a static is not encoded in a constant (type *const u8)`. |
 
-*(Previously listed `chrono@0.4` and `kdl@6` are now **unlocked**: `chrono@0.4.45` with `features = ["clock", "std", "serde"]` passes 100% across all 3 profiles including 279 unmodified upstream tests; `kdl@6.7.1` with `default-features = false` passes 100% across `dev`, `release-size`, and `release-speed`.)*
+*(Previously listed `chrono@0.4`, `kdl@6`, and `nalgebra@0.34.2` are now **unlocked**: `chrono@0.4.45` with `features = ["clock", "std", "serde"]` passes 100% across all 3 profiles including 279 unmodified upstream tests; `kdl@6.7.1` with `default-features = false` passes 100% across `dev`, `release-size`, and `release-speed`; `nalgebra@0.34.2` passes 3/3 × 3 profiles via `MIRES-ECO-015`.)*
 
 ### 2.2 Remaining Localized `coretests` & `alloctests` Limits
 

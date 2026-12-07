@@ -569,3 +569,260 @@ test("compact constant-table decoders: hex_u8, hex_u8_tuples, hex_u64, and av46_
   assert.equal(encodedComplex.includes("\\"), false);
   assert.deepEqual(toOuter2D(rt.av46_pairs(encodedComplex)), complexPairs);
 });
+
+test("Wave 1A: slice_from_parts fast wrapper matches slow path across all pointer shapes", () => {
+  const rt = makeRuntime();
+
+  // Fast path: plain Uint8Array & JS Array slots with numeric offset
+  const u8 = new Uint8Array([10, 20, 30, 40]);
+  const sU8 = rt.slice_from_parts({ $b: u8, $o: 1 }, 2);
+  assert.equal(sU8.$b, u8);
+  assert.equal(sU8.$o, 1);
+  assert.equal(sU8.$l, 2);
+
+  const sU8Byte = rt.slice_from_parts({ $b: u8, $o: 1 }, 2, 1);
+  assert.equal(sU8Byte.$b, u8);
+  assert.equal(sU8Byte.$o, 1);
+  assert.equal(sU8Byte.$l, 2);
+
+  // Slow paths: undefined + len === 0, dangling alignments, null/bare addr, numeric $b, field slot
+  const undefZero = rt.slice_from_parts(undefined, 0);
+  assert.equal(undefZero.$l, 0);
+  assert.equal(Object.isFrozen(undefZero.$b), true);
+
+  const dang = rt.slice_from_parts(8, 0);
+  assert.equal(dang.$o, 0);
+  assert.equal(dang.$l, 0);
+  assert.equal(rt.addr(dang, 1), 8);
+
+  const bareNum = rt.slice_from_parts(0, 0);
+  assert.deepEqual({ ...bareNum }, { $b: 0, $o: 0, $l: 0 });
+
+  const numBufSlot = rt.slice_from_parts({ $b: 4096, $o: 2, $es: 4 }, 3);
+  assert.deepEqual({ ...numBufSlot }, { $b: 4104, $o: 0, $l: 3 });
+
+  const obj = { a: 42 };
+  const fieldSlice = rt.slice_from_parts({ $b: obj, $o: "a" }, 1);
+  assert.equal(fieldSlice.$o, 0);
+  assert.equal(fieldSlice.$l, 1);
+  assert.equal(fieldSlice.$b[0], 42);
+
+  // Slow path: scaled non-scalar pointer (len === 0 allowed, len > 0 aborts)
+  const scaled = { $b: [{ x: 1 }], $o: 0, $s: 8 };
+  assert.deepEqual({ ...rt.slice_from_parts(scaled, 0) }, { $b: scaled.$b, $o: 0, $l: 0, $s: 8 });
+  assert.throws(() => rt.slice_from_parts(scaled, 1), /cannot view 8-byte non-scalar/);
+
+  // Slow path: _unscale_refuse_of triggers after unscale on non-heap buffer
+  const bad = rt.unscale({ $b: [1, 2, 3, 4], $o: 0 }, 4);
+  assert.equal(rt.slice_from_parts(bad, 0).$l, 0);
+  assert.throws(() => rt.slice_from_parts(bad, 1), /not a byte view/);
+
+  // Slow path: wide byte view via _bv.slice when _bv is active
+  rt._bv_enable;
+  const words = new Uint32Array([0x11223344]);
+  const erased = rt.erase({ $b: words, $o: 0 }, 4, "u32");
+  const byteSlice = rt.slice_from_parts(erased, 4, 1);
+  assert.equal(byteSlice.$b[0], 0x44);
+  assert.equal(byteSlice.$b[3], 0x11);
+  // Plain Uint8Array still takes fast path even after _bv_enable and _has_views === true
+  const plainAfterBv = rt.slice_from_parts({ $b: u8, $o: 2 }, 2, 1);
+  assert.equal(plainAfterBv.$b, u8);
+  assert.equal(plainAfterBv.$o, 2);
+  assert.equal(plainAfterBv.$l, 2);
+});
+
+test("Wave 1A: read_byte and read_byte_at fast Uint8Array path, retyped/freed guards, and signedness", () => {
+  // Fresh runtime where _has_retyped === false and _has_freed_ta === false
+  const rt = makeRuntime();
+
+  // 1. Plain Uint8Array fast path (unsigned & signed)
+  const u8 = new Uint8Array([0, 127, 128, 250, 255]);
+  assert.equal(rt.read_byte({ $b: u8, $o: 1 }), 127);
+  assert.equal(rt.read_byte({ $b: u8, $o: 2 }), 128);
+  assert.equal(rt.read_byte({ $b: u8, $o: 2 }, true), -128);
+  assert.equal(rt.read_byte({ $b: u8, $o: 3 }, true), -6);
+  assert.equal(rt.read_byte({ $b: u8, $o: 4 }, true), -1);
+  assert.equal(rt.read_byte_at(u8, 3), 250);
+  assert.equal(rt.read_byte_at(u8, 3, true), -6);
+  assert.equal(rt.read_byte_at(u8, 4, true), -1);
+
+  // 2. Zero-copy alloc_zeroed(128, 4) -> Uint32Array keeps _has_retyped === false and reads LE bytes
+  const zBig = rt.alloc_zeroed(128, 4);
+  const zU32 = rt.unscale_scalar(zBig, 4, () => 0, "u32");
+  zU32.$b[0] = 0xfe345678;
+  assert.equal(rt.read_byte({ $b: zBig.$b, $o: 0 }), 0x78);
+  assert.equal(rt.read_byte({ $b: zBig.$b, $o: 3 }), 0xfe);
+  assert.equal(rt.read_byte({ $b: zBig.$b, $o: 3 }, true), -2);
+  assert.equal(rt.read_byte_at(zBig.$b, 3, true), -2);
+  // Out-of-bounds falls through to _bv_read and aborts
+  assert.throws(() => rt.read_byte({ $b: zBig.$b, $o: 128 }), /out of bounds/);
+  assert.throws(() => rt.read_byte_at(zBig.$b, -1), /out of bounds/);
+
+  // 3. Freed JS Array has length === 0 -> still aborts with use-after-free while _has_freed_ta stays false
+  const jsArr = rt.alloc(8, 1);
+  jsArr.$b[0] = 77;
+  assert.equal(rt.read_byte(jsArr), 77);
+  assert.equal(rt.read_byte_at(jsArr.$b, 0), 77);
+  rt.dealloc(jsArr, 8, 1);
+  assert.throws(() => rt.read_byte(jsArr), /has been freed/);
+  assert.throws(() => rt.read_byte_at(jsArr.$b, 0), /has been freed/);
+
+  // 4. Retyping small alloc_zeroed (< 64B) flips _has_retyped = true; retyped buffer reads via slow path
+  const zSmall = rt.alloc_zeroed(16, 4);
+  const zSmallU32 = rt.unscale_scalar(zSmall, 4, () => 0, "u32");
+  zSmallU32.$b[0] = 0xfe000011;
+  assert.equal(rt.read_byte({ $b: zSmall.$b, $o: 0 }), 0x11);
+  assert.equal(rt.read_byte({ $b: zSmall.$b, $o: 3 }, true), -2);
+  assert.equal(rt.read_byte_at(zSmall.$b, 3, true), -2);
+  // Plain Uint8Array STILL reads identically (both unsigned and signed) after _has_retyped = true
+  assert.equal(rt.read_byte({ $b: u8, $o: 3 }), 250);
+  assert.equal(rt.read_byte({ $b: u8, $o: 3 }, true), -6);
+  assert.equal(rt.read_byte_at(u8, 3, true), -6);
+
+  // 5. Retyping alloc_zeroed to non-scalar aborts on read_byte / read_byte_at
+  const zObj = rt.alloc_zeroed(16, 8);
+  rt.unscale(zObj, 8, () => ({ x: 0 }));
+  assert.throws(() => rt.read_byte(zObj), /non-scalar/);
+  assert.throws(() => rt.read_byte_at(zObj.$b, 0), /non-scalar/);
+
+  // 6. Freeing TypedArray flips _has_freed_ta = true; freed TypedArray aborts while live ones still work
+  const zFreed = rt.alloc_zeroed(16, 1);
+  zFreed.$b[0] = 200;
+  assert.equal(rt.read_byte(zFreed, true), -56);
+  rt.dealloc(zFreed, 16, 1);
+  assert.throws(() => rt.read_byte(zFreed), /has been freed/);
+  assert.throws(() => rt.read_byte_at(zFreed.$b, 0), /has been freed/);
+  assert.equal(rt.read_byte({ $b: u8, $o: 3 }, true), -6);
+  assert.equal(rt.read_byte_at(u8, 3, true), -6);
+
+  // 7. Scaled non-scalar pointer and byte view Proxy
+  assert.throws(() => rt.read_byte({ $b: [{ a: 1 }], $o: 0, $s: 8 }), /non-scalar/);
+  const bvPtr = rt.scale_scalar({ $b: new Uint32Array([0xfe123456]), $o: 0 }, 4, "u32", false);
+  assert.equal(rt.read_byte(bvPtr), 0x56);
+  assert.equal(rt.read_byte({ $b: bvPtr.$b, $o: 3 }, true), -2);
+  assert.equal(rt.read_byte_at(bvPtr.$b, 3, true), -2);
+});
+
+test("Wave 1A: bstr_slice, 32-slot direct-mapped _bshort cache, and symbol-free short Uint8Arrays", () => {
+  const jobs = [];
+  const ctx = vm.createContext({
+    console,
+    Uint8Array,
+    queueMicrotask: (fn) => jobs.push(fn),
+  });
+  vm.runInContext(source, ctx);
+  const rt = ctx.__rt;
+
+  // 1. bstr_slice works before bstr_bytes is ever called (_bsub_prop === null)
+  assert.equal(rt.bstr_slice("abcdef", 1, 4), "bcd");
+  assert.equal(rt.bstr_slice("abcdef", 2), "cdef");
+
+  // 2. bstr_slice propagates parent byte views ONLY for slices > 64 bytes
+  let doc = "";
+  for (let i = 0; i < 200; i++) doc += String.fromCharCode(65 + (i % 26));
+  const docView = rt.bstr_bytes(doc);
+  const longSlice = rt.bstr_slice(doc, 20, 120); // length 100 > 64
+  assert.equal(longSlice.length, 100);
+  const longSliceView = rt.bstr_bytes(longSlice);
+  assert.equal(longSliceView.$b, docView.$b);
+  assert.equal(longSliceView.$o, 20);
+  assert.equal(longSliceView.$l, 100);
+
+  const shortSlice = rt.bstr_slice(doc, 10, 40); // length 30 <= 64
+  assert.equal(shortSlice.length, 30);
+  const shortSliceView = rt.bstr_bytes(shortSlice);
+  // Short slice was NOT propagated via _bsub_prop, so it owns a fresh 30-byte buffer
+  assert.notEqual(shortSliceView.$b, docView.$b);
+  assert.equal(shortSliceView.$l, 30);
+
+  // 3. 32-slot direct-mapped _bshort cache holds >8 distinct short strings without expando symbols
+  const entries = [];
+  for (let i = 0; i < 24; i++) {
+    const token = String.fromCharCode(65 + i) + "-tok-" + String.fromCharCode(97 + ((i * 3) % 26));
+    const rec = rt.bstr_bytes(token);
+    assert.deepEqual(
+      Object.getOwnPropertySymbols(rec.$b),
+      [],
+      "short bstr_bytes Uint8Array must have zero expando Symbol properties",
+    );
+    entries.push([token, rec]);
+  }
+  for (const [token, rec] of entries) {
+    assert.equal(rt.bstr_bytes(token), rec);
+  }
+  // bstr_bytes_const also keeps Uint8Array free of expando Symbols while detach_str_memo still copies
+  const cRec = rt.bstr_bytes_const("const-token");
+  assert.deepEqual(Object.getOwnPropertySymbols(cRec.$b), []);
+  const cDet = rt.detach_str_memo(cRec);
+  assert.notEqual(cDet.$b, cRec.$b);
+
+  // detach_str_memo still isolates short bstr_bytes buffers via _str_memo_bufs WeakSet
+  const [firstTok, firstRec] = entries[0];
+  const det = rt.detach_str_memo(firstRec);
+  assert.notEqual(det.$b, firstRec.$b);
+  det.$b[0] ^= 0xff;
+  assert.equal(rt.bstr_bytes(firstTok).$b[0], firstTok.charCodeAt(0));
+
+  // 4. Microtask flush clears all 32 slots cleanly (subsequent calls allocate fresh views)
+  assert.equal(jobs.length, 1);
+  jobs.shift()();
+  const afterClear = rt.bstr_bytes(firstTok);
+  assert.notEqual(afterClear, firstRec);
+  assert.notEqual(afterClear.$b, firstRec.$b);
+});
+
+test("Wave 1A: _fast_sym toggle in _boxes and note_prefix preserves frozen/proto/deepStrictEqual semantics", () => {
+  // Default _fast_sym === false: non-enumerable symbols stay invisible to assert.deepStrictEqual & spread
+  const rtSlow = makeRuntime();
+  assert.equal(rtSlow._fast_sym, false);
+  const a = { x: 1, y: 2 };
+  const slotA = rtSlow.box(a);
+  assert.deepStrictEqual(a, { x: 1, y: 2 });
+  assert.deepStrictEqual({ ...a }, { x: 1, y: 2 });
+  assert.equal(rtSlow._boxes.get(a), slotA);
+
+  const pSlow = { f: 10 };
+  rtSlow.note_prefix(pSlow, ["f"]);
+  assert.deepStrictEqual(pSlow, { f: 10 });
+  assert.deepEqual(rtSlow._offset0_of.get(pSlow), ["f"]);
+
+  // Direct mode _fast_sym === true: direct assignment inside strict mode + WeakMap fallback on frozen/sealed
+  const rtFast = makeRuntime();
+  rtFast._fast_sym = true;
+  const b = { x: 3 };
+  const slotB = rtFast.box(b);
+  assert.equal(rtFast._boxes.get(b), slotB);
+  assert.equal(rtFast._boxes.has(b), true);
+  assert.equal(Object.keys(b).length, 1);
+  // Own symbol IS enumerable in fast mode (proving direct assignment ran)
+  const bSyms = Object.getOwnPropertySymbols(b);
+  assert.equal(bSyms.length, 1);
+  assert.equal(Object.getOwnPropertyDescriptor(b, bSyms[0]).enumerable, true);
+
+  // Frozen, sealed, and non-extensible objects must throw under strict mode and fall back to WeakMap
+  for (const locked of [Object.freeze({ k: 1 }), Object.seal({ k: 2 }), Object.preventExtensions({ k: 3 })]) {
+    const slotLocked = rtFast.box(locked);
+    assert.equal(rtFast._boxes.get(locked), slotLocked);
+    assert.equal(rtFast._boxes.has(locked), true);
+    assert.equal(rtFast._boxes.delete(locked), true);
+    assert.equal(rtFast._boxes.has(locked), false);
+
+    rtFast.note_prefix(locked, ["k"]);
+    assert.deepEqual(rtFast._offset0_of.get(locked), ["k"]);
+  }
+
+  // Prototype inheritance isolation in fast mode
+  const parent = { p: 1 };
+  const child = Object.create(parent);
+  rtFast.box(parent);
+  assert.equal(rtFast._boxes.has(child), false);
+  const childSlot = rtFast.box(child);
+  assert.equal(rtFast._boxes.get(child), childSlot);
+  assert.notEqual(rtFast._boxes.get(parent), childSlot);
+
+  rtFast.note_prefix(parent, ["p"]);
+  assert.equal(rtFast._offset0_of.get(child), undefined);
+  rtFast.note_prefix(child, ["c"]);
+  assert.deepEqual(rtFast._offset0_of.get(parent), ["p"]);
+  assert.deepEqual(rtFast._offset0_of.get(child), ["c"]);
+});

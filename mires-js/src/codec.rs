@@ -143,7 +143,6 @@ fn push_usize_decimal(out: &mut String, mut value: usize) {
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct JsObject {
-    #[allow(dead_code, reason = "opaque host handle lowered by backend")]
     handle: HostHandle,
 }
 
@@ -996,7 +995,7 @@ mod tests {
         }
 
         struct NonCopyModel {
-            #[allow(dead_code, reason = "exercises non-Copy generic type parameter")]
+            #[expect(dead_code, reason = "exercises non-Copy generic type parameter")]
             title: String,
         }
 

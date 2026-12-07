@@ -812,7 +812,7 @@ fn float_conv_helpers(name: &'static str) -> Option<LinkItem> {
 /// Concatenated JS text of all helper items, for standalone unit-test harnesses.
 #[cfg_attr(
     not(test),
-    allow(
+    expect(
         dead_code,
         reason = "standalone helper preamble used by unit-test harnesses"
     )

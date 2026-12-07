@@ -1005,6 +1005,19 @@ impl AbiPlan {
     }
 
     #[cfg(test)]
+    pub(crate) fn add_test_callers(
+        &mut self,
+        item: ItemId,
+        callers: impl IntoIterator<Item = JsName>,
+    ) {
+        let entry = self.callers.entry(item).or_default();
+        for caller in callers {
+            self.touched.insert(caller.clone());
+            entry.insert(caller);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn decision(&self, name: &JsName) -> Option<&AbiDecision> {
         self.decisions.get(name).map(|record| &record.decision)
     }
@@ -1776,18 +1789,8 @@ fn evaluate_result_candidate<F: Borrow<Func>>(
     out
 }
 
-/// Summarizes parameter uses for one candidate function, applies copy-back/invoke/mutability
-/// filters to `shapes` and `eval_res`, and seeds per-field write masks on surviving `&mut`
-/// aggregate shapes.
-fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
-    cx: &CandidateBuildCx<'_, F>,
-    name: &JsName,
-    func: &Func,
-    types: &TypeTable,
-    shapes: &mut [Option<FlatParam>],
-    eval_res: &mut EvaluatedResult,
-) -> Result<Vec<ParamUse>, BoundaryDecline> {
-    let kinds: Vec<Option<ParamKind>> = shapes
+fn param_kinds_for_shapes(shapes: &[Option<FlatParam>]) -> Vec<Option<ParamKind>> {
+    shapes
         .iter()
         .map(|shape| {
             shape.as_ref().and_then(|shape| match &shape.kind {
@@ -1801,12 +1804,19 @@ fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
                 | FlatParamKind::Recursive(_) => Some(ParamKind::ByValue),
             })
         })
-        .collect();
-    let mut uses = param_use::summarize(func, types, &kinds);
-    if cx.opts.is_optimized() {
-        probe_slice_params(func, cx.table.get(name), types, cx.opts, &kinds, &mut uses);
-    }
+        .collect()
+}
 
+/// Applies copy-back/invoke/mutability filters to `shapes` and `eval_res` using precomputed `uses`,
+/// and seeds per-field write masks on surviving `&mut` aggregate shapes.
+fn filter_param_shapes<F: Borrow<Func>>(
+    cx: &CandidateBuildCx<'_, F>,
+    name: &JsName,
+    func: &Func,
+    shapes: &mut [Option<FlatParam>],
+    eval_res: &mut EvaluatedResult,
+    uses: &[ParamUse],
+) -> Result<(), BoundaryDecline> {
     let read_only_callee = cx
         .effects
         .usable(name)
@@ -1815,7 +1825,7 @@ fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
         .blocks
         .iter()
         .any(|block| block.term.successors().contains(&RBlockId(0)));
-    for (shape, use_) in shapes.iter_mut().zip(&uses) {
+    for (shape, use_) in shapes.iter_mut().zip(uses) {
         let mutated = matches!(
             use_,
             ParamUse::FieldOnly { access, .. } if access.is_mutated()
@@ -1840,7 +1850,7 @@ fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
         || cx.call_scan.invoke_call_sites.contains(&func.item);
     if copy_back_unsafe {
         let mut dropped_written_mut_ref = false;
-        for (shape, use_) in shapes.iter_mut().zip(&uses) {
+        for (shape, use_) in shapes.iter_mut().zip(uses) {
             let written = matches!(
                 use_,
                 ParamUse::FieldOnly { access, .. } if access.is_written()
@@ -1884,7 +1894,7 @@ fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
         }
     }
 
-    for (shape, use_) in shapes.iter_mut().zip(&uses) {
+    for (shape, use_) in shapes.iter_mut().zip(uses) {
         let ParamUse::FieldOnly {
             access,
             written_fields,
@@ -1924,10 +1934,20 @@ fn summarize_and_filter_param_shapes<F: Borrow<Func>>(
             }
         }
     }
-    Ok(uses)
+    Ok(())
 }
 
-fn build_candidates<F: Borrow<Func>>(
+struct PendingCandidate<'a> {
+    name: &'a JsName,
+    func: &'a Func,
+    types: &'a TypeTable,
+    shapes: Vec<Option<FlatParam>>,
+    eval_res: EvaluatedResult,
+    uses: Vec<ParamUse>,
+    canonical: bool,
+}
+
+fn build_candidates<F: Borrow<Func> + Sync>(
     cx: &CandidateBuildCx<'_, F>,
     plan: &mut PlannedAbi,
 ) -> BTreeMap<ItemId, Candidate> {
@@ -1944,7 +1964,10 @@ fn build_candidates<F: Borrow<Func>>(
         ..
     } = *cx;
     let chunked = crate::link::is_chunked(opts, table);
-    let mut candidates: BTreeMap<ItemId, Candidate> = BTreeMap::new();
+    let optimized = opts.is_optimized();
+    let mut pending: Vec<PendingCandidate<'_>> = Vec::new();
+    let mut probe_work: Vec<(usize, &crate::jir::interns::Interns, Vec<usize>)> = Vec::new();
+
     for (name, func) in funcs {
         let Ok(func) = func else { continue };
         let func: &Func = func.borrow();
@@ -1954,7 +1977,7 @@ fn build_candidates<F: Borrow<Func>>(
         let Some(types) = type_table(table, name) else {
             continue;
         };
-        let mut shapes = potential_params
+        let shapes = potential_params
             .get(&func.item)
             .cloned()
             .unwrap_or_else(|| vec![None; func.params().len()]);
@@ -1967,7 +1990,7 @@ fn build_candidates<F: Borrow<Func>>(
             Some(BodySemantic::Standard(op)) if op_policy.is_intercepted_call_site(op)
         );
 
-        let mut eval_res = evaluate_result_candidate(
+        let eval_res = evaluate_result_candidate(
             cx,
             func,
             types,
@@ -2013,20 +2036,72 @@ fn build_candidates<F: Borrow<Func>>(
             continue;
         }
 
-        let uses = match summarize_and_filter_param_shapes(
-            cx,
+        let kinds = param_kinds_for_shapes(&shapes);
+        let uses = param_use::summarize(func, types, &kinds);
+        let pending_idx = pending.len();
+        if optimized {
+            if let Some((interns, escaping_slices)) =
+                escaping_slice_probe_targets(func, item, &kinds, &uses)
+            {
+                probe_work.push((pending_idx, interns, escaping_slices));
+            }
+        }
+        pending.push(PendingCandidate {
             name,
             func,
             types,
-            &mut shapes,
-            &mut eval_res,
-        ) {
-            Ok(uses) => uses,
-            Err(decline) => {
-                plan.decline(name.clone(), Decline::Boundary(decline));
-                continue;
+            shapes,
+            eval_res,
+            uses,
+            canonical,
+        });
+    }
+
+    if !probe_work.is_empty() {
+        // Probe heaviest functions first so dynamic work-stealing avoids tail-straggler stalls.
+        probe_work.sort_by(|a, b| {
+            pending[b.0]
+                .func
+                .blocks
+                .len()
+                .cmp(&pending[a.0].func.blocks.len())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let probed = crate::par::map(&probe_work, |(idx, interns, escaping_slices)| {
+            let entry = &pending[*idx];
+            let updates = probe_slice_params(
+                entry.func,
+                entry.types,
+                interns,
+                opts,
+                entry.uses.len(),
+                escaping_slices,
+            );
+            (*idx, updates)
+        });
+        for (idx, updates) in probed {
+            for (pos, param_use) in updates {
+                pending[idx].uses[pos] = param_use;
             }
-        };
+        }
+    }
+
+    let mut candidates: BTreeMap<ItemId, Candidate> = BTreeMap::new();
+    for entry in pending {
+        let PendingCandidate {
+            name,
+            func,
+            types,
+            mut shapes,
+            mut eval_res,
+            uses,
+            canonical,
+        } = entry;
+        if let Err(decline) = filter_param_shapes(cx, name, func, &mut shapes, &mut eval_res, &uses)
+        {
+            plan.decline(name.clone(), Decline::Boundary(decline));
+            continue;
+        }
 
         let tagged_leaf_consumer = scalar_leaf_result(types, func.sig.result)
             && func
@@ -2390,17 +2465,15 @@ pub(super) fn refuses(
     None
 }
 
-/// Probes a scratch clone with lightweight intra-procedural optimization (`slice_iter` + 1-round
-/// PEA/DCE) ONLY for escaping `ParamKind::Slice` parameters on callees that contain unlowered
-/// `slice::Iter` / `TakeWhile`-like `Aggregate`/`RawView` ops.
-fn probe_slice_params(
+/// Identifies escaping `ParamKind::Slice` parameters eligible for scratch intra-procedural probing
+/// (only on callees containing unlowered `slice::Iter` / `TakeWhile`-like `Aggregate`/`RawView`
+/// ops).
+fn escaping_slice_probe_targets<'a>(
     func: &Func,
-    item: Option<&LinkItem>,
-    types: &TypeTable,
-    opts: &Opts,
+    item: Option<&'a LinkItem>,
     kinds: &[Option<ParamKind>],
-    uses: &mut [ParamUse],
-) {
+    uses: &[ParamUse],
+) -> Option<(&'a crate::jir::interns::Interns, Vec<usize>)> {
     let escaping_slices: Vec<usize> = kinds
         .iter()
         .zip(uses.iter())
@@ -2410,7 +2483,7 @@ fn probe_slice_params(
         })
         .collect();
     if escaping_slices.is_empty() {
-        return;
+        return None;
     }
     let has_iter_like_ops = func.blocks.iter().any(|block| {
         block
@@ -2418,11 +2491,23 @@ fn probe_slice_params(
             .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::RawView { .. }))
     });
     if !has_iter_like_ops {
-        return;
+        return None;
     }
-    let Some(interns) = item.and_then(|it| it.jir.interns()) else {
-        return;
-    };
+    let interns = item.and_then(|it| it.jir.interns())?;
+    Some((interns, escaping_slices))
+}
+
+/// Probes a scratch clone with lightweight intra-procedural optimization (`slice_iter` + 1-round
+/// PEA/DCE) for `escaping_slices`, returning any `(param_pos, ParamUse)` entries that stopped
+/// escaping after probing.
+fn probe_slice_params(
+    func: &Func,
+    types: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    kinds_len: usize,
+    escaping_slices: &[usize],
+) -> Vec<(usize, ParamUse)> {
     let mut scratch = func.clone();
     let mut stats = crate::opt::OptStats::default();
     if crate::opt::optimize_for_inline_probe(&mut scratch, types, interns, opts, &mut stats)
@@ -2432,20 +2517,22 @@ fn probe_slice_params(
         let _ = crate::opt::slice_iter::run(&mut scratch, types);
     }
     if scratch.params().len() != func.params().len() {
-        return;
+        return Vec::new();
     }
-    let mut probe_kinds: Vec<Option<ParamKind>> = vec![None; kinds.len()];
-    for &pos in &escaping_slices {
+    let mut probe_kinds: Vec<Option<ParamKind>> = vec![None; kinds_len];
+    for &pos in escaping_slices {
         probe_kinds[pos] = Some(ParamKind::Slice);
     }
     let probe_uses = param_use::summarize(&scratch, types, &probe_kinds);
-    for pos in escaping_slices {
+    let mut updates = Vec::new();
+    for &pos in escaping_slices {
         if let Some(probed) = probe_uses.get(pos) {
             if !probed.is_escaping() {
-                uses[pos] = probed.clone();
+                updates.push((pos, probed.clone()));
             }
         }
     }
+    updates
 }
 
 /// Whether `caller`'s own type table agrees on initial candidate shapes (deferring `store_view_ty`

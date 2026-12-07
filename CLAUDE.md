@@ -1,1 +1,1 @@
-- Never ever use "co-authored by..." in your commit messages
+@AGENTS.md

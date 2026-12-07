@@ -348,7 +348,7 @@ pub fn unpack_bigint_exprs(src: Expr) -> (Expr, Expr) {
 }
 
 /// Emits statements unpacking a canonical `BigInt` expression `src` into `(dst_lo, dst_hi)`.
-#[allow(
+#[expect(
     dead_code,
     reason = "i64 pair unpacking helper retained for lowering tests and extensions"
 )]
@@ -538,11 +538,100 @@ pub fn float_to_i64_pair(
     float_to_i64_pair_typed(cx, stmts, signed, val).into_pair()
 }
 
-fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
+fn is_known_u8_byte(cx: Option<&JsCx<'_>>, temp_aliases: &[(&str, &Expr)], e: &Expr) -> bool {
+    match e {
+        Expr::Binary(JsBinOp::BitAnd, l, r) => {
+            const_i32(r).is_some_and(|m| (0..=255).contains(&m))
+                || const_i32(l).is_some_and(|m| (0..=255).contains(&m))
+        }
+        Expr::Binary(JsBinOp::UShr, _, r) => const_i32(r).is_some_and(|s| (24..=31).contains(&s)),
+        Expr::Ident(name) => {
+            let Some(cx) = cx else {
+                return false;
+            };
+            cx.unique_ssa_ident_value(name)
+                .and_then(|v| cx.ty_of(v).ok())
+                .is_some_and(|ty| {
+                    !cx.table.crosses_transparent_union(ty)
+                        && super::super::value::is_u8(cx.table, ty)
+                })
+        }
+        Expr::Index(base, _) => {
+            let Some(cx) = cx else {
+                return false;
+            };
+            let resolved_base = match base.as_ref() {
+                Expr::Ident(name) => temp_aliases
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| *k == name.as_str())
+                    .map_or(base.as_ref(), |(_, rhs)| *rhs),
+                other => other,
+            };
+            match resolved_base {
+                Expr::Ident(id) => cx
+                    .unique_ssa_ident_value(id)
+                    .and_then(|v| cx.ty_of(v).ok())
+                    .is_some_and(|ty| {
+                        !cx.table.crosses_transparent_union(ty)
+                            && matches!(
+                                super::super::value::kind(cx.table, cx.table.peeled(ty)),
+                                Some(rcgjs_object::jir::types::TypeKind::Array { element, .. })
+                                    if !cx.table.crosses_transparent_union(*element)
+                                        && super::super::value::is_u8(cx.table, *element)
+                            )
+                    }),
+                Expr::Member(obj, prop) if prop == mires_jsast::ptr::BUF => {
+                    let Expr::Ident(id) = obj.as_ref() else {
+                        return false;
+                    };
+                    if cx.byte_views.raw_byte_derefs() {
+                        return false;
+                    }
+                    cx.unique_ssa_ident_value(id)
+                        .and_then(|v| cx.ty_of(v).ok())
+                        .is_some_and(|ty| {
+                            !super::super::value::is_raw(cx.table, ty)
+                                && !cx.table.crosses_transparent_union(ty)
+                                && super::super::value::pointee_of(cx.table, ty).is_some_and(|pt| {
+                                    !cx.table.crosses_transparent_union(pt)
+                                        && match super::super::value::kind(
+                                            cx.table,
+                                            cx.table.peeled(pt),
+                                        ) {
+                                            Some(
+                                                rcgjs_object::jir::types::TypeKind::Slice(el)
+                                                | rcgjs_object::jir::types::TypeKind::Array {
+                                                    element: el,
+                                                    ..
+                                                },
+                                            ) => {
+                                                !cx.table.crosses_transparent_union(*el)
+                                                    && super::super::value::is_u8(cx.table, *el)
+                                            }
+                                            _ => false,
+                                        }
+                                })
+                        })
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn pack_8_bytes_typed_with(
+    cx: Option<&JsCx<'_>>,
+    temp_aliases: &[(&str, &Expr)],
+    bytes: [Expr; 8],
+) -> I64PairExpr {
     let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
     let mask_u8 = |e: Expr| -> Expr {
         if let Some(c) = const_i32(&e) {
             jsast::num(f64::from(c & 255))
+        } else if is_known_u8_byte(cx, temp_aliases, &e) {
+            e
         } else {
             jsast::binary(JsBinOp::BitAnd, e, jsast::num(255.0))
         }
@@ -561,26 +650,85 @@ fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
     I64PairExpr::new(combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
 }
 
+fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
+    pack_8_bytes_typed_with(None, &[], bytes)
+}
+
 /// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
 pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
     pack_8_bytes_typed(bytes).into_pair()
 }
 
 /// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
+/// Peels `Expr::Seq(prefix, [b0..b7])` and bare `[b0..b7]` literals directly so inline window reads
+/// (`try_inline_read_array`) pack straight from the backing buffer with zero array allocation.
 pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
-    let arr = materialize(cx, stmts, arr);
-    let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
-    pack_8_bytes_typed([
-        idx(0),
-        idx(1),
-        idx(2),
-        idx(3),
-        idx(4),
-        idx(5),
-        idx(6),
-        idx(7),
-    ])
-    .into_pair()
+    let can_peel_array = |elems: &[jsast::ArgOrElem]| -> bool {
+        elems.len() == 8
+            && elems.iter().all(|e| {
+                e.as_value()
+                    .is_some_and(super::super::ast_util::is_side_effect_free_expr)
+            })
+    };
+    match arr {
+        Expr::Array(elems) if can_peel_array(&elems) => {
+            let bytes: [Expr; 8] = elems
+                .into_iter()
+                .map(|e| e.into_value().expect("verified non-spread"))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("verified 8 elements");
+            pack_8_bytes_typed_with(Some(cx), &[], bytes).into_pair()
+        }
+        Expr::Seq(mut items)
+            if items.last().is_some_and(
+                |tail| matches!(tail, Expr::Array(elems) if can_peel_array(elems)),
+            ) =>
+        {
+            let Some(Expr::Array(elems)) = items.pop() else {
+                unreachable!()
+            };
+            let temp_aliases: Vec<(&str, &Expr)> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Expr::Assign(jsast::AssignTarget::Ident(name), rhs) => {
+                        Some((name.as_str(), rhs.as_ref()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let bytes: [Expr; 8] = elems
+                .into_iter()
+                .map(|e| e.into_value().expect("verified non-spread"))
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("verified 8 elements");
+            let pair = pack_8_bytes_typed_with(Some(cx), &temp_aliases, bytes).into_pair();
+            for pre in items {
+                stmts.push(jsast::expr_stmt(pre));
+            }
+            pair
+        }
+        other => {
+            let arr = materialize(cx, stmts, other);
+            let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
+            pack_8_bytes_typed_with(
+                Some(cx),
+                &[],
+                [
+                    idx(0),
+                    idx(1),
+                    idx(2),
+                    idx(3),
+                    idx(4),
+                    idx(5),
+                    idx(6),
+                    idx(7),
+                ],
+            )
+            .into_pair()
+        }
+    }
 }
 
 fn i64_pair_to_bytes_expr_typed(

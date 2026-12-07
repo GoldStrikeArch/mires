@@ -2558,7 +2558,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end JIR fixture covering MIR-inlined format_inner and SpecWriteFmt sites"
     )]

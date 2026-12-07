@@ -18,7 +18,7 @@ npm run build:corpus
 npm run test:corpus
 ```
 
-Always label comparisons with the exact built artifacts and compiler options; older `STATUS.md` and `VERDICT.md` files inside port directories record historical runs. Fingerprint Pro lives in `experiments-pro/` and is kept private (gitignored).
+Always label comparisons with the exact built artifacts and compiler options. Fingerprint Pro lives in `experiments-pro/` and is kept private (gitignored).
 
 ## Library matrix
 

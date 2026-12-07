@@ -63,7 +63,7 @@ impl ReactNode {
 
     /// Collects an iterator of [`IntoReactNode`] items into a JavaScript array node.
     #[must_use]
-    #[allow(
+    #[expect(
         clippy::should_implement_trait,
         reason = "inherent convenience constructor mirroring ReactNode::from_iter alongside FromIterator"
     )]

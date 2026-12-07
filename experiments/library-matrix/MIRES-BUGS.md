@@ -1,5 +1,8 @@
 # `mires` bugs and performance cliffs found by the library matrix
 
+> [!NOTE]
+> **Frozen historical snapshot (Nov 2026 library-matrix porting log).** Many items marked "open" and all `PERF-001`..`PERF-006` measurements predate the v6–v9 optimizer waves and are retained only because library-matrix port notes reference their `MIRES-NNN` / `PERF-NNN` IDs. For active compiler compatibility, open boundaries, and current benchmarks, see [`oracle/CRATES-FINDINGS.md`](../../oracle/CRATES-FINDINGS.md) and [`oracle/BENCHMARKS.md`](../../oracle/BENCHMARKS.md).
+
 This repository log records compiler refusals, runtime defects, incorrect generated code and
 performance cliffs encountered by Rust ports. The standalone examples each have a `run.sh` that
 writes its build and check receipts under `build/library-matrix/mires-bug-repros/`. [Reproduction cases](mires-bugs/)

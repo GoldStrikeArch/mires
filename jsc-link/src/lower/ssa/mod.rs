@@ -2908,10 +2908,6 @@ mod ssa_demotion_tests {
     };
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "builds a two-local JIR-S body to verify selective UseAfterMove cell demotion"
-    )]
     fn use_after_move_demotes_only_offending_local_and_keeps_move_checking_enabled() {
         const BOOL: TypeId = TypeId(1);
         const I32: TypeId = TypeId(2);

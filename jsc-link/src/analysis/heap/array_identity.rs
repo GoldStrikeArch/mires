@@ -807,6 +807,18 @@ fn step_win_chunk_agg(
                 }
                 true
             }
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                v,
+            } if *base == agg_val
+                && *v != agg_val
+                && variant.is_none_or(|dv| dv == exp_variant)
+                && *field != exp_field =>
+            {
+                true
+            }
             OpKind::Discriminant(_)
             | OpKind::Drop {
                 glue: DropGlue::None,
@@ -859,7 +871,11 @@ fn step_win_chunk_slice(
             } => true,
             OpKind::Intrinsic { name, .. } if f.interns.str(*name) == Some("ptr_metadata") => true,
             OpKind::Cast {
-                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                kind:
+                    kind @ (CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Transmute
+                    | CastKind::Subtype),
                 to,
                 ..
             } => {
@@ -871,7 +887,10 @@ fn step_win_chunk_slice(
                 if is_same_chunk_slice(table, tp, target.arr_ty) {
                     wl.slice_queue.push(r);
                     true
-                } else if value::is_raw(table, peeled_to) && table.peeled(tp) == target.arr_ty {
+                } else if *kind != CastKind::Transmute
+                    && value::is_raw(table, peeled_to)
+                    && table.peeled(tp) == target.arr_ty
+                {
                     wl.elem_queue.push(r);
                     true
                 } else {
@@ -989,7 +1008,11 @@ fn step_win_chunk_elem(
                 true
             }
             OpKind::Cast {
-                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Transmute
+                    | CastKind::Subtype,
                 to,
                 ..
             } => {
@@ -1426,4 +1449,558 @@ pub(super) fn compute_windowed_chunk_slice_params<F: std::borrow::Borrow<Func> +
 
     win_map.retain(|_, mask| *mask != 0);
     win_map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, ConstTree, DefinitionId, FnBody, ItemId, Signature,
+    };
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+    };
+    use rcgjs_object::object::Linkage;
+
+    use crate::item::LinkJir;
+
+    const NO_ORIGIN: OriginId = OriginId(0);
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    struct IterTestTypes {
+        interns: Interns,
+        usize_ty: TypeId,
+        bool_ty: TypeId,
+        unit_ty: TypeId,
+        ref_slice_ty: TypeId,
+        raw_slice_ty: TypeId,
+        raw_arr_ty: TypeId,
+        ref_arr_ty: TypeId,
+        iter_ty: TypeId,
+        other_ty: TypeId,
+    }
+
+    fn mk_iter_test_types() -> IterTestTypes {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let unit_ty = TypeId(4);
+        let arr_ty = TypeId(5);
+        let slice_ty = TypeId(6);
+        let ref_slice_ty = TypeId(7);
+        let raw_slice_ty = TypeId(8);
+        let raw_arr_ty = TypeId(9);
+        let ref_arr_ty = TypeId(10);
+        let iter_ty = TypeId(11);
+        let other_ty = TypeId(12);
+
+        let f_ptr = interns.intern_str("ptr");
+        let f_pos = interns.intern_str("pos");
+        let f_len = interns.intern_str("len");
+        let iter_name = interns.intern_str("Iter");
+        let iter_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_ptr),
+                ty: raw_arr_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_pos),
+                ty: usize_ty,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_len),
+                ty: usize_ty,
+                offset: 8,
+            },
+        ];
+        let mut iter_desc = mk_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: iter_name,
+                    fields: iter_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        iter_desc.js.fields = iter_fields;
+
+        let other_name = interns.intern_str("Other");
+        let f_slot = interns.intern_str("slot");
+        let other_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(f_slot),
+            ty: iter_ty,
+            offset: 0,
+        }];
+        let mut other_desc = mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: other_name,
+                    fields: other_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        other_desc.js.fields = other_fields;
+
+        for desc in [
+            mk_desc(
+                1,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                1,
+                false,
+            ),
+            mk_desc(
+                2,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+            ),
+            mk_desc(3, TypeKind::Bool, 1, false),
+            mk_desc(4, TypeKind::Tuple(Vec::new()), 0, false),
+            mk_desc(
+                5,
+                TypeKind::Array {
+                    element: u8_ty,
+                    length: 128,
+                },
+                128,
+                true,
+            ),
+            mk_desc(6, TypeKind::Slice(arr_ty), 0, true),
+            mk_desc(
+                7,
+                TypeKind::Reference {
+                    pointee: slice_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ),
+            mk_desc(
+                8,
+                TypeKind::RawPointer {
+                    pointee: slice_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ),
+            mk_desc(
+                9,
+                TypeKind::RawPointer {
+                    pointee: arr_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ),
+            mk_desc(
+                10,
+                TypeKind::Reference {
+                    pointee: arr_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ),
+            iter_desc,
+            other_desc,
+        ] {
+            interns.intern_type(desc);
+        }
+
+        IterTestTypes {
+            interns,
+            usize_ty,
+            bool_ty,
+            unit_ty,
+            ref_slice_ty,
+            raw_slice_ty,
+            raw_arr_ty,
+            ref_arr_ty,
+            iter_ty,
+            other_ty,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SetFieldMode {
+        SiblingPosUpdate,
+        OverwriteTrackedField,
+        EscapeIntoOtherSetField,
+    }
+
+    fn build_iter_setfield_fn(t: &IterTestTypes, id: u64, mode: SetFieldMode) -> Func {
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: id,
+            },
+            instantiation: 0,
+        };
+        let args = match mode {
+            SetFieldMode::EscapeIntoOtherSetField => vec![t.ref_slice_ty, t.other_ty],
+            _ => vec![t.ref_slice_ty],
+        };
+        let sig = Signature {
+            arguments: args.clone(),
+            result: t.unit_ty,
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let slice_p = b.param(t.ref_slice_ty, NO_ORIGIN);
+        let other_p = matches!(mode, SetFieldMode::EscapeIntoOtherSetField)
+            .then(|| b.param(t.other_ty, NO_ORIGIN));
+        let len = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice_p,
+                ty: t.ref_slice_ty,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let raw_s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(slice_p),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t.raw_slice_ty,
+            NO_ORIGIN,
+        );
+        let raw_p = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_s,
+                from: t.raw_slice_ty,
+                to: t.raw_arr_ty,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let iter_agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t.iter_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![raw_p, zero, len],
+            },
+            t.iter_ty,
+            NO_ORIGIN,
+        );
+        let bb_head = b.block();
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_head)));
+
+        let pos = b.op(
+            bb_head,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 1,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let end = b.op(
+            bb_head,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 2,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let done = b.op(
+            bb_head,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: pos,
+                r: end,
+                ty: t.usize_ty,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_head,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: t.bool_ty,
+                cases: vec![SwitchCase::bare(0, bb_body)],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        b.terminate(bb_exit, RTerm::Return(None));
+
+        let one = b.op(
+            bb_body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let next_pos = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::AddUnchecked,
+                l: pos,
+                r: one,
+                ty: t.usize_ty,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        match mode {
+            SetFieldMode::SiblingPosUpdate => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: iter_agg,
+                        variant: None,
+                        field: 1,
+                        v: next_pos,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            SetFieldMode::OverwriteTrackedField => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: iter_agg,
+                        variant: None,
+                        field: 0,
+                        v: raw_p,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            SetFieldMode::EscapeIntoOtherSetField => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: other_p.unwrap(),
+                        variant: None,
+                        field: 0,
+                        v: iter_agg,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+        }
+        let ptr = b.op(
+            bb_body,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 0,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let elem_ptr = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr,
+                r: pos,
+                ty: t.raw_arr_ty,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let _elem_ref = b.op(
+            bb_body,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: elem_ptr,
+                from: t.raw_arr_ty,
+                to: t.ref_arr_ty,
+            },
+            t.ref_arr_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_body, RTerm::Goto(BlockTarget::bare(bb_head)));
+        b.finish()
+    }
+
+    #[test]
+    fn windowed_chunk_slice_param_allows_sibling_setfield_on_iter_and_fails_closed_on_tracked_field(
+    ) {
+        let t = mk_iter_test_types();
+        let mk_item = |name: &str, id: u64| -> LinkItem {
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id,
+                },
+                instantiation: 0,
+            };
+            let linkage = Linkage::rooted(JsName::from(name));
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![t.ref_slice_ty],
+                    result: t.unit_ty,
+                    abi: AbiSignature::default(),
+                },
+            });
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                JsName::from(name),
+                Some(item_id),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                std::sync::Arc::new(t.interns.clone()),
+                crate::opts::StrRepr::Bytes,
+            );
+            LinkItem {
+                name: JsName::from(name),
+                kind: ItemKind::Fn,
+                crate_name: "test_crate".to_owned(),
+                debug_path: name.to_owned(),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                order: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            }
+        };
+
+        let mut table = BTreeMap::new();
+        table.insert(JsName::from("iter_ok"), mk_item("iter_ok", 1));
+        table.insert(
+            JsName::from("iter_bad_tracked"),
+            mk_item("iter_bad_tracked", 2),
+        );
+        table.insert(
+            JsName::from("iter_bad_escape"),
+            mk_item("iter_bad_escape", 3),
+        );
+
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        funcs.insert(
+            JsName::from("iter_ok"),
+            Ok(build_iter_setfield_fn(
+                &t,
+                1,
+                SetFieldMode::SiblingPosUpdate,
+            )),
+        );
+        funcs.insert(
+            JsName::from("iter_bad_tracked"),
+            Ok(build_iter_setfield_fn(
+                &t,
+                2,
+                SetFieldMode::OverwriteTrackedField,
+            )),
+        );
+        funcs.insert(
+            JsName::from("iter_bad_escape"),
+            Ok(build_iter_setfield_fn(
+                &t,
+                3,
+                SetFieldMode::EscapeIntoOtherSetField,
+            )),
+        );
+
+        let reachable: BTreeSet<JsName> = funcs.keys().cloned().collect();
+        let win = compute_windowed_chunk_slice_params(&table, &funcs, &reachable);
+
+        assert_eq!(
+            win.get("iter_ok").copied(),
+            Some(1u64),
+            "SetField on sibling iter.pos must preserve windowed chunk-slice param eligibility: {win:?}"
+        );
+        assert!(
+            !win.contains_key("iter_bad_tracked"),
+            "SetField overwriting tracked ptr field must fail closed: {win:?}"
+        );
+        assert!(
+            !win.contains_key("iter_bad_escape"),
+            "SetField storing tracked aggregate into another object must fail closed: {win:?}"
+        );
+    }
 }

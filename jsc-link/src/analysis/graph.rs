@@ -112,10 +112,6 @@ where
 pub struct LoopInfo {
     /// For each natural-loop header, the sorted list of reachable blocks inside its natural loop
     /// (including the header itself). Back edges sharing a header merge into one loop.
-    #[allow(
-        dead_code,
-        reason = "shared natural-loop body table for loop analyses and tests"
-    )]
     pub loops: BTreeMap<RBlockId, Vec<RBlockId>>,
     /// Per-block natural-loop nesting depth, indexed by [`RBlockId`]. Unreachable blocks and
     /// blocks outside every natural loop have depth `0`.
@@ -129,10 +125,6 @@ impl LoopInfo {
     }
 
     /// Natural-loop nesting depth of `block` (`0` if outside every natural loop).
-    #[allow(
-        dead_code,
-        reason = "shared natural-loop depth query for loop analyses and tests"
-    )]
     pub fn depth(&self, block: RBlockId) -> u32 {
         self.depths.get(block).copied().unwrap_or(0)
     }
@@ -257,9 +249,12 @@ impl<I: Idx> Worklist<I> {
     }
 
     /// Creates a worklist seeded with every node index `0..len` in ascending order.
-    #[allow(
-        dead_code,
-        reason = "shared worklist constructor for full-pass fixpoints and tests"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared worklist constructor for full-pass fixpoints and tests"
+        )
     )]
     pub fn all(len: usize) -> Self {
         let mut queue = VecDeque::with_capacity(len);
@@ -291,9 +286,12 @@ impl<I: Idx> Worklist<I> {
     }
 
     /// Pops the next node in LIFO order, clearing its membership bit.
-    #[allow(
-        dead_code,
-        reason = "LIFO pop order for DFS-oriented worklist callers and tests"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "LIFO pop order for DFS-oriented worklist callers and tests"
+        )
     )]
     pub fn pop_back(&mut self) -> Option<I> {
         let node = self.queue.pop_back()?;
@@ -302,9 +300,12 @@ impl<I: Idx> Worklist<I> {
     }
 
     /// Whether the worklist currently holds no queued nodes.
-    #[allow(
-        dead_code,
-        reason = "shared worklist emptiness query for callers and tests"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared worklist emptiness query for callers and tests"
+        )
     )]
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
@@ -320,9 +321,12 @@ pub struct WorklistSolver<I: Idx, L: Lattice> {
 
 impl<I: Idx, L: Lattice> WorklistSolver<I, L> {
     /// Creates a solver with `node_count` nodes initialized to [`Lattice::bottom`] and all queued.
-    #[allow(
-        dead_code,
-        reason = "shared bottom-seeded solver constructor for fixpoint callers and tests"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared bottom-seeded solver constructor for fixpoint callers and tests"
+        )
     )]
     pub fn new(node_count: usize) -> Self {
         Self {
@@ -347,7 +351,7 @@ impl<I: Idx, L: Lattice> WorklistSolver<I, L> {
     }
 
     /// Enqueues every node in `0..self.states.len()`.
-    #[allow(
+    #[expect(
         dead_code,
         reason = "shared bulk-enqueue helper for fixpoint callers and tests"
     )]
@@ -379,9 +383,12 @@ impl<I: Idx, L: Lattice> WorklistSolver<I, L> {
     }
 
     /// Borrows the current per-node lattice states.
-    #[allow(
-        dead_code,
-        reason = "shared state inspection accessor for fixpoint callers and tests"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared state inspection accessor for fixpoint callers and tests"
+        )
     )]
     pub fn states(&self) -> &IndexVec<I, L> {
         &self.states

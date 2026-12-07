@@ -9,7 +9,7 @@ use mires_jsast::ptr;
 
 use crate::jsast::{
     self, walk_assign_target, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, AssignTarget,
-    BinOp, Expr, Stmt, Visit, VisitMut,
+    BinOp, Expr, Stmt, UnOp, Visit, VisitMut,
 };
 
 use super::super::super::js::ast_util::{expr_has_side_effect, ident_member, is_zero_num};
@@ -23,6 +23,15 @@ struct Usage {
     buf_from_slice: Vec<String>,
     buf_from_buf: Vec<String>,
     buf_bad: bool,
+}
+
+fn is_undefined_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Undefined => true,
+        Expr::Ident(name) => name == "undefined",
+        Expr::Unary(UnOp::Void, inner) => is_zero_num(inner),
+        _ => false,
+    }
 }
 
 /// Simplifies an index expression relative to `name.$o`:
@@ -42,6 +51,14 @@ fn strip_slice_off<'a>(idx: &'a Expr, name: &str) -> Option<&'a Expr> {
     Some(idx)
 }
 
+fn same_slice_idx(a: Option<&Expr>, b: Option<&Expr>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), None) | (None, Some(x)) => is_zero_num(x),
+        (Some(x), Some(y)) => x == y,
+    }
+}
+
 /// Matches `{ $b: v.$b, $o: off[, $s: v.$s] }`, returning `(v, simplified_idx)`.
 fn match_slice_offset_obj(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
     let Expr::Object(entries) = expr else {
@@ -54,7 +71,7 @@ fn match_slice_offset_obj(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
     if entries.len() == 3
         && (entries[2].0 != ptr::SCALE
             || (ident_member(&entries[2].1, ptr::SCALE) != Some(name)
-                && !matches!(entries[2].1, Expr::Undefined)))
+                && !is_undefined_expr(&entries[2].1)))
     {
         return None;
     }
@@ -95,51 +112,147 @@ fn match_slice_offset_ptr(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
     match_slice_offset_obj(expr)
 }
 
-/// Matches a read-only byte load from slice `v`:
-/// - `v.$b[idx]` (with `v.$o` / `v.$o + e` simplification);
-/// - `__rt.read_byte(ptr[, signed])` where `ptr` is `v`, `{ $b: v.$b, $o: ..., $s: v.$s }`,
-///   or `idx === 0 ? v : { $b: v.$b, $o: v.$o + idx, $s: v.$s }`;
-/// - `__rt.read_byte_at(v.$b, idx[, signed])`.
-fn match_slice_buf_read(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
+/// Matches `v.$s === undefined`, `undefined === v.$s`, `v.$s !== undefined`, or
+/// `undefined !== v.$s` (including `void 0`), returning `(v, then_is_unscaled)`.
+fn match_scale_undef_cond(expr: &Expr) -> Option<(&str, bool)> {
+    let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = expr else {
+        return None;
+    };
+    let then_is_unscaled = *op == BinOp::StrictEq;
+    if is_undefined_expr(r) {
+        ident_member(l, ptr::SCALE).map(|name| (name, then_is_unscaled))
+    } else if is_undefined_expr(l) {
+        ident_member(r, ptr::SCALE).map(|name| (name, then_is_unscaled))
+    } else {
+        None
+    }
+}
+
+struct SliceByteRead<'a> {
+    slice: &'a str,
+    idx: Option<&'a Expr>,
+    signed: bool,
+}
+
+struct BufByteRead<'a> {
+    buf: &'a str,
+    idx: &'a Expr,
+    signed: bool,
+}
+
+fn match_slice_direct_read(expr: &Expr) -> Option<SliceByteRead<'_>> {
     if let Expr::Index(obj, idx) = expr {
         let name = ident_member(obj, ptr::BUF)?;
-        return Some((name, strip_slice_off(idx, name)));
+        return Some(SliceByteRead {
+            slice: name,
+            idx: strip_slice_off(idx, name),
+            signed: false,
+        });
     }
     match rt_shim_call(expr)? {
-        (
-            ShimHelper::ReadByte,
-            [jsast::ArgOrElem::Value(ptr_expr)]
-            | [jsast::ArgOrElem::Value(ptr_expr), jsast::ArgOrElem::Value(Expr::Bool(_))],
-        ) => match_slice_offset_ptr(ptr_expr),
-        (
-            ShimHelper::ReadByteAt,
-            [jsast::ArgOrElem::Value(buf), jsast::ArgOrElem::Value(idx)]
-            | [jsast::ArgOrElem::Value(buf), jsast::ArgOrElem::Value(idx), jsast::ArgOrElem::Value(Expr::Bool(_))],
-        ) => {
-            let name = ident_member(buf, ptr::BUF)?;
-            Some((name, strip_slice_off(idx, name)))
+        (ShimHelper::ReadByte, args) => {
+            let (ptr_expr, signed) = match args {
+                [jsast::ArgOrElem::Value(p)] => (p, false),
+                [jsast::ArgOrElem::Value(p), jsast::ArgOrElem::Value(Expr::Bool(s))] => (p, *s),
+                _ => return None,
+            };
+            let (slice, idx) = match_slice_offset_ptr(ptr_expr)?;
+            Some(SliceByteRead { slice, idx, signed })
+        }
+        (ShimHelper::ReadByteAt, args) => {
+            let (buf, idx, signed) = match args {
+                [jsast::ArgOrElem::Value(b), jsast::ArgOrElem::Value(i)] => (b, i, false),
+                [jsast::ArgOrElem::Value(b), jsast::ArgOrElem::Value(i), jsast::ArgOrElem::Value(Expr::Bool(s))] => {
+                    (b, i, *s)
+                }
+                _ => return None,
+            };
+            let slice = ident_member(buf, ptr::BUF)?;
+            Some(SliceByteRead {
+                slice,
+                idx: strip_slice_off(idx, slice),
+                signed,
+            })
         }
         _ => None,
     }
 }
 
+/// Matches a read-only byte load from slice `v`:
+/// - `v.$b[idx]` (with `v.$o` / `v.$o + e` simplification);
+/// - `__rt.read_byte(ptr[, signed])` where `ptr` is `v`, `{ $b: v.$b, $o: ..., $s: v.$s }`,
+///   or `idx === 0 ? v : { $b: v.$b, $o: v.$o + idx, $s: v.$s }`;
+/// - `__rt.read_byte_at(v.$b, idx[, signed])`;
+/// - `v.$s === undefined ? __rt.read_byte_at(v.$b, idx[, signed]) : __rt.read_byte(ptr[, signed])`
+///   (and `void 0` / reversed / `!==` forms) where both branches read the same `(v, idx, signed)`.
+fn match_slice_buf_read(expr: &Expr) -> Option<SliceByteRead<'_>> {
+    if let Expr::Cond(cond, then_e, else_e) = expr {
+        let (cond_name, then_is_unscaled) = match_scale_undef_cond(cond)?;
+        let (unscaled_arm, scaled_arm) = if then_is_unscaled {
+            (then_e.as_ref(), else_e.as_ref())
+        } else {
+            (else_e.as_ref(), then_e.as_ref())
+        };
+        let unscaled = match_slice_direct_read(unscaled_arm)?;
+        let scaled = match_slice_direct_read(scaled_arm)?;
+        if unscaled.slice == cond_name
+            && scaled.slice == cond_name
+            && unscaled.signed == scaled.signed
+            && same_slice_idx(unscaled.idx, scaled.idx)
+        {
+            return Some(SliceByteRead {
+                slice: cond_name,
+                idx: unscaled.idx.or(scaled.idx),
+                signed: unscaled.signed,
+            });
+        }
+        return None;
+    }
+    match_slice_direct_read(expr)
+}
+
 /// Matches a read-only byte load from a local buffer alias `b`:
 /// `b[idx]` or `__rt.read_byte_at(b, idx[, signed])`.
-fn match_buf_read(expr: &Expr) -> Option<(&str, &Expr)> {
+fn match_buf_read(expr: &Expr) -> Option<BufByteRead<'_>> {
     if let Expr::Index(obj, idx) = expr {
         if let Expr::Ident(name) = obj.as_ref() {
-            return Some((name.as_str(), idx.as_ref()));
+            return Some(BufByteRead {
+                buf: name.as_str(),
+                idx: idx.as_ref(),
+                signed: false,
+            });
         }
     }
-    if let Some((
-        ShimHelper::ReadByteAt,
-        [jsast::ArgOrElem::Value(Expr::Ident(name)), jsast::ArgOrElem::Value(idx)]
-        | [jsast::ArgOrElem::Value(Expr::Ident(name)), jsast::ArgOrElem::Value(idx), jsast::ArgOrElem::Value(Expr::Bool(_))],
-    )) = rt_shim_call(expr)
-    {
-        return Some((name.as_str(), idx));
+    if let Some((ShimHelper::ReadByteAt, args)) = rt_shim_call(expr) {
+        let (buf_expr, idx, signed) = match args {
+            [jsast::ArgOrElem::Value(b), jsast::ArgOrElem::Value(i)] => (b, i, false),
+            [jsast::ArgOrElem::Value(b), jsast::ArgOrElem::Value(i), jsast::ArgOrElem::Value(Expr::Bool(s))] => {
+                (b, i, *s)
+            }
+            _ => return None,
+        };
+        if let Expr::Ident(name) = buf_expr {
+            return Some(BufByteRead {
+                buf: name.as_str(),
+                idx,
+                signed,
+            });
+        }
     }
     None
+}
+
+fn emit_char_code_read(recv: String, idx: Expr, signed: bool) -> Expr {
+    let raw = jsast::method_call(jsast::id(recv), "charCodeAt", vec![idx]);
+    if signed {
+        jsast::binary(
+            BinOp::Shr,
+            jsast::binary(BinOp::Shl, raw, jsast::num(24)),
+            jsast::num(24),
+        )
+    } else {
+        raw
+    }
 }
 
 struct BytesScan<'a> {
@@ -280,12 +393,12 @@ impl Visit for BytesScan<'_> {
 
     fn visit_expr(&mut self, expr: &Expr) {
         if !self.in_closure {
-            if let Some((name, idx_opt)) = match_slice_buf_read(expr) {
-                if self.locals.contains(name) {
-                    let u = self.usage.entry(name.to_owned()).or_default();
+            if let Some(read) = match_slice_buf_read(expr) {
+                if self.locals.contains(read.slice) {
+                    let u = self.usage.entry(read.slice.to_owned()).or_default();
                     u.safe_reads += 1;
                     u.buf_bad = true;
-                    if let Some(idx) = idx_opt {
+                    if let Some(idx) = read.idx {
                         self.visit_expr(idx);
                     }
                     return;
@@ -301,10 +414,10 @@ impl Visit for BytesScan<'_> {
                     return;
                 }
             }
-            if let Some((name, idx)) = match_buf_read(expr) {
-                if self.locals.contains(name) {
-                    self.usage.entry(name.to_owned()).or_default().slice_bad = true;
-                    self.visit_expr(idx);
+            if let Some(read) = match_buf_read(expr) {
+                if self.locals.contains(read.buf) {
+                    self.usage.entry(read.buf.to_owned()).or_default().slice_bad = true;
+                    self.visit_expr(read.idx);
                     return;
                 }
             }
@@ -445,12 +558,13 @@ impl VisitMut for BytesRewriter<'_> {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Some((name, idx_opt)) = match_slice_buf_read(expr) {
-            if self.slices.contains(name) {
-                let name = name.to_owned();
-                let mut idx_expr = idx_opt.cloned().unwrap_or_else(|| jsast::num(0));
+        if let Some(read) = match_slice_buf_read(expr) {
+            if self.slices.contains(read.slice) {
+                let name = read.slice.to_owned();
+                let signed = read.signed;
+                let mut idx_expr = read.idx.cloned().unwrap_or_else(|| jsast::num(0));
                 self.visit_expr_mut(&mut idx_expr);
-                *expr = jsast::method_call(jsast::id(name), "charCodeAt", vec![idx_expr]);
+                *expr = emit_char_code_read(name, idx_expr, signed);
                 return;
             }
         }
@@ -466,12 +580,13 @@ impl VisitMut for BytesRewriter<'_> {
                 return;
             }
         }
-        if let Some((name, idx)) = match_buf_read(expr) {
-            if self.bufs.contains(name) {
-                let name = name.to_owned();
-                let mut idx_expr = idx.clone();
+        if let Some(read) = match_buf_read(expr) {
+            if self.bufs.contains(read.buf) {
+                let name = read.buf.to_owned();
+                let signed = read.signed;
+                let mut idx_expr = read.idx.clone();
                 self.visit_expr_mut(&mut idx_expr);
-                *expr = jsast::method_call(jsast::id(name), "charCodeAt", vec![idx_expr]);
+                *expr = emit_char_code_read(name, idx_expr, signed);
                 return;
             }
         }
@@ -589,7 +704,7 @@ mod tests {
             !printed.contains("bstr_bytes")
                 && !printed.contains("read_byte")
                 && printed.contains("v.charCodeAt(i)")
-                && printed.contains("v.charCodeAt(0)")
+                && printed.contains("v.charCodeAt(0) << 24 >> 24")
                 && printed.contains("b.charCodeAt(j)"),
             "expected RawByteDerefs read_byte/read_byte_at to fold to charCodeAt:\n{printed}"
         );

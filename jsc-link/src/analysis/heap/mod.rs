@@ -30,7 +30,7 @@ mod containers;
 mod isolation;
 
 #[cfg(test)]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "unit tests build multi-item heap-plan fixtures inline"
 )]
@@ -179,11 +179,62 @@ impl RawAllocReach {
     }
 }
 
+/// Whole-program Tier-A typed native heap lowering mode (AGENTS.md Pattern 4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TypedHeapMode {
+    /// Tier-A typed heap disabled (`dev` builds, custom allocators, or unsafe byte retyping /
+    /// raw byte derefs alongside unisolated non-RC raw allocations).
+    #[default]
+    Off,
+    /// Tier-A typed heap with `_blk` registration so raw `__rust_dealloc`/`__rust_realloc`
+    /// and `Vec::from_raw_parts` remain sound while typed `Vec<u8>`/`Box<T>` still use
+    /// `Uint8Array`/typed arrays.
+    BlkRegistered,
+    /// Full Tier-A unregistered typed heap (`typed_heap_enabled && !non_rc_raw_alloc_reachable`).
+    Unregistered,
+}
+
+impl TypedHeapMode {
+    /// Derives [`TypedHeapMode`] from the legacy `(typed_heap_enabled, non_rc_raw_alloc_reachable)`
+    /// flags on [`HeapPlan`].
+    #[inline]
+    pub const fn from_flags(typed_heap_enabled: bool, non_rc_raw_alloc_reachable: bool) -> Self {
+        if !typed_heap_enabled {
+            Self::Off
+        } else if non_rc_raw_alloc_reachable {
+            Self::BlkRegistered
+        } else {
+            Self::Unregistered
+        }
+    }
+
+    /// Returns `true` iff any Tier-A typed-heap lowering mode (`BlkRegistered | Unregistered`) is active.
+    #[inline]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Returns `true` iff full unregistered Tier-A typed heap is active.
+    #[inline]
+    pub const fn is_unregistered(self) -> bool {
+        matches!(self, Self::Unregistered)
+    }
+
+    /// Returns `true` iff `_blk`-registered Tier-A typed heap is active.
+    #[inline]
+    pub const fn is_blk_registered(self) -> bool {
+        matches!(self, Self::BlkRegistered)
+    }
+}
+
 /// Whole-program heap and `_boxes` tracking plan passed into JIR-to-JS lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
-    /// Whether Tier A typed native heap lowering is active (`opts.is_optimized()`).
+    /// Whether full unregistered Tier A typed native heap lowering is active (`opts.is_optimized()`
+    /// and `!non_rc_raw_alloc_reachable`). Always matches `typed_heap_mode.is_unregistered()`.
     pub typed_heap_enabled: bool,
+    /// Whole-program 3-state Tier-A typed-heap mode (`Off` / `BlkRegistered` / `Unregistered`).
+    pub typed_heap_mode: TypedHeapMode,
     /// Whether universal native `{ s, cap }` `String` is active (`opts.is_optimized()` + `js-str=bytes`,
     /// proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
     pub native_string_enabled: bool,
@@ -244,6 +295,7 @@ pub struct HeapPlan {
 /// Conservative default heap plan (Tier A off, all indirect writes keep `_put` / `_boxes`).
 pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     typed_heap_enabled: false,
+    typed_heap_mode: TypedHeapMode::Off,
     native_string_enabled: false,
     native_vec_enabled: false,
     raw_alloc_reachable: true,
@@ -309,10 +361,6 @@ pub(super) fn non_adt_box_key(table: &TypeTable, peeled: TypeId) -> Option<NonAd
 /// adding a field to [`HeapPlan`] forces classifying it as either global or incrementally diffed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HeapGlobalPolicy<'a> {
-    typed_heap_enabled: bool,
-    native_string_enabled: bool,
-    native_vec_enabled: bool,
-    raw_alloc_reach: RawAllocReach,
     any_boxed: bool,
     boxed_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
     all_non_adt_boxed: bool,
@@ -323,8 +371,12 @@ pub(crate) struct HeapGlobalPolicy<'a> {
     all_zst_fields_observed: bool,
 }
 
-/// Borrowed view of the incrementally diffable per-item/per-type [`HeapPlan`] sets.
+/// Borrowed view of the incrementally diffable per-item/per-type [`HeapPlan`] sets and mode flags.
 pub(crate) struct HeapIncrementalSets<'a> {
+    pub(crate) typed_heap_mode: TypedHeapMode,
+    pub(crate) native_string_enabled: bool,
+    pub(crate) native_vec_enabled: bool,
+    pub(crate) raw_alloc_reach: RawAllocReach,
     pub(crate) boxed_defs: &'a BTreeSet<DefinitionId>,
     pub(crate) raw_field_projected_defs: &'a BTreeSet<DefinitionId>,
     pub(crate) smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
@@ -338,7 +390,8 @@ impl HeapPlan {
     /// [`HeapPlan`] field must be explicitly classified here.
     pub(crate) fn split_cache_key(&self) -> (HeapGlobalPolicy<'_>, HeapIncrementalSets<'_>) {
         let Self {
-            typed_heap_enabled,
+            typed_heap_enabled: _,
+            typed_heap_mode: _,
             native_string_enabled,
             native_vec_enabled,
             raw_alloc_reachable,
@@ -359,13 +412,6 @@ impl HeapPlan {
         } = self;
         (
             HeapGlobalPolicy {
-                typed_heap_enabled: *typed_heap_enabled,
-                native_string_enabled: *native_string_enabled,
-                native_vec_enabled: *native_vec_enabled,
-                raw_alloc_reach: RawAllocReach::from_flags(
-                    *raw_alloc_reachable,
-                    *non_rc_raw_alloc_reachable,
-                ),
                 any_boxed: *any_boxed,
                 boxed_non_adt_keys,
                 all_non_adt_boxed: *all_non_adt_boxed,
@@ -376,6 +422,13 @@ impl HeapPlan {
                 all_zst_fields_observed: *all_zst_fields_observed,
             },
             HeapIncrementalSets {
+                typed_heap_mode: self.typed_heap_mode(),
+                native_string_enabled: *native_string_enabled,
+                native_vec_enabled: *native_vec_enabled,
+                raw_alloc_reach: RawAllocReach::from_flags(
+                    *raw_alloc_reachable,
+                    *non_rc_raw_alloc_reachable,
+                ),
                 boxed_defs,
                 raw_field_projected_defs,
                 smi_u32_fields,
@@ -389,6 +442,36 @@ impl HeapPlan {
     #[inline]
     pub const fn raw_alloc_reach(&self) -> RawAllocReach {
         RawAllocReach::from_flags(self.raw_alloc_reachable, self.non_rc_raw_alloc_reachable)
+    }
+
+    /// Canonical [`TypedHeapMode`] for this plan, falling back to legacy `(typed_heap_enabled,
+    /// non_rc_raw_alloc_reachable)` flags when unit-test literals set only `typed_heap_enabled`.
+    #[inline]
+    pub const fn typed_heap_mode(&self) -> TypedHeapMode {
+        match self.typed_heap_mode {
+            TypedHeapMode::Off if self.typed_heap_enabled => {
+                TypedHeapMode::from_flags(self.typed_heap_enabled, self.non_rc_raw_alloc_reachable)
+            }
+            mode => mode,
+        }
+    }
+
+    /// Whether any Tier-A typed-heap mode (`BlkRegistered` or `Unregistered`) is active on this plan.
+    #[inline]
+    pub const fn has_typed_heap(&self) -> bool {
+        self.typed_heap_mode().is_enabled()
+    }
+
+    /// Whether full unregistered Tier-A typed heap is active on this plan.
+    #[inline]
+    pub const fn is_unregistered_typed_heap(&self) -> bool {
+        self.typed_heap_mode().is_unregistered()
+    }
+
+    /// Whether `_blk`-registered Tier-A typed heap is active on this plan.
+    #[inline]
+    pub const fn is_blk_registered_typed_heap(&self) -> bool {
+        self.typed_heap_mode().is_blk_registered()
     }
 
     /// Whether any reachable non-hook item outside `alloc::rc`/`alloc::sync` reaches raw allocators.
@@ -446,7 +529,7 @@ impl HeapPlan {
 
     /// Whether any Tier-A native heap/string/vec lowering mode is enabled.
     fn any_native_enabled(&self) -> bool {
-        self.typed_heap_enabled || self.native_string_enabled || self.native_vec_enabled
+        self.has_typed_heap() || self.native_string_enabled || self.native_vec_enabled
     }
 
     /// Whether `item` is a no-op `String` or `Vec<T, Global>` drop glue bypassed under this plan.
@@ -492,6 +575,7 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
             .and_then(|r| r.as_ref().ok())
             .map(std::borrow::Borrow::borrow);
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
+            let dead_fallbacks = dead_inline_intrinsic_fallbacks(func, interns);
             for callee in jir_callees(func, interns, self.op_policy) {
                 let target_item = self.table.get(callee);
                 if self.op_policy.native_vec
@@ -507,6 +591,9 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
                 }
             }
             for r in &item.refs {
+                if dead_fallbacks.contains(r.as_str()) {
+                    continue;
+                }
                 if !self.live.contains(r) || self.heap.skips_hook(self.table.get(r)) {
                     continue;
                 }
@@ -602,7 +689,7 @@ pub fn analyze_reachable<F: std::borrow::Borrow<Func> + Sync>(
 /// respecting selective fat-slice `&str` promotion (`fat_str`, assuming conservative `String`
 /// provenance observation whenever `fat_str` is set).
 #[cfg(test)]
-#[allow(dead_code, reason = "convenience wrapper for unit tests")]
+#[expect(dead_code, reason = "convenience wrapper for unit tests")]
 pub fn analyze_reachable_with_fat_str<F: std::borrow::Borrow<Func> + Sync>(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<F, Decline>>,
@@ -628,6 +715,12 @@ pub fn analyze_reachable_with_fat_str<F: std::borrow::Borrow<Func> + Sync>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapAnalysis {
     pub plan: HeapPlan,
+    /// Computed 3-state Tier-A typed-heap eligibility (`Off` / `BlkRegistered` / `Unregistered`).
+    ///
+    /// Propagated onto `plan.typed_heap_mode`, while `plan.typed_heap_enabled` stays `true` only
+    /// for `Unregistered` so unregistered-only consumers (`export_boundary`, `reach`,
+    /// `prune_drops`, `needs_byte_slice_ref`) remain sound under `BlkRegistered`.
+    pub typed_heap_mode: TypedHeapMode,
     pub plain_box_only: bool,
     /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
     /// parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }` records directly.
@@ -687,6 +780,10 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     let mut skip_native_string =
         default_opt && (!fat_str || !string_provenance_observed) && bstr_enabled;
     let mut skip_native_vec = typed_heap_enabled;
+    // Remembers whether `verify_tier_a_isolation` observed a non-isolated Tier-A byte retype
+    // while `typed_heap_enabled` was true, so dropping `typed_heap_enabled` to `false` on the
+    // convergence iteration never loses that hazard when classifying `TypedHeapMode::BlkRegistered`.
+    let mut observed_tier_a_byte_retype = false;
 
     loop {
         let skip_fast_str_hooks = typed_heap_enabled && (!fat_str || bstr_enabled);
@@ -699,11 +796,14 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
         };
         let reach = run_reachability(table, funcs, native_bodies, opts, byte_views, policy);
         let isolation = if typed_heap_enabled {
-            verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach)
+            let iso = verify_tier_a_isolation(table, funcs, opts, byte_views, policy, &reach);
+            observed_tier_a_byte_retype |= iso.byte_buf_retyped_on_tier_a;
+            iso
         } else {
             TierAIsolation {
                 non_rc_raw_alloc_reachable: reach.raw_alloc_reach.non_rc(),
-                byte_buf_retyped_on_tier_a: false,
+                byte_buf_retyped_on_tier_a: observed_tier_a_byte_retype
+                    || reach.has_fallback_byte_retype,
                 debug_reason: None,
             }
         };
@@ -726,10 +826,22 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
             && next_string == skip_native_string
             && next_vec == skip_native_vec
         {
+            let typed_heap_mode = if next_typed {
+                TypedHeapMode::Unregistered
+            } else if default_opt
+                && eff_non_rc_raw_alloc
+                && !isolation.byte_buf_retyped_on_tier_a
+                && !byte_views.raw_byte_derefs()
+            {
+                TypedHeapMode::BlkRegistered
+            } else {
+                TypedHeapMode::Off
+            };
             if debug_enabled() {
                 eprintln!(
-                    "[heap] typed={} nvec={} nstr={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} str_prov_obs={} reason={:?}",
+                    "[heap] typed={} typed_mode={:?} nvec={} nstr={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} str_prov_obs={} reason={:?}",
                     typed_heap_enabled,
+                    typed_heap_mode,
                     next_vec,
                     next_string,
                     reach.raw_alloc_reach.any(),
@@ -757,7 +869,8 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
                 } else {
                     (BTreeMap::new(), BTreeMap::new())
                 };
-            let mut analysis = reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
+            let mut analysis =
+                reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec, typed_heap_mode);
             analysis.plan.identity_free_array_params = identity_free_array_params;
             analysis.windowed_chunk_slice_params = windowed_chunk_slice_params;
             return analysis;
@@ -881,6 +994,7 @@ impl ReachOutcome {
         eff_non_rc_raw_alloc: bool,
         native_string_enabled: bool,
         native_vec_enabled: bool,
+        typed_heap_mode: TypedHeapMode,
     ) -> HeapAnalysis {
         let effective_raw_alloc =
             RawAllocReach::from_flags(self.raw_alloc_reach.any(), eff_non_rc_raw_alloc);
@@ -901,9 +1015,11 @@ impl ReachOutcome {
         let (all_adts_boxed, boxed_defs) = boxes.boxed_defs.into_parts();
         let (all_non_adt_boxed, boxed_non_adt_keys) = boxes.boxed_non_adt_keys.into_parts();
         let (all_zst_fields_observed, observed_zst_fields) = boxes.observed_zst_fields.into_parts();
+        debug_assert_eq!(self.typed_heap_enabled, typed_heap_mode.is_unregistered());
         HeapAnalysis {
             plan: HeapPlan {
-                typed_heap_enabled: self.typed_heap_enabled,
+                typed_heap_enabled: typed_heap_mode.is_unregistered(),
+                typed_heap_mode,
                 native_string_enabled,
                 native_vec_enabled,
                 raw_alloc_reachable: effective_raw_alloc.any(),
@@ -922,6 +1038,7 @@ impl ReachOutcome {
                 observed_zst_fields,
                 all_zst_fields_observed,
             },
+            typed_heap_mode,
             plain_box_only: boxes.plain_box_only,
             windowed_chunk_slice_params: BTreeMap::new(),
             has_int_to_ptr: self.has_int_to_ptr || self.has_fallback_fn,
@@ -1024,8 +1141,13 @@ impl<'a, F> HeapReachState<'a, F> {
             }
         }
         // Also follow non-call references (vtables, statics, fn pointers, drop glue) recorded
-        // on the item, excluding intercepted fallback hook symbols.
+        // on the item, excluding intercepted fallback hook symbols and dead MIR fallbacks of
+        // natively-lowered intrinsics (e.g. `typed_swap_nonoverlapping`).
+        let dead_fallbacks = dead_inline_intrinsic_fallbacks(func, interns);
         for r in &item.refs {
+            if dead_fallbacks.contains(r.as_str()) {
+                continue;
+            }
             let Some(ref_item) = self.table.get(r) else {
                 continue;
             };
@@ -1608,8 +1730,13 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
                     }
                 }
                 OpKind::Intrinsic {
-                    fallback: Some(d), ..
-                } => {
+                    name,
+                    fallback: Some(d),
+                    ..
+                } if !interns
+                    .str(*name)
+                    .is_some_and(crate::analysis::byte_views::intrinsic_never_uses_fallback) =>
+                {
                     if let Some(s) = interns.str(d.link_name) {
                         out.push(s);
                     }
@@ -1619,6 +1746,68 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
         }
     }
     out
+}
+
+/// Collects MIR fallback symbols belonging solely to natively-lowered intrinsics
+/// (`intrinsic_never_uses_fallback`, such as `typed_swap_nonoverlapping`) that are never called
+/// or referenced live anywhere else in `func`, so stale `item.refs` cannot pull dead fallback
+/// bodies into heap reachability or Tier-A isolation audits.
+fn dead_inline_intrinsic_fallbacks<'a>(func: &Func, interns: &'a Interns) -> BTreeSet<&'a str> {
+    let mut dead: BTreeSet<&'a str> = BTreeSet::new();
+    let mut live: BTreeSet<&'a str> = BTreeSet::new();
+    let mut has_host = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Intrinsic {
+                    name,
+                    fallback: Some(d),
+                    ..
+                } => {
+                    if let Some(s) = interns.str(d.link_name) {
+                        if interns
+                            .str(*name)
+                            .is_some_and(crate::analysis::byte_views::intrinsic_never_uses_fallback)
+                        {
+                            dead.insert(s);
+                        } else {
+                            live.insert(s);
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } => {
+                    if let Some(s) = interns.str(*link_name) {
+                        live.insert(s);
+                    }
+                }
+                OpKind::Drop {
+                    glue: DropGlue::Direct(target),
+                    ..
+                } => {
+                    if let Some(s) = interns.str(target.link_name) {
+                        live.insert(s);
+                    }
+                }
+                OpKind::Const(tree) => {
+                    crate::analysis::std_index::visit_const_fn_names(tree, interns, &mut |s| {
+                        live.insert(s);
+                    });
+                }
+                OpKind::Host { .. } => {
+                    has_host = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_host {
+        return BTreeSet::new();
+    }
+    dead.retain(|s| !live.contains(s));
+    dead
 }
 
 fn ty_contains_ptr(table: &TypeTable, ty: TypeId, depth: u8) -> bool {

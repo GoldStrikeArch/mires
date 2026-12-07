@@ -14,9 +14,12 @@ use crate::diag::Sink;
 use crate::item::{
     prologue, write_program, ItemKind, ItemMap, JsName, LinkItem, Linkage, FORMAT_VERSION,
 };
+use crate::jir::semantic::{Body, BodySemantic, CallSemantic, HostPayload, Terminator};
+use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
 use crate::opts::{Opts, RuntimeMode};
+use crate::runtime_emit::{BoxSymMode, RuntimeBundleOptions, RuntimeFormat};
 
 use super::chunks::chunk_registration;
 use super::classes::{synthesize_classes, ExportWireName};
@@ -327,10 +330,12 @@ pub(super) fn print_units_with_opts(
         let chunk_reg_js = chunk_registration(opts, unit, &renames);
         let test_main_js = test_main_export(opts, unit);
 
+        let box_sym_mode = select_box_sym_mode(opts, units.len(), unit);
         let inline_prelude = if opts.runtime_mode() == RuntimeMode::Inline {
             prepare_inline_runtime(
                 dcx,
                 opts,
+                box_sym_mode,
                 &mut renamed,
                 &mut wide_bv_js,
                 &mut classes_js,
@@ -517,9 +522,151 @@ fn check_non_inline_wasm_bindgen_members(dcx: &Sink, text: &str) {
     emit_wasm_bindgen_error(dcx, &wbg);
 }
 
+/// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive
+/// or `undefined` (never a Rust aggregate/object that could enter `_boxes` / `_offset0_of` and
+/// have an enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
+fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
+    if table.is_zst(ty) {
+        return true;
+    }
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never,
+        ) => true,
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) if is_wrapped_js_export => matches!(
+            table.get(table.peeled(*pointee)).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        ),
+        Some(TypeKind::Adt { .. }) if is_wrapped_js_export => table
+            .get(peeled)
+            .is_some_and(|d| d.candidate() == RepresentationCandidate::String),
+        _ => false,
+    }
+}
+
+/// Selects [`BoxSymMode::FastDirect`] iff the unit is an optimized single-unit bundle whose
+/// externally visible entry points cannot pass or return any Rust aggregate/reference/opaque
+/// object by identity (e.g. scalar/void/`#[js_export]` string-only entry points with no user JS
+/// imports or `marshal_to_js` / async export bridges). Falls back conservatively to
+/// [`BoxSymMode::NonEnumerable`] whenever any uncertainty exists.
+fn select_box_sym_mode(opts: &Opts, total_units: usize, unit: &Unit<'_>) -> BoxSymMode {
+    if !opts.is_optimized() || total_units != 1 || !unit.exports.is_empty() {
+        return BoxSymMode::NonEnumerable;
+    }
+    let by_name: BTreeMap<&str, &LinkItem> = unit
+        .items
+        .iter()
+        .map(|item| (item.name.as_str(), *item))
+        .collect();
+    let mut saw_verified_entry = false;
+    for &item in &unit.items {
+        if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
+            return BoxSymMode::NonEnumerable;
+        }
+        if let Some(body) = item.jir.body() {
+            if matches!(
+                body.semantic(),
+                Some(BodySemantic::JsMarshalToJs | BodySemantic::JsExportOut)
+            ) {
+                return BoxSymMode::NonEnumerable;
+            }
+            if let Some(fn_body) = body.as_fn() {
+                if fn_body.blocks.iter().any(|block| {
+                    matches!(
+                        &block.terminator,
+                        Terminator::Call(call)
+                            if matches!(
+                                call.semantic,
+                                CallSemantic::Host(HostPayload::Block(_) | HostPayload::Extern(_))
+                            )
+                    )
+                }) {
+                    return BoxSymMode::NonEnumerable;
+                }
+            }
+        }
+        let is_entry = item.linkage.is_exported()
+            || item.linkage.is_root()
+            || opts.link.roots.iter().any(|r| r == item.name.as_str())
+            || unit.test_main == Some(item.name.as_str());
+        if !is_entry {
+            continue;
+        }
+        if item.kind != ItemKind::Fn {
+            return BoxSymMode::NonEnumerable;
+        }
+        if item.linkage.is_exported()
+            && matches!(
+                ExportWireName::parse(export_name_of(item)),
+                ExportWireName::Class { .. }
+            )
+        {
+            return BoxSymMode::NonEnumerable;
+        }
+        let (fn_body, interns, is_wrapped_js_export) = if let (Some(fn_body), Some(interns)) =
+            (item.jir.body().and_then(Body::as_fn), item.jir.interns())
+        {
+            (fn_body, interns, false)
+        } else if item.debug_path.ends_with("(js_export wrapper)") {
+            let prefix = format!("{}$rs", item.name.as_str());
+            let mut inner_matches = item
+                .refs
+                .iter()
+                .filter(|r| r.as_str().starts_with(&prefix))
+                .filter_map(|r| by_name.get(r.as_str()).copied());
+            let Some(inner) = inner_matches.next() else {
+                return BoxSymMode::NonEnumerable;
+            };
+            if inner_matches.next().is_some() {
+                return BoxSymMode::NonEnumerable;
+            }
+            let (Some(fn_body), Some(interns)) =
+                (inner.jir.body().and_then(Body::as_fn), inner.jir.interns())
+            else {
+                return BoxSymMode::NonEnumerable;
+            };
+            if fn_body.semantic != BodySemantic::JsExport {
+                return BoxSymMode::NonEnumerable;
+            }
+            (fn_body, interns, true)
+        } else {
+            return BoxSymMode::NonEnumerable;
+        };
+        if fn_body.signature.abi.spread.is_some() {
+            return BoxSymMode::NonEnumerable;
+        }
+        let types = &interns.types;
+        let all_safe = fn_body
+            .signature
+            .arguments
+            .iter()
+            .copied()
+            .chain(std::iter::once(fn_body.signature.result))
+            .all(|ty| is_box_sym_safe_boundary_ty(types, ty, is_wrapped_js_export));
+        if !all_safe {
+            return BoxSymMode::NonEnumerable;
+        }
+        saw_verified_entry = true;
+    }
+    if saw_verified_entry {
+        BoxSymMode::FastDirect
+    } else {
+        BoxSymMode::NonEnumerable
+    }
+}
+
 fn prepare_inline_runtime(
     dcx: &Sink,
     opts: &Opts,
+    box_sym_mode: BoxSymMode,
     renamed: &mut [LinkItem],
     wide_bv_js: &mut String,
     classes_js: &mut String,
@@ -580,7 +727,11 @@ fn prepare_inline_runtime(
             for tail in extra_tails {
                 collect_idents_into(tail, &mut program_idents);
             }
-            return match crate::runtime_emit::emit_inline_direct_prelude(&direct, &program_idents) {
+            return match crate::runtime_emit::emit_inline_direct_prelude_with_box_sym(
+                &direct,
+                &program_idents,
+                box_sym_mode,
+            ) {
                 Ok(prelude) if !prelude.source.is_empty() => {
                     for item in renamed.iter_mut() {
                         rewrite_rt_member_calls_in_item(item, &prelude.member_idents);
@@ -598,10 +749,13 @@ fn prepare_inline_runtime(
         }
     }
 
-    match crate::runtime_emit::emit_minimal_shim_with_minify(
+    match crate::runtime_emit::emit_minimal_shim_with_options(
         &direct,
-        crate::runtime_emit::RuntimeFormat::InlinePrelude,
-        minify_runtime,
+        RuntimeFormat::InlinePrelude,
+        RuntimeBundleOptions {
+            minify: minify_runtime,
+            box_sym_mode,
+        },
     ) {
         Ok(prelude) if !prelude.is_empty() => Some(prelude),
         Ok(_) => None,
@@ -2559,5 +2713,227 @@ assert.strictEqual(bare('ok'), 'ok');
             "function f(s) { return globalThis.__rt.bstr_in(s); }",
             &BTreeSet::from(["bstr_in".to_owned()])
         ));
+    }
+
+    #[test]
+    fn select_box_sym_mode_enables_fast_direct_only_when_no_aggregate_escapes() {
+        use rcgjs_object::jir::interns::Interns;
+        use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, FnBody, ItemId, Signature};
+        use rcgjs_object::jir::types::{
+            AdtKind, AdtMeta, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+        };
+        use std::sync::Arc;
+
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let struct_ty = TypeId(2);
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                peeled: u32_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        let agg_name = interns.strings.intern("Agg".to_owned());
+        interns.types.insert(TypeDescriptor {
+            id: struct_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 42,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: agg_name,
+                    fields: Vec::new(),
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                peeled: struct_ty,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        });
+        let interns = Arc::new(interns);
+        let mk_jir_export = |name: &str, args: Vec<TypeId>, result: TypeId, semantic| {
+            let mut item = make_exported_fn(
+                name.to_owned(),
+                format!("function {name}(x){{return __rt.box({{a:x}}).$b[0].a;}}\n"),
+            );
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                signature: Signature {
+                    arguments: args,
+                    result,
+                    abi: AbiSignature::default(),
+                },
+                locals: Default::default(),
+                blocks: Default::default(),
+                semantic,
+            });
+            item.jir = crate::item::LinkJir::from_decoded(
+                crate::jir::ItemSummary::synthetic_available(JsName::new(name.to_owned()), None),
+                body,
+                crate::jir::OriginTable::empty(agg_name),
+                Arc::clone(&interns),
+                crate::opts::StrRepr::default(),
+            );
+            item
+        };
+
+        let opt_inline = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            ..LinkOpts::default()
+        });
+        let unopt_inline = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::default(),
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            ..LinkOpts::default()
+        });
+
+        // 1. Scalar-only exported JIR function under optimized single-unit build -> FastDirect.
+        let scalar_fn = mk_jir_export("bench_run", vec![u32_ty], u32_ty, BodySemantic::Ordinary);
+        let scalar_unit = Unit {
+            label: "bench".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&scalar_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode(&opt_inline, 1, &scalar_unit),
+            BoxSymMode::FastDirect
+        );
+        assert_eq!(
+            select_box_sym_mode(&unopt_inline, 1, &scalar_unit),
+            BoxSymMode::NonEnumerable
+        );
+        let dcx = Sink::new();
+        let printed =
+            print_units_with_opts(&dcx, &opt_inline, &BTreeMap::new(), &[scalar_unit], false);
+        assert!(
+            printed[0].text.contains("const $rt__fast_sym = true;"),
+            "FastDirect inline runtime must set `$rt__fast_sym = true`:\n{}",
+            printed[0].text
+        );
+        let opt_min = Opts::from_link(LinkOpts {
+            optimizer: OptimizerConfig::on(),
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            module: ModuleConfig::Esm(EsmConfig::default()),
+            runtime: RuntimeDelivery::Inline,
+            minify: crate::opts::MinifyMode::All,
+            ..LinkOpts::default()
+        });
+        let scalar_unit_min = Unit {
+            label: "bench".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&scalar_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+            test_main: None,
+        };
+        let printed_min =
+            print_units_with_opts(&dcx, &opt_min, &BTreeMap::new(), &[scalar_unit_min], false);
+        assert!(
+            printed_min[0].text.contains("Symbol(\"mires.box\")")
+                && !printed_min[0].text.contains("defineProperty"),
+            "minified FastDirect inline prelude must dead-code-elide Object.defineProperty:\n{}",
+            printed_min[0].text
+        );
+
+        // 2. Identity-exported aggregate struct -> conservatively NonEnumerable.
+        let agg_fn = mk_jir_export("make_agg", vec![u32_ty], struct_ty, BodySemantic::JsExport);
+        let agg_unit = Unit {
+            label: "agg".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&agg_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode(&opt_inline, 1, &agg_unit),
+            BoxSymMode::NonEnumerable
+        );
+        let printed_agg =
+            print_units_with_opts(&dcx, &opt_inline, &BTreeMap::new(), &[agg_unit], false);
+        assert!(
+            printed_agg[0].text.contains("const $rt__fast_sym = false;"),
+            "NonEnumerable inline runtime must set `$rt__fast_sym = false`:\n{}",
+            printed_agg[0].text
+        );
+        let agg_unit_min = Unit {
+            label: "agg".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&agg_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+            test_main: None,
+        };
+        let printed_agg_min =
+            print_units_with_opts(&dcx, &opt_min, &BTreeMap::new(), &[agg_unit_min], false);
+        assert!(
+            printed_agg_min[0].text.contains("Object.defineProperty"),
+            "minified NonEnumerable inline prelude must retain Object.defineProperty:\n{}",
+            printed_agg_min[0].text
+        );
+
+        // 3. Export without JIR metadata -> conservatively NonEnumerable.
+        let plain_fn = make_exported_fn(
+            "no_jir".to_owned(),
+            "function no_jir(){return 1;}\n".to_owned(),
+        );
+        let plain_unit = Unit {
+            label: "plain".to_owned(),
+            dest: UnitDest::Stdout,
+            items: vec![&plain_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+            test_main: None,
+        };
+        assert_eq!(
+            select_box_sym_mode(&opt_inline, 1, &plain_unit),
+            BoxSymMode::NonEnumerable
+        );
     }
 }

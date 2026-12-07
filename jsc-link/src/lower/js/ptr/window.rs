@@ -233,6 +233,42 @@ impl<'a> JsCx<'a> {
                     }
                     v = *inner_ptr;
                 }
+                OpKind::Intrinsic { name, args, .. }
+                    if self.interns.str(*name) == Some("aggregate_raw_ptr") && args.len() == 2 =>
+                {
+                    let cur_ty = self.func.values[v].ty;
+                    if !value::pointee_of(table, cur_ty)
+                        .is_some_and(|p| is_same_chunk_slice(table, p, target_arr))
+                    {
+                        return false;
+                    }
+                    if !self.chunk_slice_stays_windowed(v, arr_ty) {
+                        return false;
+                    }
+                    v = args[0];
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                } if fields.len() == 2
+                    && matches!(
+                        value::kind(table, table.peeled(*ty)),
+                        Some(TypeKind::RawPointer { .. })
+                    ) =>
+                {
+                    let cur_ty = self.func.values[v].ty;
+                    if !value::pointee_of(table, cur_ty)
+                        .is_some_and(|p| is_same_chunk_slice(table, p, target_arr))
+                    {
+                        return false;
+                    }
+                    if !self.chunk_slice_stays_windowed(v, arr_ty) {
+                        return false;
+                    }
+                    v = fields[0];
+                }
                 _ => return false,
             }
         }
@@ -275,6 +311,166 @@ impl<'a> JsCx<'a> {
         let ok = env.compute_array_refs_identity_free(idx, target_arr);
         idx.array_refs_identity_free.insert(target_arr, ok);
         ok
+    }
+
+    /// Per-SSA-value identity-freedom check: returns `true` iff every seed in `seeds` is provably
+    /// identity-free, isolating clean windowed array references from unrelated escaping `&[E; N]`
+    /// references of the same type elsewhere in the function.
+    pub(super) fn array_ref_values_identity_free(&mut self, seeds: &[ValueId]) -> bool {
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        for &seed in seeds {
+            if let Some(&cached) = idx.array_ref_val_identity_free.get(&seed) {
+                if !cached {
+                    return false;
+                }
+                continue;
+            }
+            let ok = env.compute_single_array_ref_identity_free(idx, seed);
+            idx.array_ref_val_identity_free.insert(seed, ok);
+            if !ok {
+                return false;
+            }
+        }
+        !seeds.is_empty()
+    }
+
+    /// Matches raw-array-ref SSA seeds produced by `BorrowView { root, path, mutable }` for
+    /// `arr_ty`, so `place.rs::borrow_view` checks identity-freedom per SSA value.
+    pub(in super::super) fn matching_borrow_array_ref_seeds(
+        &mut self,
+        arr_ty: TypeId,
+        root: &Root,
+        path: &[Proj],
+        mutable: bool,
+    ) -> Option<Vec<ValueId>> {
+        let target_arr = self.table.peeled(arr_ty);
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let seeds = idx.raw_array_refs.get(&target_arr)?;
+        let matched: Vec<ValueId> = seeds
+            .iter()
+            .copied()
+            .filter(|&seed| {
+                env.def_of(seed).is_some_and(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::BorrowView {
+                            root: r,
+                            path: p,
+                            mutable: m,
+                        } if r == root && p.as_slice() == path && *m == mutable
+                    )
+                })
+            })
+            .collect();
+        (!matched.is_empty()).then_some(matched)
+    }
+
+    /// Infers the exact raw-array-ref SSA seed(s) consuming `raw` (when `raw` names a unique SSA
+    /// identifier) so `raw_to_ref` / `Transmute` sites also check identity-freedom per SSA value.
+    pub(super) fn infer_raw_array_ref_seeds(
+        &mut self,
+        arr_ty: TypeId,
+        raw: &Expr,
+    ) -> Option<Vec<ValueId>> {
+        let Expr::Ident(name) = raw else {
+            return None;
+        };
+        let src_val = self.unique_ssa_ident_value(name)?;
+        let target_arr = self.table.peeled(arr_ty);
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let seeds = idx.raw_array_refs.get(&target_arr)?;
+        let peels_to = |mut cur: ValueId| -> bool {
+            for _ in 0..8 {
+                if cur == src_val {
+                    return true;
+                }
+                let Some(op) = env.def_of(cur) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                    _ => break,
+                }
+            }
+            cur == src_val
+        };
+        let matched: Vec<ValueId> = seeds
+            .iter()
+            .copied()
+            .filter(|&seed| {
+                env.def_of(seed).is_some_and(|op| match &op.kind {
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        ..
+                    } => peels_to(*v),
+                    OpKind::Cast { v, .. } => peels_to(*v),
+                    OpKind::Intrinsic { args, .. } => args.first().copied().is_some_and(peels_to),
+                    _ => false,
+                })
+            })
+            .collect();
+        (!matched.is_empty()).then_some(matched)
+    }
+
+    /// Infers the unique `OpKind::Aggregate` raw-pointer result `ValueId` matching `(ty, data_val, meta_val)`
+    /// so `rvalue.rs::aggregate` can thread `result_val` into `build_fat_for_value`.
+    pub(in super::super) fn infer_raw_ptr_aggregate_result(
+        &mut self,
+        ty: TypeId,
+        pointee: TypeId,
+        data_val: Option<ValueId>,
+        meta_val: Option<ValueId>,
+    ) -> Option<ValueId> {
+        let peeled_pointee = self.table.peeled(pointee);
+        let env = &self.env;
+        let idx = self.state.ptr_use_index(env.func, env.table, env.interns);
+        let ctors = idx.slice_ctors.get(&peeled_pointee)?;
+        let peels_to = |mut cur: ValueId, target: ValueId| -> bool {
+            for _ in 0..8 {
+                if cur == target {
+                    return true;
+                }
+                let Some(op) = env.def_of(cur) else {
+                    break;
+                };
+                match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) => cur = *u,
+                    _ => break,
+                }
+            }
+            cur == target
+        };
+        let mut hit = None;
+        for &res in ctors {
+            let Some(op) = env.def_of(res) else {
+                continue;
+            };
+            let OpKind::Aggregate {
+                ty: agg_ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } = &op.kind
+            else {
+                continue;
+            };
+            if *agg_ty != ty || fields.len() != 2 {
+                continue;
+            }
+            if data_val.is_some_and(|dv| !peels_to(fields[0], dv))
+                || meta_val.is_some_and(|mv| !peels_to(fields[1], mv))
+            {
+                continue;
+            }
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some(res);
+        }
+        hit
     }
 }
 
@@ -440,6 +636,18 @@ impl<'a> LowerEnv<'a> {
                             wl.agg_queue.push((r, rest, kind));
                         }
                     }
+                    true
+                }
+                OpKind::SetField {
+                    base,
+                    variant,
+                    field,
+                    v,
+                } if *base == agg_val
+                    && *v != agg_val
+                    && variant.is_none_or(|dv| dv == exp_variant)
+                    && *field != exp_field =>
+                {
                     true
                 }
                 OpKind::Discriminant(_)
@@ -888,13 +1096,28 @@ impl<'a> LowerEnv<'a> {
     }
 
     fn compute_array_refs_identity_free(&self, index: &PtrUseIndex, target_arr: TypeId) -> bool {
-        let func = self.func;
-        let table = self.table;
         let Some(seeds) = index.raw_array_refs.get(&target_arr) else {
             return false;
         };
+        self.compute_array_ref_seeds_identity_free(index, seeds)
+    }
+
+    fn compute_single_array_ref_identity_free(&self, index: &PtrUseIndex, seed: ValueId) -> bool {
+        self.compute_array_ref_seeds_identity_free(index, &[seed])
+    }
+
+    fn compute_array_ref_seeds_identity_free(
+        &self,
+        index: &PtrUseIndex,
+        seeds: &[ValueId],
+    ) -> bool {
+        let func = self.func;
+        let table = self.table;
+        if seeds.is_empty() {
+            return false;
+        }
         let mut seen = std::collections::BTreeSet::new();
-        let mut queue = seeds.clone();
+        let mut queue: Vec<ValueId> = seeds.to_vec();
         while let Some(v) = queue.pop() {
             if !seen.insert(v) {
                 continue;
@@ -1351,4 +1574,480 @@ fn is_chunk_elem_deref_index_path(
         cur_ty = ty;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, RTerm, SwitchCase};
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, JsFacts, LayoutFacts, TypeDescriptor,
+    };
+    use rcgjs_object::opts::Opts;
+
+    const NO_ORIGIN: OriginId = OriginId(0);
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    struct ChunkTestTypes {
+        interns: Interns,
+        usize_ty: TypeId,
+        bool_ty: TypeId,
+        unit_ty: TypeId,
+        arr_ty: TypeId,
+        ref_slice_ty: TypeId,
+        raw_slice_ty: TypeId,
+        raw_arr_ty: TypeId,
+        ref_arr_ty: TypeId,
+        iter_ty: TypeId,
+        other_ty: TypeId,
+    }
+
+    fn mk_chunk_test_types() -> ChunkTestTypes {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let unit_ty = TypeId(4);
+        let arr_ty = TypeId(5);
+        let slice_ty = TypeId(6);
+        let ref_slice_ty = TypeId(7);
+        let raw_slice_ty = TypeId(8);
+        let raw_arr_ty = TypeId(9);
+        let ref_arr_ty = TypeId(10);
+        let iter_ty = TypeId(11);
+        let other_ty = TypeId(12);
+
+        let f_ptr = interns.intern_str("ptr");
+        let f_pos = interns.intern_str("pos");
+        let f_len = interns.intern_str("len");
+        let iter_name = interns.intern_str("Iter");
+        let iter_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(f_ptr),
+                ty: raw_arr_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_pos),
+                ty: usize_ty,
+                offset: 4,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(f_len),
+                ty: usize_ty,
+                offset: 8,
+            },
+        ];
+        let mut iter_desc = mk_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: iter_name,
+                    fields: iter_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        iter_desc.js.fields = iter_fields;
+
+        let other_name = interns.intern_str("Other");
+        let f_slot = interns.intern_str("slot");
+        let other_fields = vec![FieldDescriptor {
+            key: FieldKey::Name(f_slot),
+            ty: iter_ty,
+            offset: 0,
+        }];
+        let mut other_desc = mk_desc(
+            12,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: other_name,
+                    fields: other_fields.clone(),
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        other_desc.js.fields = other_fields;
+
+        for desc in [
+            mk_desc(
+                1,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                1,
+                false,
+            ),
+            mk_desc(
+                2,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+            ),
+            mk_desc(3, TypeKind::Bool, 1, false),
+            mk_desc(4, TypeKind::Tuple(Vec::new()), 0, false),
+            mk_desc(
+                5,
+                TypeKind::Array {
+                    element: u8_ty,
+                    length: 64,
+                },
+                64,
+                true,
+            ),
+            mk_desc(6, TypeKind::Slice(arr_ty), 0, true),
+            mk_desc(
+                7,
+                TypeKind::Reference {
+                    pointee: slice_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ),
+            mk_desc(
+                8,
+                TypeKind::RawPointer {
+                    pointee: slice_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ),
+            mk_desc(
+                9,
+                TypeKind::RawPointer {
+                    pointee: arr_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ),
+            mk_desc(
+                10,
+                TypeKind::Reference {
+                    pointee: arr_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ),
+            iter_desc,
+            other_desc,
+        ] {
+            interns.intern_type(desc);
+        }
+
+        ChunkTestTypes {
+            interns,
+            usize_ty,
+            bool_ty,
+            unit_ty,
+            arr_ty,
+            ref_slice_ty,
+            raw_slice_ty,
+            raw_arr_ty,
+            ref_arr_ty,
+            iter_ty,
+            other_ty,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SetFieldMode {
+        SiblingPosUpdate,
+        OverwriteTrackedField,
+        EscapeIntoOtherSetField,
+    }
+
+    fn run_chunk_setfield_check(t: &ChunkTestTypes, mode: SetFieldMode) -> bool {
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let args = match mode {
+            SetFieldMode::EscapeIntoOtherSetField => vec![t.raw_arr_ty, t.usize_ty, t.other_ty],
+            _ => vec![t.raw_arr_ty, t.usize_ty],
+        };
+        let sig = Signature {
+            arguments: args.clone(),
+            result: t.unit_ty,
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let data_p = b.param(t.raw_arr_ty, NO_ORIGIN);
+        let len_p = b.param(t.usize_ty, NO_ORIGIN);
+        let other_p = matches!(mode, SetFieldMode::EscapeIntoOtherSetField)
+            .then(|| b.param(t.other_ty, NO_ORIGIN));
+
+        let chunk_raw = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::SliceView {
+                ptr: data_p,
+                len: len_p,
+            },
+            t.raw_slice_ty,
+            NO_ORIGIN,
+        );
+        let chunk_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(chunk_raw),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t.ref_slice_ty,
+            NO_ORIGIN,
+        );
+        let elem_raw = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: chunk_ref,
+                from: t.ref_slice_ty,
+                to: t.raw_arr_ty,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let iter_agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t.iter_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![elem_raw, zero, len_p],
+            },
+            t.iter_ty,
+            NO_ORIGIN,
+        );
+        let bb_head = b.block();
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(bb_head)));
+
+        let pos = b.op(
+            bb_head,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 1,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let end = b.op(
+            bb_head,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 2,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let done = b.op(
+            bb_head,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: pos,
+                r: end,
+                ty: t.usize_ty,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            bb_head,
+            RTerm::Switch {
+                scrut: done,
+                scrut_ty: t.bool_ty,
+                cases: vec![SwitchCase::bare(0, bb_body)],
+                default: BlockTarget::bare(bb_exit),
+            },
+        );
+        b.terminate(bb_exit, RTerm::Return(None));
+
+        let one = b.op(
+            bb_body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        let next_pos = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::AddUnchecked,
+                l: pos,
+                r: one,
+                ty: t.usize_ty,
+            },
+            t.usize_ty,
+            NO_ORIGIN,
+        );
+        match mode {
+            SetFieldMode::SiblingPosUpdate => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: iter_agg,
+                        variant: None,
+                        field: 1,
+                        v: next_pos,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            SetFieldMode::OverwriteTrackedField => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: iter_agg,
+                        variant: None,
+                        field: 0,
+                        v: elem_raw,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            SetFieldMode::EscapeIntoOtherSetField => {
+                b.effect(
+                    bb_body,
+                    OpKind::SetField {
+                        base: other_p.unwrap(),
+                        variant: None,
+                        field: 0,
+                        v: iter_agg,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+        }
+        let ptr = b.op(
+            bb_body,
+            OpKind::Field {
+                base: iter_agg,
+                variant: None,
+                field: 0,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let elem_ptr = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: ptr,
+                r: pos,
+                ty: t.raw_arr_ty,
+            },
+            t.raw_arr_ty,
+            NO_ORIGIN,
+        );
+        let _elem_ref = b.op(
+            bb_body,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: elem_ptr,
+                from: t.raw_arr_ty,
+                to: t.ref_arr_ty,
+            },
+            t.ref_arr_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(bb_body, RTerm::Goto(BlockTarget::bare(bb_head)));
+
+        let func = b.finish();
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan(&func, None, &t.interns.types, &t.interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("test_chunk"), None);
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &t.interns.types,
+            &t.interns,
+            &opts,
+            &summary,
+            None,
+        );
+        cx.chunk_slice_stays_windowed(chunk_raw, t.arr_ty)
+    }
+
+    #[test]
+    fn chunk_slice_stays_windowed_allows_sibling_setfield_and_fails_closed_on_tracked_field() {
+        let t = mk_chunk_test_types();
+        assert!(
+            run_chunk_setfield_check(&t, SetFieldMode::SiblingPosUpdate),
+            "SetField on sibling iter.pos must keep chunk slice windowed"
+        );
+        assert!(
+            !run_chunk_setfield_check(&t, SetFieldMode::OverwriteTrackedField),
+            "SetField overwriting tracked ptr field must fail closed"
+        );
+        assert!(
+            !run_chunk_setfield_check(&t, SetFieldMode::EscapeIntoOtherSetField),
+            "SetField storing tracked aggregate into another object must fail closed"
+        );
+    }
 }

@@ -9,17 +9,90 @@
 //!    containing the defining block), so speculative `split_at` / `split_first` / chunk slices
 //!    move out of hot fast paths into cold branches.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::analysis::graph::natural_loops;
+use crate::jir::interns::Interns;
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, TypeId, UnaryOp};
 use crate::jir::types::{TypeKind, TypeTable};
 
-use super::super::cfg::{mask, substitute_chained, Cfg, DefUse};
+use super::super::cfg::{mask, sign_extend, substitute_chained, Cfg, DefUse};
 use super::super::slice_forward::{
     propagate_slice_views, slice_pointee_elem, SliceViewPropagation,
 };
+
+/// Per-function cache for `TypeTable` descriptor lookups (`find_unsigned_int_ty` and
+/// `find_ref_ty`) so repeated queries avoid re-scanning the entire descriptor table.
+#[derive(Default)]
+struct TypeLookupCache {
+    unsigned_int: HashMap<u32, Option<TypeId>>,
+    refs: HashMap<(TypeId, bool), Option<TypeId>>,
+    /// Lazily populated index of all non-transparent `TypeKind::Reference` descriptors once
+    /// multiple distinct reference queries miss, preserving first-match `.find()` order.
+    ref_index: Option<HashMap<(TypeId, bool), TypeId>>,
+}
+
+impl TypeLookupCache {
+    fn find_unsigned_int_ty(&mut self, table: &TypeTable, bits: u32) -> Option<TypeId> {
+        *self.unsigned_int.entry(bits).or_insert_with(|| {
+            table
+                .descriptors()
+                .iter()
+                .find(|d| {
+                    d.js.transparent.is_none()
+                        && matches!(
+                            d.kind,
+                            TypeKind::Integer { signed: false, width } if width.bits() == bits
+                        )
+                })
+                .map(|d| d.id)
+        })
+    }
+
+    fn find_ref_ty(&mut self, table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
+        let key = (pointee, mutable);
+        if let Some(&cached) = self.refs.get(&key) {
+            return cached;
+        }
+        if let Some(ref idx) = self.ref_index {
+            return idx.get(&key).copied();
+        }
+        if self.refs.len() >= 2 {
+            let mut idx = HashMap::new();
+            for d in table.descriptors() {
+                if d.js.transparent.is_none() {
+                    if let TypeKind::Reference {
+                        pointee: p,
+                        mutable: m,
+                    } = d.kind
+                    {
+                        idx.entry((p, m)).or_insert(d.id);
+                    }
+                }
+            }
+            let res = idx.get(&key).copied();
+            self.ref_index = Some(idx);
+            return res;
+        }
+        let found = table
+            .descriptors()
+            .iter()
+            .find(|d| {
+                d.js.transparent.is_none()
+                    && matches!(
+                        d.kind,
+                        TypeKind::Reference {
+                            pointee: p,
+                            mutable: m,
+                        } if p == pointee && m == mutable
+                    )
+            })
+            .map(|d| d.id);
+        self.refs.insert(key, found);
+        found
+    }
+}
 
 /// Lazily computed [`DefUse`] cache shared across [`forward_slice_views`] sub-passes and
 /// invalidated only when a sub-pass mutates `func`.
@@ -72,10 +145,12 @@ enum SliceOffset {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SliceOrigin {
-    /// Underlying immutable `&[T]` slice value.
+    /// Underlying immutable `&[T]` slice or `&[T; N]` array reference value.
     src_slice: ValueId,
     /// Element type `T`.
     elem_ty: TypeId,
+    /// Static element count `Some(N)` when `src_slice` is `&[T; N]`, or `None` for `&[T]`.
+    static_len: Option<u64>,
     /// Offset from the start of `src_slice`, in elements.
     offset: SliceOffset,
 }
@@ -84,19 +159,20 @@ struct SliceOrigin {
 struct SliceViewInfo {
     /// Length value passed to `SliceView`.
     len: ValueId,
-    /// Underlying immutable `&[T]` origin if traceable.
+    /// Underlying immutable `&[T]` / `&[T; N]` origin if traceable.
     origin: Option<SliceOrigin>,
 }
 
-fn slice_ref_elem(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> {
+fn slice_ref_elem(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool, Option<u64>)> {
     let peeled = table.peeled(ty);
     let TypeKind::Reference { pointee, mutable } = table.get(peeled)?.kind else {
         return None;
     };
-    let TypeKind::Slice(elem) = table.get(table.peeled(pointee))?.kind else {
-        return None;
-    };
-    Some((elem, mutable))
+    match table.get(table.peeled(pointee))?.kind {
+        TypeKind::Slice(elem) => Some((elem, mutable, None)),
+        TypeKind::Array { element, length } => Some((element, mutable, Some(length))),
+        _ => None,
+    }
 }
 
 fn ptr_elem_matches(table: &TypeTable, ptr_ty: TypeId, elem_ty: TypeId) -> bool {
@@ -111,6 +187,37 @@ fn ptr_elem_matches(table: &TypeTable, ptr_ty: TypeId, elem_ty: TypeId) -> bool 
         table.get(peeled).map(|d| &d.kind),
         Some(TypeKind::Slice(e)) if table.peeled(*e) == table.peeled(elem_ty)
     )
+}
+
+fn const_nonneg_u64_of(func: &Func, table: &TypeTable, du: &DefUse, v: ValueId) -> Option<u64> {
+    if func
+        .values
+        .get(v)
+        .is_none_or(|d| d.carrier != Carrier::Baseline)
+    {
+        return None;
+    }
+    let v = du.peel_copy_move(func, v);
+    if func
+        .values
+        .get(v)
+        .is_none_or(|d| d.carrier != Carrier::Baseline)
+    {
+        return None;
+    }
+    let OpKind::Const(ConstTree::Scalar { bits, bytes }) = du.def_kind(func, v)? else {
+        return None;
+    };
+    let (signed, width) = table.int_info(func.values[v].ty)?;
+    if width > 64 {
+        return None;
+    }
+    let masked = mask(*bits, *bytes);
+    if signed {
+        u64::try_from(sign_extend(masked, width)).ok()
+    } else {
+        u64::try_from(masked).ok()
+    }
 }
 
 fn const_u64_of(func: &Func, table: &TypeTable, du: &DefUse, v: ValueId) -> Option<u64> {
@@ -418,11 +525,38 @@ fn fold_immutable_aggregate_fields(
     changed_any
 }
 
-/// Traces a thin/slice element pointer back through `Cast(PtrToPtr|Subtype)`, `Copy`/`Move`,
-/// `Binary(Offset)`, and `RawView([Deref])` to an underlying immutable `&[T]` slice.
+/// Extracts `(base_ptr, offset)` from a pointer-offset op (`BinaryOp::Offset` or
+/// `OpKind::Intrinsic { name: "offset" | "arith_offset" }`).
+fn extract_ptr_offset_args(op: &OpKind, interns: Option<&Interns>) -> Option<(ValueId, ValueId)> {
+    match op {
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l,
+            r,
+            ..
+        } => Some((*l, *r)),
+        OpKind::Intrinsic { name, args, .. }
+            if args.len() == 2
+                && interns
+                    .is_some_and(|i| matches!(i.str(*name), Some("offset" | "arith_offset"))) =>
+        {
+            Some((args[0], args[1]))
+        }
+        _ => None,
+    }
+}
+
+/// Traces a thin/slice/array element pointer back through `Cast(PtrToPtr|Subtype|PointerCoercion)`,
+/// `Copy`/`Move`, `Binary(Offset)` / `Intrinsic("offset" | "arith_offset")`, and `RawView`/`BorrowView`
+/// to an underlying immutable `&[T]` slice or `&[T; N]` array reference.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive pointer-origin tracer threads read-only IR context and depth bound"
+)]
 fn trace_ptr_origin(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     du: &DefUse,
     views: &BTreeMap<ValueId, SliceViewInfo>,
     elem_ty: TypeId,
@@ -439,12 +573,88 @@ fn trace_ptr_origin(
     {
         return None;
     }
-    match du.def_kind(func, start)? {
+    let as_base_slice_ref = |v: ValueId| -> Option<SliceOrigin> {
+        if let Some(info) = views.get(&v) {
+            if let Some(orig) = info.origin {
+                if table.peeled(orig.elem_ty) == table.peeled(elem_ty) {
+                    return Some(orig);
+                }
+            }
+        }
+        if func.values.get(v)?.carrier != Carrier::Baseline {
+            return None;
+        }
+        let (s_elem, mutable, static_len) = slice_ref_elem(table, func.values[v].ty)?;
+        if !mutable && table.peeled(s_elem) == table.peeled(elem_ty) {
+            Some(SliceOrigin {
+                src_slice: v,
+                elem_ty: s_elem,
+                static_len,
+                offset: SliceOffset::Zero,
+            })
+        } else {
+            None
+        }
+    };
+    let Some(def) = du.def_kind(func, start) else {
+        return as_base_slice_ref(start);
+    };
+    if let Some((l, r)) = extract_ptr_offset_args(def, interns) {
+        if !ptr_elem_matches(table, func.values[l].ty, elem_ty) {
+            return None;
+        }
+        let r_def = func.values.get(r)?;
+        if r_def.carrier != Carrier::Baseline {
+            return None;
+        }
+        let (signed, width) = table.int_info(r_def.ty)?;
+        if width > 64 {
+            return None;
+        }
+        let (off_val, known_const) = if !signed {
+            (r, const_u64_of(func, table, du, r))
+        } else if let Some(c) = const_nonneg_u64_of(func, table, du, r) {
+            (r, Some(c))
+        } else {
+            // Allow zero-extension from a strictly narrower unsigned integer (always `>= 0`).
+            let peeled_r = du.peel_copy_move(func, r);
+            if let Some(OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: src,
+                ..
+            }) = du.def_kind(func, peeled_r)
+            {
+                let src_def = func.values.get(*src)?;
+                let (src_signed, src_width) = table.int_info(src_def.ty)?;
+                if !src_signed && src_width < width && src_def.carrier == Carrier::Baseline {
+                    (*src, const_u64_of(func, table, du, *src))
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        };
+        let base = trace_ptr_origin(func, table, interns, du, views, elem_ty, l, depth - 1)?;
+        if !matches!(base.offset, SliceOffset::Zero) {
+            return None;
+        }
+        return Some(SliceOrigin {
+            src_slice: base.src_slice,
+            elem_ty: base.elem_ty,
+            static_len: base.static_len,
+            offset: SliceOffset::Dynamic {
+                value: off_val,
+                known_const,
+            },
+        });
+    }
+    match def {
         OpKind::Copy(x) | OpKind::Move(x) => {
-            trace_ptr_origin(func, table, du, views, elem_ty, *x, depth - 1)
+            trace_ptr_origin(func, table, interns, du, views, elem_ty, *x, depth - 1)
         }
         OpKind::Cast {
-            kind: CastKind::PtrToPtr | CastKind::Subtype,
+            kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
             v,
             ..
         } => {
@@ -459,7 +669,7 @@ fn trace_ptr_origin(
             {
                 return None;
             }
-            trace_ptr_origin(func, table, du, views, elem_ty, *v, depth - 1)
+            trace_ptr_origin(func, table, interns, du, views, elem_ty, *v, depth - 1)
         }
         OpKind::RawView {
             root: Root::Value(src),
@@ -482,11 +692,35 @@ fn trace_ptr_origin(
             if func.values.get(src)?.carrier != Carrier::Baseline {
                 return None;
             }
-            if let Some((s_elem, mutable)) = slice_ref_elem(table, func.values[src].ty) {
+            if let Some((s_elem, mutable, static_len)) = slice_ref_elem(table, func.values[src].ty)
+            {
                 if !mutable && table.peeled(s_elem) == table.peeled(elem_ty) {
+                    // When `src` itself is an unsizing/subtype coercion (e.g. `&[u8; 128] -> &[u8]`),
+                    // look through it to the underlying immutable array reference.
+                    if matches!(
+                        du.def_kind(func, src),
+                        Some(OpKind::Cast {
+                            kind: CastKind::PointerCoercion | CastKind::Subtype,
+                            ..
+                        })
+                    ) {
+                        if let Some(deeper) = trace_ptr_origin(
+                            func,
+                            table,
+                            interns,
+                            du,
+                            views,
+                            elem_ty,
+                            src,
+                            depth - 1,
+                        ) {
+                            return Some(deeper);
+                        }
+                    }
                     return Some(SliceOrigin {
                         src_slice: src,
                         elem_ty: s_elem,
+                        static_len,
                         offset: SliceOffset::Zero,
                     });
                 }
@@ -494,42 +728,16 @@ fn trace_ptr_origin(
             }
             // Otherwise `src` may be a thin/array raw pointer (e.g. `&*(*const [u8; 8])` cast
             // from `*const [u8]`) — continue tracing through `src`.
-            trace_ptr_origin(func, table, du, views, elem_ty, src, depth - 1)
+            trace_ptr_origin(func, table, interns, du, views, elem_ty, src, depth - 1)
         }
-        OpKind::Binary {
-            op: BinaryOp::Offset,
-            l,
-            r,
-            ..
-        } => {
-            if !ptr_elem_matches(table, func.values[*l].ty, elem_ty) {
-                return None;
-            }
-            let (signed, width) = table.int_info(func.values.get(*r)?.ty)?;
-            if signed || width > 64 || func.values[*r].carrier != Carrier::Baseline {
-                return None;
-            }
-            let base = trace_ptr_origin(func, table, du, views, elem_ty, *l, depth - 1)?;
-            if !matches!(base.offset, SliceOffset::Zero) {
-                return None;
-            }
-            let known_const = const_u64_of(func, table, du, *r);
-            Some(SliceOrigin {
-                src_slice: base.src_slice,
-                elem_ty: base.elem_ty,
-                offset: SliceOffset::Dynamic {
-                    value: *r,
-                    known_const,
-                },
-            })
-        }
-        _ => None,
+        _ => as_base_slice_ref(start),
     }
 }
 
 fn collect_slice_views(
     func: &Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     cfg: &Cfg,
     du: &DefUse,
 ) -> BTreeMap<ValueId, SliceViewInfo> {
@@ -549,7 +757,7 @@ fn collect_slice_views(
             {
                 return None;
             }
-            let origin = trace_ptr_origin(func, table, du, views, elem_ty, ptr, 8);
+            let origin = trace_ptr_origin(func, table, interns, du, views, elem_ty, ptr, 12);
             Some(SliceViewInfo { len, origin })
         },
     )
@@ -587,17 +795,6 @@ fn matches_len_minus_const(
         return false;
     };
     peel_trivial_alias(func, du, *v) == src_slice
-}
-
-fn find_unsigned_int_ty(table: &TypeTable, bits: u32) -> Option<TypeId> {
-    table
-        .descriptors()
-        .iter()
-        .find(|d| {
-            d.js.transparent.is_none()
-                && matches!(d.kind, TypeKind::Integer { signed: false, width } if width.bits() == bits)
-        })
-        .map(|d| d.id)
 }
 
 /// Traces `ptr` backward through `Copy`/`Move`, `Cast(PtrToPtr|Subtype)`, and `[Deref]` reborrows
@@ -683,7 +880,7 @@ fn is_non_byte_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
 /// Running this pre-PEA lets `partial_escape` scalarize the now-unescaped `[u64; 2]` aggregate
 /// into pure 32-bit `(lo, hi)` lanes and eliminates `__rt.unscale_scalar`, `__rt.scalar_view`,
 /// `__rt.pod_window_slot`, `__rt.write_array`, and `BigInt` packing on float/byte formatters.
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "plans and splices little-endian byte decompositions for integer and small array pointer stores"
 )]
@@ -692,6 +889,7 @@ fn decompose_byte_ptr_stores(
     table: &TypeTable,
     cfg: &Cfg,
     du_cache: &mut DefUseCache,
+    ty_cache: &mut TypeLookupCache,
 ) -> bool {
     if !func.blocks.iter().any(|b| {
         b.plain_ops
@@ -819,7 +1017,7 @@ fn decompose_byte_ptr_stores(
                             let ref_ty = if direct.is_some() {
                                 None
                             } else {
-                                let Some(rty) = find_ref_ty(table, element, false) else {
+                                let Some(rty) = ty_cache.find_ref_ty(table, element, false) else {
                                     continue;
                                 };
                                 Some(rty)
@@ -952,7 +1150,7 @@ fn decompose_byte_ptr_stores(
         return false;
     }
 
-    let u32_ty = find_unsigned_int_ty(table, 32);
+    let u32_ty = ty_cache.find_unsigned_int_ty(table, 32);
     plans.sort_by(|a, b| b.bb.cmp(&a.bb).then_with(|| b.op_idx.cmp(&a.op_idx)));
 
     for plan in plans {
@@ -1381,7 +1579,7 @@ enum InitShrinkPlan {
     },
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "classifies both Cell-stored and SSA-value byte array initializers"
 )]
@@ -1617,10 +1815,6 @@ fn apply_init_shrink(
 /// `Cast(PtrToPtr)` to a single narrower `[T; N]` pointer/ref type (`0 < N < M`). Eliminates
 /// `__rt.array_ref` + JS `Proxy` traps when stack format buffers (e.g. `itoa::Buffer` wrapping
 /// `[MaybeUninit<u8>; 40]`) are narrowed to `[MaybeUninit<u8>; 10]`.
-#[allow(
-    clippy::too_many_lines,
-    reason = "shrinks both Cell-backed and SSA-value prefix-cast byte arrays in one shared pass"
-)]
 fn shrink_prefix_cast_arrays(
     func: &mut Func,
     table: &TypeTable,
@@ -1884,23 +2078,6 @@ fn shrink_prefix_cast_arrays(
     true
 }
 
-fn find_ref_ty(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<TypeId> {
-    table
-        .descriptors()
-        .iter()
-        .find(|d| {
-            d.js.transparent.is_none()
-                && matches!(
-                    d.kind,
-                    TypeKind::Reference {
-                        pointee: p,
-                        mutable: m,
-                    } if p == pointee && m == mutable
-                )
-        })
-        .map(|d| d.id)
-}
-
 /// Upgrades local raw pointers (`*mut T` / `*const T`) of indirect types (`table.is_indirect(T)`)
 /// produced from `&mut T` / `&T` (`Cast(PtrToPtr)` or `RawView(src, [Deref])`) or from a whole
 /// local indirect `Value` (`RawView(local, [])`) back to `&mut T` / `&T` references whenever their
@@ -1909,7 +2086,11 @@ fn find_ref_ty(table: &TypeTable, pointee: TypeId, mutable: bool) -> Option<Type
 /// For `is_indirect(T)`, raw pointers force `PointerForm::Slot` (`__rt.box`, `WeakMap`/`WeakSet`,
 /// `__rt._put_tracked`, `__rt.overwrite`), whereas `&mut T` uses `PointerForm::Direct` with inline
 /// field overwrites (`std::mem::swap(&mut a, &mut b)` -> direct field swaps).
-fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
+fn upgrade_local_raw_ptrs(
+    func: &mut Func,
+    table: &TypeTable,
+    ty_cache: &mut TypeLookupCache,
+) -> bool {
     use crate::jir::semantic::DropGlue;
 
     let has_indirect_raw = func.blocks.iter().any(|b| {
@@ -1988,7 +2169,7 @@ fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
                             if src_mut == dst_mut {
                                 Some((OpKind::Copy(*src), func.values[*src].ty))
                             } else {
-                                find_ref_ty(table, pty, false).map(|rty| {
+                                ty_cache.find_ref_ty(table, pty, false).map(|rty| {
                                     (
                                         OpKind::BorrowView {
                                             root: Root::Value(*src),
@@ -2009,7 +2190,7 @@ fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
                     mutable,
                 } if *mutable == dst_mut && func.values[*src].carrier == Carrier::Baseline => {
                     if path.is_empty() && func.values[*src].ty == pty {
-                        find_ref_ty(table, pty, dst_mut).map(|rty| {
+                        ty_cache.find_ref_ty(table, pty, dst_mut).map(|rty| {
                             (
                                 OpKind::BorrowView {
                                     root: Root::Value(*src),
@@ -2037,7 +2218,7 @@ fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
                                 ) {
                                     Some(func.values[*src].ty)
                                 } else {
-                                    find_ref_ty(table, pty, dst_mut)
+                                    ty_cache.find_ref_ty(table, pty, dst_mut)
                                 };
                                 rty.map(|rty| {
                                     (
@@ -2154,27 +2335,29 @@ fn upgrade_local_raw_ptrs(func: &mut Func, table: &TypeTable) -> bool {
     changed
 }
 
-/// Forwards `PtrMetadata`, `ConstantIndex(0)`, constant-stride tail `Subslice`, and small
-/// `[u8; N]` (`1..=8`) `Deref` loads through locally constructed immutable `SliceView` chains.
-#[allow(
+/// Interns-aware slice-view forwarding; when `interns` is `Some`, pointer-offset
+/// tracing also recognizes `OpKind::Intrinsic { name: "offset" | "arith_offset" }`.
+#[expect(
     clippy::too_many_lines,
     reason = "orchestrates slice-view forwarding rewrites (PtrMetadata, ConstantIndex, Subslice, byte array loads)"
 )]
-pub(super) fn forward_slice_views(
+pub(super) fn forward_slice_views_with_interns(
     func: &mut Func,
     table: &TypeTable,
+    interns: Option<&Interns>,
     cfg: &Cfg,
     fold_fields: bool,
 ) -> bool {
     let mut du_cache = DefUseCache::new();
+    let mut ty_cache = TypeLookupCache::default();
     let mut pre_changed = false;
-    if !fold_fields && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache) {
+    if !fold_fields && decompose_byte_ptr_stores(func, table, cfg, &mut du_cache, &mut ty_cache) {
         pre_changed = true;
     }
     if shrink_prefix_cast_arrays(func, table, &mut du_cache) {
         pre_changed = true;
     }
-    if upgrade_local_raw_ptrs(func, table) {
+    if upgrade_local_raw_ptrs(func, table, &mut ty_cache) {
         du_cache.invalidate();
         pre_changed = true;
     }
@@ -2184,10 +2367,37 @@ pub(super) fn forward_slice_views(
         false
     };
     let pre_changed = pre_changed || folded_fields;
-    if !func.blocks.iter().any(|b| {
-        b.all_ops()
-            .any(|op| matches!(op.kind, OpKind::SliceView { .. }))
-    }) {
+    let mut has_slice_view = false;
+    let mut has_byte_array_deref = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::SliceView { .. } => has_slice_view = true,
+                OpKind::Deref(_) if !has_byte_array_deref => {
+                    if let Some(res) = op.result {
+                        if let Some(TypeKind::Array { element, length }) = table
+                            .get(table.peeled(func.values[res].ty))
+                            .map(|d| &d.kind)
+                        {
+                            if (1..=8).contains(length)
+                                && table.int_info(*element) == Some((false, 8))
+                            {
+                                has_byte_array_deref = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if has_slice_view && has_byte_array_deref {
+                break;
+            }
+        }
+        if has_slice_view && has_byte_array_deref {
+            break;
+        }
+    }
+    if !has_slice_view && !has_byte_array_deref {
         return pre_changed;
     }
 
@@ -2210,9 +2420,12 @@ pub(super) fn forward_slice_views(
 
     let mut rewrites: Vec<(RBlockId, usize, Rewrite)> = {
         let du = du_cache.get(func);
-        let views = collect_slice_views(func, table, cfg, du);
+        let views = if has_slice_view {
+            collect_slice_views(func, table, interns, cfg, du)
+        } else {
+            BTreeMap::new()
+        };
         let mut rewrites: Vec<(RBlockId, usize, Rewrite)> = Vec::new();
-        let mut cached_u8_ref: Option<Option<TypeId>> = None;
 
         for &bb in &cfg.doms.rpo {
             let plain_len = func.blocks[bb].plain_ops.len();
@@ -2274,6 +2487,9 @@ pub(super) fn forward_slice_views(
                         let SliceOffset::Dynamic { value: idx, .. } = orig.offset else {
                             continue;
                         };
+                        if !matches!(table.int_info(func.values[idx].ty), Some((false, _))) {
+                            continue;
+                        }
                         if func.values[*v].ty != func.values[orig.src_slice].ty {
                             continue;
                         }
@@ -2363,9 +2579,10 @@ pub(super) fn forward_slice_views(
                             ));
                         }
                     }
-                    // Rewrite 4: `Deref(ptr)` of `[u8; N]` (`1 <= N <= 8`) backed by immutable `&[u8]`
-                    // -> `N` `ConstantIndex` byte loads + `Aggregate([u8; N])`, which PEA immediately
-                    // scalarizes (including `[u8; N] -> u16/u32/u64` transmutation via `bytes_to_int`).
+                    // Rewrite 4: `Deref(ptr)` of `[u8; N]` (`1 <= N <= 8`) backed by immutable
+                    // `&[u8]` or `&[u8; M]` -> `N` byte loads + `Aggregate([u8; N])`, which PEA
+                    // immediately scalarizes (including `[u8; N] -> u16/u32/u64` transmutation via
+                    // `bytes_to_int`).
                     OpKind::Deref(ptr) => {
                         let arr_ty = func.values[res].ty;
                         let Some(TypeKind::Array { element, length }) =
@@ -2384,7 +2601,7 @@ pub(super) fn forward_slice_views(
                             continue;
                         }
                         // Require an immutable `&[u8; N]` reference so Rust validity guarantees all
-                        // `N` bytes are in bounds of the backing immutable `&[u8]`.
+                        // `N` bytes are in bounds of the backing immutable `&[u8]` / `&[u8; M]`.
                         let ptr_ty = func.values[*ptr].ty;
                         if !matches!(
                             table.get(table.peeled(ptr_ty)).map(|d| &d.kind),
@@ -2392,17 +2609,30 @@ pub(super) fn forward_slice_views(
                         ) {
                             continue;
                         }
-                        let Some(orig) = trace_ptr_origin(func, table, du, &views, u8_ty, *ptr, 8)
+                        let Some(orig) =
+                            trace_ptr_origin(func, table, interns, du, &views, u8_ty, *ptr, 12)
                         else {
                             continue;
                         };
+                        // Do not churn a plain `Deref` of an already-typed `&[u8; N]` value.
+                        if orig.src_slice == peel_trivial_alias(func, du, *ptr) {
+                            continue;
+                        }
                         let load_off = match orig.offset {
-                            SliceOffset::Zero => ByteLoadOffset::Const(0),
+                            SliceOffset::Zero => {
+                                if orig.static_len.is_some_and(|m| n > m) {
+                                    continue;
+                                }
+                                ByteLoadOffset::Const(0)
+                            }
                             SliceOffset::Dynamic {
                                 known_const: Some(off),
                                 ..
                             } => {
-                                if off.checked_add(n).is_none() {
+                                let Some(end) = off.checked_add(n) else {
+                                    continue;
+                                };
+                                if orig.static_len.is_some_and(|m| end > m) {
                                     continue;
                                 }
                                 ByteLoadOffset::Const(off)
@@ -2436,9 +2666,7 @@ pub(super) fn forward_slice_views(
                         {
                             continue;
                         }
-                        let u8_ref_ty =
-                            *cached_u8_ref.get_or_insert_with(|| find_ref_ty(table, u8_ty, false));
-                        let Some(u8_ref_ty) = u8_ref_ty else {
+                        let Some(u8_ref_ty) = ty_cache.find_ref_ty(table, u8_ty, false) else {
                             continue;
                         };
                         rewrites.push((

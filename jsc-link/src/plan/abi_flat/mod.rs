@@ -52,17 +52,23 @@ mod tests;
 pub(crate) use plan::PlannedAbi;
 #[cfg(test)]
 pub use plan::{plan_excluding, plan_excluding_with_fat_str};
-#[allow(unused_imports, reason = "re-exported public flat-ABI planner API")]
+#[expect(unused_imports, reason = "re-exported public flat-ABI planner API")]
 pub use plan::{AbiDecision, AbiDecisionRecord, AbiPlan, AbiReason, CrossCrateEvidence};
 #[cfg(test)]
 pub use rewrite::rewrite_callee;
-#[allow(unused_imports, reason = "re-exported for linker and flat-ABI tests")]
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "re-exported for linker and flat-ABI tests")
+)]
 pub use rewrite::rewrite_calls;
 #[cfg(test)]
 pub(crate) use shapes::niche_product_result_shape;
-#[allow(unused_imports, reason = "re-exported for flat-ABI lowering callers")]
+#[cfg_attr(
+    not(test),
+    expect(unused_imports, reason = "re-exported for flat-ABI lowering callers")
+)]
 pub(crate) use shapes::{niche_payload_needs_clone, sentinel_result_shape};
-#[allow(
+#[expect(
     unused_imports,
     reason = "re-exported flat-ABI shape types for callers and tests"
 )]

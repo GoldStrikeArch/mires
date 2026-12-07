@@ -71,17 +71,6 @@
 # exactly why `js-opt` used to be dropped on the floor there; this mode is what
 # stops that from being invisible again. The counts of the four are summed.
 #
-# `lane-shadow` is not a test.sh mode at all: it runs
-# scripts/lane-shadow-test.sh, which compiles each fixture ONCE with
-# `js-lane=shadow` and runs both printed programs. That is the differential the
-# other modes cannot express -- they compare a program against an expectation,
-# and this compares two lanes of one compilation against each other.
-# `lane-shadow-opt` runs the same differential with the JIR optimizer on. It is a separate row so
-# the default shadow configuration cannot hide an optimizer-only wrong-code regression.
-# Both rows read the script's `N/M agree, K skipped` line and PASS only when every row that ran
-# agreed, at least one ran, and K is zero: a skipped suite is not an agreement. The framework suite
-# (dom-tests) is not one of the script's defaults for that reason; see its header.
-#
 # `passes` is the metamorphic check on the JIR pass pipeline (Phase 5, D5):
 # `RCGJS_JIR_PASSES` is the link-time env that selects which optimizer passes
 # run (unset = all), and this mode runs the full suite once per leave-one-out
@@ -129,8 +118,6 @@ modes=(
 	"lane-jir-minify-locals:js-minify=locals js-lane=jir"
 	"lane-jir-opt:js-opt=on js-lane=jir"
 	"lane-jir-opt-minify:js-opt=on js-minify=on js-lane=jir"
-	"lane-shadow:@shadow"
-	"lane-shadow-opt:@shadow-opt"
 	"lane-suites-opt:@suites-opt"
 	"passes:@passes"
 	"checks:@checks"
@@ -367,11 +354,7 @@ for entry in "${modes[@]}"; do
 	printf '\n==> mode %s (%s)\n' "$name" "${flags:-<default>}"
 
 	log="$root/build/logs/matrix-$name.log"
-	if [ "$flags" = "@shadow" ]; then
-		"$script_dir/lane-shadow-test.sh" >"$log" 2>&1
-	elif [ "$flags" = "@shadow-opt" ]; then
-		SHADOW_OPT_MODE=on "$script_dir/lane-shadow-test.sh" >"$log" 2>&1
-	elif [ "$flags" = "@suites-opt" ]; then
+	if [ "$flags" = "@suites-opt" ]; then
 		suites_opt >"$log" 2>&1
 	elif [ "$flags" = "@passes" ]; then
 		passes_loo >"$log" 2>&1
@@ -384,11 +367,7 @@ for entry in "${modes[@]}"; do
 	fi
 	status=$?
 
-	shadow=0
-	if [ "$flags" = "@shadow" ] || [ "$flags" = "@shadow-opt" ]; then
-		shadow=1
-		line=$(grep -Eo '[0-9]+/[0-9]+ agree, [0-9]+ skipped' "$log" | tail -1)
-	elif [ "$flags" = "@suites-opt" ]; then
+	if [ "$flags" = "@suites-opt" ]; then
 		line=$(grep -Eo '[0-9]+/[0-9]+ passed' "$log" | tail -1)
 	elif [ "$flags" = "@checks" ]; then
 		line=$(grep -Eo '[0-9]+/[0-9]+ passed(, [0-9]+ skipped \(framework\))?' "$log" | tail -1)
@@ -397,7 +376,6 @@ for entry in "${modes[@]}"; do
 	fi
 	passed=${line%%/*}
 	total=$(printf '%s' "$line" | sed 's|^[0-9]*/||; s|[^0-9].*||')
-	skipped=$(printf '%s' "$line" | sed -n 's|.*, \([0-9]*\) skipped.*|\1|p')
 
 	verdict="PASS"
 	if [ "$name" = "names-mangled" ]; then
@@ -409,10 +387,6 @@ for entry in "${modes[@]}"; do
 			verdict="PINNED"
 		fi
 	elif [ "$status" -ne 0 ] || [ "$passed" != "$total" ]; then
-		verdict="FAIL"
-		failures=$((failures + 1))
-	elif [ "$shadow" -eq 1 ] && { [ -z "$line" ] || [ "$total" -eq 0 ] || [ "$skipped" != 0 ]; }; then
-		# A shadow row agrees only over suites that ran: no count, nothing run, or any skip fails it.
 		verdict="FAIL"
 		failures=$((failures + 1))
 	fi

@@ -454,7 +454,7 @@ fn tier_a_inline_copy_nonoverlapping_unrolls_small_const_and_skips_release_size(
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "self-contained MIR fixture covering load, partial store, guarded fallback, and Node execution"
 )]
@@ -1480,7 +1480,7 @@ fn assert_zero_and_uninit_valid_lower_without_declining() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "self-contained MIR fixture covering direct ref, cell RawView, tuple, and fail-closed raw pointer typed_swap"
 )]
@@ -2036,4 +2036,603 @@ fn sysroot_math_runtime_calls_lower_directly_to_es6_math() {
         assert!(super::try_lower_math_runtime_call(sym, &[jsast::id("y")]).is_none());
     }
     assert!(super::try_lower_math_runtime_call("js_now_ms", &[]).is_none());
+}
+
+#[test]
+fn blk_registered_copy_nonoverlapping_and_slice_view_unwrap() {
+    use rcgjs_object::jir::semantic::CastKind;
+    use rcgjs_object::jir::types::IntWidth;
+
+    let mut interns = Interns::new();
+    let copy_name = interns.intern_str("copy_nonoverlapping");
+    let u8_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let unit = TypeId(3);
+    let ptr_const_u8 = TypeId(4);
+    let ptr_mut_u8 = TypeId(5);
+    let slice_u8 = TypeId(6);
+    let ref_slice_u8 = TypeId(7);
+
+    let mk_ptr = |id: u128, pointee: TypeId, mutable: bool| {
+        let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+        d.js.pointer_form = Some(PointerForm::Slot);
+        d
+    };
+    let mut u8_desc = mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+    );
+    u8_desc.js.byte_element = true;
+    interns.types.insert(u8_desc);
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+    ));
+    interns
+        .types
+        .insert(mk_desc(3, TypeKind::Tuple(Vec::new()), 0));
+    interns.types.insert(mk_ptr(4, u8_ty, false));
+    interns.types.insert(mk_ptr(5, u8_ty, true));
+    let mut s_desc = mk_desc(6, TypeKind::Slice(u8_ty), 0);
+    s_desc.js.is_indirect = true;
+    s_desc.js.needs_clone = true;
+    s_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+    interns.types.insert(s_desc);
+    let mut rs_desc = mk_desc(
+        7,
+        TypeKind::Reference {
+            pointee: slice_u8,
+            mutable: false,
+        },
+        8,
+    );
+    rs_desc.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(rs_desc);
+
+    let blk_heap = HeapPlan {
+        typed_heap_enabled: true,
+        raw_alloc_reachable: true,
+        non_rc_raw_alloc_reachable: true,
+        any_boxed: false,
+        all_non_adt_boxed: false,
+        all_adts_boxed: false,
+        ..HeapPlan::default()
+    };
+    let lower = |func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: rcgjs_object::index_vec::IndexVec::new(),
+            blocks: rcgjs_object::index_vec::IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("copy_blk"), None);
+        let js_name = JsName::new("copy_blk".to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&blk_heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        verify_and_lower(&input, func)
+    };
+
+    // Pass an inlined `SliceView(src, n)` -> cast `*const u8` into `copy_nonoverlapping`.
+    let f = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 801,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![ptr_const_u8, ptr_mut_u8, usize_ty],
+            result: unit,
+            abi: abi_params(3),
+        },
+        cells: rcgjs_object::index_vec::IndexVec::new(),
+        values: rcgjs_object::index_vec::IndexVec::from(vec![
+            ValueDef {
+                ty: ptr_const_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ptr_mut_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: usize_ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ref_slice_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+            ValueDef {
+                ty: ptr_const_u8,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            },
+        ]),
+        blocks: rcgjs_object::index_vec::IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1), ValueId(2)],
+            plain_ops: vec![
+                Op {
+                    result: Some(ValueId(3)),
+                    origin: OriginId(0),
+                    kind: OpKind::SliceView {
+                        ptr: ValueId(0),
+                        len: ValueId(2),
+                    },
+                },
+                Op {
+                    result: Some(ValueId(4)),
+                    origin: OriginId(0),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: ref_slice_u8,
+                        to: ptr_const_u8,
+                    },
+                },
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::Intrinsic {
+                        name: copy_name,
+                        types: vec![u8_ty],
+                        fallback: None,
+                        args: vec![ValueId(4), ValueId(1), ValueId(2)],
+                        track_caller: super::CallerLocation::None,
+                    },
+                },
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    let js = lower(&f);
+    assert!(
+        js.contains("ArrayBuffer.isView(") && js.contains("__rt._blk_get("),
+        "BlkRegistered copy_nonoverlapping must unlock inline TypedArray path with _blk_get guard:\n{js}"
+    );
+    assert!(
+        js.contains("Array.isArray(") && js.contains("<= 128"),
+        "byte copy_nonoverlapping must include inline plain Array <= 128 branch:\n{js}"
+    );
+    assert!(
+        !js.contains("__rt.sfp("),
+        "single-use 1-byte SliceView feeding copy_nonoverlapping under proxy_free must unwrap __rt.sfp:\n{js}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end enum and field-projected RawView swap fixture with Node execution"
+)]
+fn bare_swap_handles_int_tag_enum_and_field_projected_raw_view_in_node() {
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::semantic::CastKind;
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth, VariantDescriptor,
+    };
+
+    let mut interns = Interns::new();
+    let swap_name = interns.intern_str("typed_swap_nonoverlapping");
+    let u32_ty = TypeId(1);
+    let unit_ty = TypeId(2);
+    let enum_ty = TypeId(3);
+    let ref_enum = TypeId(4);
+    let ptr_enum = TypeId(5);
+    let pair_ty = TypeId(6);
+    let ptr_pair = TypeId(8);
+    let holder_ty = TypeId(9);
+    let ref_holder = TypeId(10);
+
+    let mk_ptr = |id: u128, pointee: TypeId, mutable: bool| {
+        let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+        d.js.pointer_form = Some(PointerForm::Slot);
+        d
+    };
+    interns.types.insert(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+    ));
+    interns
+        .types
+        .insert(mk_desc(2, TypeKind::Tuple(Vec::new()), 0));
+
+    let v0_name = interns.intern_str("A");
+    let v1_name = interns.intern_str("B");
+    let f0_name = interns.intern_str("_0");
+    let f1_name = interns.intern_str("_1");
+    let mut enum_desc = mk_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 810,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v0_name,
+                        logical_discr: 0,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: u32_ty,
+                            offset: 4,
+                        }],
+                    },
+                    VariantDescriptor {
+                        name: v1_name,
+                        logical_discr: 1,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f1_name),
+                            ty: u32_ty,
+                            offset: 4,
+                        }],
+                    },
+                ],
+                tag_key: None,
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+    );
+    enum_desc.js.is_indirect = true;
+    enum_desc.js.needs_clone = true;
+    enum_desc.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(enum_desc);
+    interns.types.set_specialized_enum_repr(
+        enum_ty,
+        rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+    let mut re_desc = mk_desc(
+        4,
+        TypeKind::Reference {
+            pointee: enum_ty,
+            mutable: true,
+        },
+        4,
+    );
+    re_desc.js.pointer_form = Some(PointerForm::Thin);
+    interns.types.insert(re_desc);
+    interns.types.insert(mk_ptr(5, enum_ty, true));
+
+    let fa = interns.intern_str("a");
+    let fb = interns.intern_str("b");
+    let pair_name = interns.intern_str("Pair");
+    let pair_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(fa),
+            ty: u32_ty,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(fb),
+            ty: u32_ty,
+            offset: 4,
+        },
+    ];
+    let mut pair_desc = mk_desc(
+        6,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 811,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: pair_name,
+                fields: pair_fields.clone(),
+            },
+            meta: AdtMeta::default(),
+        },
+        8,
+    );
+    pair_desc.js.is_indirect = true;
+    pair_desc.js.needs_clone = true;
+    pair_desc.js.fields = pair_fields;
+    interns.types.insert(pair_desc);
+    interns.types.insert(mk_ptr(8, pair_ty, true));
+
+    let fleft = interns.intern_str("left");
+    let ftag = interns.intern_str("tag");
+    let fright = interns.intern_str("right");
+    let holder_name = interns.intern_str("Holder");
+    let holder_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(fleft),
+            ty: pair_ty,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(ftag),
+            ty: u32_ty,
+            offset: 8,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(fright),
+            ty: pair_ty,
+            offset: 12,
+        },
+    ];
+    let mut holder_desc = mk_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 812,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: holder_name,
+                fields: holder_fields.clone(),
+            },
+            meta: AdtMeta::default(),
+        },
+        20,
+    );
+    holder_desc.js.is_indirect = true;
+    holder_desc.js.needs_clone = true;
+    holder_desc.js.fields = holder_fields;
+    interns.types.insert(holder_desc);
+    let mut rh_desc = mk_desc(
+        10,
+        TypeKind::Reference {
+            pointee: holder_ty,
+            mutable: true,
+        },
+        4,
+    );
+    rh_desc.js.pointer_form = Some(PointerForm::Thin);
+    interns.types.insert(rh_desc);
+
+    let vdef = |ty: TypeId| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+    let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+        result,
+        origin: OriginId(0),
+        kind,
+    };
+
+    let lower_fn = |name: &str, func: &Func| -> String {
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let js_name = JsName::new(name.to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let heap = HeapPlan::default();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        verify_and_lower(&input, func)
+    };
+
+    // 1. Uniform IntTag enum swap: `&mut MyEnum` -> `*mut MyEnum` -> `typed_swap_nonoverlapping`.
+    let f_enum = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 820,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![ref_enum, ref_enum],
+            result: unit_ty,
+            abi: abi_params(2),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vdef(ref_enum),
+            vdef(ref_enum),
+            vdef(ptr_enum),
+            vdef(ptr_enum),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_enum,
+                        to: ptr_enum,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(1),
+                        from: ref_enum,
+                        to: ptr_enum,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: swap_name,
+                        types: vec![enum_ty],
+                        fallback: None,
+                        args: vec![ValueId(2), ValueId(3)],
+                        track_caller: super::CallerLocation::None,
+                    },
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // 2. Field-projected `RawView` swap: `&raw mut h.left` and `&raw mut h.right` -> swap `Pair` fields directly!
+    let f_field = Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 821,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![ref_holder],
+            result: unit_ty,
+            abi: abi_params(1),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(ref_holder), vdef(ptr_pair), vdef(ptr_pair)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(
+                    Some(ValueId(1)),
+                    OpKind::RawView {
+                        root: mires_jir_ssa::repr::Root::Value(ValueId(0)),
+                        path: vec![
+                            mires_jir_ssa::repr::Proj::Deref,
+                            mires_jir_ssa::repr::Proj::Field {
+                                field: 0,
+                                ty: pair_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(ValueId(2)),
+                    OpKind::RawView {
+                        root: mires_jir_ssa::repr::Root::Value(ValueId(0)),
+                        path: vec![
+                            mires_jir_ssa::repr::Proj::Deref,
+                            mires_jir_ssa::repr::Proj::Field {
+                                field: 2,
+                                ty: pair_ty,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: swap_name,
+                        types: vec![pair_ty],
+                        fallback: None,
+                        args: vec![ValueId(1), ValueId(2)],
+                        track_caller: super::CallerLocation::None,
+                    },
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    let js_enum = lower_fn("swap_enum", &f_enum);
+    let js_field = lower_fn("swap_field", &f_field);
+    assert!(
+        !js_enum.contains("__rt.box")
+            && !js_enum.contains("__rt._put")
+            && !js_enum.contains("__rt.overwrite")
+            && js_enum.contains(".TAG"),
+        "IntTag enum swap must swap TAG + payload keys directly:\n{js_enum}"
+    );
+    assert!(
+        !js_field.contains("__rt.box")
+            && !js_field.contains("__rt._put")
+            && !js_field.contains("__rt.overwrite"),
+        "field-projected RawView swap must lower to direct field swaps without box/put/overwrite:\n{js_field}"
+    );
+
+    let script = format!(
+        "{shim}\n{js_enum}\n{js_field}\n\
+         const e1 = {{ TAG: 0, _0: 42, _1: undefined }}, e2 = {{ TAG: 1, _0: undefined, _1: 99 }};\n\
+         swap_enum(e1, e2);\n\
+         if (e1.TAG !== 1 || e1._1 !== 99 || e2.TAG !== 0 || e2._0 !== 42) throw new Error('swap_enum');\n\
+         const h = {{ left: {{ a: 1, b: 2 }}, tag: 7, right: {{ a: 3, b: 4 }} }};\n\
+         const origL = h.left, origR = h.right;\n\
+         swap_field(h);\n\
+         if (h.left !== origL || h.right !== origR || h.left.a !== 3 || h.left.b !== 4 || h.right.a !== 1 || h.right.b !== 2) throw new Error('swap_field');\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+    );
+    let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
 }

@@ -1,5 +1,3 @@
-//! Reconstructed from the complete dev12 source read retained in the conversation.
-//! Comments/formatting are new; the test operations are retained. See PROVENANCE.json.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -11,10 +9,14 @@ use prelude::*;
 
 struct Z;
 impl Drop for Z {
-    fn drop(&mut self) { print_str("z"); }
+    fn drop(&mut self) {
+        print_str("z");
+    }
 }
 #[inline(never)]
-fn make() -> [Z; 3] { [Z, Z, Z] }
+fn make() -> [Z; 3] {
+    [Z, Z, Z]
+}
 #[inline(never)]
 fn take(a: [Z; 2]) {
     print_usize(black_box(&a).len());
@@ -22,13 +24,21 @@ fn take(a: [Z; 2]) {
     print_str("taken");
 }
 #[inline(never)]
-fn look(a: &[Z; 2]) -> usize { a.len() + a.iter().count() }
+fn look(a: &[Z; 2]) -> usize {
+    a.len() + a.iter().count()
+}
 #[inline(never)]
-fn pair() -> [Z; 2] { [Z, Z] }
+fn pair() -> [Z; 2] {
+    [Z, Z]
+}
 #[inline(never)]
-fn small() -> [[u8; 0]; 3] { [[]; 3] }
+fn small() -> [[u8; 0]; 3] {
+    [[]; 3]
+}
 #[inline(never)]
-fn big() -> [[u8; 0]; 2000] { [[]; 2000] }
+fn big() -> [[u8; 0]; 2000] {
+    [[]; 2000]
+}
 #[unsafe(no_mangle)]
 pub fn rust_entry() {
     let zv: Vec<Z> = alloc::vec![Z, Z, Z];

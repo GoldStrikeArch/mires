@@ -213,7 +213,7 @@ mod tests {
 
     use super::*;
 
-    #[allow(
+    #[expect(
         dead_code,
         reason = "compile-time type-check fixture for zero-derive marshal APIs"
     )]

@@ -280,7 +280,9 @@ impl Intrinsic<'_, '_> {
         let data_ty = self.arg_ty(0)?;
         let data = self.arg(0)?;
         let meta = self.arg(1)?;
-        Ok(Outcome::Value(self.cx.build_fat(
+        Ok(Outcome::Value(self.cx.build_fat_for_value(
+            self.result,
+            self.args.first().copied(),
             pointee,
             fat_str,
             Some(data_ty),

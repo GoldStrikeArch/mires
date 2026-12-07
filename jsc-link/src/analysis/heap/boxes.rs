@@ -175,6 +175,10 @@ pub fn direct_ref_copy_one_casts(
                         });
                     }
                 },
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
                 _ => {
                     op.kind.for_each_use(|u| {
                         bad_uses[u] = true;
@@ -1064,6 +1068,86 @@ fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
         .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
 }
 
+/// Returns `true` iff `seed` (a raw pointer `*mut F` to a direct field slot produced from
+/// `&mut F` via `RawView([Proj::Deref])` or a same-pointee `PtrToPtr`/`PointerCoercion` cast)
+/// has at least one `typed_swap_nonoverlapping` use and NEVER escapes into any address/identity
+/// observation, call, return, or non-swap operation.
+fn raw_field_ptr_only_in_place_swap(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+) -> bool {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut queue = vec![seed];
+    let mut swap_uses = 0u32;
+    while let Some(p) = queue.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        let Some(p_uses) = uses.val_uses.get(p.0 as usize) else {
+            return false;
+        };
+        for &use_site in p_uses {
+            match use_site {
+                FieldRefUse::EdgeArg(param) => queue.push(param),
+                FieldRefUse::Return | FieldRefUse::Escape => return false,
+                FieldRefUse::Op(op) => match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) if *u == p => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::RawView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    }
+                    | OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == p && matches!(path.as_slice(), [Proj::Deref]) => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        v: u,
+                        from,
+                        to,
+                    } if *u == p
+                        && !target_is_dynamic(table, *to)
+                        && matches!(
+                            (
+                                value::pointee_of(table, *from),
+                                value::pointee_of(table, *to),
+                            ),
+                            (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
+                        ) =>
+                    {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("typed_swap_nonoverlapping")
+                            && args.len() >= 2
+                            && (args[0] == p || args[1] == p)
+                            && !args[2..].contains(&p) =>
+                    {
+                        swap_uses += 1;
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    }
+    swap_uses > 0
+}
+
 /// Returns `true` iff `seed` (a reference to a direct non-ZST field slot `{ $b: c, $o: "f" }`) is
 /// proven NEVER to reach a ref-to-raw cast, pointer-identity/ordering check, escape into an
 /// aggregate/heap/address-taken cell, or an unsafe/unknown/indirect/virtual/foreign/host callee.
@@ -1137,6 +1221,19 @@ fn field_ref_stays_safe(
                             queue.push(r);
                         }
                     }
+                    OpKind::RawView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == v
+                        && matches!(path.as_slice(), [Proj::Deref])
+                        && op.result.is_some_and(|r| {
+                            raw_field_ptr_only_in_place_swap(uses, table, interns, r)
+                        }) =>
+                    {
+                        // In-place `typed_swap_nonoverlapping` on a direct field slot never
+                        // queries `_boxes` or observes pointer identity.
+                    }
                     OpKind::Cast {
                         kind: CastKind::Subtype,
                         v: u,
@@ -1147,12 +1244,11 @@ fn field_ref_stays_safe(
                         }
                     }
                     OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
+                        kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
                         v: u,
                         from,
                         to,
                     } if *u == v
-                        && !value::is_raw(table, *to)
                         && !target_is_dynamic(table, *to)
                         && matches!(
                             (
@@ -1162,9 +1258,15 @@ fn field_ref_stays_safe(
                             (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
                         ) =>
                     {
-                        // Safe `&mut F -> &F` mutability coercion preserving the same pointee.
-                        if let Some(r) = op.result {
-                            queue.push(r);
+                        if !value::is_raw(table, *to) {
+                            // Safe `&mut F -> &F` mutability coercion preserving the same pointee.
+                            if let Some(r) = op.result {
+                                queue.push(r);
+                            }
+                        } else if !op.result.is_some_and(|r| {
+                            raw_field_ptr_only_in_place_swap(uses, table, interns, r)
+                        }) {
+                            return false;
                         }
                     }
                     OpKind::Call {
@@ -1856,7 +1958,7 @@ pub(super) fn scan_func_for_boxes(
     scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, None, acc);
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "single-pass scan tracking boxed sets, ZST erasures, and WeakMap observers"
 )]
@@ -2001,8 +2103,19 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                     if let Some(tp) = to_pt {
                                         if is_direct_slot_pointee(table, from_pt) {
                                             let fk = field_slot_key_of(table, from_pt);
+                                            let swap_only = table.peeled(from_pt)
+                                                == table.peeled(tp)
+                                                && op.result.is_some_and(|r| {
+                                                    let uses = ref_uses.get_or_insert_with(|| {
+                                                        FnRefUses::build(func)
+                                                    });
+                                                    raw_field_ptr_only_in_place_swap(
+                                                        uses, table, interns, r,
+                                                    )
+                                                });
                                             if from_is_ref
                                                 && !to_is_ref
+                                                && !swap_only
                                                 && ref_val_may_be_field_slot(
                                                     func, table, &val_defs, *v,
                                                 )
@@ -2122,8 +2235,20 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 // WeakMap / ZST-pointer observation checks.
                                 if is_direct_slot_pointee(table, from_pt) {
                                     let fk = field_slot_key_of(table, from_pt);
+                                    let swap_only = *kind == CastKind::PtrToPtr
+                                        && to_pt.is_some_and(|tp| {
+                                            table.peeled(from_pt) == table.peeled(tp)
+                                        })
+                                        && op.result.is_some_and(|r| {
+                                            let uses = ref_uses
+                                                .get_or_insert_with(|| FnRefUses::build(func));
+                                            raw_field_ptr_only_in_place_swap(
+                                                uses, table, interns, r,
+                                            )
+                                        });
                                     if from_is_ref
                                         && !to_is_ref
+                                        && !swap_only
                                         && ref_val_may_be_field_slot(func, table, &val_defs, *v)
                                     {
                                         acc.ref_to_raw_slot_ptrs.insert(fk);
@@ -2290,6 +2415,17 @@ pub(super) fn scan_func_for_boxes_with_tails(
                     }
                 }
                 OpKind::RawView { root, path, .. } => {
+                    let raw_view_swap_only = op.result.is_some_and(|r| {
+                        func.ty(r)
+                            .and_then(|t| value::pointee_of(table, t))
+                            .is_some_and(|pt| is_direct_slot_pointee(table, pt))
+                            && raw_field_ptr_only_in_place_swap(
+                                ref_uses.get_or_insert_with(|| FnRefUses::build(func)),
+                                table,
+                                interns,
+                                r,
+                            )
+                    });
                     if !is_drop_glue {
                         if let Some((zkey, parent_ty)) =
                             zst_field_boxed_container(func, table, root, path)
@@ -2308,6 +2444,7 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             if table.is_zst(res_pt) {
                                 acc.ref_to_raw_zst_ptrs.insert(zst_key_of(table, res_pt));
                             } else if is_direct_slot_pointee(table, res_pt)
+                                && !raw_view_swap_only
                                 && path_may_yield_field_slot(func, table, root, path)
                             {
                                 acc.ref_to_raw_slot_ptrs
@@ -2332,14 +2469,16 @@ pub(super) fn scan_func_for_boxes_with_tails(
                             path,
                             &mut acc.raw_field_projected,
                         );
-                        if let Some(fkey) = record_field_slot_containers(
-                            func,
-                            table,
-                            root,
-                            path,
-                            &mut acc.field_slot_containers,
-                        ) {
-                            acc.ref_to_raw_slot_ptrs.insert(fkey);
+                        if !raw_view_swap_only {
+                            if let Some(fkey) = record_field_slot_containers(
+                                func,
+                                table,
+                                root,
+                                path,
+                                &mut acc.field_slot_containers,
+                            ) {
+                                acc.ref_to_raw_slot_ptrs.insert(fkey);
+                            }
                         }
                     }
                     if let Some(res) = op.result {

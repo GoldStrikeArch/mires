@@ -259,7 +259,7 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String>
         return Vec::new();
     };
     let mut lines = Vec::new();
-    #[allow(
+    #[expect(
         deprecated,
         reason = "collects all doc attributes on a DefId in declaration order"
     )]

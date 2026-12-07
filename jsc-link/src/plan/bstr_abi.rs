@@ -176,7 +176,7 @@ struct ConsistencySolution {
 
 /// Augments `plan` with interprocedural read-only `ByteStrParam` specializations under
 /// `OptimizerMode::On` + `js-str=bytes`.
-pub(crate) fn augment_plan<F: std::borrow::Borrow<Func>>(
+pub(crate) fn augment_plan<F: std::borrow::Borrow<Func> + Sync>(
     cx: BstrAugmentCx<'_, F>,
     pool: &mut NamePool,
     plan: &mut PlannedAbi,
@@ -222,7 +222,7 @@ struct BstrPlanner<'a, F> {
     probed: BTreeMap<JsName, ProbedFunc>,
 }
 
-impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
+impl<'a, F: std::borrow::Borrow<Func> + Sync> BstrPlanner<'a, F> {
     fn new(cx: BstrAugmentCx<'a, F>, plan: &PlannedAbi) -> Self {
         let mut planner = Self {
             cx,
@@ -327,6 +327,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
     fn probe_funcs(&mut self) {
         let mut probe_opts = self.cx.opts.clone();
         probe_opts.link.optimizer = probe_opts.link.optimizer.enabled();
+        let mut work: Vec<(&JsName, &Func, &Interns)> = Vec::new();
         for (name, res) in self.cx.funcs {
             let Ok(func) = res else { continue };
             let func: &Func = func.borrow();
@@ -349,8 +350,19 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
             if !is_cand && !calls_cand {
                 continue;
             }
+            work.push((name, func, interns));
+        }
+        // Probe largest functions first so dynamic work-stealing avoids tail-straggler stalls.
+        work.sort_by(|a, b| {
+            b.1.blocks
+                .len()
+                .cmp(&a.1.blocks.len())
+                .then_with(|| a.0.cmp(b.0))
+        });
+        let cands = &self.cands;
+        let probed_entries = crate::par::map(&work, |&(name, func, interns)| {
             let mut scratch = func.clone();
-            let orig_sites = stamp_candidate_call_sites(&mut scratch, &self.cands);
+            let orig_sites = stamp_candidate_call_sites(&mut scratch, cands);
             let mut stats = crate::opt::OptStats::default();
             if crate::opt::optimize_for_probe(
                 &mut scratch,
@@ -363,55 +375,78 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
             {
                 // Fall back to stamped un-optimized copy + slice_iter if probe opt declined.
                 scratch = func.clone();
-                let _ = stamp_candidate_call_sites(&mut scratch, &self.cands);
+                let _ = stamp_candidate_call_sites(&mut scratch, cands);
                 let _ = crate::opt::slice_iter::run(&mut scratch, &interns.types);
             }
             let probe_plan =
                 crate::lower::fuse::plan(&scratch, None, &interns.types, interns, &probe_opts);
-            self.probed.insert(
+            (
                 name.clone(),
                 ProbedFunc {
                     scratch,
                     probe_plan,
                     orig_sites,
                 },
-            );
+            )
+        });
+        for (name, probed) in probed_entries {
+            self.probed.insert(name, probed);
         }
     }
 
-    /// 2. Phase 1: Greatest fixpoint for callee safety (`ByteStrSafety`).
+    /// 2. Phase 1: Greatest fixpoint for callee safety (`ByteStrSafety`), propagated along the
+    ///    reverse candidate callgraph via a deterministic `BTreeSet` worklist.
     fn solve_callee_safety_gfp(&self) -> SafetyMap {
         let mut safety: SafetyMap = BTreeMap::new();
+        let mut cand_callers_of: BTreeMap<ItemId, BTreeSet<ItemId>> = BTreeMap::new();
+        let mut dirty: BTreeSet<ItemId> = BTreeSet::new();
         for cand in self.cands.values() {
             for &(pos, _) in &cand.byte_slice_params {
                 safety.insert((cand.item, pos), ByteStrSafety::Both);
             }
+            dirty.insert(cand.item);
+            let cand_scratch = &self.probed[&cand.name].scratch;
+            for block in &cand_scratch.blocks {
+                for op in block.all_ops() {
+                    if let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
+                    {
+                        if !semantic.is_host() && self.cands.contains_key(item) {
+                            cand_callers_of.entry(*item).or_default().insert(cand.item);
+                        }
+                    }
+                }
+            }
         }
 
-        loop {
-            let mut changed = false;
-            let snap = safety.clone();
-            let accepts = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
-                let OpKind::Call {
-                    callee: RCallee::Direct { item, .. },
-                    semantic,
-                    ..
-                } = &op.kind
-                else {
-                    return None;
-                };
-                if semantic.is_host() {
-                    return None;
-                }
-                snap.get(&(*item, arg_idx))
-                    .copied()
-                    .map(ByteStrSafety::preferred_accept)
-            };
+        while let Some(cand_item) = dirty.pop_first() {
+            let cand = &self.cands[&cand_item];
+            let cand_probed = &self.probed[&cand.name];
+            let cand_scratch = &cand_probed.scratch;
+            let cand_plan = Some(&cand_probed.probe_plan);
 
-            for cand in self.cands.values() {
-                let cand_probed = &self.probed[&cand.name];
-                let cand_scratch = &cand_probed.scratch;
-                let cand_plan = Some(&cand_probed.probe_plan);
+            let mut weaken: Vec<(usize, ByteStrParam)> = Vec::new();
+            {
+                let accepts = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
+                    let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
+                    else {
+                        return None;
+                    };
+                    if semantic.is_host() {
+                        return None;
+                    }
+                    safety
+                        .get(&(*item, arg_idx))
+                        .copied()
+                        .map(ByteStrSafety::preferred_accept)
+                };
 
                 for (mode, expected) in [
                     (ByteStrParam::Sub, ByteViewMode::VarSlice),
@@ -421,7 +456,7 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                         .byte_slice_params
                         .iter()
                         .filter(|&&(pos, _)| {
-                            snap.get(&(cand.item, pos)).is_some_and(|s| match mode {
+                            safety.get(&(cand.item, pos)).is_some_and(|s| match mode {
                                 ByteStrParam::Sub => s.supports_sub(),
                                 ByteStrParam::Full => s.supports_full(),
                             })
@@ -443,30 +478,43 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                     for &(pos, _) in &seeds {
                         let param = cand_scratch.params()[pos];
                         if views.get(&param).map(|v| v.mode()) != Some(expected) {
-                            let key = (cand.item, pos);
-                            if let Some(&cur) = safety.get(&key) {
-                                match cur.without(mode) {
-                                    Some(next) => {
-                                        safety.insert(key, next);
-                                    }
-                                    None => {
-                                        safety.remove(&key);
-                                    }
-                                }
-                                changed = true;
-                            }
+                            weaken.push((pos, mode));
                         }
                     }
                 }
             }
-            if !changed {
-                break;
+
+            let mut changed_here = false;
+            for (pos, mode) in weaken {
+                let key = (cand.item, pos);
+                if let Some(&cur) = safety.get(&key) {
+                    let next = cur.without(mode);
+                    if next != Some(cur) {
+                        match next {
+                            Some(updated) => {
+                                safety.insert(key, updated);
+                            }
+                            None => {
+                                safety.remove(&key);
+                            }
+                        }
+                        changed_here = true;
+                    }
+                }
+            }
+            if changed_here {
+                dirty.insert(cand_item);
+                if let Some(callers) = cand_callers_of.get(&cand_item) {
+                    dirty.extend(callers.iter().copied());
+                }
             }
         }
         safety
     }
 
-    /// 3. Phase 2: Least fixpoint for caller provenance & mode (`Full` vs `Sub`).
+    /// 3. Phase 2: Least fixpoint for caller provenance & mode (`Full` vs `Sub`), using a
+    ///    deterministic `BTreeSet` dirty worklist so each caller is re-analyzed only when its own
+    ///    incoming parameter demand changes.
     fn solve_demand_lfp(&self, safety: &SafetyMap) -> SelectedMap {
         let mut demand: BTreeMap<(ItemId, usize), ByteStrParam> = BTreeMap::new();
         let accepts_safe = |op: &Op, arg_idx: usize| -> Option<ByteStrParam> {
@@ -487,86 +535,91 @@ impl<'a, F: std::borrow::Borrow<Func>> BstrPlanner<'a, F> {
                 .map(ByteStrSafety::preferred_accept)
         };
 
-        loop {
-            let mut changed = false;
-            for (caller_name, probed_caller) in &self.probed {
-                let caller_func = &probed_caller.scratch;
-                if caller_func.sig.abi.caller_location {
-                    continue;
-                }
-                let Some(&caller_interns) = self.interns_map.get(caller_name) else {
-                    continue;
-                };
-                let caller_seeds: Vec<(usize, ByteStrParam)> = (0..caller_func.params().len())
-                    .filter_map(|pos| {
-                        demand
-                            .get(&(caller_func.item, pos))
-                            .map(|&mode| (pos, mode))
-                    })
-                    .collect();
-                let views = analyze_with(
-                    caller_func,
-                    Some(&probed_caller.probe_plan),
-                    &caller_interns.types,
-                    caller_interns,
-                    &caller_seeds,
-                    false,
-                    &accepts_safe,
-                );
-                if views.is_empty() {
-                    continue;
-                }
-                for block in &caller_func.blocks {
-                    for op in block.all_ops() {
-                        let OpKind::Call {
-                            callee: RCallee::Direct { item: callee, .. },
-                            semantic,
-                            args,
-                            ..
-                        } = &op.kind
-                        else {
+        let mut dirty: BTreeSet<JsName> = self.probed.keys().cloned().collect();
+        while let Some(caller_name) = dirty.pop_first() {
+            let Some(probed_caller) = self.probed.get(&caller_name) else {
+                continue;
+            };
+            let caller_func = &probed_caller.scratch;
+            if caller_func.sig.abi.caller_location {
+                continue;
+            }
+            let Some(&caller_interns) = self.interns_map.get(&caller_name) else {
+                continue;
+            };
+            let caller_seeds: Vec<(usize, ByteStrParam)> = (0..caller_func.params().len())
+                .filter_map(|pos| {
+                    demand
+                        .get(&(caller_func.item, pos))
+                        .map(|&mode| (pos, mode))
+                })
+                .collect();
+            let views = analyze_with(
+                caller_func,
+                Some(&probed_caller.probe_plan),
+                &caller_interns.types,
+                caller_interns,
+                &caller_seeds,
+                false,
+                &accepts_safe,
+            );
+            if views.is_empty() {
+                continue;
+            }
+            for block in &caller_func.blocks {
+                for op in block.all_ops() {
+                    let OpKind::Call {
+                        callee: RCallee::Direct { item: callee, .. },
+                        semantic,
+                        args,
+                        ..
+                    } = &op.kind
+                    else {
+                        continue;
+                    };
+                    if semantic.is_host() {
+                        continue;
+                    }
+                    let Some(callee_cand) = self.cands.get(callee) else {
+                        continue;
+                    };
+                    let mut callee_changed = false;
+                    for (arg_idx, &arg) in args.iter().enumerate() {
+                        let Some(bv) = views.get(&arg) else {
                             continue;
                         };
-                        if semantic.is_host() || !self.cands.contains_key(callee) {
+                        let key = (*callee, arg_idx);
+                        let Some(&param_safety) = safety.get(&key) else {
                             continue;
-                        }
-                        for (arg_idx, &arg) in args.iter().enumerate() {
-                            let Some(bv) = views.get(&arg) else {
-                                continue;
-                            };
-                            let key = (*callee, arg_idx);
-                            let Some(&param_safety) = safety.get(&key) else {
-                                continue;
-                            };
-                            let Some(desired) = param_safety.select_for_view(bv.mode()) else {
-                                continue;
-                            };
-                            match demand.get_mut(&key) {
-                                Some(cur) => {
-                                    let joined = cur.join(desired);
-                                    let next = if joined == ByteStrParam::Sub
-                                        && !param_safety.supports_sub()
-                                    {
-                                        ByteStrParam::Full
-                                    } else {
-                                        joined
-                                    };
-                                    if next != *cur {
-                                        *cur = next;
-                                        changed = true;
-                                    }
+                        };
+                        let Some(desired) = param_safety.select_for_view(bv.mode()) else {
+                            continue;
+                        };
+                        match demand.get_mut(&key) {
+                            Some(cur) => {
+                                let joined = cur.join(desired);
+                                let next = if joined == ByteStrParam::Sub
+                                    && !param_safety.supports_sub()
+                                {
+                                    ByteStrParam::Full
+                                } else {
+                                    joined
+                                };
+                                if next != *cur {
+                                    *cur = next;
+                                    callee_changed = true;
                                 }
-                                None => {
-                                    demand.insert(key, desired);
-                                    changed = true;
-                                }
+                            }
+                            None => {
+                                demand.insert(key, desired);
+                                callee_changed = true;
                             }
                         }
                     }
+                    if callee_changed {
+                        dirty.insert(callee_cand.name.clone());
+                    }
                 }
-            }
-            if !changed {
-                break;
             }
         }
 

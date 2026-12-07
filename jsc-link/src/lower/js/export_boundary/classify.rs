@@ -474,7 +474,7 @@ impl MarshalPlan<'_> {
                 Dir::RustToJs => !cx.heap.native_string_enabled,
             },
             Self::Box(_) => match dir {
-                Dir::JsToRust => !cx.heap.typed_heap_enabled,
+                Dir::JsToRust => !cx.heap.has_typed_heap(),
                 Dir::RustToJs => false,
             },
             Self::Vec { .. }

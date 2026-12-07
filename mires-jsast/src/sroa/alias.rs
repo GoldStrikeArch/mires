@@ -10,9 +10,10 @@ use crate::jsast::{
 use rcgjs_object::opts::{EcmaTarget, StrRepr};
 
 use super::analyze::{
-    collect_stmts, collect_try_catch_opaque, declared_locals, split_shapes, LocalUse, RawShape,
+    collect_stmts_with_try_opaque, declared_locals, split_shapes, LocalUse, RawShape,
+    TryCatchOpaqueCache,
 };
-use super::{sroa_compact_len_ref, SnapshotSink};
+use super::{sroa_compact_len_consumed, sroa_compact_len_ref, SnapshotSink};
 
 /// Allocation-site weight for a finished JavaScript declaration.
 pub(super) struct FreshAllocations {
@@ -286,6 +287,22 @@ struct AliasFacts {
     opaque: bool,
 }
 
+/// Outcome of [`forward_stable_aliases_in_place`].
+pub(super) struct AliasPassOutcome {
+    /// Whether any statement or expression in `decl` was modified.
+    pub(super) changed: bool,
+    /// `true` when `decl` was untouched and this pass already proved `split_locals_in_place`
+    /// would find no splittable aggregate shapes for the same body.
+    pub(super) known_no_split: bool,
+}
+
+impl AliasPassOutcome {
+    const UNCHANGED: Self = Self {
+        changed: false,
+        known_no_split: false,
+    };
+}
+
 /// Forwards stable aliases of compiler-built values.
 ///
 /// JIR SSA ensures the source definition dominates each alias. A direct alias of a once-written
@@ -296,11 +313,13 @@ struct AliasFacts {
 /// in this body. Nested paths need a separate proof for each intermediate object.
 #[cfg(test)]
 pub(super) fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
+    let mut try_cache = TryCatchOpaqueCache::for_decl(&decl);
     forward_stable_aliases_in_place(
         &mut decl,
         EcmaTarget::Es2018,
         StrRepr::Bytes,
         true,
+        &mut try_cache,
         &mut SnapshotSink::Skip,
     );
     decl
@@ -311,132 +330,166 @@ pub(super) fn forward_stable_aliases_in_place(
     target: EcmaTarget,
     str_repr: StrRepr,
     allow_copy_components: bool,
+    try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
-) -> bool {
+) -> AliasPassOutcome {
     const COPY_COMPONENT_MIN_COMPACT_SAVING: u64 = 32;
 
-    let Stmt::FunctionDecl { name, params, body } = decl else {
-        return false;
-    };
-    let locals = declared_locals(body);
-    if locals.is_empty() {
-        return false;
-    }
-    let mut facts = AliasFacts::default();
-    collect_alias_stmts(body, &mut facts);
-    if facts.opaque || facts.aliases.is_empty() {
-        return false;
-    }
-    facts.shadowed.extend(collect_try_catch_opaque(body));
-    let needs_field_shapes = facts
-        .aliases
-        .values()
-        .any(|sources| sources.iter().any(|s| !s.fields.is_empty()));
-    let (uses, private_shapes) = if needs_field_shapes {
-        let mut uses: BTreeMap<String, LocalUse> = locals
-            .iter()
-            .map(|local| (local.clone(), LocalUse::default()))
-            .collect();
-        collect_stmts(body, &mut uses);
-        let private_shapes = split_shapes(body, &uses, true);
-        (uses, private_shapes)
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
+    let (mut forwarded, extra, empty_split_shapes) = {
+        let Stmt::FunctionDecl { params, body, .. } = &*decl else {
+            return AliasPassOutcome::UNCHANGED;
+        };
+        let locals = declared_locals(body);
+        if locals.is_empty() {
+            return AliasPassOutcome::UNCHANGED;
+        }
+        let mut facts = AliasFacts::default();
+        collect_alias_stmts(body, &mut facts);
+        if facts.opaque || facts.aliases.is_empty() {
+            return AliasPassOutcome::UNCHANGED;
+        }
+        let try_opaque = try_cache.get(body);
+        let is_shadowed =
+            |ident: &str| facts.shadowed.contains(ident) || try_opaque.contains(ident);
 
-    let stable_roots: BTreeSet<String> = locals
-        .iter()
-        .filter(|local| {
-            !facts.shadowed.contains(*local)
-                && facts.whole_writes.get(*local) == Some(&1)
-                && facts.literal_writes.get(*local) == Some(&1)
-        })
-        .cloned()
-        .collect();
-    let stable_values: BTreeSet<String> = locals
-        .iter()
-        .filter(|local| {
-            !facts.shadowed.contains(*local)
-                && facts.whole_writes.get(*local) == Some(&1)
-                && !facts.aliases.contains_key(*local)
-        })
-        .cloned()
-        .chain(
-            params
-                .iter()
-                .filter(|param| {
-                    !facts.shadowed.contains(*param) && !facts.whole_writes.contains_key(*param)
-                })
-                .cloned(),
-        )
-        .collect();
-    let mut forwarded: BTreeMap<String, FixedPath> = BTreeMap::new();
-    for _ in 0..facts.aliases.len() {
-        let mut changed = false;
-        for (alias, sources) in &facts.aliases {
-            if forwarded.contains_key(alias)
-                || !locals.contains(alias)
-                || facts.shadowed.contains(alias)
-                || facts.whole_writes.get(alias) != Some(&1)
-            {
-                continue;
-            }
-            let [source] = sources.as_slice() else {
-                continue;
-            };
-            let canonical = if stable_roots.contains(&source.root)
-                || (source.fields.is_empty() && stable_values.contains(&source.root))
-            {
-                source.clone()
-            } else if let Some(parent) = forwarded.get(&source.root) {
-                let mut canonical = parent.clone();
-                canonical.fields.extend(source.fields.clone());
-                canonical
-            } else {
-                continue;
-            };
-            if !canonical.fields.is_empty() {
-                let [field] = canonical.fields.as_slice() else {
-                    continue;
-                };
-                if !stable_roots.contains(&canonical.root)
-                    || !matches!(
-                        private_shapes.get(&canonical.root),
-                        Some(RawShape::Object(_))
-                    )
-                    || !uses[&canonical.root]
-                        .as_object()
-                        .is_some_and(|obj| obj.written.iter().all(|fields| fields.contains(field)))
-                    || facts.member_writes.contains(field)
+        let stable_roots: BTreeSet<String> = locals
+            .iter()
+            .filter(|local| {
+                !is_shadowed(local)
+                    && facts.whole_writes.get(*local) == Some(&1)
+                    && facts.literal_writes.get(*local) == Some(&1)
+            })
+            .cloned()
+            .collect();
+        let stable_values: BTreeSet<String> = locals
+            .iter()
+            .filter(|local| {
+                !is_shadowed(local)
+                    && facts.whole_writes.get(*local) == Some(&1)
+                    && !facts.aliases.contains_key(*local)
+            })
+            .cloned()
+            .chain(
+                params
+                    .iter()
+                    .filter(|param| !is_shadowed(param) && !facts.whole_writes.contains_key(*param))
+                    .cloned(),
+            )
+            .collect();
+
+        // Lazily run `collect_stmts` + `split_shapes` only if a single-field alias actually
+        // reaches the private-root shape check, skipping it entirely for functions with no
+        // eligible field-snapshot aliases.
+        let mut field_shapes: Option<(BTreeMap<String, LocalUse>, BTreeMap<String, RawShape>)> =
+            None;
+        let mut forwarded: BTreeMap<String, FixedPath> = BTreeMap::new();
+        for _ in 0..facts.aliases.len() {
+            let mut changed = false;
+            for (alias, sources) in &facts.aliases {
+                if forwarded.contains_key(alias)
+                    || !locals.contains(alias)
+                    || is_shadowed(alias)
+                    || facts.whole_writes.get(alias) != Some(&1)
                 {
                     continue;
                 }
+                let [source] = sources.as_slice() else {
+                    continue;
+                };
+                let canonical = if stable_roots.contains(&source.root)
+                    || (source.fields.is_empty() && stable_values.contains(&source.root))
+                {
+                    source.clone()
+                } else if let Some(parent) = forwarded.get(&source.root) {
+                    let mut canonical = parent.clone();
+                    canonical.fields.extend(source.fields.clone());
+                    canonical
+                } else {
+                    continue;
+                };
+                if !canonical.fields.is_empty() {
+                    let [field] = canonical.fields.as_slice() else {
+                        continue;
+                    };
+                    if !stable_roots.contains(&canonical.root)
+                        || facts.member_writes.contains(field)
+                    {
+                        continue;
+                    }
+                    let (uses, private_shapes) = field_shapes.get_or_insert_with(|| {
+                        let mut uses: BTreeMap<String, LocalUse> = locals
+                            .iter()
+                            .map(|local| (local.clone(), LocalUse::default()))
+                            .collect();
+                        collect_stmts_with_try_opaque(body, &mut uses, try_opaque);
+                        let private_shapes = split_shapes(body, &uses, true);
+                        (uses, private_shapes)
+                    });
+                    if !matches!(
+                        private_shapes.get(&canonical.root),
+                        Some(RawShape::Object(_))
+                    ) || !uses[&canonical.root]
+                        .as_object()
+                        .is_some_and(|obj| obj.written.iter().all(|fields| fields.contains(field)))
+                    {
+                        continue;
+                    }
+                }
+                forwarded.insert(alias.clone(), canonical);
+                changed = true;
             }
-            forwarded.insert(alias.clone(), canonical);
-            changed = true;
-        }
-        if !changed {
-            break;
-        }
-    }
-    if allow_copy_components {
-        let direct = forwarded.clone();
-        forward_copy_components(&locals, &facts, &stable_values, &mut forwarded);
-        if forwarded.len() != direct.len() {
-            let direct_cost = alias_compact_cost(name, params, body, &direct, target, str_repr);
-            let component_cost =
-                alias_compact_cost(name, params, body, &forwarded, target, str_repr);
-            // Small raw substitutions can grow once the complete artifact is compressed.
-            if direct_cost < component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
-                forwarded = direct;
+            if !changed {
+                break;
             }
+        }
+        let extra = if allow_copy_components {
+            forward_copy_components(&locals, &facts, try_opaque, &stable_values, &forwarded)
+        } else {
+            BTreeMap::new()
+        };
+        let empty_split_shapes = field_shapes.as_ref().is_some_and(|(_, shapes)| {
+            shapes.values().all(RawShape::is_empty) && params.iter().all(|p| !locals.contains(p))
+        });
+        (forwarded, extra, empty_split_shapes)
+    };
+
+    if !extra.is_empty() {
+        let direct_cost = if forwarded.is_empty() {
+            sroa_compact_len_ref(decl, target, str_repr)
+        } else {
+            let Stmt::FunctionDecl { name, params, body } = &*decl else {
+                unreachable!("decl was matched as FunctionDecl above");
+            };
+            alias_compact_cost(name, params, body, &forwarded, target, str_repr)
+        };
+        let mut with_components = forwarded.clone();
+        with_components.extend(extra);
+        let component_cost = {
+            let Stmt::FunctionDecl { name, params, body } = &*decl else {
+                unreachable!("decl was matched as FunctionDecl above");
+            };
+            alias_compact_cost(name, params, body, &with_components, target, str_repr)
+        };
+        // Small raw substitutions can grow once the complete artifact is compressed.
+        if direct_cost >= component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
+            forwarded = with_components;
         }
     }
     if forwarded.is_empty() {
-        return false;
+        return AliasPassOutcome {
+            changed: false,
+            known_no_split: empty_split_shapes,
+        };
     }
+    let Stmt::FunctionDecl { name, params, body } = decl else {
+        unreachable!("decl was matched as FunctionDecl above");
+    };
     snapshot.capture_fn(name, params, body);
-    rewrite_alias_stmts_in_place(body, &forwarded)
+    let changed = rewrite_alias_stmts_in_place(body, &forwarded);
+    AliasPassOutcome {
+        changed,
+        known_no_split: !changed && empty_split_shapes,
+    }
 }
 
 /// Compact function bytes after substituting one alias set.
@@ -455,10 +508,11 @@ fn alias_compact_cost(
         params: params.to_vec(),
         body: rewritten,
     };
-    sroa_compact_len_ref(&candidate, target, str_repr)
+    sroa_compact_len_consumed(candidate, target, str_repr)
 }
 
-/// Adds locals whose every write copies one value from a single stable source.
+/// Finds additional locals (not already in `forwarded`) whose every write copies one value from
+/// a single stable source.
 ///
 /// Splitting a pointer record exposes invariant lanes such as `buf` and `sc`, but loop phis can
 /// copy those lanes through a cycle. Every value in such a component remains equal to its one
@@ -467,20 +521,25 @@ fn alias_compact_cost(
 fn forward_copy_components(
     locals: &BTreeSet<String>,
     facts: &AliasFacts,
+    try_opaque: &BTreeSet<String>,
     stable_values: &BTreeSet<String>,
-    forwarded: &mut BTreeMap<String, FixedPath>,
-) {
+    forwarded: &BTreeMap<String, FixedPath>,
+) -> BTreeMap<String, FixedPath> {
     let eligible: BTreeSet<String> = facts
         .aliases
         .iter()
         .filter(|(name, sources)| {
             locals.contains(*name)
                 && !facts.shadowed.contains(*name)
+                && !try_opaque.contains(*name)
                 && facts.whole_writes.get(*name) == Some(&sources.len())
                 && sources.iter().all(|source| source.fields.is_empty())
         })
         .map(|(name, _)| name.clone())
         .collect();
+    if eligible.is_empty() {
+        return BTreeMap::new();
+    }
     let mut graph: BTreeMap<String, BTreeSet<String>> = eligible
         .iter()
         .map(|name| (name.clone(), BTreeSet::new()))
@@ -500,6 +559,7 @@ fn forward_copy_components(
         }
     }
 
+    let mut extra = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for start in &eligible {
         if !seen.insert(start.clone()) {
@@ -541,10 +601,13 @@ fn forward_copy_components(
             .expect("one anchor was established above");
         if valid {
             for name in component {
-                forwarded.insert(name, anchor.clone());
+                if !forwarded.contains_key(&name) {
+                    extra.insert(name, anchor.clone());
+                }
             }
         }
     }
+    extra
 }
 
 fn fixed_path(expr: &Expr) -> Option<FixedPath> {

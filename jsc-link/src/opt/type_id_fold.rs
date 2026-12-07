@@ -982,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "constructs synthetic JIR-R program for dev TypeId folding"
     )]

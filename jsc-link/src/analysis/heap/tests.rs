@@ -496,6 +496,7 @@ fn box_tracking_distinguishes_raw_viewed_adt_from_plain_adt_and_array() {
     scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
     let plan = HeapPlan {
         typed_heap_enabled: true,
+        typed_heap_mode: TypedHeapMode::Unregistered,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: false,
@@ -674,6 +675,7 @@ fn raw_view_on_boxed_cell_or_raw_ptr_does_not_mark_boxed_and_tuple_keys_isolate(
     scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
     let plan = HeapPlan {
         typed_heap_enabled: true,
+        typed_heap_mode: TypedHeapMode::Unregistered,
         native_string_enabled: false,
         native_vec_enabled: false,
         raw_alloc_reachable: false,
@@ -6352,4 +6354,1752 @@ fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_a
             "scenario {bad:?} MUST conservatively set has_int_to_ptr = true"
         );
     }
+}
+
+#[test]
+fn windowed_chunk_slice_params_accepts_pointer_preserving_transmute_and_rejects_bad_transmute() {
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let arr64_ty = TypeId(3);
+    let slice_arr64_ty = TypeId(4);
+    let ref_slice_arr64_ty = TypeId(5);
+    let ptr_slice_arr64_ty = TypeId(6);
+    let ptr_arr64_ty = TypeId(7);
+    let mut_ptr_arr64_ty = TypeId(8);
+    let ref_arr64_ty = TypeId(9);
+    let slice_u8_ty = TypeId(10);
+    let ref_slice_u8_ty = TypeId(11);
+    let unit_ty = TypeId(12);
+
+    interns.types.insert(make_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        3,
+        TypeKind::Array {
+            element: u8_ty,
+            length: 64,
+        },
+        64,
+        false,
+    ));
+    interns
+        .types
+        .insert(make_desc(4, TypeKind::Slice(arr64_ty), 0, false));
+    interns
+        .types
+        .insert(make_ptr_desc(5, slice_arr64_ty, false, false));
+    interns
+        .types
+        .insert(make_ptr_desc(6, slice_arr64_ty, true, false));
+    interns
+        .types
+        .insert(make_ptr_desc(7, arr64_ty, true, false));
+    interns.types.insert(make_ptr_desc(8, arr64_ty, true, true));
+    interns
+        .types
+        .insert(make_ptr_desc(9, arr64_ty, false, false));
+    interns
+        .types
+        .insert(make_desc(10, TypeKind::Slice(u8_ty), 0, false));
+    interns
+        .types
+        .insert(make_ptr_desc(11, slice_u8_ty, false, false));
+    interns
+        .types
+        .insert(make_desc(12, TypeKind::Tuple(Vec::new()), 0, false));
+
+    let sym_ok = interns.intern_str("iter$transmute_ok");
+    let sym_bad_slice = interns.intern_str("iter$bad_slice_transmute");
+    let sym_bad_elem = interns.intern_str("iter$bad_elem_transmute");
+
+    let vd = |ty: TypeId| ValueDef {
+        ty,
+        origin: OriginId(0),
+        carrier: Carrier::Baseline,
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+
+    // Positive: `slice::Iter`-style transmute chain:
+    // `&[[u8; 64]] -> *const [[u8; 64]]` (Transmute) -> `*const [u8; 64]` (PtrToPtr)
+    // -> `*mut [u8; 64]` (Transmute) -> `Offset(+1)` -> `&[u8; 64]` (Transmute).
+    let mut ok_fn = empty_func(
+        10,
+        vec![
+            mk_op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: ref_slice_arr64_ty,
+                    to: ptr_slice_arr64_ty,
+                },
+            ),
+            mk_op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: ptr_slice_arr64_ty,
+                    to: ptr_arr64_ty,
+                },
+            ),
+            mk_op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(2),
+                    from: ptr_arr64_ty,
+                    to: mut_ptr_arr64_ty,
+                },
+            ),
+            mk_op(
+                Some(4),
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            ),
+            mk_op(
+                Some(5),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ValueId(3),
+                    r: ValueId(4),
+                    ty: mut_ptr_arr64_ty,
+                },
+            ),
+            mk_op(
+                Some(6),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(5),
+                    from: mut_ptr_arr64_ty,
+                    to: ref_arr64_ty,
+                },
+            ),
+        ],
+        vec![
+            vd(ref_slice_arr64_ty),
+            vd(ptr_slice_arr64_ty),
+            vd(ptr_arr64_ty),
+            vd(mut_ptr_arr64_ty),
+            vd(usize_ty),
+            vd(mut_ptr_arr64_ty),
+            vd(ref_arr64_ty),
+        ],
+    );
+    *ok_fn.params_mut() = vec![ValueId(0)];
+    ok_fn.sig.arguments = vec![ref_slice_arr64_ty];
+
+    // Adversarial 1: Transmuting `&[[u8; 64]] -> &[u8]` must be rejected.
+    let mut bad_slice_fn = empty_func(
+        11,
+        vec![mk_op(
+            Some(1),
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: ValueId(0),
+                from: ref_slice_arr64_ty,
+                to: ref_slice_u8_ty,
+            },
+        )],
+        vec![vd(ref_slice_arr64_ty), vd(ref_slice_u8_ty)],
+    );
+    *bad_slice_fn.params_mut() = vec![ValueId(0)];
+    bad_slice_fn.sig.arguments = vec![ref_slice_arr64_ty];
+
+    // Adversarial 2: Transmuting elem `*const [u8; 64] -> usize` must be rejected.
+    let mut bad_elem_fn = empty_func(
+        12,
+        vec![
+            mk_op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: ref_slice_arr64_ty,
+                    to: ptr_arr64_ty,
+                },
+            ),
+            mk_op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(1),
+                    from: ptr_arr64_ty,
+                    to: usize_ty,
+                },
+            ),
+        ],
+        vec![vd(ref_slice_arr64_ty), vd(ptr_arr64_ty), vd(usize_ty)],
+    );
+    *bad_elem_fn.params_mut() = vec![ValueId(0)];
+    bad_elem_fn.sig.arguments = vec![ref_slice_arr64_ty];
+
+    let call_direct = |hash, sym| Op {
+        result: None,
+        origin: OriginId(0),
+        kind: OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: hash,
+                    },
+                    instantiation: 1,
+                },
+                link_name: sym,
+            },
+            args: vec![ValueId(0)],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+    };
+    let mut entry_fn = empty_func(
+        1,
+        vec![
+            call_direct(10, sym_ok),
+            call_direct(11, sym_bad_slice),
+            call_direct(12, sym_bad_elem),
+        ],
+        vec![vd(ref_slice_arr64_ty), vd(unit_ty)],
+    );
+    *entry_fn.params_mut() = vec![ValueId(0)];
+    entry_fn.sig.arguments = vec![ref_slice_arr64_ty];
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, dp, root, f) in [
+        ("entry", "app::entry", true, entry_fn),
+        ("iter$transmute_ok", "iter::transmute_ok", false, ok_fn),
+        (
+            "iter$bad_slice_transmute",
+            "iter::bad_slice_transmute",
+            false,
+            bad_slice_fn,
+        ),
+        (
+            "iter$bad_elem_transmute",
+            "iter::bad_elem_transmute",
+            false,
+            bad_elem_fn,
+        ),
+    ] {
+        let js = JsName::new(name.to_owned());
+        table.insert(
+            js.clone(),
+            make_item(
+                name,
+                dp,
+                ItemKind::Fn,
+                root,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                BodySemantic::Ordinary,
+            ),
+        );
+        funcs.insert(js, Ok(f));
+    }
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let analysis = analyze_reachable_with_str_prov_ex(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &opts,
+        ByteViewPlan::proxy_free_elide_scalar(),
+        false,
+        false,
+    );
+    let win = &analysis.windowed_chunk_slice_params;
+    assert_eq!(
+        win.get("iter$transmute_ok").copied(),
+        Some(1u64 << 0),
+        "pointer-preserving Transmute in slice::Iter loop must qualify: {win:?}"
+    );
+    assert_eq!(
+        win.get("iter$bad_slice_transmute").copied(),
+        None,
+        "slice Transmute to mismatched pointee must stay rejected: {win:?}"
+    );
+    assert_eq!(
+        win.get("iter$bad_elem_transmute").copied(),
+        None,
+        "non-pointer elem Transmute to usize must stay rejected: {win:?}"
+    );
+}
+
+#[test]
+fn typed_heap_mode_classifies_off_blk_registered_and_unregistered_soundly() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        CleanOptimized,
+        UnisolatedRawAllocCleanBv,
+        UnisolatedRawAllocDev,
+        UnisolatedRawAllocCustomAlloc,
+        UnisolatedRawAllocWithRawByteDerefs,
+        UnisolatedRawAllocWithTierAByteRetype,
+    }
+
+    let run = |case: Case| -> HeapAnalysis {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let ptr_u8_ty = TypeId(3);
+        let ptr_bool_ty = TypeId(4);
+        let dealloc_sym = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(2, TypeKind::Bool, 1, false));
+        interns.types.insert(make_ptr_desc(3, u8_ty, true, true));
+        interns.types.insert(make_ptr_desc(4, bool_ty, true, true));
+
+        let mut ops = Vec::new();
+        let mut vals = vec![
+            ValueDef {
+                ty: ptr_u8_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: ptr_u8_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: ptr_bool_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ];
+        if !matches!(case, Case::CleanOptimized) {
+            // Unisolated raw `__rust_dealloc` on an external parameter forces
+            // `eff_non_rc_raw_alloc == true`.
+            ops.push(Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash: 2,
+                        },
+                        symbol: dealloc_sym,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            });
+        }
+        if matches!(case, Case::UnisolatedRawAllocWithTierAByteRetype) {
+            // Cast an untrusted parameter `*mut u8 -> *mut bool` (`__rt.retype`), forcing
+            // `byte_buf_retyped_on_tier_a == true` even when `eff_non_rc_raw_alloc` is true.
+            ops.push(Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: ptr_u8_ty,
+                    to: ptr_bool_ty,
+                },
+            });
+        } else {
+            vals.pop();
+        }
+        let mut entry_fn = empty_func(1, ops, vals);
+        *entry_fn.params_mut() = vec![ValueId(0)];
+
+        let provider = match case {
+            Case::UnisolatedRawAllocCustomAlloc => AllocatorProvider::Custom,
+            _ => AllocatorProvider::Default,
+        };
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("entry".to_owned()),
+            make_item(
+                "entry",
+                "app::entry",
+                ItemKind::Fn,
+                true,
+                provider,
+                Some(interns),
+                BodySemantic::Ordinary,
+            ),
+        );
+        table.insert(
+            JsName::new("_RNvCs1_7___rustc14___rust_dealloc".to_owned()),
+            make_item(
+                "_RNvCs1_7___rustc14___rust_dealloc",
+                "__rustc::__rust_dealloc",
+                ItemKind::Alloc,
+                false,
+                provider,
+                None,
+                BodySemantic::Ordinary,
+            ),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
+
+        let opts = match case {
+            Case::UnisolatedRawAllocDev => Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::default(),
+                profile: Some(Profile::Dev),
+                ..crate::opts::LinkOpts::default()
+            }),
+            _ => Opts::from_link(crate::opts::LinkOpts {
+                optimizer: crate::opts::OptimizerConfig::on(),
+                profile: Some(Profile::ReleaseSpeed),
+                ..crate::opts::LinkOpts::default()
+            }),
+        };
+        let bv = match case {
+            Case::UnisolatedRawAllocWithRawByteDerefs => ByteViewPlan::RawByteDerefs,
+            _ => ByteViewPlan::proxy_free_elide_scalar(),
+        };
+        analyze_reachable_with_str_prov_ex(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            bv,
+            false,
+            false,
+        )
+    };
+
+    let clean = run(Case::CleanOptimized);
+    assert_eq!(clean.typed_heap_mode, TypedHeapMode::Unregistered);
+    assert_eq!(clean.plan.typed_heap_mode, TypedHeapMode::Unregistered);
+    assert_eq!(clean.plan.typed_heap_mode(), TypedHeapMode::Unregistered);
+    assert!(clean.plan.typed_heap_enabled);
+    assert!(clean.plan.is_unregistered_typed_heap());
+    assert!(clean.plan.has_typed_heap());
+    assert!(!clean.plan.is_blk_registered_typed_heap());
+
+    let blk = run(Case::UnisolatedRawAllocCleanBv);
+    assert_eq!(blk.typed_heap_mode, TypedHeapMode::BlkRegistered);
+    assert_eq!(blk.plan.typed_heap_mode, TypedHeapMode::BlkRegistered);
+    assert_eq!(blk.plan.typed_heap_mode(), TypedHeapMode::BlkRegistered);
+    assert!(!blk.plan.typed_heap_enabled);
+    assert!(blk.plan.non_rc_raw_alloc_reachable);
+    assert!(blk.plan.has_typed_heap());
+    assert!(blk.plan.is_blk_registered_typed_heap());
+    assert!(!blk.plan.is_unregistered_typed_heap());
+
+    for (case, label) in [
+        (Case::UnisolatedRawAllocDev, "dev"),
+        (Case::UnisolatedRawAllocCustomAlloc, "custom alloc"),
+        (Case::UnisolatedRawAllocWithRawByteDerefs, "raw byte derefs"),
+        (
+            Case::UnisolatedRawAllocWithTierAByteRetype,
+            "Tier-A byte retype cast must keep BlkRegistered Off even under ProxyFree",
+        ),
+    ] {
+        let out = run(case);
+        assert_eq!(out.typed_heap_mode, TypedHeapMode::Off, "{label}");
+        assert_eq!(out.plan.typed_heap_mode, TypedHeapMode::Off, "{label}");
+        assert_eq!(out.plan.typed_heap_mode(), TypedHeapMode::Off, "{label}");
+        assert!(!out.plan.has_typed_heap(), "{label}");
+        assert!(!out.plan.is_blk_registered_typed_heap(), "{label}");
+        assert!(!out.plan.is_unregistered_typed_heap(), "{label}");
+    }
+
+    // Verify HeapPlan helper methods for both canonical and legacy BlkRegistered plan literals.
+    let blk_plan = HeapPlan {
+        typed_heap_enabled: false,
+        typed_heap_mode: TypedHeapMode::BlkRegistered,
+        non_rc_raw_alloc_reachable: true,
+        raw_alloc_reachable: true,
+        ..HeapPlan::default()
+    };
+    assert_eq!(blk_plan.typed_heap_mode(), TypedHeapMode::BlkRegistered);
+    assert!(blk_plan.has_typed_heap());
+    assert!(blk_plan.is_blk_registered_typed_heap());
+    assert!(!blk_plan.is_unregistered_typed_heap());
+
+    let legacy_blk_plan = HeapPlan {
+        typed_heap_enabled: true,
+        non_rc_raw_alloc_reachable: true,
+        raw_alloc_reachable: true,
+        ..HeapPlan::default()
+    };
+    assert_eq!(
+        legacy_blk_plan.typed_heap_mode(),
+        TypedHeapMode::BlkRegistered
+    );
+    assert!(legacy_blk_plan.has_typed_heap());
+    assert!(legacy_blk_plan.is_blk_registered_typed_heap());
+    assert!(!legacy_blk_plan.is_unregistered_typed_heap());
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers Box::drop wrapper chain, typed_swap_nonoverlapping fallback/call, and field-view swaps"
+)]
+fn tier_a_isolation_accepts_box_drop_wrapper_and_typed_swap_and_fails_closed() {
+    use mires_jir_ssa::repr::{CellDef, CellId};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        BoxDropPreInlineManagedDealloc,
+        BoxDropEvilMutatingCallee,
+        TypedSwapDeadIntrinsicFallback,
+        TypedSwapDirectCoreCall,
+        UserMutatingByteCast,
+        FieldViewCopyAndMemReplaceSwapOk,
+        FieldViewSwapWithPoisonedCellFails,
+        FieldViewSwapWithAddressEscapedCellFails,
+    }
+
+    let run = |case: Case| -> HeapPlan {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let ptr_u8_ty = TypeId(3);
+        let raw_table_ty = TypeId(4);
+        let ptr_raw_table_ty = TypeId(5);
+        let node_ty = TypeId(6);
+        let ptr_node_ty = TypeId(7);
+        let nn_u8_ty = TypeId(8);
+        let ref_mut_ptr_u8_ty = TypeId(10);
+        let ptr_ptr_u8_ty = TypeId(11);
+        let ref_mut_table_ty = TypeId(12);
+
+        let raw_table_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 40,
+        };
+        let node_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 41,
+        };
+        let nn_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 42,
+        };
+
+        let k_mask = interns.intern_str("mask");
+        let k_ctrl = interns.intern_str("ctrl");
+        let k_table = interns.intern_str("table");
+        let k_ptr = interns.intern_str("pointer");
+        let sym_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+        let sym_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+        let sym_do_alloc = interns.intern_str("app$do_alloc$h2");
+        let sym_box_drop = interns.intern_str("alloc$boxed$impl_10_drop$node");
+        let sym_nn_from = interns.intern_str("core$ptr$non_null$from_ptr");
+        let sym_dealloc_managed = interns.intern_str("alloc$alloc$deallocate_managed");
+        let sym_typed_dealloc_raw = interns.intern_str("alloc$alloc$rcgjs_typed_dealloc_raw");
+        let sym_evil_dealloc = interns.intern_str("user$evil_dealloc");
+        let sym_typed_swap_intr = interns.intern_str("typed_swap_nonoverlapping");
+        let sym_core_typed_swap =
+            interns.intern_str("core$intrinsics$typed_swap_nonoverlapping$rt");
+        let sym_user_cast = interns.intern_str("user$evil_byte_cast");
+        let sym_opaque_mut = interns.intern_str("user$opaque_mut_cell");
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_ptr_desc(3, u8_ty, true, true));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::Adt {
+                def: raw_table_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_mask,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_mask),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_ctrl),
+                            ty: ptr_u8_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(5, raw_table_ty, true, true));
+        interns.types.insert(make_desc(
+            6,
+            TypeKind::Adt {
+                def: node_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_table,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(k_table),
+                        ty: raw_table_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns.types.insert(make_ptr_desc(7, node_ty, true, true));
+        interns.types.insert(make_desc(
+            8,
+            TypeKind::Adt {
+                def: nn_def,
+                args: vec![u8_ty],
+                kind: AdtKind::Struct {
+                    name: k_ptr,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(k_ptr),
+                        ty: ptr_u8_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(make_desc(9, TypeKind::Tuple(Vec::new()), 0, false));
+        interns
+            .types
+            .insert(make_ptr_desc(10, ptr_u8_ty, false, true));
+        interns
+            .types
+            .insert(make_ptr_desc(11, ptr_u8_ty, true, true));
+        interns
+            .types
+            .insert(make_ptr_desc(12, raw_table_ty, false, true));
+
+        let vd = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let direct_call = |res: Option<u32>, crate_id, hash, sym, args, semantic| {
+            mk_op(
+                res,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id,
+                                local_hash: hash,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: sym,
+                    },
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic,
+                },
+            )
+        };
+
+        let mut do_alloc_fn = empty_func(
+            2,
+            vec![mk_op(
+                Some(0),
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash: 1,
+                        },
+                        symbol: sym_alloc,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            )],
+            vec![vd(ptr_u8_ty)],
+        );
+        do_alloc_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(0)));
+
+        // `NonNull::from(p: *mut u8) -> NonNull<u8>`
+        let mut nn_from_fn = empty_func(
+            3,
+            vec![mk_op(
+                Some(1),
+                OpKind::Aggregate {
+                    ty: nn_u8_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(0)],
+                },
+            )],
+            vec![vd(ptr_u8_ty), vd(nn_u8_ty)],
+        );
+        *nn_from_fn.params_mut() = vec![ValueId(0)];
+        nn_from_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
+
+        // `<Global as ManagedDealloc>::deallocate_managed(nn: NonNull<u8>)`
+        let mut dealloc_managed_fn = empty_func(
+            4,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                direct_call(
+                    None,
+                    2,
+                    5,
+                    sym_typed_dealloc_raw,
+                    vec![ValueId(1)],
+                    CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                ),
+            ],
+            vec![vd(nn_u8_ty), vd(ptr_u8_ty)],
+        );
+        *dealloc_managed_fn.params_mut() = vec![ValueId(0)];
+
+        // Adversarial dealloc callee: writes a byte through `*mut u8`.
+        let mut evil_dealloc_fn = empty_func(
+            6,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Field {
+                        base: ValueId(0),
+                        variant: None,
+                        field: 0,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(1),
+                        v: ValueId(2),
+                    },
+                ),
+            ],
+            vec![vd(nn_u8_ty), vd(ptr_u8_ty), vd(u8_ty)],
+        );
+        *evil_dealloc_fn.params_mut() = vec![ValueId(0)];
+
+        // `Box::<Node>::drop(p: *mut Node)`: casts `*mut Node -> *mut u8`, calls `NonNull::from`,
+        // then calls either `deallocate_managed` (safe) or `evil_dealloc` (adversarial).
+        let drop_target = if matches!(case, Case::BoxDropEvilMutatingCallee) {
+            (9, 6, sym_evil_dealloc)
+        } else {
+            (2, 4, sym_dealloc_managed)
+        };
+        let mut box_drop_fn = empty_func(
+            7,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ptr_node_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+                direct_call(
+                    Some(2),
+                    2,
+                    3,
+                    sym_nn_from,
+                    vec![ValueId(1)],
+                    CallSemantic::Ordinary,
+                ),
+                direct_call(
+                    None,
+                    drop_target.0,
+                    drop_target.1,
+                    drop_target.2,
+                    vec![ValueId(2)],
+                    CallSemantic::Ordinary,
+                ),
+            ],
+            vec![vd(ptr_node_ty), vd(ptr_u8_ty), vd(nn_u8_ty)],
+        );
+        *box_drop_fn.params_mut() = vec![ValueId(0)];
+
+        // `core::intrinsics::typed_swap_nonoverlapping::<RawTableInner>(x, y)` fallback body:
+        // casts `*mut RawTableInner -> *mut u8`.
+        let mut core_typed_swap_fn = empty_func(
+            8,
+            vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ptr_raw_table_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(1),
+                        from: ptr_raw_table_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+            ],
+            vec![
+                vd(ptr_raw_table_ty),
+                vd(ptr_raw_table_ty),
+                vd(ptr_u8_ty),
+                vd(ptr_u8_ty),
+            ],
+        );
+        *core_typed_swap_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+
+        // Adversarial user function casting `*mut RawTableInner -> *mut u8` and writing a byte.
+        let mut user_cast_fn = empty_func(
+            9,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: ptr_raw_table_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+                ),
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(1),
+                        v: ValueId(2),
+                    },
+                ),
+            ],
+            vec![vd(ptr_raw_table_ty), vd(ptr_u8_ty), vd(u8_ty)],
+        );
+        *user_cast_fn.params_mut() = vec![ValueId(0)];
+
+        let mut opaque_mut_fn = empty_func(10, Vec::new(), vec![vd(ptr_ptr_u8_ty)]);
+        *opaque_mut_fn.params_mut() = vec![ValueId(0)];
+
+        // Entry constructs `RawTableInner { mask: 7, ctrl: do_alloc() }`, exercises the scenario,
+        // and frees `table.ctrl` via `__rust_dealloc`.
+        let mut entry_vals = vec![
+            vd(ptr_u8_ty),        // 0: external param
+            vd(u32_ty),           // 1: const 7
+            vd(ptr_u8_ty),        // 2: do_alloc()
+            vd(raw_table_ty),     // 3: RawTableInner
+            vd(ptr_u8_ty),        // 4: table.ctrl
+            vd(node_ty),          // 5: Node { table }
+            vd(ptr_node_ty),      // 6: &raw mut node
+            vd(ptr_raw_table_ty), // 7: &raw mut table
+        ];
+        let mut entry_ops = vec![
+            mk_op(
+                Some(1),
+                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            ),
+            direct_call(
+                Some(2),
+                9,
+                2,
+                sym_do_alloc,
+                Vec::new(),
+                CallSemantic::Ordinary,
+            ),
+            mk_op(
+                Some(3),
+                OpKind::Aggregate {
+                    ty: raw_table_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(1), ValueId(2)],
+                },
+            ),
+            mk_op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(3),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+            mk_op(
+                None,
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash: 2,
+                        },
+                        symbol: sym_dealloc,
+                    },
+                    args: vec![ValueId(4)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ];
+        let mut entry_cells: IndexVec<CellId, CellDef> = IndexVec::new();
+        let mut entry_extra_blocks: Vec<RBlock> = Vec::new();
+        let mut entry_term = RTerm::Return(None);
+        let mut entry_refs = BTreeSet::new();
+
+        match case {
+            Case::BoxDropPreInlineManagedDealloc | Case::BoxDropEvilMutatingCallee => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(5),
+                        OpKind::Aggregate {
+                            ty: node_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![ValueId(3)],
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(5)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    direct_call(
+                        None,
+                        2,
+                        7,
+                        sym_box_drop,
+                        vec![ValueId(6)],
+                        CallSemantic::Ordinary,
+                    ),
+                ]);
+            }
+            Case::TypedSwapDeadIntrinsicFallback => {
+                entry_refs.insert(JsName::new(
+                    "core$intrinsics$typed_swap_nonoverlapping$rt".to_owned(),
+                ));
+                entry_ops.extend([
+                    mk_op(
+                        Some(7),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(3)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_typed_swap_intr,
+                            types: vec![raw_table_ty],
+                            args: vec![ValueId(7), ValueId(7)],
+                            fallback: Some(rcgjs_object::jir::semantic::DirectItemRef {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 8,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: sym_core_typed_swap,
+                            }),
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ]);
+            }
+            Case::TypedSwapDirectCoreCall => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(7),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(3)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    direct_call(
+                        None,
+                        1,
+                        8,
+                        sym_core_typed_swap,
+                        vec![ValueId(7), ValueId(7)],
+                        CallSemantic::Ordinary,
+                    ),
+                ]);
+            }
+            Case::UserMutatingByteCast => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(7),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(3)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    direct_call(
+                        None,
+                        9,
+                        9,
+                        sym_user_cast,
+                        vec![ValueId(7)],
+                        CallSemantic::Ordinary,
+                    ),
+                ]);
+            }
+            Case::FieldViewCopyAndMemReplaceSwapOk
+            | Case::FieldViewSwapWithPoisonedCellFails
+            | Case::FieldViewSwapWithAddressEscapedCellFails => {
+                entry_cells.push(CellDef {
+                    ty: ptr_u8_ty,
+                    boxed: false,
+                    origin: OriginId(0),
+                });
+                // 8: &mut RawTableInner, 9: &mut table.ctrl, 10: Copy(9), 11: phi(&mut ctrl),
+                // 12: *mut *mut u8 (from phi), 13: const dangling ptr, 14: &raw mut cell,
+                // 15: loaded old ctrl from cell.
+                entry_vals.extend([
+                    vd(ref_mut_table_ty),  // 8
+                    vd(ref_mut_ptr_u8_ty), // 9
+                    vd(ref_mut_ptr_u8_ty), // 10
+                    vd(ref_mut_ptr_u8_ty), // 11 (block param)
+                    vd(ptr_ptr_u8_ty),     // 12
+                    vd(ptr_u8_ty),         // 13
+                    vd(ptr_ptr_u8_ty),     // 14
+                    vd(ptr_u8_ty),         // 15
+                ]);
+                let init_val = if matches!(case, Case::FieldViewSwapWithPoisonedCellFails) {
+                    ValueId(0) // untrusted external param
+                } else {
+                    ValueId(13) // dangling const
+                };
+                entry_ops.extend([
+                    mk_op(
+                        Some(8),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(9),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(8)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 1,
+                                    ty: ptr_u8_ty,
+                                },
+                            ],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(Some(10), OpKind::Copy(ValueId(9))),
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        Some(13),
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: init_val,
+                        },
+                    ),
+                    mk_op(
+                        Some(14),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                ]);
+                if matches!(case, Case::FieldViewSwapWithAddressEscapedCellFails) {
+                    entry_ops.push(direct_call(
+                        None,
+                        9,
+                        10,
+                        sym_opaque_mut,
+                        vec![ValueId(14)],
+                        CallSemantic::Ordinary,
+                    ));
+                }
+                entry_term = RTerm::Goto(BlockTarget::new(RBlockId(1), vec![ValueId(10)]));
+                entry_extra_blocks.push(RBlock {
+                    params: vec![ValueId(11)],
+                    plain_ops: vec![
+                        mk_op(
+                            Some(12),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(11),
+                                from: ref_mut_ptr_u8_ty,
+                                to: ptr_ptr_u8_ty,
+                            },
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::Intrinsic {
+                                name: sym_typed_swap_intr,
+                                types: vec![ptr_u8_ty],
+                                args: vec![ValueId(12), ValueId(14)],
+                                fallback: None,
+                                track_caller: CallerLocation::None,
+                            },
+                        ),
+                        mk_op(Some(15), OpKind::CellLoad(CellId(0))),
+                        mk_op(
+                            None,
+                            OpKind::Call {
+                                callee: RCallee::Foreign {
+                                    definition: DefinitionId {
+                                        crate_id: 3,
+                                        local_hash: 2,
+                                    },
+                                    symbol: sym_dealloc,
+                                },
+                                args: vec![ValueId(15)],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                });
+            }
+        }
+
+        let mut entry_fn = empty_func(1, entry_ops, entry_vals);
+        entry_fn.cells = entry_cells;
+        *entry_fn.params_mut() = vec![ValueId(0)];
+        entry_fn.blocks[RBlockId(0)].term = entry_term;
+        for blk in entry_extra_blocks {
+            entry_fn.blocks.push(blk);
+        }
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut entry_item = make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            BodySemantic::Ordinary,
+        );
+        entry_item.refs.extend(entry_refs);
+        table.insert(JsName::new("entry".to_owned()), entry_item);
+        funcs.insert(JsName::new("entry".to_owned()), Ok(entry_fn));
+
+        let mut insert_fn = |name: &str, crate_name: &str, dp: &str, sem: BodySemantic, f: Func| {
+            let mut item = make_item(
+                name,
+                dp,
+                ItemKind::Fn,
+                false,
+                AllocatorProvider::Default,
+                Some(interns.clone()),
+                sem,
+            );
+            item.crate_name = crate_name.to_owned();
+            let js = JsName::new(name.to_owned());
+            table.insert(js.clone(), item);
+            funcs.insert(js, Ok(f));
+        };
+        insert_fn(
+            "app$do_alloc$h2",
+            "app",
+            "app::do_alloc",
+            BodySemantic::Ordinary,
+            do_alloc_fn,
+        );
+        insert_fn(
+            "core$ptr$non_null$from_ptr",
+            "core",
+            "core::ptr::non_null::NonNull::<u8>::from",
+            BodySemantic::Ordinary,
+            nn_from_fn,
+        );
+        insert_fn(
+            "alloc$alloc$deallocate_managed",
+            "alloc",
+            "<alloc::alloc::Global as alloc::alloc::ManagedDealloc>::deallocate_managed",
+            BodySemantic::Ordinary,
+            dealloc_managed_fn,
+        );
+        insert_fn(
+            "alloc$alloc$rcgjs_typed_dealloc_raw",
+            "alloc",
+            "alloc::alloc::rcgjs_typed_dealloc_raw",
+            BodySemantic::Standard(StandardOperation::TypedDeallocRaw),
+            empty_func(5, Vec::new(), vec![vd(ptr_u8_ty)]),
+        );
+        insert_fn(
+            "user$evil_dealloc",
+            "app",
+            "app::evil_dealloc",
+            BodySemantic::Ordinary,
+            evil_dealloc_fn,
+        );
+        insert_fn(
+            "alloc$boxed$impl_10_drop$node",
+            "alloc",
+            "<alloc::boxed::Box<Node> as core::ops::drop::Drop>::drop",
+            BodySemantic::Ordinary,
+            box_drop_fn,
+        );
+        insert_fn(
+            "core$intrinsics$typed_swap_nonoverlapping$rt",
+            "core",
+            "core::intrinsics::typed_swap_nonoverlapping::<RawTableInner>",
+            BodySemantic::Ordinary,
+            core_typed_swap_fn,
+        );
+        insert_fn(
+            "user$evil_byte_cast",
+            "app",
+            "app::evil_byte_cast",
+            BodySemantic::Ordinary,
+            user_cast_fn,
+        );
+        insert_fn(
+            "user$opaque_mut_cell",
+            "app",
+            "app::opaque_mut_cell",
+            BodySemantic::Ordinary,
+            opaque_mut_fn,
+        );
+        for (aname, adp) in [
+            ("_RNvCs1_7___rustc12___rust_alloc", "__rustc::__rust_alloc"),
+            (
+                "_RNvCs1_7___rustc14___rust_dealloc",
+                "__rustc::__rust_dealloc",
+            ),
+        ] {
+            table.insert(
+                JsName::new(aname.to_owned()),
+                make_item(
+                    aname,
+                    adp,
+                    ItemKind::Alloc,
+                    false,
+                    AllocatorProvider::Default,
+                    None,
+                    BodySemantic::Ordinary,
+                ),
+            );
+        }
+
+        let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &speed_opts,
+            ByteViewPlan::RawByteDerefs,
+        )
+    };
+
+    for ok_case in [
+        Case::BoxDropPreInlineManagedDealloc,
+        Case::TypedSwapDeadIntrinsicFallback,
+        Case::TypedSwapDirectCoreCall,
+        Case::FieldViewCopyAndMemReplaceSwapOk,
+    ] {
+        let plan = run(ok_case);
+        assert!(
+            plan.typed_heap_enabled && !plan.non_rc_raw_alloc_reachable,
+            "Tier-A isolation must stay ON for {ok_case:?}, got {plan:?}"
+        );
+    }
+
+    for bad_case in [
+        Case::BoxDropEvilMutatingCallee,
+        Case::UserMutatingByteCast,
+        Case::FieldViewSwapWithPoisonedCellFails,
+        Case::FieldViewSwapWithAddressEscapedCellFails,
+    ] {
+        let plan = run(bad_case);
+        assert!(
+            !plan.typed_heap_enabled && plan.non_rc_raw_alloc_reachable,
+            "Tier-A isolation MUST fail closed for {bad_case:?}, got {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn direct_field_ref_typed_swap_keeps_container_unboxed_and_escaping_raw_still_boxes() {
+    #[derive(Clone, Copy, Debug)]
+    enum SwapCase {
+        InlinedRawViewSwapOnly,
+        InlinedCastSwapOnly,
+        MemSwapHelperCall,
+        SwapAndExposeAddrEscape,
+    }
+
+    let run = |case: SwapCase| -> (HeapPlan, DefinitionId) {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let ref_u8_ty = TypeId(3);
+        let ref_mut_u8_ty = TypeId(4);
+        let ptr_u8_ty = TypeId(5);
+        let mut_ptr_u8_ty = TypeId(6);
+        let node_ty = TypeId(7);
+        let ref_mut_node_ty = TypeId(8);
+        let unit_ty = TypeId(9);
+        let node_def = DefinitionId {
+            crate_id: 92,
+            local_hash: 2001,
+        };
+        let k_tag = interns.intern_str("tag");
+        let k_val = interns.intern_str("val");
+        let sym_obs = interns.intern_str("app$observe_u8_addr");
+        let sym_mem_swap = interns.intern_str("core$mem$swap_u8");
+        let sym_typed_swap = interns.intern_str("typed_swap_nonoverlapping");
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_ptr_desc(3, u8_ty, false, false));
+        interns.types.insert(make_ptr_desc(4, u8_ty, false, true));
+        interns.types.insert(make_ptr_desc(5, u8_ty, true, false));
+        interns.types.insert(make_ptr_desc(6, u8_ty, true, true));
+        interns.types.insert(make_desc(
+            7,
+            TypeKind::Adt {
+                def: node_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: k_tag,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_tag),
+                            ty: u8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_val),
+                            ty: usize_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns.types.insert(make_ptr_desc(8, node_ty, false, true));
+        interns
+            .types
+            .insert(make_desc(9, TypeKind::Tuple(Vec::new()), 0, false));
+
+        let vd = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        // Unrelated function observing `&u8 as *const u8 as usize`, so any unsafe `&mut node.tag`
+        // ref-to-raw escape marks `Node` boxed.
+        let mut obs_fn = empty_func(
+            20,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: ptr_u8_ty,
+                        to: usize_ty,
+                    },
+                ),
+            ],
+            vec![vd(ref_u8_ty), vd(ptr_u8_ty), vd(usize_ty)],
+        );
+        *obs_fn.params_mut() = vec![ValueId(0)];
+        obs_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(2)));
+
+        // `core::mem::swap(&mut u8, &mut u8)`: takes `RawView([Deref])` of both params and runs
+        // `typed_swap_nonoverlapping`.
+        let mut mem_swap_fn = empty_func(
+            21,
+            vec![
+                mk_op(
+                    Some(2),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(0)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(1)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                ),
+                mk_op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: sym_typed_swap,
+                        types: vec![u8_ty],
+                        args: vec![ValueId(2), ValueId(3)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                ),
+            ],
+            vec![
+                vd(ref_mut_u8_ty),
+                vd(ref_mut_u8_ty),
+                vd(mut_ptr_u8_ty),
+                vd(mut_ptr_u8_ty),
+            ],
+        );
+        *mem_swap_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+
+        // Entry params: v0: &mut Node, v1: &mut u8, v2: &u8
+        let mut entry_vals = vec![
+            vd(ref_mut_node_ty), // 0
+            vd(ref_mut_u8_ty),   // 1
+            vd(ref_u8_ty),       // 2
+            vd(usize_ty),        // 3: obs(v2)
+            vd(ref_mut_u8_ty),   // 4: &mut node.tag
+            vd(mut_ptr_u8_ty),   // 5: p_tag
+            vd(mut_ptr_u8_ty),   // 6: p_other
+            vd(usize_ty),        // 7: exposed addr (adversarial)
+        ];
+        let mut entry_ops = vec![
+            mk_op(
+                Some(3),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 92,
+                                local_hash: 20,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: sym_obs,
+                    },
+                    args: vec![ValueId(2)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+            mk_op(
+                Some(4),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u8_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            ),
+        ];
+
+        match case {
+            SwapCase::InlinedRawViewSwapOnly => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(5),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(4)),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(1)),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_typed_swap,
+                            types: vec![u8_ty],
+                            args: vec![ValueId(5), ValueId(6)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ]);
+            }
+            SwapCase::InlinedCastSwapOnly => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(5),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(4),
+                            from: ref_mut_u8_ty,
+                            to: mut_ptr_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: ref_mut_u8_ty,
+                            to: mut_ptr_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_typed_swap,
+                            types: vec![u8_ty],
+                            args: vec![ValueId(5), ValueId(6)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ]);
+            }
+            SwapCase::MemSwapHelperCall => {
+                entry_ops.push(mk_op(
+                    None,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 92,
+                                    local_hash: 21,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: sym_mem_swap,
+                        },
+                        args: vec![ValueId(4), ValueId(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+            SwapCase::SwapAndExposeAddrEscape => {
+                entry_ops.extend([
+                    mk_op(
+                        Some(5),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(4)),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(6),
+                        OpKind::RawView {
+                            root: Root::Value(ValueId(1)),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_typed_swap,
+                            types: vec![u8_ty],
+                            args: vec![ValueId(5), ValueId(6)],
+                            fallback: None,
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(7),
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: ValueId(5),
+                            from: mut_ptr_u8_ty,
+                            to: usize_ty,
+                        },
+                    ),
+                ]);
+            }
+        }
+        entry_vals.push(vd(unit_ty));
+        let mut entry_fn = empty_func(1, entry_ops, entry_vals);
+        *entry_fn.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        for (name, dp, root, f) in [
+            ("entry", "app::entry", true, entry_fn),
+            ("app$observe_u8_addr", "app::observe_u8_addr", false, obs_fn),
+            ("core$mem$swap_u8", "core::mem::swap", false, mem_swap_fn),
+        ] {
+            let js = JsName::new(name.to_owned());
+            table.insert(
+                js.clone(),
+                make_item(
+                    name,
+                    dp,
+                    ItemKind::Fn,
+                    root,
+                    AllocatorProvider::Default,
+                    Some(interns.clone()),
+                    BodySemantic::Ordinary,
+                ),
+            );
+            funcs.insert(js, Ok(f));
+        }
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let plan = analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+        );
+        (plan, node_def)
+    };
+
+    for ok_case in [
+        SwapCase::InlinedRawViewSwapOnly,
+        SwapCase::InlinedCastSwapOnly,
+        SwapCase::MemSwapHelperCall,
+    ] {
+        let (plan, node_def) = run(ok_case);
+        assert!(
+            !plan.boxed_defs.contains(&node_def),
+            "in-place typed_swap_nonoverlapping on direct field ({ok_case:?}) must keep Node unboxed: {plan:?}"
+        );
+    }
+
+    let (bad_plan, node_def) = run(SwapCase::SwapAndExposeAddrEscape);
+    assert!(
+        bad_plan.boxed_defs.contains(&node_def),
+        "raw field pointer escaping to addr exposure alongside swap MUST box Node: {bad_plan:?}"
+    );
 }

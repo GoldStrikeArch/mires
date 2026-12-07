@@ -6132,3 +6132,50 @@ fn marshal_recorder_two_phase_typestate_respects_reserved_names_and_empty_finish
         "{w2_js}"
     );
 }
+
+#[test]
+fn blk_registered_export_boundary_keeps_blk_register_for_box_and_vec() {
+    let mut tt = TestTypes::new();
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let box_u32 = tt.box_ty(u32_ty);
+    let vec_u32 = tt.vec(u32_ty, usize_ty, unit);
+
+    let blk_heap = HeapPlan {
+        typed_heap_enabled: false,
+        typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+        raw_alloc_reachable: true,
+        non_rc_raw_alloc_reachable: true,
+        ..HeapPlan::default()
+    };
+    assert!(blk_heap.has_typed_heap());
+    assert!(blk_heap.is_blk_registered_typed_heap());
+    assert!(!blk_heap.is_unregistered_typed_heap());
+
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &blk_heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let sig = Signature {
+        arguments: vec![box_u32, vec_u32],
+        result: unit,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    let wrapper = build_js_export_wrapper(&cx, "take_blk", "take_blk$rs", &sig, None)
+        .expect("Box + Vec wrapper");
+    let js = jsast::stmt_to_string(&wrapper);
+    assert!(
+        js.contains("__rt._register("),
+        "BlkRegistered export boundary must register Box/Vec buffers in _blocks:\n{js}"
+    );
+    assert!(
+        !js.contains("__rt.t_box_new_tracked("),
+        "BlkRegistered export boundary must not emit unregistered t_box_new_tracked:\n{js}"
+    );
+}

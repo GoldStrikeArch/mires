@@ -34,7 +34,7 @@ impl TempFileGuard {
     /// Disarm automatic cleanup and return the owned file path.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "standard RAII guard defuse helper")
+        expect(dead_code, reason = "standard RAII guard defuse helper")
     )]
     #[must_use]
     pub fn defuse(mut self) -> PathBuf {

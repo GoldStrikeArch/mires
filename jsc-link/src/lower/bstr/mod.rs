@@ -48,10 +48,6 @@ pub use fat_bodies::{
     build_fat_str_fast_op_body, build_fat_str_nstr_bridge_body, fat_slice_to_bstr,
     is_fat_str_bridged_nstr_op,
 };
-#[allow(
-    unused_imports,
-    reason = "re-exported for driver.rs integration with hoisted ASCII statics and fat-str roles"
-)]
 pub use opt::fat_str::{
     rewrite_bytes_str_to_bstr_of, rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes,
     FatStrFnRole, FatStrOptCtx,
@@ -213,7 +209,7 @@ impl ByteStrExpr {
 
     /// Borrows the underlying JS AST expression.
     #[inline]
-    #[allow(dead_code, reason = "symmetry accessor for representation carriers")]
+    #[expect(dead_code, reason = "symmetry accessor for representation carriers")]
     pub(crate) fn as_expr(&self) -> &Expr {
         &self.0
     }
@@ -288,7 +284,7 @@ impl FatStrSliceExpr {
 
     /// Borrows the underlying JS AST expression.
     #[inline]
-    #[allow(dead_code, reason = "symmetry accessor for representation carriers")]
+    #[expect(dead_code, reason = "symmetry accessor for representation carriers")]
     pub(crate) fn as_expr(&self) -> &Expr {
         &self.0
     }

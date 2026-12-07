@@ -829,10 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "self-contained MIR fixture covering positive, ZST, and fail-closed cases"
-    )]
     fn ptr_swap_nonoverlapping_inlines_for_authenticated_core_and_fails_closed_otherwise() {
         let mut interns = Interns::new();
         let swap_link = "core$ptr$swap_nonoverlapping$h0123456789abcdef";
@@ -1059,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end MIR fixture verifying mut-slice revswap and primitive slice::cmp"
     )]

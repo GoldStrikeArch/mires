@@ -302,9 +302,35 @@ impl InternsPool {
         Self::interns_from(&self.universes, meta)
     }
 
-    /// Removes and returns a finalized committed universe table (its indices are kept synced).
+    /// Removes and returns a finalized committed universe table, evicting any cache entries
+    /// keyed on the removed universe or its pooled `Interns` address so subsequent callers in the
+    /// same universe start cleanly without stale verification entries or ABA address reuse.
     pub(crate) fn finalize_universe(&mut self, uk: UniverseKey) -> Option<Interns> {
-        self.universes.remove(&uk)
+        let entry_key = self.universes.get(&uk).map(UniverseKey::of_interns);
+        let removed = self.universes.remove(&uk);
+        if removed.is_some() {
+            self.cross_univ_verified
+                .retain(|&(target_uk, source_uk, _), _| {
+                    target_uk != uk
+                        && source_uk != uk
+                        && entry_key.is_none_or(|ek| target_uk != ek && source_uk != ek)
+                });
+            if let Some(ek) = entry_key {
+                self.same_univ_cache
+                    .retain(|&(cache_uk, _), _| cache_uk != ek);
+            }
+        }
+        removed
+    }
+
+    /// Evicts cached cross-universe verification entries keyed on a temporary source `Interns`
+    /// address before that `Interns` is dropped (preventing glibc tcache address-reuse ABA).
+    pub(crate) fn evict_source_interns(&mut self, source: &Interns) {
+        let source_uk = UniverseKey::of_interns(source);
+        self.cross_univ_verified
+            .retain(|&(_, src_uk, _), _| src_uk != source_uk);
+        self.same_univ_cache
+            .retain(|&(cache_uk, _), _| cache_uk != source_uk);
     }
 
     /// Pre-validates a same-universe callee or pre-remaps a cross-universe callee's body,
@@ -419,73 +445,6 @@ impl InternsPool {
                 target.rollback(mark);
                 self.universes.insert(caller_uk, target);
                 Err(err)
-            }
-        }
-    }
-
-    /// Read-only import using a [`Self::pre_import_callee`] result, safe to call concurrently from
-    /// parallel wavefront workers holding `&InternsPool`.
-    pub(crate) fn import_with_preimported<'m>(
-        &self,
-        caller: &Metadata<'m>,
-        provider: &Metadata<'m>,
-        body: &Func,
-        call: OriginId,
-        preimported: Option<&Result<Option<PreImportedCallee>, InlineDecline>>,
-    ) -> Res<(Func, Metadata<'m>, bool)> {
-        let _scope = crate::profile::scope("inline.import");
-        match preimported {
-            Some(Err(err)) => Err(*err),
-            Some(Ok(Some(pre))) => {
-                if !caller.compatible(provider) {
-                    return Err(InlineDecline::ObjectIncompatible);
-                }
-                let mut body = pre.func.clone();
-                let origins = remap_origins_same_universe(
-                    caller.origins.as_deref(),
-                    pre.origins.as_ref(),
-                    &mut body,
-                    call,
-                )?;
-                let imported = Metadata {
-                    universe: caller.universe,
-                    interns: Cow::Borrowed(caller.universe),
-                    origins,
-                    header: caller.header,
-                    summary: caller.summary.clone(),
-                };
-                Ok((body, imported, true))
-            }
-            Some(Ok(None)) => {
-                if !caller.compatible(provider) {
-                    return Err(InlineDecline::ObjectIncompatible);
-                }
-                let mut body = body.clone();
-                let origins = remap_origins_same_universe(
-                    caller.origins.as_deref(),
-                    provider.origins.as_deref(),
-                    &mut body,
-                    call,
-                )?;
-                Ok((body, same_universe_metadata(caller, origins), false))
-            }
-            None => {
-                if !caller.compatible(provider) {
-                    return Err(InlineDecline::ObjectIncompatible);
-                }
-                let interns = self.interns_of(caller);
-                if !std::ptr::eq(interns, self.interns_of(provider)) {
-                    return Err(InlineDecline::MetadataUnavailable);
-                }
-                validate_same_universe(interns, body)?;
-                let mut body = body.clone();
-                let origins = remap_origins_same_universe(
-                    caller.origins.as_deref(),
-                    provider.origins.as_deref(),
-                    &mut body,
-                    call,
-                )?;
-                Ok((body, same_universe_metadata(caller, origins), false))
             }
         }
     }

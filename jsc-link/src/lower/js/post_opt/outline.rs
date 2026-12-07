@@ -1,19 +1,30 @@
-//! Giant `switch`-arm outlining for large dispatch functions (`ReleaseSpeed` / `OptimizerMode::On`).
+//! Giant `switch`-arm and large straight-line sequence outlining for `ReleaseSpeed` /
+//! `OptimizerMode::On`.
 //!
-//! Large Rust `match` dispatchers can accumulate hundreds of locals and multiple `try/catch`
-//! blocks across cold/heavy arms, inflating V8 Ignition bytecode frames and delaying TurboFan
-//! tier-up even for tiny hot arms. Outlining self-contained heavy or `try/catch`-bearing switch
-//! arms into module-level helpers (`hoisted_consts`) shrinks the dispatcher's frame and lets each
-//! arm tier up independently.
+//! 1. **Switch-arm outlining**: Large Rust `match` dispatchers can accumulate hundreds of locals
+//!    and multiple `try/catch` blocks across cold/heavy arms, inflating V8 Ignition bytecode
+//!    frames and delaying TurboFan tier-up even for tiny hot arms. Outlining self-contained heavy
+//!    or `try/catch`-bearing switch arms into module-level helpers (`hoisted_consts`) shrinks the
+//!    dispatcher's frame and lets each arm tier up independently.
+//! 2. **Straight-line sequence outlining**: V8 enforces a hard `--max-optimized-bytecode-size`
+//!    ceiling (~61 KB); any huge straight-line JS statement run (`> 24 KB`) can stall in Maglev
+//!    forever. Splitting maximal straight-line runs into ~14 KB chunks at minimum-liveness cuts
+//!    lets every chunk compile cleanly in TurboFan while keeping strictly signed `i32` live state
+//!    in a zero-allocation `Int32Array` (or function-local `Int32Array` when re-entrant/throwing).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArrowBody, AssignTarget, Expr, Stmt, Visit};
+use mires_jsast::jsast::{
+    self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit,
+};
 use rcgjs_object::item::JsName;
 
 use super::super::ast_util::{
-    collect_fn_locals, tally_ident_mentions, visit_local_writes_stmts, LocalWrite,
+    collect_fn_locals, tally_ident_mentions, visit_local_writes_stmts, FunctionSafetyScan,
+    LocalWrite,
 };
+use super::super::i64_pair::{HELPER_HI, HELPER_OVF, HELPER_RH, HELPER_RL};
+use super::coalesce::{coalesce_disjoint_locals_decl, CoalescePolicy};
 
 const MIN_PARENT_LOCALS: usize = 80;
 const MIN_SWITCH_CASES: usize = 4;
@@ -28,51 +39,60 @@ const MIN_LOOP_ARM_EXCLUSIVE_LOCALS: usize = 20;
 const MIN_CASES_FOR_TRY_OUTLINE: usize = 6;
 const MAX_OUTLINE_PARAMS: usize = 8;
 
-/// Outlines heavy or `try/catch`-bearing `switch` arms of a large function into module-level
-/// `const` arrow helpers stored in `hoisted_consts`.
+/// Compact JS byte size above which a contiguous straight-line statement run is outlined into
+/// chunks to stay well under V8's `--max-optimized-bytecode-size` TurboFan cliff.
+const STRAIGHT_LINE_TRIGGER_BYTES: usize = 24_000;
+/// Target compact JS byte size per outlined straight-line chunk.
+const STRAIGHT_LINE_TARGET_CHUNK_BYTES: usize = 14_000;
+const STRAIGHT_LINE_MIN_CHUNKS: usize = 2;
+const STRAIGHT_LINE_MAX_CHUNKS: usize = 16;
+const STRAIGHT_LINE_MAX_DIRECT_VAL_PARAMS: usize = 8;
+
+/// Outlines heavy or `try/catch`-bearing `switch` arms and huge (`> 24 KB`) straight-line
+/// statement runs of a function into module-level `const` arrow helpers stored in
+/// `hoisted_consts`.
 pub(crate) fn outline_large_switch_arms(
     decl: &mut Stmt,
     fn_name: &str,
     hoisted_consts: &mut BTreeMap<JsName, Expr>,
 ) {
-    let Stmt::FunctionDecl { params, body, .. } = decl else {
-        return;
-    };
-    let (local_names, uninit_locals) = collect_fn_locals(params, body);
-    if local_names.len() < MIN_PARENT_LOCALS {
-        return;
-    }
-
-    // Tally identifier mentions across the function body excluding the top-level `let ...;`
-    // declaration statement so declared-only variables have 0 mentions.
-    let mut fn_mentions: HashMap<String, usize> = HashMap::new();
-    for stmt in body.iter() {
-        if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
-            continue;
-        }
-        let m = tally_ident_mentions(std::slice::from_ref(stmt));
-        for (k, v) in m {
-            *fn_mentions.entry(k).or_insert(0) += v;
-        }
-    }
-
     let mut helper_idx = 0usize;
-    let mut removed_from_parent: HashSet<String> = HashSet::new();
-    let mut ctx = OutlineCtx {
-        fn_name,
-        local_names: &local_names,
-        uninit_locals: &uninit_locals,
-        fn_mentions: &fn_mentions,
-        helper_idx: &mut helper_idx,
-        hoisted_consts,
-        removed_from_parent: &mut removed_from_parent,
-    };
+    if let Stmt::FunctionDecl { params, body, .. } = decl {
+        let (local_names, uninit_locals) = collect_fn_locals(params, body);
+        if local_names.len() >= MIN_PARENT_LOCALS {
+            // Tally identifier mentions across the function body excluding the top-level `let ...;`
+            // declaration statement so declared-only variables have 0 mentions.
+            let mut fn_mentions: HashMap<String, usize> = HashMap::new();
+            for stmt in body.iter() {
+                if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
+                    continue;
+                }
+                let m = tally_ident_mentions(std::slice::from_ref(stmt));
+                for (k, v) in m {
+                    *fn_mentions.entry(k).or_insert(0) += v;
+                }
+            }
 
-    visit_blocks_for_switches(body, None, false, &mut ctx);
+            let mut removed_from_parent: HashSet<String> = HashSet::new();
+            let mut ctx = OutlineCtx {
+                fn_name,
+                local_names: &local_names,
+                uninit_locals: &uninit_locals,
+                fn_mentions: &fn_mentions,
+                helper_idx: &mut helper_idx,
+                hoisted_consts,
+                removed_from_parent: &mut removed_from_parent,
+            };
 
-    if !removed_from_parent.is_empty() {
-        strip_removed_locals_from_decls(body, &removed_from_parent);
+            visit_blocks_for_switches(body, None, false, &mut ctx);
+
+            if !removed_from_parent.is_empty() {
+                strip_removed_locals_from_decls(body, &removed_from_parent);
+            }
+        }
     }
+
+    outline_large_straight_line_runs(decl, fn_name, hoisted_consts);
 }
 
 struct OutlineCtx<'a> {
@@ -641,6 +661,1953 @@ fn outline_switch_cases(
     }
 }
 
+// =============================================================================================
+// General straight-line sequence outliner (V8 TurboFan bytecode-cliff mitigation)
+// =============================================================================================
+
+/// Fast zero-allocation lower-bound estimate of a statement slice's compact JS byte length, used
+/// to reject normal-sized functions before printing any statements.
+fn estimate_stmts_bytes(stmts: &[Stmt]) -> usize {
+    stmts.iter().map(estimate_stmt_bytes).sum()
+}
+
+fn estimate_stmt_bytes(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::ExprStmt(e) => estimate_expr_bytes(e) + 1,
+        Stmt::Return(Some(e)) => 7 + estimate_expr_bytes(e),
+        Stmt::Return(None) => 7,
+        Stmt::Throw(e) => 6 + estimate_expr_bytes(e),
+        Stmt::Let(n, Some(e)) => 5 + n.len() + estimate_expr_bytes(e),
+        Stmt::Let(n, None) => 5 + n.len(),
+        Stmt::Const(n, e) => 7 + n.len() + estimate_expr_bytes(e),
+        Stmt::Lets(decls) => {
+            4 + decls
+                .iter()
+                .map(|(n, init)| {
+                    n.len() + 1 + init.as_ref().map_or(0, |e| 1 + estimate_expr_bytes(e))
+                })
+                .sum::<usize>()
+        }
+        Stmt::Block(b) => 2 + estimate_stmts_bytes(b),
+        Stmt::If(c, tb, eb) => {
+            5 + estimate_expr_bytes(c)
+                + estimate_stmts_bytes(tb)
+                + eb.as_ref().map_or(0, |e| 6 + estimate_stmts_bytes(e))
+        }
+        Stmt::While(c, b) => 8 + estimate_expr_bytes(c) + estimate_stmts_bytes(b),
+        Stmt::LoopForever(b) => 8 + estimate_stmts_bytes(b),
+        Stmt::Labeled(l, inner) => l.len() + 1 + estimate_stmt_bytes(inner),
+        Stmt::Switch(d, cases) => {
+            10 + estimate_expr_bytes(d)
+                + cases
+                    .iter()
+                    .map(|c| {
+                        8 + c.tests().map(estimate_expr_bytes).sum::<usize>()
+                            + estimate_stmts_bytes(c.body())
+                    })
+                    .sum::<usize>()
+        }
+        Stmt::TryCatch {
+            body,
+            binding,
+            handler,
+        } => 14 + binding.len() + estimate_stmts_bytes(body) + estimate_stmts_bytes(handler),
+        Stmt::Break(l) => 6 + l.as_ref().map_or(0, String::len),
+        Stmt::Continue(l) => 9 + l.as_ref().map_or(0, String::len),
+        Stmt::FunctionDecl { name, params, body } => {
+            12 + name.len()
+                + params.iter().map(|p| p.len() + 1).sum::<usize>()
+                + estimate_stmts_bytes(body)
+        }
+        Stmt::Raw(s) => s.len(),
+        Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Loc(_) => 0,
+    }
+}
+
+fn estimate_assign_target_bytes(target: &AssignTarget) -> usize {
+    match target {
+        AssignTarget::Ident(n) => n.len(),
+        AssignTarget::Member(o, p) => estimate_expr_bytes(o) + 1 + p.len(),
+        AssignTarget::Index(o, i) => estimate_expr_bytes(o) + 2 + estimate_expr_bytes(i),
+    }
+}
+
+fn estimate_expr_bytes(expr: &Expr) -> usize {
+    match expr {
+        Expr::Ident(n) => n.len(),
+        Expr::Num(_) => 1,
+        Expr::RawNum(s) | Expr::Raw(s) => s.len(),
+        Expr::BigInt(s) => s.len() + 1,
+        Expr::Str(s) => s.len() + 2,
+        Expr::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Expr::Null => 4,
+        Expr::Undefined => 6,
+        Expr::Unary(_, e) => 1 + estimate_expr_bytes(e),
+        Expr::Binary(_, l, r) => 1 + estimate_expr_bytes(l) + estimate_expr_bytes(r),
+        Expr::Assign(l, r) => 1 + estimate_assign_target_bytes(l) + estimate_expr_bytes(r),
+        Expr::CompoundAssign(_, l, r) => {
+            2 + estimate_assign_target_bytes(l) + estimate_expr_bytes(r)
+        }
+        Expr::Cond(c, t, e) => {
+            2 + estimate_expr_bytes(c) + estimate_expr_bytes(t) + estimate_expr_bytes(e)
+        }
+        Expr::Member(o, p) => estimate_expr_bytes(o) + 1 + p.len(),
+        Expr::Index(o, i) => estimate_expr_bytes(o) + 2 + estimate_expr_bytes(i),
+        Expr::Call(c, args) => {
+            2 + estimate_expr_bytes(c)
+                + args
+                    .iter()
+                    .map(|a| estimate_expr_bytes(a.expr()) + 1)
+                    .sum::<usize>()
+        }
+        Expr::New(c, args) => {
+            6 + estimate_expr_bytes(c)
+                + args
+                    .iter()
+                    .map(|a| estimate_expr_bytes(a.expr()) + 1)
+                    .sum::<usize>()
+        }
+        Expr::Array(items) => {
+            2 + items
+                .iter()
+                .map(|a| estimate_expr_bytes(a.expr()) + 1)
+                .sum::<usize>()
+        }
+        Expr::Object(entries) => {
+            2 + entries
+                .iter()
+                .map(|(k, v)| k.len() + 2 + estimate_expr_bytes(v))
+                .sum::<usize>()
+        }
+        Expr::Seq(items) => items.iter().map(|e| estimate_expr_bytes(e) + 1).sum(),
+        Expr::Arrow(params, body) => {
+            4 + params.iter().map(|p| p.len() + 1).sum::<usize>()
+                + match body {
+                    ArrowBody::Expr(e) => estimate_expr_bytes(e),
+                    ArrowBody::Block(b) => estimate_stmts_bytes(b),
+                }
+        }
+    }
+}
+
+fn is_scratch_global_name(name: &str) -> bool {
+    matches!(name, HELPER_HI | HELPER_OVF | HELPER_RL | HELPER_RH)
+        || name
+            .strip_prefix("$r")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_i64_helper_callee(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(id) if id.starts_with("$__mires_i64_") || id.starts_with("$__mires_u64_"))
+}
+
+/// Backward liveness step over one expression for any tracked identifier set `tracked`.
+fn walk_expr_live_backward(
+    expr: &Expr,
+    live: &mut HashSet<String>,
+    tracked: &HashSet<String>,
+    track_i64_calls: bool,
+) {
+    match expr {
+        Expr::Ident(n) => {
+            if tracked.contains(n) {
+                live.insert(n.clone());
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            if let AssignTarget::Ident(n) = lhs {
+                live.remove(n);
+                walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
+            } else {
+                walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
+                walk_assign_target_live_backward(lhs, live, tracked, track_i64_calls);
+            }
+        }
+        Expr::CompoundAssign(_, lhs, rhs) => {
+            if let AssignTarget::Ident(n) = lhs {
+                walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
+                if tracked.contains(n) {
+                    live.insert(n.clone());
+                }
+            } else {
+                walk_expr_live_backward(rhs, live, tracked, track_i64_calls);
+                walk_assign_target_live_backward(lhs, live, tracked, track_i64_calls);
+            }
+        }
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => {
+            let mut r_live = live.clone();
+            walk_expr_live_backward(r, &mut r_live, tracked, track_i64_calls);
+            live.extend(r_live);
+            walk_expr_live_backward(l, live, tracked, track_i64_calls);
+        }
+        Expr::Cond(c, t, e) => {
+            let mut t_live = live.clone();
+            walk_expr_live_backward(t, &mut t_live, tracked, track_i64_calls);
+            let mut e_live = live.clone();
+            walk_expr_live_backward(e, &mut e_live, tracked, track_i64_calls);
+            *live = t_live;
+            live.extend(e_live);
+            walk_expr_live_backward(c, live, tracked, track_i64_calls);
+        }
+        Expr::Binary(_, l, r) => {
+            walk_expr_live_backward(r, live, tracked, track_i64_calls);
+            walk_expr_live_backward(l, live, tracked, track_i64_calls);
+        }
+        Expr::Index(o, i) => {
+            walk_expr_live_backward(i, live, tracked, track_i64_calls);
+            walk_expr_live_backward(o, live, tracked, track_i64_calls);
+        }
+        Expr::Member(o, _) | Expr::Unary(_, o) => {
+            walk_expr_live_backward(o, live, tracked, track_i64_calls);
+        }
+        Expr::Call(c, args) => {
+            if track_i64_calls && is_i64_helper_callee(c) {
+                live.remove(HELPER_HI);
+                live.remove(HELPER_OVF);
+                live.remove(HELPER_RL);
+                live.remove(HELPER_RH);
+            }
+            for a in args.iter().rev() {
+                walk_expr_live_backward(a.expr(), live, tracked, track_i64_calls);
+            }
+            walk_expr_live_backward(c, live, tracked, track_i64_calls);
+        }
+        Expr::New(c, args) => {
+            for a in args.iter().rev() {
+                walk_expr_live_backward(a.expr(), live, tracked, track_i64_calls);
+            }
+            walk_expr_live_backward(c, live, tracked, track_i64_calls);
+        }
+        Expr::Object(entries) => {
+            for (_, v) in entries.iter().rev() {
+                walk_expr_live_backward(v, live, tracked, track_i64_calls);
+            }
+        }
+        Expr::Array(items) => {
+            for a in items.iter().rev() {
+                walk_expr_live_backward(a.expr(), live, tracked, track_i64_calls);
+            }
+        }
+        Expr::Seq(items) => {
+            for e in items.iter().rev() {
+                walk_expr_live_backward(e, live, tracked, track_i64_calls);
+            }
+        }
+        Expr::Arrow(..)
+        | Expr::Raw(_)
+        | Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null => {}
+    }
+}
+
+fn walk_assign_target_live_backward(
+    target: &AssignTarget,
+    live: &mut HashSet<String>,
+    tracked: &HashSet<String>,
+    track_i64_calls: bool,
+) {
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member(o, _) => walk_expr_live_backward(o, live, tracked, track_i64_calls),
+        AssignTarget::Index(o, i) => {
+            walk_expr_live_backward(i, live, tracked, track_i64_calls);
+            walk_expr_live_backward(o, live, tracked, track_i64_calls);
+        }
+    }
+}
+
+/// Conservative sound backward liveness over a statement list (handles branches, loops, switches,
+/// labeled blocks, and `try/catch`).
+fn walk_stmts_live_backward(
+    stmts: &[Stmt],
+    mut live: HashSet<String>,
+    tracked: &HashSet<String>,
+    track_i64_calls: bool,
+) -> HashSet<String> {
+    for stmt in stmts.iter().rev() {
+        live = walk_stmt_live_backward(stmt, live, tracked, track_i64_calls);
+    }
+    live
+}
+
+fn walk_stmt_live_backward(
+    stmt: &Stmt,
+    mut live: HashSet<String>,
+    tracked: &HashSet<String>,
+    track_i64_calls: bool,
+) -> HashSet<String> {
+    match stmt {
+        Stmt::ExprStmt(e) => {
+            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
+            live
+        }
+        Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
+            live.remove(n);
+            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
+            live
+        }
+        Stmt::Lets(decls) => {
+            for (n, init) in decls.iter().rev() {
+                if let Some(e) = init {
+                    live.remove(n);
+                    walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
+                }
+            }
+            live
+        }
+        Stmt::Return(opt) => {
+            let mut out = HashSet::new();
+            if let Some(e) = opt {
+                walk_expr_live_backward(e, &mut out, tracked, track_i64_calls);
+            }
+            // Flat-ABI return spills (`$r1..$rN`) are implicitly read by the caller on `return`.
+            if track_i64_calls {
+                for g in tracked {
+                    if g.starts_with("$r") {
+                        out.insert(g.clone());
+                    }
+                }
+            }
+            out
+        }
+        Stmt::Throw(e) => {
+            walk_expr_live_backward(e, &mut live, tracked, track_i64_calls);
+            live
+        }
+        Stmt::Block(b) => walk_stmts_live_backward(b, live, tracked, track_i64_calls),
+        Stmt::If(c, tb, eb) => {
+            let mut merged = walk_stmts_live_backward(tb, live.clone(), tracked, track_i64_calls);
+            let else_in = match eb {
+                Some(e) => walk_stmts_live_backward(e, live, tracked, track_i64_calls),
+                None => live,
+            };
+            merged.extend(else_in);
+            walk_expr_live_backward(c, &mut merged, tracked, track_i64_calls);
+            merged
+        }
+        Stmt::Labeled(_, inner) => {
+            let mut out = walk_stmt_live_backward(inner, live.clone(), tracked, track_i64_calls);
+            // Any labeled `break` may jump directly to after the labeled statement.
+            out.extend(live);
+            out
+        }
+        Stmt::While(c, b) => compute_loop_live_in(Some(c), b, &live, tracked, track_i64_calls),
+        Stmt::LoopForever(b) => compute_loop_live_in(None, b, &live, tracked, track_i64_calls),
+        Stmt::Switch(d, cases) => {
+            let mut dispatch = live.clone();
+            let mut fallthrough = live.clone();
+            for c in cases.iter().rev() {
+                // Conservatively include `live` so unlabeled `break;` exits stay live.
+                fallthrough.extend(live.iter().cloned());
+                let case_in =
+                    walk_stmts_live_backward(c.body(), fallthrough, tracked, track_i64_calls);
+                fallthrough = case_in.clone();
+                dispatch.extend(case_in);
+                if let jsast::SwitchCase::Cases { first, rest, .. } = c {
+                    for t in rest.iter().rev() {
+                        walk_expr_live_backward(t, &mut dispatch, tracked, track_i64_calls);
+                    }
+                    walk_expr_live_backward(first, &mut dispatch, tracked, track_i64_calls);
+                }
+            }
+            walk_expr_live_backward(d, &mut dispatch, tracked, track_i64_calls);
+            dispatch
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            let handler_in =
+                walk_stmts_live_backward(handler, live.clone(), tracked, track_i64_calls);
+            live.extend(handler_in.iter().cloned());
+            let mut body_in = walk_stmts_live_backward(body, live, tracked, track_i64_calls);
+            body_in.extend(handler_in);
+            body_in
+        }
+        Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Let(_, None)
+        | Stmt::FunctionDecl { .. }
+        | Stmt::Import { .. }
+        | Stmt::Comment(_)
+        | Stmt::Loc(_)
+        | Stmt::Raw(_) => live,
+    }
+}
+
+fn compute_loop_live_in(
+    cond: Option<&Expr>,
+    body: &[Stmt],
+    live_after: &HashSet<String>,
+    tracked: &HashSet<String>,
+    track_i64_calls: bool,
+) -> HashSet<String> {
+    let mut head = live_after.clone();
+    if let Some(c) = cond {
+        walk_expr_live_backward(c, &mut head, tracked, track_i64_calls);
+    }
+    for _ in 0..16 {
+        let mut iter_out = head.clone();
+        iter_out.extend(live_after.iter().cloned());
+        let mut next = walk_stmts_live_backward(body, iter_out, tracked, track_i64_calls);
+        next.extend(live_after.iter().cloned());
+        if let Some(c) = cond {
+            walk_expr_live_backward(c, &mut next, tracked, track_i64_calls);
+        }
+        let prev_len = head.len();
+        head.extend(next);
+        if head.len() == prev_len {
+            return head;
+        }
+    }
+    // Non-converged fallback: conservatively mark every tracked variable mentioned in the loop live.
+    for (k, _) in tally_ident_mentions(body) {
+        if tracked.contains(&k) {
+            head.insert(k);
+        }
+    }
+    head
+}
+
+#[derive(Clone, Copy)]
+struct BuiltinShadowing {
+    math: bool,
+    bigint: bool,
+    number: bool,
+}
+
+impl BuiltinShadowing {
+    fn from_locals(local_names: &HashSet<String>) -> Self {
+        Self {
+            math: local_names.contains("Math"),
+            bigint: local_names.contains("BigInt"),
+            number: local_names.contains("Number"),
+        }
+    }
+}
+
+fn exact_nonneg_u32(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Num(n) if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 => {
+            Some(*n as u32)
+        }
+        _ => None,
+    }
+}
+
+fn match_bigint_as_n(expr: &Expr) -> Option<(bool, u32, &Expr)> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    let [ArgOrElem::Value(bits_arg), ArgOrElem::Value(val_arg)] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Member(obj, prop) = callee.as_ref() else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt") {
+        return None;
+    }
+    let signed = match prop.as_str() {
+        "asIntN" => true,
+        "asUintN" => false,
+        _ => return None,
+    };
+    let bits = exact_nonneg_u32(bits_arg)?;
+    (1..=64).contains(&bits).then_some((signed, bits, val_arg))
+}
+
+fn match_number_bigint_as_n(expr: &Expr) -> Option<(bool, u32, &Expr)> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    if !matches!(callee.as_ref(), Expr::Ident(id) if id == "Number") {
+        return None;
+    }
+    let [ArgOrElem::Value(inner)] = args.as_slice() else {
+        return None;
+    };
+    match_bigint_as_n(inner)
+}
+
+fn is_pure_math_builtin_call(callee: &Expr, args: &[ArgOrElem]) -> bool {
+    let Expr::Member(obj, prop) = callee else {
+        return false;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
+        return false;
+    }
+    if !args.iter().all(|a| matches!(a, ArgOrElem::Value(_))) {
+        return false;
+    }
+    match prop.as_str() {
+        "imul" => args.len() == 2,
+        "clz32" | "abs" | "trunc" | "floor" | "ceil" | "sqrt" => args.len() == 1,
+        "min" | "max" => !args.is_empty(),
+        _ => false,
+    }
+}
+
+/// True iff `expr` is guaranteed not to evaluate to a `BigInt` (so bitwise/shift ops combining it
+/// with any operand can only produce a signed 32-bit integer or throw, never a `BigInt`).
+fn is_guaranteed_non_bigint_expr(expr: &Expr, shadow: BuiltinShadowing) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::Bool(_)
+        | Expr::Str(_)
+        | Expr::Null
+        | Expr::Undefined => true,
+        Expr::Binary(
+            BinOp::UShr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(
+            BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem,
+            l,
+            r,
+        ) => is_guaranteed_non_bigint_expr(l, shadow) || is_guaranteed_non_bigint_expr(r, shadow),
+        Expr::Unary(UnOp::Not, _) => true,
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => {
+            is_guaranteed_non_bigint_expr(inner, shadow)
+        }
+        Expr::Cond(_, t, e) => {
+            is_guaranteed_non_bigint_expr(t, shadow) && is_guaranteed_non_bigint_expr(e, shadow)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|last| is_guaranteed_non_bigint_expr(last, shadow)),
+        Expr::Call(callee, args) => {
+            (!shadow.number && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number"))
+                || (!shadow.math && is_pure_math_builtin_call(callee, args))
+        }
+        _ => false,
+    }
+}
+
+/// True iff `expr` is guaranteed to evaluate to an exact integer Number (`i32`/`u32`/safe int)
+/// or `BigInt` (so `BigInt(expr)` can never invoke `valueOf` or throw `RangeError`/`SyntaxError`).
+fn is_proven_integer_or_bigint_arg(
+    expr: &Expr,
+    shadow: BuiltinShadowing,
+    strict_i32_vars: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::BigInt(_) => true,
+        Expr::Num(n) => n.is_finite() && n.fract() == 0.0,
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::BigInt(_) => true,
+            Expr::Num(n) => n.is_finite() && n.fract() == 0.0,
+            _ => false,
+        },
+        Expr::Unary(UnOp::BitNot, _) => true,
+        Expr::Binary(
+            BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Ident(id) => strict_i32_vars.contains(id),
+        Expr::Cond(_, t, e) => {
+            is_proven_integer_or_bigint_arg(t, shadow, strict_i32_vars)
+                && is_proven_integer_or_bigint_arg(e, shadow, strict_i32_vars)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|last| is_proven_integer_or_bigint_arg(last, shadow, strict_i32_vars)),
+        Expr::Call(callee, args) => {
+            (!shadow.bigint && match_bigint_as_n(expr).is_some())
+                || (!shadow.number
+                    && !shadow.bigint
+                    && match_number_bigint_as_n(expr).is_some_and(|(_, bits, _)| bits <= 53))
+                || (!shadow.math
+                    && matches!(
+                        callee.as_ref(),
+                        Expr::Member(obj, prop)
+                            if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
+                                && ((prop == "imul"
+                                    && matches!(
+                                        args.as_slice(),
+                                        [ArgOrElem::Value(_), ArgOrElem::Value(_)]
+                                    ))
+                                    || (prop == "clz32"
+                                        && matches!(args.as_slice(), [ArgOrElem::Value(_)])))
+                    ))
+        }
+        _ => false,
+    }
+}
+
+/// True iff `expr` is guaranteed to evaluate to a JS primitive (`Number`/`BigInt`/`Boolean`),
+/// never an object that could trigger user `valueOf`/`Symbol.toPrimitive` callbacks in `Number(expr)`.
+fn is_proven_primitive_num_or_bigint(
+    expr: &Expr,
+    shadow: BuiltinShadowing,
+    strict_i32_vars: &HashSet<String>,
+) -> bool {
+    if is_proven_integer_or_bigint_arg(expr, shadow, strict_i32_vars) {
+        return true;
+    }
+    match expr {
+        Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) => true,
+        Expr::Unary(UnOp::Neg | UnOp::Not, _) => true,
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge,
+            _,
+            _,
+        ) => true,
+        Expr::Cond(_, t, e) => {
+            is_proven_primitive_num_or_bigint(t, shadow, strict_i32_vars)
+                && is_proven_primitive_num_or_bigint(e, shadow, strict_i32_vars)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|last| is_proven_primitive_num_or_bigint(last, shadow, strict_i32_vars)),
+        Expr::Call(callee, args) => {
+            (!shadow.math && is_pure_math_builtin_call(callee, args))
+                || (!shadow.bigint
+                    && matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
+                    && matches!(
+                        args.as_slice(),
+                        [ArgOrElem::Value(arg)]
+                            if is_proven_integer_or_bigint_arg(arg, shadow, strict_i32_vars)
+                    ))
+                || (!shadow.number
+                    && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number")
+                    && matches!(
+                        args.as_slice(),
+                        [ArgOrElem::Value(arg)]
+                            if (!shadow.bigint && match_bigint_as_n(arg).is_some())
+                                || is_proven_primitive_num_or_bigint(arg, shadow, strict_i32_vars)
+                    ))
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the set of local identifiers that must themselves be strictly signed `i32` for `expr`
+/// to be strictly signed 32-bit `[-2^31, 2^31 - 1]` (never `-0.0`, `NaN`, `undefined`, `BigInt`,
+/// or unsigned `u32 >= 2^31`). Returns `false` if `expr` is not provably signed `i32`.
+fn collect_strict_i32_deps(expr: &Expr, shadow: BuiltinShadowing, deps: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Num(n) => {
+            n.is_finite()
+                && n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && (-2147483648.0..=2147483647.0).contains(n)
+        }
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::Num(n) => {
+                let v = -*n;
+                v.is_finite()
+                    && v.fract() == 0.0
+                    && *n != 0.0
+                    && (-2147483648.0..=2147483647.0).contains(&v)
+            }
+            _ => false,
+        },
+        Expr::Unary(UnOp::BitNot, inner) => {
+            if is_guaranteed_non_bigint_expr(inner, shadow) {
+                true
+            } else {
+                collect_strict_i32_deps(inner, shadow, deps)
+            }
+        }
+        Expr::Binary(
+            BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr,
+            l,
+            r,
+        ) => {
+            if is_guaranteed_non_bigint_expr(l, shadow) || is_guaranteed_non_bigint_expr(r, shadow)
+            {
+                return true;
+            }
+            let mut l_deps = Vec::new();
+            if collect_strict_i32_deps(l, shadow, &mut l_deps) {
+                deps.extend(l_deps);
+                return true;
+            }
+            let mut r_deps = Vec::new();
+            if collect_strict_i32_deps(r, shadow, &mut r_deps) {
+                deps.extend(r_deps);
+                return true;
+            }
+            false
+        }
+        Expr::Binary(BinOp::UShr, _, r) => {
+            exact_nonneg_u32(r).is_some_and(|shift| (1..=31).contains(&shift))
+        }
+        Expr::Call(callee, args) => {
+            if !shadow.number
+                && !shadow.bigint
+                && match_number_bigint_as_n(expr).is_some_and(|(signed, bits, _)| {
+                    (signed && (1..=32).contains(&bits)) || (!signed && (1..=31).contains(&bits))
+                })
+            {
+                return true;
+            }
+            if !shadow.math {
+                if let Expr::Member(obj, prop) = callee.as_ref() {
+                    if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
+                        return (prop == "imul"
+                            && matches!(
+                                args.as_slice(),
+                                [ArgOrElem::Value(_), ArgOrElem::Value(_)]
+                            ))
+                            || (prop == "clz32"
+                                && matches!(args.as_slice(), [ArgOrElem::Value(_)]));
+                    }
+                }
+            }
+            false
+        }
+        Expr::Ident(id) => {
+            deps.push(id.clone());
+            true
+        }
+        Expr::Cond(_, t, e) => {
+            collect_strict_i32_deps(t, shadow, deps) && collect_strict_i32_deps(e, shadow, deps)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|last| collect_strict_i32_deps(last, shadow, deps)),
+        _ => false,
+    }
+}
+
+/// Computes the set of non-parameter, non-const, non-entry-live locals in `body` whose EVERY
+/// assignment produces a strictly signed 32-bit integer in `[-2^31, 2^31 - 1]`.
+fn collect_strict_signed_i32_vars(
+    params: &[String],
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+    const_locals: &HashSet<String>,
+    disqualified_locals: &HashSet<String>,
+) -> HashSet<String> {
+    let shadow = BuiltinShadowing::from_locals(local_names);
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    let live_at_entry = walk_stmts_live_backward(body, HashSet::new(), local_names, false);
+
+    let mut has_write: HashSet<String> = HashSet::new();
+    let mut deps_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bad: HashSet<String> = HashSet::new();
+    let scan = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !local_names.contains(name) {
+            return;
+        }
+        if ctx.scope.in_closure() {
+            if ctx.scope.targets_outer() {
+                bad.insert(name.to_owned());
+            }
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit => {}
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) => {
+                has_write.insert(name.to_owned());
+                let mut rhs_deps = Vec::new();
+                if collect_strict_i32_deps(rhs, shadow, &mut rhs_deps) {
+                    if !rhs_deps.is_empty() {
+                        deps_of.entry(name.to_owned()).or_default().extend(rhs_deps);
+                    }
+                } else {
+                    bad.insert(name.to_owned());
+                }
+            }
+            LocalWrite::ConstInit(_)
+            | LocalWrite::CompoundAssign
+            | LocalWrite::CatchBinding
+            | LocalWrite::FunctionDecl => {
+                bad.insert(name.to_owned());
+            }
+        }
+    });
+    if scan.has_raw {
+        return HashSet::new();
+    }
+
+    let mut i32_vars: HashSet<String> = has_write
+        .into_iter()
+        .filter(|n| {
+            !param_set.contains(n.as_str())
+                && !const_locals.contains(n)
+                && !disqualified_locals.contains(n)
+                && !bad.contains(n)
+                && !live_at_entry.contains(n)
+        })
+        .collect();
+
+    loop {
+        let before = i32_vars.len();
+        let snapshot = i32_vars.clone();
+        i32_vars.retain(|n| {
+            deps_of
+                .get(n)
+                .is_none_or(|deps| deps.iter().all(|d| snapshot.contains(d)))
+        });
+        if i32_vars.len() == before {
+            break;
+        }
+    }
+    i32_vars
+}
+
+/// Refines whole-function `strict_i32_vars` for one straight-line `run`: any non-live-in local
+/// (dead entering `run`, e.g. a loop counter coalesced with an `i32` temp inside `run`) whose
+/// every write inside `run` produces a strictly signed `i32` is also safe for `Int32Array`
+/// transport across `run`'s cuts.
+fn compute_run_strict_i32_vars(
+    run: &[Stmt],
+    live_in_run: &HashSet<String>,
+    ctx: &StraightLineCtx<'_>,
+) -> HashSet<String> {
+    let shadow = BuiltinShadowing::from_locals(ctx.local_names);
+    let mut has_write: HashSet<String> = HashSet::new();
+    let mut deps_of: HashMap<String, Vec<String>> = HashMap::new();
+    let mut bad: HashSet<String> = HashSet::new();
+    let scan = visit_local_writes_stmts(run, |name, kind, wctx| {
+        if !ctx.local_names.contains(name) {
+            return;
+        }
+        if wctx.scope.in_closure() {
+            if wctx.scope.targets_outer() {
+                bad.insert(name.to_owned());
+            }
+            return;
+        }
+        match kind {
+            LocalWrite::LetUninit => {}
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) => {
+                has_write.insert(name.to_owned());
+                let mut rhs_deps = Vec::new();
+                if collect_strict_i32_deps(rhs, shadow, &mut rhs_deps) {
+                    if !rhs_deps.is_empty() {
+                        deps_of.entry(name.to_owned()).or_default().extend(rhs_deps);
+                    }
+                } else {
+                    bad.insert(name.to_owned());
+                }
+            }
+            LocalWrite::ConstInit(_)
+            | LocalWrite::CompoundAssign
+            | LocalWrite::CatchBinding
+            | LocalWrite::FunctionDecl => {
+                bad.insert(name.to_owned());
+            }
+        }
+    });
+    if scan.has_raw {
+        return ctx.strict_i32_vars.clone();
+    }
+
+    let mut i32_vars: HashSet<String> = ctx.strict_i32_vars.clone();
+    for n in has_write {
+        if !live_in_run.contains(&n)
+            && !ctx.param_names.contains(&n)
+            && !ctx.const_locals.contains(&n)
+            && !ctx.disqualified_locals.contains(&n)
+            && !bad.contains(&n)
+        {
+            i32_vars.insert(n);
+        }
+    }
+
+    loop {
+        let before = i32_vars.len();
+        let snapshot = i32_vars.clone();
+        i32_vars.retain(|n| {
+            ctx.strict_i32_vars.contains(n)
+                || deps_of
+                    .get(n)
+                    .is_none_or(|deps| deps.iter().all(|d| snapshot.contains(d)))
+        });
+        if i32_vars.len() == before {
+            break;
+        }
+    }
+    i32_vars
+}
+
+/// Returns `true` iff `stmt` is eligible for inclusion in a straight-line outlined run (purely
+/// sequential expression/comment/loc statement with no control-flow exits, declarations, raw JS,
+/// nested closures, `this`/`arguments`, or disqualified locals).
+fn is_straight_line_stmt(stmt: &Stmt, disqualified_locals: &HashSet<String>) -> bool {
+    let Stmt::ExprStmt(expr) = stmt else {
+        return matches!(stmt, Stmt::Comment(_) | Stmt::Loc(_));
+    };
+    struct Check<'a> {
+        disqualified: &'a HashSet<String>,
+        bad: bool,
+    }
+    impl Visit for Check<'_> {
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            if self.bad {
+                return;
+            }
+            if let AssignTarget::Ident(id) = target {
+                if id == "this" || id == "arguments" || self.disqualified.contains(id) {
+                    self.bad = true;
+                    return;
+                }
+            }
+            jsast::walk_assign_target(self, target);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.bad {
+                return;
+            }
+            match expr {
+                Expr::Raw(_) | Expr::Arrow(..) => {
+                    self.bad = true;
+                }
+                Expr::Ident(id)
+                    if id == "this" || id == "arguments" || self.disqualified.contains(id) =>
+                {
+                    self.bad = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Check {
+        disqualified: disqualified_locals,
+        bad: false,
+    };
+    c.visit_expr(expr);
+    !c.bad
+}
+
+/// Returns `true` iff any statement in `stmts` can invoke arbitrary user JS functions, construct
+/// objects, or throw exceptions. Pure JS primitive builtins (`Math.{imul,clz32,abs,min,max,trunc,
+/// floor,ceil,sqrt}`, `BigInt.{asIntN,asUintN}`, `Number(...)`, and `BigInt(...)` on proven
+/// primitive/numeric operands when unshadowed) are non-reentrant and allow module-level scratch
+/// hoisting.
+fn run_may_call_or_throw(
+    stmts: &[Stmt],
+    local_names: &HashSet<String>,
+    strict_i32_vars: &HashSet<String>,
+) -> bool {
+    let shadow = BuiltinShadowing::from_locals(local_names);
+    struct CallCheck<'a> {
+        shadow: BuiltinShadowing,
+        strict_i32_vars: &'a HashSet<String>,
+        impure: bool,
+    }
+    impl Visit for CallCheck<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.impure {
+                return;
+            }
+            if matches!(stmt, Stmt::Throw(_) | Stmt::Raw(_)) {
+                self.impure = true;
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.impure {
+                return;
+            }
+            match expr {
+                Expr::New(..) | Expr::Raw(_) => {
+                    self.impure = true;
+                }
+                Expr::Call(callee, args) => {
+                    if !self.shadow.math && is_pure_math_builtin_call(callee, args) {
+                        for a in args {
+                            self.visit_expr(a.expr());
+                        }
+                        return;
+                    }
+                    if !self.shadow.bigint {
+                        if let Some((_, _, val_arg)) = match_bigint_as_n(expr) {
+                            self.visit_expr(val_arg);
+                            return;
+                        }
+                    }
+                    if !self.shadow.number
+                        && matches!(callee.as_ref(), Expr::Ident(id) if id == "Number")
+                    {
+                        if let [ArgOrElem::Value(arg)] = args.as_slice() {
+                            let safe_arg = (!self.shadow.bigint
+                                && match_bigint_as_n(arg).is_some())
+                                || is_proven_primitive_num_or_bigint(
+                                    arg,
+                                    self.shadow,
+                                    self.strict_i32_vars,
+                                );
+                            if safe_arg {
+                                self.visit_expr(arg);
+                                return;
+                            }
+                        }
+                    }
+                    if !self.shadow.bigint
+                        && matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
+                    {
+                        if let [ArgOrElem::Value(arg)] = args.as_slice() {
+                            if is_proven_integer_or_bigint_arg(
+                                arg,
+                                self.shadow,
+                                self.strict_i32_vars,
+                            ) {
+                                self.visit_expr(arg);
+                                return;
+                            }
+                        }
+                    }
+                    self.impure = true;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut cc = CallCheck {
+        shadow,
+        strict_i32_vars,
+        impure: false,
+    };
+    cc.visit_stmts(stmts);
+    cc.impure
+}
+
+/// Assigns each local in `local_names` its post-minification identifier length matching
+/// `mires_jsast::minify` (parameters positionally, then remaining locals by descending
+/// occurrence count; first 52 slots get 1-char names, next 3,300 get 2-char names, rest 3).
+fn compute_shortened_local_lengths(
+    params: &[String],
+    body: &[Stmt],
+    local_names: &HashSet<String>,
+) -> HashMap<String, usize> {
+    let mut mentions: HashMap<String, usize> = HashMap::new();
+    for stmt in body {
+        if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
+            continue;
+        }
+        jsast::visit_idents(stmt, &mut |id| {
+            if local_names.contains(id) {
+                *mentions.entry(id.to_owned()).or_insert(0) += 1;
+            }
+        });
+    }
+    let rank_len = |r: usize| -> usize {
+        if r < 52 {
+            1
+        } else if r < 3_352 {
+            2
+        } else {
+            3
+        }
+    };
+    let mut lens: HashMap<String, usize> = HashMap::with_capacity(local_names.len());
+    let mut rank = 0usize;
+    let mut assigned: HashSet<&str> = HashSet::with_capacity(params.len());
+    for p in params {
+        if local_names.contains(p) && assigned.insert(p.as_str()) {
+            lens.insert(p.clone(), rank_len(rank));
+            rank += 1;
+        }
+    }
+    let mut rest: Vec<(&str, usize)> = local_names
+        .iter()
+        .filter(|n| !assigned.contains(n.as_str()))
+        .map(|n| (n.as_str(), mentions.get(n).copied().unwrap_or(0)))
+        .collect();
+    rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (name, _) in rest {
+        lens.insert(name.to_owned(), rank_len(rank));
+        rank += 1;
+    }
+    lens
+}
+
+/// Computes the compact JS byte length of a straight-line statement after local-name shortening
+/// (and `$`-mangled module-global minification to ~2-char `$X` identifiers).
+fn shortened_compact_stmt_bytes(stmt: &Stmt, short_local_lens: &HashMap<String, usize>) -> usize {
+    let raw = jsast::stmt_to_string_styled(stmt, jsast::Style::Compact).len();
+    let mut delta: isize = 0;
+    jsast::visit_idents(stmt, &mut |id| {
+        if let Some(&short_len) = short_local_lens.get(id) {
+            delta += short_len as isize - id.len() as isize;
+        } else if id.contains('$') && id.len() > 2 {
+            delta += 2 - id.len() as isize;
+        }
+    });
+    (raw as isize + delta).max(0) as usize
+}
+
+fn scan_decl_safety(body: &[Stmt]) -> Option<(HashSet<String>, HashSet<String>)> {
+    let mut top_level_decl_counts: HashMap<String, usize> = HashMap::new();
+    let mut const_locals: HashSet<String> = HashSet::new();
+    let mut prefix_end = 0usize;
+    while prefix_end < body.len() {
+        match &body[prefix_end] {
+            Stmt::Let(n, _) => {
+                *top_level_decl_counts.entry(n.clone()).or_default() += 1;
+                prefix_end += 1;
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    *top_level_decl_counts.entry(n.clone()).or_default() += 1;
+                }
+                prefix_end += 1;
+            }
+            Stmt::Const(n, _) => {
+                *top_level_decl_counts.entry(n.clone()).or_default() += 1;
+                const_locals.insert(n.clone());
+                prefix_end += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let mut safety = FunctionSafetyScan::default();
+    safety.visit_stmts(&body[prefix_end..]);
+    if safety.has_raw {
+        return None;
+    }
+    let mut disqualified_locals: HashSet<String> = safety.disqualified;
+    disqualified_locals.extend(safety.declared);
+    for (name, count) in &top_level_decl_counts {
+        if *count > 1 {
+            disqualified_locals.insert(name.clone());
+        }
+    }
+    Some((const_locals, disqualified_locals))
+}
+
+fn block_has_candidate_straight_line_run(
+    stmts: &[Stmt],
+    disqualified_locals: &HashSet<String>,
+    short_local_lens: &HashMap<String, usize>,
+) -> bool {
+    if estimate_stmts_bytes(stmts) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+        return false;
+    }
+    for stmt in stmts {
+        let nested_hit = match stmt {
+            Stmt::Block(inner) | Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+                block_has_candidate_straight_line_run(inner, disqualified_locals, short_local_lens)
+            }
+            Stmt::If(_, tb, eb) => {
+                block_has_candidate_straight_line_run(tb, disqualified_locals, short_local_lens)
+                    || eb.as_ref().is_some_and(|e| {
+                        block_has_candidate_straight_line_run(
+                            e,
+                            disqualified_locals,
+                            short_local_lens,
+                        )
+                    })
+            }
+            Stmt::Switch(_, cases) => cases.iter().any(|c| {
+                block_has_candidate_straight_line_run(
+                    c.body(),
+                    disqualified_locals,
+                    short_local_lens,
+                )
+            }),
+            Stmt::TryCatch { handler, .. } => block_has_candidate_straight_line_run(
+                handler,
+                disqualified_locals,
+                short_local_lens,
+            ),
+            Stmt::Labeled(_, inner) => match inner.as_ref() {
+                Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    block_has_candidate_straight_line_run(b, disqualified_locals, short_local_lens)
+                }
+                Stmt::If(_, tb, eb) => {
+                    block_has_candidate_straight_line_run(tb, disqualified_locals, short_local_lens)
+                        || eb.as_ref().is_some_and(|e| {
+                            block_has_candidate_straight_line_run(
+                                e,
+                                disqualified_locals,
+                                short_local_lens,
+                            )
+                        })
+                }
+                Stmt::Switch(_, cases) => cases.iter().any(|c| {
+                    block_has_candidate_straight_line_run(
+                        c.body(),
+                        disqualified_locals,
+                        short_local_lens,
+                    )
+                }),
+                _ => false,
+            },
+            _ => false,
+        };
+        if nested_hit {
+            return true;
+        }
+    }
+
+    let mut hi = stmts.len();
+    while hi > 0 {
+        if !is_straight_line_stmt(&stmts[hi - 1], disqualified_locals) {
+            hi -= 1;
+            continue;
+        }
+        let mut lo = hi - 1;
+        while lo > 0 && is_straight_line_stmt(&stmts[lo - 1], disqualified_locals) {
+            lo -= 1;
+        }
+        if hi - lo >= 2 && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+            let run_bytes: usize = stmts[lo..hi]
+                .iter()
+                .map(|s| shortened_compact_stmt_bytes(s, short_local_lens))
+                .sum();
+            if run_bytes > STRAIGHT_LINE_TRIGGER_BYTES {
+                return true;
+            }
+        }
+        hi = lo;
+    }
+    false
+}
+
+struct StraightLineCtx<'a> {
+    fn_name: &'a str,
+    param_names: &'a HashSet<String>,
+    local_names: &'a HashSet<String>,
+    const_locals: &'a HashSet<String>,
+    disqualified_locals: &'a HashSet<String>,
+    strict_i32_vars: &'a HashSet<String>,
+    short_local_lens: &'a HashMap<String, usize>,
+    scratch_globals: &'a HashSet<String>,
+    used_names: &'a mut HashSet<String>,
+    hoisted_consts: &'a mut BTreeMap<JsName, Expr>,
+    helper_idx: &'a mut usize,
+    outlined_any: bool,
+}
+
+impl StraightLineCtx<'_> {
+    fn alloc_hoisted_name(&mut self, prefix: &str) -> String {
+        loop {
+            let candidate = format!("{prefix}_{}_{}", self.fn_name, *self.helper_idx);
+            *self.helper_idx += 1;
+            if !self.hoisted_consts.contains_key(candidate.as_str())
+                && !self.used_names.contains(&candidate)
+            {
+                self.used_names.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+
+    fn alloc_local_name(&mut self, base: &str) -> String {
+        let mut idx = 0usize;
+        loop {
+            let candidate = format!("{base}_{idx}");
+            idx += 1;
+            if !self.used_names.contains(&candidate)
+                && !self.hoisted_consts.contains_key(candidate.as_str())
+            {
+                self.used_names.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+}
+
+/// Outlines maximal contiguous straight-line statement runs exceeding `24 KB` (measured at
+/// post-minification shortened local-name lengths) into `~14 KB` module-level chunk helpers so
+/// large unrolled functions stay below V8 TurboFan's bytecode-size optimization limit.
+pub(super) fn outline_large_straight_line_runs(
+    decl: &mut Stmt,
+    fn_name: &str,
+    hoisted_consts: &mut BTreeMap<JsName, Expr>,
+) {
+    {
+        let Stmt::FunctionDecl { params, body, .. } = decl else {
+            return;
+        };
+        // Zero-allocation pre-filter: skip normal functions immediately.
+        if estimate_stmts_bytes(body) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+            return;
+        }
+        // Only pre-coalesce and outline if at least one maximal straight-line run actually
+        // exceeds `STRAIGHT_LINE_TRIGGER_BYTES` under post-minification identifier lengths,
+        // leaving medium functions (and non-outlined functions' SSA locals) untouched.
+        let (local_names, _) = collect_fn_locals(params, body);
+        let Some((_, disqualified_locals)) = scan_decl_safety(body) else {
+            return;
+        };
+        let short_local_lens = compute_shortened_local_lengths(params, body, &local_names);
+        if !block_has_candidate_straight_line_run(body, &disqualified_locals, &short_local_lens) {
+            return;
+        }
+    }
+
+    // Coalesce disjoint uninitialized locals on the parent BEFORE cutting so live-across-cut
+    // state (e.g. `Int32Array` scratch slots) reflects the coalesced register count rather than
+    // inflated per-round SSA locals.
+    coalesce_disjoint_locals_decl(
+        decl,
+        CoalescePolicy::Speed {
+            is_recursive: false,
+        },
+    );
+
+    let Stmt::FunctionDecl { params, body, .. } = decl else {
+        return;
+    };
+
+    // Collect top-level declarations, shadowing, closures, and raw-JS safety on coalesced body.
+    let (local_names, uninit_locals) = collect_fn_locals(params, body);
+    let Some((const_locals, disqualified_locals)) = scan_decl_safety(body) else {
+        return;
+    };
+    let short_local_lens = compute_shortened_local_lengths(params, body, &local_names);
+    let param_names: HashSet<String> = params.iter().cloned().collect();
+
+    let mut used_names: HashSet<String> = param_names.clone();
+    used_names.extend(local_names.iter().cloned());
+    for stmt in body.iter() {
+        jsast::visit_idents(stmt, &mut |id| {
+            used_names.insert(id.to_owned());
+        });
+    }
+    let scratch_globals: HashSet<String> = used_names
+        .iter()
+        .filter(|id| is_scratch_global_name(id))
+        .cloned()
+        .collect();
+
+    let strict_i32_vars = collect_strict_signed_i32_vars(
+        params,
+        body,
+        &local_names,
+        &const_locals,
+        &disqualified_locals,
+    );
+
+    let mut helper_idx = hoisted_consts.len();
+    let mut ctx = StraightLineCtx {
+        fn_name,
+        param_names: &param_names,
+        local_names: &local_names,
+        const_locals: &const_locals,
+        disqualified_locals: &disqualified_locals,
+        strict_i32_vars: &strict_i32_vars,
+        short_local_lens: &short_local_lens,
+        scratch_globals: &scratch_globals,
+        used_names: &mut used_names,
+        hoisted_consts,
+        helper_idx: &mut helper_idx,
+        outlined_any: false,
+    };
+
+    outline_straight_line_in_block(body, &HashSet::new(), &HashSet::new(), &mut ctx);
+
+    if ctx.outlined_any && !uninit_locals.is_empty() {
+        let mut remaining_mentions: HashSet<String> = HashSet::new();
+        for stmt in body.iter() {
+            if matches!(stmt, Stmt::Lets(_) | Stmt::Let(_, None)) {
+                continue;
+            }
+            jsast::visit_idents(stmt, &mut |id| {
+                remaining_mentions.insert(id.to_owned());
+            });
+        }
+        let dead_uninit: HashSet<String> = uninit_locals
+            .into_iter()
+            .filter(|n| !remaining_mentions.contains(n))
+            .collect();
+        if !dead_uninit.is_empty() {
+            strip_removed_locals_from_decls(body, &dead_uninit);
+        }
+    }
+}
+
+fn outline_straight_line_in_block(
+    stmts: &mut Vec<Stmt>,
+    live_after_block: &HashSet<String>,
+    scratch_after_block: &HashSet<String>,
+    ctx: &mut StraightLineCtx<'_>,
+) {
+    if estimate_stmts_bytes(stmts) < STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+        return;
+    }
+
+    // Precompute exact backward liveness right after each statement `stmts[i]`.
+    let n = stmts.len();
+    let mut live_after_stmt: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut scratch_after_stmt: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut cur_live = live_after_block.clone();
+    let mut cur_scratch = scratch_after_block.clone();
+    for i in (0..n).rev() {
+        live_after_stmt[i] = cur_live.clone();
+        scratch_after_stmt[i] = cur_scratch.clone();
+        cur_live = walk_stmt_live_backward(&stmts[i], cur_live, ctx.local_names, false);
+        if !ctx.scratch_globals.is_empty() {
+            cur_scratch =
+                walk_stmt_live_backward(&stmts[i], cur_scratch, ctx.scratch_globals, true);
+        }
+    }
+
+    // 1. Recurse into nested control-flow blocks (skipping `TryCatch` bodies to avoid partial
+    //    state unwinding hazards in catch handlers).
+    for i in 0..n {
+        let after_l = &live_after_stmt[i];
+        let after_s = &scratch_after_stmt[i];
+        match &mut stmts[i] {
+            Stmt::Block(inner) => outline_straight_line_in_block(inner, after_l, after_s, ctx),
+            Stmt::Labeled(_, inner) => {
+                if let Stmt::Block(inner_b) = inner.as_mut() {
+                    outline_straight_line_in_block(inner_b, after_l, after_s, ctx);
+                } else if let Stmt::While(c, b) = inner.as_mut() {
+                    let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_names, false);
+                    let loop_s = if ctx.scratch_globals.is_empty() {
+                        HashSet::new()
+                    } else {
+                        compute_loop_live_in(Some(c), b, after_s, ctx.scratch_globals, true)
+                    };
+                    outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                } else if let Stmt::LoopForever(b) = inner.as_mut() {
+                    let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_names, false);
+                    let loop_s = if ctx.scratch_globals.is_empty() {
+                        HashSet::new()
+                    } else {
+                        compute_loop_live_in(None, b, after_s, ctx.scratch_globals, true)
+                    };
+                    outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+                } else if let Stmt::If(_, tb, eb) = inner.as_mut() {
+                    outline_straight_line_in_block(tb, after_l, after_s, ctx);
+                    if let Some(e) = eb {
+                        outline_straight_line_in_block(e, after_l, after_s, ctx);
+                    }
+                } else if let Stmt::Switch(_, cases) = inner.as_mut() {
+                    let mut fallthrough_l = after_l.clone();
+                    let mut fallthrough_s = after_s.clone();
+                    for c in cases.iter_mut().rev() {
+                        fallthrough_l.extend(after_l.iter().cloned());
+                        fallthrough_s.extend(after_s.iter().cloned());
+                        outline_straight_line_in_block(
+                            c.body_mut(),
+                            &fallthrough_l,
+                            &fallthrough_s,
+                            ctx,
+                        );
+                        fallthrough_l = walk_stmts_live_backward(
+                            c.body(),
+                            fallthrough_l,
+                            ctx.local_names,
+                            false,
+                        );
+                        if !ctx.scratch_globals.is_empty() {
+                            fallthrough_s = walk_stmts_live_backward(
+                                c.body(),
+                                fallthrough_s,
+                                ctx.scratch_globals,
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            Stmt::If(_, tb, eb) => {
+                outline_straight_line_in_block(tb, after_l, after_s, ctx);
+                if let Some(e) = eb {
+                    outline_straight_line_in_block(e, after_l, after_s, ctx);
+                }
+            }
+            Stmt::While(c, b) => {
+                let loop_l = compute_loop_live_in(Some(c), b, after_l, ctx.local_names, false);
+                let loop_s = if ctx.scratch_globals.is_empty() {
+                    HashSet::new()
+                } else {
+                    compute_loop_live_in(Some(c), b, after_s, ctx.scratch_globals, true)
+                };
+                outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+            }
+            Stmt::LoopForever(b) => {
+                let loop_l = compute_loop_live_in(None, b, after_l, ctx.local_names, false);
+                let loop_s = if ctx.scratch_globals.is_empty() {
+                    HashSet::new()
+                } else {
+                    compute_loop_live_in(None, b, after_s, ctx.scratch_globals, true)
+                };
+                outline_straight_line_in_block(b, &loop_l, &loop_s, ctx);
+            }
+            Stmt::Switch(_, cases) => {
+                let mut fallthrough_l = after_l.clone();
+                let mut fallthrough_s = after_s.clone();
+                for c in cases.iter_mut().rev() {
+                    fallthrough_l.extend(after_l.iter().cloned());
+                    fallthrough_s.extend(after_s.iter().cloned());
+                    outline_straight_line_in_block(
+                        c.body_mut(),
+                        &fallthrough_l,
+                        &fallthrough_s,
+                        ctx,
+                    );
+                    fallthrough_l =
+                        walk_stmts_live_backward(c.body(), fallthrough_l, ctx.local_names, false);
+                    if !ctx.scratch_globals.is_empty() {
+                        fallthrough_s = walk_stmts_live_backward(
+                            c.body(),
+                            fallthrough_s,
+                            ctx.scratch_globals,
+                            true,
+                        );
+                    }
+                }
+            }
+            Stmt::TryCatch { handler, .. } => {
+                outline_straight_line_in_block(handler, after_l, after_s, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Scan maximal contiguous straight-line runs from back to front so splicing preserves
+    //    indices and `live_after_stmt` for all earlier runs.
+    let mut hi = n;
+    while hi > 0 {
+        if !is_straight_line_stmt(&stmts[hi - 1], ctx.disqualified_locals) {
+            hi -= 1;
+            continue;
+        }
+        let mut lo = hi - 1;
+        while lo > 0 && is_straight_line_stmt(&stmts[lo - 1], ctx.disqualified_locals) {
+            lo -= 1;
+        }
+        if hi - lo >= 2 && estimate_stmts_bytes(&stmts[lo..hi]) >= STRAIGHT_LINE_TRIGGER_BYTES / 2 {
+            let live_out = &live_after_stmt[hi - 1];
+            let scratch_out = &scratch_after_stmt[hi - 1];
+            if let Some(replacement) =
+                try_outline_straight_line_run(&stmts[lo..hi], live_out, scratch_out, ctx)
+            {
+                stmts.splice(lo..hi, replacement);
+                ctx.outlined_any = true;
+            }
+        }
+        hi = lo;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "computes exact cuts, signed-i32 vs JS-value transport, and coalesced chunk helpers in one cohesive pass"
+)]
+fn try_outline_straight_line_run(
+    run: &[Stmt],
+    live_out_of_run: &HashSet<String>,
+    scratch_out_of_run: &HashSet<String>,
+    ctx: &mut StraightLineCtx<'_>,
+) -> Option<Vec<Stmt>> {
+    let len = run.len();
+    let mut prefix_bytes: Vec<usize> = Vec::with_capacity(len + 1);
+    prefix_bytes.push(0);
+    let mut run_bytes = 0usize;
+    for stmt in run {
+        run_bytes += shortened_compact_stmt_bytes(stmt, ctx.short_local_lens);
+        prefix_bytes.push(run_bytes);
+    }
+    if run_bytes <= STRAIGHT_LINE_TRIGGER_BYTES {
+        return None;
+    }
+
+    // Exact backward liveness across `run[0..len]`.
+    let mut live_before: Vec<HashSet<String>> = vec![HashSet::new(); len + 1];
+    live_before[len] = live_out_of_run.clone();
+    let mut scratch_live_before: Vec<bool> = vec![false; len + 1];
+    let mut cur_scratch = scratch_out_of_run.clone();
+    scratch_live_before[len] = !cur_scratch.is_empty();
+    for t in (0..len).rev() {
+        live_before[t] =
+            walk_stmt_live_backward(&run[t], live_before[t + 1].clone(), ctx.local_names, false);
+        if !ctx.scratch_globals.is_empty() {
+            cur_scratch = walk_stmt_live_backward(&run[t], cur_scratch, ctx.scratch_globals, true);
+            scratch_live_before[t] = !cur_scratch.is_empty();
+        }
+    }
+
+    let k = run_bytes
+        .div_ceil(STRAIGHT_LINE_TARGET_CHUNK_BYTES)
+        .clamp(STRAIGHT_LINE_MIN_CHUNKS, STRAIGHT_LINE_MAX_CHUNKS);
+    let chunk_span = run_bytes / k;
+    let mut cuts: Vec<usize> = Vec::with_capacity(k + 1);
+    cuts.push(0);
+    for c in 1..k {
+        let prev = *cuts.last().expect("has 0");
+        if prev + 1 >= len {
+            break;
+        }
+        let target = (run_bytes * c) / k;
+        let window_half = (target / 10).min(chunk_span / 3).max(1);
+        let win_lo = target.saturating_sub(window_half);
+        let win_hi = target.saturating_add(window_half);
+
+        let mut best: Option<(usize, usize, usize)> = None; // (live_count, byte_dist, idx)
+        for t in (prev + 1)..len {
+            if scratch_live_before[t] {
+                continue;
+            }
+            let b = prefix_bytes[t];
+            if b < win_lo || b > win_hi {
+                continue;
+            }
+            let score = (live_before[t].len(), b.abs_diff(target), t);
+            if best.is_none_or(|cur| score < cur) {
+                best = Some(score);
+            }
+        }
+        if best.is_none() {
+            // Fallback: pick closest scratch-safe boundary within `(prev + 1)..len` whose prefix
+            // stays strictly before the next target cut.
+            let max_b = (run_bytes * (c + 1)) / k;
+            for t in (prev + 1)..len {
+                if scratch_live_before[t] {
+                    continue;
+                }
+                let b = prefix_bytes[t];
+                if b >= max_b {
+                    break;
+                }
+                let score = (live_before[t].len(), b.abs_diff(target), t);
+                if best.is_none_or(|cur| score < cur) {
+                    best = Some(score);
+                }
+            }
+        }
+        if let Some((_, _, idx)) = best {
+            cuts.push(idx);
+        }
+    }
+    cuts.push(len);
+    let num_chunks = cuts.len() - 1;
+    if num_chunks < STRAIGHT_LINE_MIN_CHUNKS {
+        return None;
+    }
+
+    // Compute per-chunk exact `in_c`, `out_c`, `written_c`, and `mentions_c`.
+    struct ChunkInfo {
+        start: usize,
+        end: usize,
+        in_vars: BTreeSet<String>,
+        out_vars: BTreeSet<String>,
+        mentions: BTreeSet<String>,
+    }
+
+    let mut chunks: Vec<ChunkInfo> = Vec::with_capacity(num_chunks);
+    let mut written_in_run: BTreeSet<String> = BTreeSet::new();
+    for c in 0..num_chunks {
+        let start = cuts[c];
+        let end = cuts[c + 1];
+        let slice = &run[start..end];
+        let mut written = BTreeSet::new();
+        let _ = visit_local_writes_stmts(slice, |name, kind, _| {
+            if ctx.local_names.contains(name)
+                && !matches!(kind, LocalWrite::LetUninit | LocalWrite::CatchBinding)
+            {
+                written.insert(name.to_owned());
+            }
+        });
+        let mentions: BTreeSet<String> = tally_ident_mentions(slice)
+            .into_keys()
+            .filter(|n| ctx.local_names.contains(n))
+            .collect();
+        let out_vars: BTreeSet<String> = written
+            .iter()
+            .filter(|n| live_before[end].contains(*n))
+            .cloned()
+            .collect();
+        let out_seed: HashSet<String> = out_vars.iter().cloned().collect();
+        let in_set = walk_stmts_live_backward(slice, out_seed, ctx.local_names, false);
+        let in_vars: BTreeSet<String> = in_set.into_iter().collect();
+        written_in_run.extend(written);
+        chunks.push(ChunkInfo {
+            start,
+            end,
+            in_vars,
+            out_vars,
+            mentions,
+        });
+    }
+
+    // Partition live-across-chunk state into bit-exact signed `i32` slots vs generic JS values.
+    let run_strict_i32_vars = compute_run_strict_i32_vars(run, &live_before[0], ctx);
+    let can_use_i32_array = !ctx.local_names.contains("Int32Array");
+    let mut i32_transport: BTreeSet<String> = BTreeSet::new();
+    if can_use_i32_array {
+        for ch in &chunks {
+            for v in ch.in_vars.iter().chain(&ch.out_vars) {
+                if run_strict_i32_vars.contains(v) {
+                    i32_transport.insert(v.clone());
+                }
+            }
+        }
+    }
+    let i32_slot: BTreeMap<String, usize> = i32_transport
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+
+    let needs_val_scratch = chunks.iter().any(|ch| {
+        let val_in_cnt = ch
+            .in_vars
+            .iter()
+            .filter(|v| !i32_transport.contains(*v))
+            .count();
+        let val_out_cnt = ch
+            .out_vars
+            .iter()
+            .filter(|v| !i32_transport.contains(*v))
+            .count();
+        val_in_cnt > STRAIGHT_LINE_MAX_DIRECT_VAL_PARAMS || val_out_cnt > 1
+    });
+    let mut val_transport: BTreeSet<String> = BTreeSet::new();
+    if needs_val_scratch {
+        for ch in &chunks {
+            for v in ch.in_vars.iter().chain(&ch.out_vars) {
+                if !i32_transport.contains(v) {
+                    val_transport.insert(v.clone());
+                }
+            }
+        }
+    }
+    let val_slot: BTreeMap<String, usize> = val_transport
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.clone(), i))
+        .collect();
+
+    let is_pure_reentrant_safe = !run_may_call_or_throw(run, ctx.local_names, &run_strict_i32_vars);
+
+    // Choose i32 scratch buffer transport: module-level `const` when call-free & throw-free,
+    // or function-local `const` passed as a parameter otherwise.
+    let (i32_buf_name, i32_is_local_param) = if i32_transport.is_empty() {
+        (None, false)
+    } else if is_pure_reentrant_safe {
+        let hoisted_name = ctx.alloc_hoisted_name("$ol_i32");
+        ctx.hoisted_consts.insert(
+            JsName::new(hoisted_name.clone()),
+            jsast::new(
+                jsast::id("Int32Array"),
+                vec![jsast::num(i32_transport.len() as f64)],
+            ),
+        );
+        (Some(hoisted_name), false)
+    } else {
+        (Some(ctx.alloc_local_name("$ol_s")), true)
+    };
+
+    let val_buf_name = (!val_transport.is_empty()).then(|| ctx.alloc_local_name("$ol_v"));
+
+    let mut parent_stmts: Vec<Stmt> = Vec::new();
+    // 1. Local `Int32Array` allocation (only when run may call/throw) + live-in stores.
+    if let Some(ref buf) = i32_buf_name {
+        if i32_is_local_param {
+            parent_stmts.push(jsast::const_(
+                buf.as_str(),
+                jsast::new(
+                    jsast::id("Int32Array"),
+                    vec![jsast::num(i32_transport.len() as f64)],
+                ),
+            ));
+        }
+        for (v, &slot) in &i32_slot {
+            if live_before[0].contains(v) {
+                parent_stmts.push(jsast::assign_stmt(
+                    AssignTarget::index(jsast::id(buf), jsast::num(slot as f64)),
+                    jsast::id(v),
+                ));
+            }
+        }
+    }
+    // 2. Local JS-value scratch array (only when some chunk exceeds direct param/return limits).
+    if let Some(ref vbuf) = val_buf_name {
+        let init_elems: Vec<Expr> = val_transport
+            .iter()
+            .map(|v| {
+                if live_before[0].contains(v) {
+                    jsast::id(v)
+                } else {
+                    Expr::Undefined
+                }
+            })
+            .collect();
+        parent_stmts.push(jsast::const_(vbuf.as_str(), jsast::array(init_elems)));
+    }
+
+    // 3. Emit each outlined chunk helper and its call in the parent.
+    for ch in &chunks {
+        let mut param_list: Vec<String> = Vec::new();
+        let mut arg_exprs: Vec<Expr> = Vec::new();
+        if let Some(ref buf) = i32_buf_name {
+            if i32_is_local_param {
+                param_list.push(buf.clone());
+                arg_exprs.push(jsast::id(buf));
+            }
+        }
+        if let Some(ref vbuf) = val_buf_name {
+            param_list.push(vbuf.clone());
+            arg_exprs.push(jsast::id(vbuf));
+        }
+        let mut direct_ret_var: Option<String> = None;
+        if val_buf_name.is_none() {
+            for v in &ch.in_vars {
+                if !i32_transport.contains(v) {
+                    param_list.push(v.clone());
+                    arg_exprs.push(jsast::id(v));
+                }
+            }
+            for v in &ch.out_vars {
+                if !i32_transport.contains(v) {
+                    direct_ret_var = Some(v.clone());
+                }
+            }
+        }
+
+        let param_set: HashSet<&str> = param_list.iter().map(String::as_str).collect();
+        let mut helper_lets: Vec<(String, Option<Expr>)> = Vec::new();
+        let mut declared_in_helper: HashSet<String> = HashSet::new();
+        for v in ch.mentions.iter().chain(&ch.in_vars).chain(&ch.out_vars) {
+            if !param_set.contains(v.as_str()) && declared_in_helper.insert(v.clone()) {
+                helper_lets.push((v.clone(), None));
+            }
+        }
+
+        let mut helper_body: Vec<Stmt> = Vec::new();
+        if !helper_lets.is_empty() {
+            helper_body.push(jsast::lets(helper_lets));
+        }
+        // Prologue: load live-in `i32` / scratch-array vars into helper-local registers.
+        if let Some(ref buf) = i32_buf_name {
+            for v in &ch.in_vars {
+                if let Some(&slot) = i32_slot.get(v) {
+                    helper_body.push(jsast::assign_stmt(
+                        AssignTarget::ident(v),
+                        jsast::index(jsast::id(buf), jsast::num(slot as f64)),
+                    ));
+                }
+            }
+        }
+        if let Some(ref vbuf) = val_buf_name {
+            for v in &ch.in_vars {
+                if let Some(&slot) = val_slot.get(v) {
+                    helper_body.push(jsast::assign_stmt(
+                        AssignTarget::ident(v),
+                        jsast::index(jsast::id(vbuf), jsast::num(slot as f64)),
+                    ));
+                }
+            }
+        }
+        // Body: verbatim straight-line slice.
+        helper_body.extend(run[ch.start..ch.end].iter().cloned());
+        // Epilogue: store live-out `i32` / scratch-array vars, or return sole direct `val` out.
+        if let Some(ref buf) = i32_buf_name {
+            for v in &ch.out_vars {
+                if let Some(&slot) = i32_slot.get(v) {
+                    helper_body.push(jsast::assign_stmt(
+                        AssignTarget::index(jsast::id(buf), jsast::num(slot as f64)),
+                        jsast::id(v),
+                    ));
+                }
+            }
+        }
+        if let Some(ref vbuf) = val_buf_name {
+            for v in &ch.out_vars {
+                if let Some(&slot) = val_slot.get(v) {
+                    helper_body.push(jsast::assign_stmt(
+                        AssignTarget::index(jsast::id(vbuf), jsast::num(slot as f64)),
+                        jsast::id(v),
+                    ));
+                }
+            }
+        } else if let Some(ref rv) = direct_ret_var {
+            helper_body.push(Stmt::Return(Some(jsast::id(rv))));
+        }
+
+        // Compact the generated helper's register frame via same-ValueBucket local coalescing.
+        let helper_name = ctx.alloc_hoisted_name("$ol");
+        let mut tmp_decl = Stmt::FunctionDecl {
+            name: helper_name.clone(),
+            params: param_list,
+            body: helper_body,
+        };
+        coalesce_disjoint_locals_decl(
+            &mut tmp_decl,
+            CoalescePolicy::Speed {
+                is_recursive: false,
+            },
+        );
+        let Stmt::FunctionDecl {
+            params: final_params,
+            body: final_body,
+            ..
+        } = tmp_decl
+        else {
+            unreachable!()
+        };
+
+        ctx.hoisted_consts.insert(
+            JsName::new(helper_name.clone()),
+            Expr::Arrow(final_params, ArrowBody::Block(final_body)),
+        );
+
+        let call_expr = jsast::call(jsast::id(&helper_name), arg_exprs);
+        if let Some(rv) = direct_ret_var {
+            parent_stmts.push(jsast::assign_stmt(AssignTarget::ident(rv), call_expr));
+        } else {
+            parent_stmts.push(Stmt::ExprStmt(call_expr));
+        }
+    }
+
+    // 4. Restore live-out modified vars back into parent locals after the final chunk.
+    if let Some(ref buf) = i32_buf_name {
+        for (v, &slot) in &i32_slot {
+            if written_in_run.contains(v) && live_before[len].contains(v) {
+                parent_stmts.push(jsast::assign_stmt(
+                    AssignTarget::ident(v),
+                    jsast::index(jsast::id(buf), jsast::num(slot as f64)),
+                ));
+            }
+        }
+    }
+    if let Some(ref vbuf) = val_buf_name {
+        for (v, &slot) in &val_slot {
+            if written_in_run.contains(v) && live_before[len].contains(v) {
+                parent_stmts.push(jsast::assign_stmt(
+                    AssignTarget::ident(v),
+                    jsast::index(jsast::id(vbuf), jsast::num(slot as f64)),
+                ));
+            }
+        }
+    }
+
+    Some(parent_stmts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,5 +2710,264 @@ mod tests {
             !js.contains("v33") && js.contains("$ol_dispatch_0("),
             "4-local non-loop try/catch arm must be outlined:\n{js}"
         );
+    }
+
+    fn verify_outlined(decl: &Stmt, hoisted: &BTreeMap<JsName, Expr>) {
+        use super::super::super::verify_ast::{verify_decl, VerifyConfig};
+        let known_globals: BTreeSet<&str> = hoisted.keys().map(JsName::as_str).collect();
+        let cfg = VerifyConfig {
+            known_globals,
+            ..Default::default()
+        };
+        verify_decl(decl, &cfg).expect("outlined parent must satisfy verify_ast");
+        for (name, expr) in hoisted {
+            let const_stmt = jsast::const_(name.as_str(), expr.clone());
+            verify_decl(&const_stmt, &cfg).expect("outlined helper must satisfy verify_ast");
+        }
+    }
+
+    fn mk_straight_line_fn(rounds: usize, include_ext_call: bool, many_obj_live: bool) -> Stmt {
+        let mut decls: Vec<(String, Option<Expr>)> = vec![
+            ("s0".to_owned(), None),
+            ("s1".to_owned(), None),
+            ("s2".to_owned(), None),
+            ("s3".to_owned(), None),
+            ("u_val".to_owned(), None),
+        ];
+        if many_obj_live {
+            for k in 0..10 {
+                decls.push((format!("o{k}"), None));
+            }
+        }
+        let mut body: Vec<Stmt> = vec![
+            jsast::lets(decls),
+            jsast::assign_stmt(
+                AssignTarget::ident("s0"),
+                jsast::binary(BinOp::BitOr, jsast::id("seed"), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s1"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::id("s0"),
+                    jsast::num(0x1234_5678 as f64),
+                ),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s2"),
+                jsast::binary(BinOp::Shl, jsast::id("s1"), jsast::num(3.0)),
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("s3"),
+                jsast::imul(jsast::id("s2"), jsast::num(17.0)),
+            ),
+            // Strictly unsigned u32 (must NOT be classified as signed i32!).
+            jsast::assign_stmt(
+                AssignTarget::ident("u_val"),
+                jsast::binary(BinOp::UShr, jsast::id("seed"), jsast::num(0.0)),
+            ),
+        ];
+        if many_obj_live {
+            for k in 0..10 {
+                body.push(jsast::assign_stmt(
+                    AssignTarget::ident(format!("o{k}")),
+                    jsast::index(jsast::id("buf"), jsast::num(k as f64)),
+                ));
+            }
+        }
+        for r in 0..rounds {
+            let idx = (r & 15) as f64;
+            let mix = jsast::binary(
+                BinOp::BitOr,
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(BinOp::BitXor, jsast::id("s0"), jsast::id("s1")),
+                        jsast::imul(jsast::id("s2"), jsast::num((r as f64) + 3.0)),
+                    ),
+                    jsast::index(jsast::id("buf"), jsast::num(idx)),
+                ),
+                jsast::num(0.0),
+            );
+            body.push(jsast::assign_stmt(AssignTarget::ident("s0"), mix));
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("s1"),
+                jsast::binary(
+                    BinOp::BitXor,
+                    jsast::binary(BinOp::Shl, jsast::id("s0"), jsast::num(5.0)),
+                    jsast::binary(BinOp::UShr, jsast::id("s3"), jsast::num(7.0)),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("s2"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(BinOp::Add, jsast::id("s1"), jsast::id("s3")),
+                    jsast::num(0.0),
+                ),
+            ));
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("s3"),
+                jsast::binary(BinOp::BitXor, jsast::id("s2"), jsast::id("s0")),
+            ));
+            if r == rounds - 1 {
+                body.push(jsast::assign_stmt(
+                    AssignTarget::ident("u_val"),
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Add, jsast::id("u_val"), jsast::id("s3")),
+                        jsast::num(0.0),
+                    ),
+                ));
+            }
+            if include_ext_call && r == rounds / 2 {
+                body.push(Stmt::ExprStmt(jsast::call(
+                    jsast::id("ext_hook"),
+                    vec![jsast::id("s0")],
+                )));
+            }
+        }
+        // Final consumer reads signed i32s, unsigned `u_val`, `buf`, and optional `o0..o9`.
+        let mut ret_elems = vec![
+            jsast::id("s0"),
+            jsast::id("s1"),
+            jsast::id("s2"),
+            jsast::id("s3"),
+            jsast::id("u_val"),
+            jsast::index(jsast::id("buf"), jsast::num(0.0)),
+        ];
+        if many_obj_live {
+            for k in 0..10 {
+                ret_elems.push(jsast::id(format!("o{k}")));
+            }
+        }
+        body.push(Stmt::Return(Some(jsast::array(ret_elems))));
+        Stmt::FunctionDecl {
+            name: "unrolled_kernel".to_owned(),
+            params: vec!["seed".to_owned(), "buf".to_owned()],
+            body,
+        }
+    }
+
+    #[test]
+    fn straight_line_outliner_splits_large_pure_run_with_module_i32_scratch_and_skips_small() {
+        // 1. Small (< 24 KB) function must stay untouched.
+        let mut small = mk_straight_line_fn(20, false, false);
+        let mut hoisted_small = BTreeMap::new();
+        outline_large_switch_arms(&mut small, "unrolled_kernel", &mut hoisted_small);
+        assert!(
+            hoisted_small.is_empty(),
+            "functions under 24 KB must NOT be outlined"
+        );
+
+        // 2. Large (> 25 KB) pure straight-line function outlines into >= 2 chunks using a
+        //    module-level `Int32Array` for strictly signed `i32` vars and direct params for
+        //    non-i32 (`out_obj`), while keeping `u_val` (>>> 0) out of `Int32Array`.
+        let mut large = mk_straight_line_fn(450, false, false);
+        let orig_bytes = jsast::stmt_to_string_styled(&large, jsast::Style::Compact).len();
+        assert!(
+            orig_bytes > STRAIGHT_LINE_TRIGGER_BYTES,
+            "fixture must exceed 24 KB (got {orig_bytes} B)"
+        );
+        let mut hoisted = BTreeMap::new();
+        outline_large_switch_arms(&mut large, "unrolled_kernel", &mut hoisted);
+
+        let i32_globals: Vec<_> = hoisted
+            .iter()
+            .filter(|(k, _)| k.as_str().starts_with("$ol_i32_"))
+            .collect();
+        let fn_helpers: Vec<_> = hoisted
+            .iter()
+            .filter(|(k, _)| k.as_str().starts_with("$ol_unrolled_kernel_"))
+            .collect();
+        assert_eq!(
+            i32_globals.len(),
+            1,
+            "pure call-free run must hoist exactly 1 module-level Int32Array scratch"
+        );
+        assert!(
+            fn_helpers.len() >= 2,
+            "expected >= 2 outlined chunks (got {})",
+            fn_helpers.len()
+        );
+        let parent_js = jsast::stmt_to_string(&large);
+        assert!(
+            parent_js.len() < orig_bytes / 2,
+            "parent function must shrink substantially (orig {orig_bytes} B -> {} B)",
+            parent_js.len()
+        );
+        // `u_val` (assigned via `>>> 0`) must NEVER be transported through `$ol_i32_*`!
+        let i32_buf_name = i32_globals[0].0.as_str();
+        assert!(
+            !parent_js.contains(&format!("{i32_buf_name}["))
+                || (!parent_js.contains("] = u_val;")
+                    && !parent_js.contains(&format!("u_val = {i32_buf_name}["))),
+            "u_val must never be written into or read from Int32Array in parent:\n{parent_js}"
+        );
+        for (_, helper_expr) in &fn_helpers {
+            let hjs = jsast::expr_to_string(helper_expr);
+            assert!(
+                !hjs.lines()
+                    .any(|line| line.contains(i32_buf_name) && line.contains("u_val")),
+                "unsigned u32 `u_val` must NEVER round-trip through Int32Array:\n{hjs}"
+            );
+        }
+        assert!(
+            parent_js.contains("u_val = $ol_unrolled_kernel_"),
+            "unsigned u32 `u_val` should be transported via direct return:\n{parent_js}"
+        );
+        assert!(
+            !parent_js.contains("new Int32Array") && !parent_js.contains("$ol_v_"),
+            "pure call-free run with <= 1 live-out non-i32 var must have zero per-call alloc:\n{parent_js}"
+        );
+        verify_outlined(&large, &hoisted);
+    }
+
+    #[test]
+    fn straight_line_outliner_uses_local_state_for_reentrant_or_many_val_runs() {
+        // 1. Run containing an external call (`ext_hook`) MUST allocate function-local
+        //    `const $ol_s_0 = new Int32Array(...)` instead of a module global!
+        let mut reentrant = mk_straight_line_fn(450, true, false);
+        let mut hoisted = BTreeMap::new();
+        outline_large_switch_arms(&mut reentrant, "reentrant_kernel", &mut hoisted);
+        assert!(
+            !hoisted.keys().any(|k| k.as_str().starts_with("$ol_i32_")),
+            "re-entrant/calling run must NOT use module-level Int32Array scratch"
+        );
+        let parent_js = jsast::stmt_to_string(&reentrant);
+        assert!(
+            parent_js.contains("const $ol_s_0 = new Int32Array("),
+            "re-entrant run must allocate function-local Int32Array:\n{parent_js}"
+        );
+        verify_outlined(&reentrant, &hoisted);
+
+        // 2. Run with > 8 non-i32 live values across cuts allocates function-local JS array
+        //    `const $ol_v_0 = [...]` (no module-level GC root retention!).
+        let mut many_vals = mk_straight_line_fn(450, false, true);
+        // Touch `o0..o9` inside the final round so they are live-in to the last chunk.
+        if let Stmt::FunctionDecl { body, .. } = &mut many_vals {
+            let ret_stmt = body.pop().unwrap();
+            let sum_objs = (0..10).fold(jsast::num(0.0), |acc, k| {
+                jsast::binary(BinOp::Add, acc, jsast::id(format!("o{k}")))
+            });
+            body.push(jsast::assign_stmt(
+                AssignTarget::ident("s0"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(BinOp::Add, jsast::id("s0"), sum_objs),
+                    jsast::num(0.0),
+                ),
+            ));
+            body.push(ret_stmt);
+        }
+        let mut hoisted_many = BTreeMap::new();
+        outline_large_switch_arms(&mut many_vals, "many_val_kernel", &mut hoisted_many);
+        let many_js = jsast::stmt_to_string(&many_vals);
+        assert!(
+            many_js.contains("const $ol_v_0 = ["),
+            "run with > 8 non-i32 live-across-cut values must use function-local scratch array:\n{many_js}"
+        );
+        verify_outlined(&many_vals, &hoisted_many);
     }
 }

@@ -147,6 +147,38 @@ impl Default for HeapSnapshot {
     }
 }
 
+/// Monotone [`HeapPlan`] assumptions relied upon by [`crate::opt::prune_drops::run`].
+///
+/// If a post-repr heap refresh revokes any assumption from `true` to `false` (for example
+/// downgrading `typed_heap_enabled` from `Unregistered` to `BlkRegistered` or `Off`), any drop
+/// glues emptied pre-O under the stronger assumption must be rolled back so `_blk`-registered
+/// allocations never skip deallocation/poisoning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PruneDropsAssumptions {
+    nstr: bool,
+    nvec: bool,
+    typed_dealloc_noop: bool,
+    typed_dealloc_raw_noop: bool,
+}
+
+impl PruneDropsAssumptions {
+    const fn from_heap(heap: &HeapPlan) -> Self {
+        Self {
+            nstr: heap.native_string_enabled,
+            nvec: heap.native_vec_enabled && !heap.non_rc_raw_alloc_reachable,
+            typed_dealloc_noop: heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable,
+            typed_dealloc_raw_noop: heap.typed_heap_enabled && !heap.raw_alloc_reachable,
+        }
+    }
+
+    const fn downgraded_by(self, later: Self) -> bool {
+        (self.nstr && !later.nstr)
+            || (self.nvec && !later.nvec)
+            || (self.typed_dealloc_noop && !later.typed_dealloc_noop)
+            || (self.typed_dealloc_raw_noop && !later.typed_dealloc_raw_noop)
+    }
+}
+
 /// Pre-repr native container mode snapshot kept in lockstep between `repr.bodies` and post-repr
 /// heap refreshes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -558,7 +590,7 @@ impl EnumSpecState {
     /// Re-runs enum specialization after restoring pre-specialization shells and body undo when
     /// `extra_items` introduce new excluded signature types (or unconditionally when
     /// `only_if_new_exclusions` is `false`). Returns `true` if specialization was re-applied.
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "re-specializes enum table in place with rollback and sentinel registration"
     )]
@@ -919,151 +951,52 @@ impl<'a> LaneSession<'a> {
 impl<'a> PhaseABuilt<'a> {
     /// Stage 2: run pre-repr Phase O, Phase B1 native container planning, drop-glue pruning,
     /// post-repr Phase O, and universal `NativeString` format-kernel commitment.
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "stage 2 sequences O-group, native container planning, region partitioning, and fmt kernel"
     )]
     fn run_phase_o_and_b1(mut self) -> PhaseB1Planned<'a> {
         let mut table_undo = TableUndoLog::default();
         let empty_native_bodies = BTreeMap::new();
-        let (mut o_stats, mut o_cache) = crate::profile::time("lane.O", || {
-            self.core.run_o_if_enabled(
-                &mut self.funcs,
-                self.core.opts.is_optimized().then_some(&mut table_undo),
-            )
-        });
-        self.core
-            .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
-        self.core.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
-            refresh_heap_analyses(
-                self.core.table,
-                &self.funcs,
-                &empty_native_bodies,
-                self.core.opts,
-                self.stage_a.enum_spec.plan(),
-                self.core.indexes.str_prov,
-            )
-        });
-        let pre_repr_native_modes = NativeContainerModes::from_heap(self.core.indexes.heap());
-
-        // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision and
-        // order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
-        let mut repr = if self.core.opts.applies(OptimizerPass::NativeRepresentations) {
-            let repr_live = crate::analysis::heap::filter_live_for_repr(
-                self.core.table,
-                &self.funcs,
-                &self.core.live,
-                self.core.opts,
-                self.core.indexes.heap(),
-            );
-            let repr_cx = crate::plan::native_types::ReprCx {
-                opts: self.core.opts,
-                drop_glue: &self.core.indexes.drop_glue,
-                heap: self.core.indexes.heap(),
-            };
-            let outcome = crate::profile::time("lane.B1.native_types", || {
-                crate::plan::native_types::plan_and_commit(
-                    self.core.table,
-                    &self.funcs,
-                    &repr_live,
-                    &repr_cx,
+        let initial_str_prov = self.core.indexes.str_prov;
+        let mut allow_pre_o_prune_drops = true;
+        let (mut o_stats, mut effects, o_range_asserts, o_range_comparisons, mut repr) = loop {
+            let (mut o_stats, mut o_cache) = crate::profile::time("lane.O", || {
+                self.core.run_o_if_enabled(
+                    &mut self.funcs,
+                    self.core.opts.is_optimized().then_some(&mut table_undo),
                 )
             });
-            ReprState::Applied {
-                outcome,
-                locked_modes: pre_repr_native_modes,
-            }
-        } else {
-            ReprState::Skipped(ReprOutcome::default())
-        };
-        let (mut effects, o_range_asserts, o_range_comparisons) =
-            if self.core.opts.applies(OptimizerPass::AstDce) {
-                let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
-                    crate::opt::prune_drops::run(
-                        self.core.table,
-                        &mut self.funcs,
-                        self.core.indexes.heap(),
-                    )
-                });
-                if let Some(cache) = o_cache.as_mut() {
-                    cache.mark_dirty(pruned_drops);
-                }
-                let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
-                let ctx = self.core.indexes.o_group_ctx();
-                let post_o = crate::profile::time("lane.O.post_repr", || {
-                    o_group_with_cache(
-                        self.core.table,
-                        &mut self.funcs,
-                        &ctx,
-                        &self.core.live,
-                        true,
-                        &mut o_cache,
-                        self.core.opts.is_optimized().then_some(&mut table_undo),
-                    )
-                });
-                merge_o_stats(&mut o_stats, post_o);
-                let (mut effects, o_range_asserts, o_range_comparisons) =
-                    EffectsState::from_cache(o_cache);
-                let post_pruned_drops = crate::opt::prune_drops::run(
-                    self.core.table,
-                    &mut self.funcs,
-                    self.core.indexes.heap(),
-                );
-                if !post_pruned_drops.is_empty() {
-                    effects.mark_stale();
-                    if crate::opt::pipeline::OPass::Dce.enabled() {
-                        let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
-                            crate::opt::prune_invoke::run_checked(
-                                self.core.table,
-                                &mut self.funcs,
-                                &self.core.live,
-                                &self.core.opts.link.roots,
-                            )
-                        });
-                        o_stats.witnesses_recorded += pruned.witnesses_recorded;
-                        o_stats.witnesses_failed += pruned.witnesses_failed;
-                    }
-                }
-                self.funcs.extend(excluded);
-                (effects, o_range_asserts, o_range_comparisons)
-            } else {
-                EffectsState::from_cache(o_cache)
-            };
-        self.core
-            .refresh_str_prov_string_obs(&self.funcs, &repr.outcome().bodies);
-        let pre_refresh_heap = self.core.indexes.heap().clone();
-        if repr.can_upgrade_modes() {
-            // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
-            // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
-            // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
-            // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
-            // that happens so native bodies and lowered items stay in lockstep instead of clamping
-            // the post-O upgrade back down to the stale pre-repr flags.
-            let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
+            self.core
+                .refresh_str_prov_string_obs(&self.funcs, &empty_native_bodies);
+            self.core.indexes.heap_state = crate::profile::time("lane.B1.heap_pre_repr", || {
                 refresh_heap_analyses(
                     self.core.table,
                     &self.funcs,
-                    &repr.outcome().bodies,
+                    &empty_native_bodies,
                     self.core.opts,
                     self.stage_a.enum_spec.plan(),
                     self.core.indexes.str_prov,
                 )
-            })
-            .heap;
-            if repr.modes_upgraded_by(&post_o_heap) {
+            });
+            let pre_repr_native_modes = NativeContainerModes::from_heap(self.core.indexes.heap());
+
+            // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision
+            // and order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
+            let mut repr = if self.core.opts.applies(OptimizerPass::NativeRepresentations) {
                 let repr_live = crate::analysis::heap::filter_live_for_repr(
                     self.core.table,
                     &self.funcs,
                     &self.core.live,
                     self.core.opts,
-                    &post_o_heap,
+                    self.core.indexes.heap(),
                 );
                 let repr_cx = crate::plan::native_types::ReprCx {
                     opts: self.core.opts,
                     drop_glue: &self.core.indexes.drop_glue,
-                    heap: &post_o_heap,
+                    heap: self.core.indexes.heap(),
                 };
-                let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
+                let outcome = crate::profile::time("lane.B1.native_types", || {
                     crate::plan::native_types::plan_and_commit(
                         self.core.table,
                         &self.funcs,
@@ -1071,38 +1004,162 @@ impl<'a> PhaseABuilt<'a> {
                         &repr_cx,
                     )
                 });
-                let verify_heap = refresh_heap_analyses(
+                ReprState::Applied {
+                    outcome,
+                    locked_modes: pre_repr_native_modes,
+                }
+            } else {
+                ReprState::Skipped(ReprOutcome::default())
+            };
+            let pre_prune_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
+            let mut had_pre_o_pruned_drops = false;
+            let (effects, o_range_asserts, o_range_comparisons) =
+                if self.core.opts.applies(OptimizerPass::AstDce) {
+                    if allow_pre_o_prune_drops {
+                        let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
+                            crate::opt::prune_drops::run(
+                                self.core.table,
+                                &mut self.funcs,
+                                self.core.indexes.heap(),
+                            )
+                        });
+                        had_pre_o_pruned_drops = !pruned_drops.is_empty();
+                        if let Some(cache) = o_cache.as_mut() {
+                            cache.mark_dirty(pruned_drops);
+                        }
+                    }
+                    let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
+                    let ctx = self.core.indexes.o_group_ctx();
+                    let post_o = crate::profile::time("lane.O.post_repr", || {
+                        o_group_with_cache(
+                            self.core.table,
+                            &mut self.funcs,
+                            &ctx,
+                            &self.core.live,
+                            true,
+                            &mut o_cache,
+                            self.core.opts.is_optimized().then_some(&mut table_undo),
+                        )
+                    });
+                    merge_o_stats(&mut o_stats, post_o);
+                    self.funcs.extend(excluded);
+                    EffectsState::from_cache(o_cache)
+                } else {
+                    EffectsState::from_cache(o_cache)
+                };
+            self.core
+                .refresh_str_prov_string_obs(&self.funcs, &repr.outcome().bodies);
+            if repr.can_upgrade_modes() {
+                // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
+                // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
+                // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
+                // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
+                // that happens so native bodies and lowered items stay in lockstep instead of
+                // clamping the post-O upgrade back down to the stale pre-repr flags.
+                let post_o_heap = crate::profile::time("lane.B1.heap_post_o_check", || {
+                    refresh_heap_analyses(
+                        self.core.table,
+                        &self.funcs,
+                        &repr.outcome().bodies,
+                        self.core.opts,
+                        self.stage_a.enum_spec.plan(),
+                        self.core.indexes.str_prov,
+                    )
+                })
+                .heap;
+                if repr.modes_upgraded_by(&post_o_heap) {
+                    let repr_live = crate::analysis::heap::filter_live_for_repr(
+                        self.core.table,
+                        &self.funcs,
+                        &self.core.live,
+                        self.core.opts,
+                        &post_o_heap,
+                    );
+                    let repr_cx = crate::plan::native_types::ReprCx {
+                        opts: self.core.opts,
+                        drop_glue: &self.core.indexes.drop_glue,
+                        heap: &post_o_heap,
+                    };
+                    let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
+                        crate::plan::native_types::plan_and_commit(
+                            self.core.table,
+                            &self.funcs,
+                            &repr_live,
+                            &repr_cx,
+                        )
+                    });
+                    let verify_heap = refresh_heap_analyses(
+                        self.core.table,
+                        &self.funcs,
+                        &new_repr.bodies,
+                        self.core.opts,
+                        self.stage_a.enum_spec.plan(),
+                        self.core.indexes.str_prov,
+                    )
+                    .heap;
+                    let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
+                    if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
+                        repr.replace_applied(new_repr, upgraded_modes);
+                    }
+                }
+            }
+            crate::profile::time("lane.B1.heap_post_repr", || {
+                self.core
+                    .refresh_heap_post_repr(&self.funcs, &repr, self.stage_a.enum_spec.plan());
+            });
+            let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
+            if had_pre_o_pruned_drops && pre_prune_assumptions.downgraded_by(post_repr_assumptions)
+            {
+                // A post-repr heap refresh revoked an assumption (`typed_heap_enabled`,
+                // `raw_alloc_reachable`, `native_vec_enabled`, or `native_string_enabled`) that
+                // pre-O `prune_drops` relied on. Restore Stage A IR and replay Stage 2 once with
+                // destructive drop pruning deferred strictly until after `refresh_heap_post_repr`.
+                table_undo.restore(self.core.table);
+                if let Some(pristine) = &self.stage_a.pristine_shells {
+                    pristine.restore(self.core.table);
+                }
+                let ctx = self.core.indexes.ctx();
+                self.funcs = build_funcs(self.core.table, &self.core.original_names, &ctx);
+                crate::opt::type_id_fold::fold_const_type_id_branches(
+                    self.core.table,
+                    &self.core.live,
+                    &mut self.funcs,
+                );
+                if self.core.opts.is_optimized() {
+                    fold_unused_custom_panic_hook(
+                        self.core.table,
+                        &self.core.live,
+                        &mut self.funcs,
+                    );
+                }
+                self.core.indexes.str_prov = initial_str_prov;
+                self.core.indexes.heap_state = refresh_heap_analyses(
                     self.core.table,
                     &self.funcs,
-                    &new_repr.bodies,
+                    &empty_native_bodies,
                     self.core.opts,
                     self.stage_a.enum_spec.plan(),
                     self.core.indexes.str_prov,
-                )
-                .heap;
-                let upgraded_modes = NativeContainerModes::from_heap(&post_o_heap);
-                if NativeContainerModes::from_heap(&verify_heap) == upgraded_modes {
-                    repr.replace_applied(new_repr, upgraded_modes);
-                }
+                );
+                allow_pre_o_prune_drops = false;
+                continue;
             }
-        }
-        crate::profile::time("lane.B1.heap_post_repr", || {
-            self.core
-                .refresh_heap_post_repr(&self.funcs, &repr, self.stage_a.enum_spec.plan());
-        });
-        if self.core.opts.applies(OptimizerPass::AstDce)
-            && self.core.indexes.heap() != &pre_refresh_heap
-        {
+            break (o_stats, effects, o_range_asserts, o_range_comparisons, repr);
+        };
+        let post_repr_assumptions = PruneDropsAssumptions::from_heap(self.core.indexes.heap());
+        if self.core.opts.applies(OptimizerPass::AstDce) {
             let excluded = remove_repr_bodies(&mut self.funcs, &repr.outcome().bodies);
-            let refreshed_drops = crate::opt::prune_drops::run(
-                self.core.table,
-                &mut self.funcs,
-                self.core.indexes.heap(),
-            );
-            if !refreshed_drops.is_empty() {
+            let post_pruned_drops = crate::profile::time("lane.B1.post_prune_drops", || {
+                crate::opt::prune_drops::run(
+                    self.core.table,
+                    &mut self.funcs,
+                    self.core.indexes.heap(),
+                )
+            });
+            if !post_pruned_drops.is_empty() {
                 effects.mark_stale();
                 if crate::opt::pipeline::OPass::Dce.enabled() {
-                    let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
+                    let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
                         crate::opt::prune_invoke::run_checked(
                             self.core.table,
                             &mut self.funcs,
@@ -1173,6 +1230,11 @@ impl<'a> PhaseABuilt<'a> {
                 // `heap.boxed_defs`; refresh before Phase B2/C.
                 self.core
                     .refresh_heap_post_repr(&self.funcs, &repr, self.stage_a.enum_spec.plan());
+                debug_assert!(
+                    !post_repr_assumptions
+                        .downgraded_by(PruneDropsAssumptions::from_heap(self.core.indexes.heap())),
+                    "invariant: fmt_kernel must not downgrade heap drop-pruning assumptions"
+                );
                 repr.outcome_mut().touched.extend(fmt_touched);
             }
         }
@@ -2435,13 +2497,9 @@ impl LocalLowering {
         };
         let mut decl = measured.lowered.decl;
         crate::minify::shorten_locals_for_measurement(&mut decl);
-        let bytes = jsast::program_to_string_with_str_repr(
-            std::slice::from_ref(&decl),
-            jsast::Style::Compact,
-            opts.link.ecma_target,
-            opts.link.str_repr,
-        )
-        .len() as u64;
+        let bytes =
+            jsast::decl_compact_len_with_str_repr(&decl, opts.link.ecma_target, opts.link.str_repr)
+                as u64;
         Self {
             bytes,
             alloc: (sites.total(), sites.in_loop(), measured.alloc_term),
@@ -3197,11 +3255,56 @@ struct LowerWorkItem<'a> {
     prepared: Option<(OptStats, Option<String>)>,
 }
 
+/// Computes the whole-program set of peeled non-ZST target pointee types cast out of ZST
+/// pointers (`*const/mut () -> *const/mut T`) across all live JIR functions, returning `None`
+/// (conservative) when unoptimized or when any live non-JIR function calls `__rt.thin(`.
+fn compute_program_erased_cast_targets(
+    lcx: &LowerAllCx<'_>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<AbiRewritten>, Decline>>,
+) -> Option<BTreeSet<rcgjs_object::jir::types::TypeId>> {
+    if !lcx.ctx.opts.is_optimized() {
+        return None;
+    }
+    let mut by_table: std::collections::HashMap<
+        crate::analysis::type_escape::TypeTableKey,
+        (&rcgjs_object::jir::types::TypeTable, Vec<&Func>),
+    > = std::collections::HashMap::new();
+    for name in lcx.live {
+        let Some(item) = lcx.table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn || lcx.repr.bodies.contains_key(name) {
+            continue;
+        }
+        if let Some(Ok(func)) = funcs.get(name) {
+            let interns = item.jir.interns()?;
+            by_table
+                .entry(crate::analysis::type_escape::TypeTableKey::of(
+                    &interns.types,
+                ))
+                .or_insert_with(|| (&interns.types, Vec::new()))
+                .1
+                .push(func.as_func());
+        } else if item.js.is_empty() || item.js.contains("__rt.thin(") {
+            return None;
+        }
+    }
+    let mut targets = BTreeSet::new();
+    for (ty_table, group) in by_table.into_values() {
+        targets.extend(crate::lower::js::ptr::compute_erased_cast_targets(
+            ty_table,
+            group.into_iter(),
+        ));
+    }
+    Some(targets)
+}
+
 fn lower_one_item(
     lcx: &LowerAllCx<'_>,
     opt_cx: &OptFuncCx<'_>,
     ascii: Option<&crate::analysis::ascii::AsciiFacts>,
     readonly_callees: Option<&Arc<BTreeSet<JsName>>>,
+    erased_cast_targets: Option<&BTreeSet<rcgjs_object::jir::types::TypeId>>,
     work: LowerWorkItem<'_>,
 ) -> (usize, Lowered, bool) {
     let LowerWorkItem {
@@ -3256,7 +3359,7 @@ fn lower_one_item(
                     Ok((func, opt_stats, opt_alloc)) => {
                         stats = opt_stats;
                         alloc = opt_alloc;
-                        crate::lower::lower_func_with_pass_plans(
+                        crate::lower::js::function::lower_func_with_erased_targets(
                             &input,
                             &func,
                             crate::lower::LowerPassPlans {
@@ -3266,6 +3369,7 @@ fn lower_one_item(
                                 has_int_to_ptr: lcx.has_int_to_ptr,
                                 readonly_callees,
                             },
+                            erased_cast_targets,
                         )
                     }
                 }
@@ -3333,6 +3437,10 @@ fn lower_all(
         && crate::lower::bstr::enabled_for(lcx.ctx.opts))
     .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
 
+    let erased_cast_targets = crate::profile::time("lane.C.erased_cast_targets", || {
+        compute_program_erased_cast_targets(lcx, &funcs)
+    });
+
     let mut work: Vec<LowerWorkItem<'_>> = Vec::with_capacity(lcx.names.len());
     for name in lcx.names {
         let Some(item) = lcx.table.get(name) else {
@@ -3388,6 +3496,7 @@ fn lower_all(
             &opt_cx,
             ascii.as_ref(),
             readonly_callees.as_ref(),
+            erased_cast_targets.as_ref(),
             item_work,
         )
     });
@@ -3654,7 +3763,7 @@ fn decl_work_weight(item: &LoweredItem) -> usize {
 
 /// Runs the pure per-item rewrite, local coalescing, local shortening, and JS printing passes in
 /// parallel while preserving the exact input order for diagnostic reporting and table installation.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "parallel commit preparation reads lane tables, region partition, and ABI plan"
 )]
@@ -3948,13 +4057,7 @@ fn prepare_apply(
     let bytes_min = if opts.needs_lane_telemetry() {
         let mut measured = decl.clone();
         crate::minify::shorten_locals_for_measurement(&mut measured);
-        jsast::program_to_string_with_str_repr(
-            std::slice::from_ref(&measured),
-            jsast::Style::Compact,
-            opts.link.ecma_target,
-            opts.link.str_repr,
-        )
-        .len()
+        jsast::decl_compact_len_with_str_repr(&measured, opts.link.ecma_target, opts.link.str_repr)
     } else {
         0
     };
@@ -4133,7 +4236,7 @@ fn expr_contains_bigint(expr: &jsast::Expr) -> bool {
 
 #[cfg(test)]
 mod phase_state_tests {
-    use super::{EffectsState, NativeContainerModes, ReprState};
+    use super::{EffectsState, NativeContainerModes, PruneDropsAssumptions, ReprState};
     use crate::analysis::effects::Summaries as EffectsSummaries;
     use crate::analysis::heap::HeapPlan;
     use crate::item::JsName;
@@ -4218,5 +4321,53 @@ mod phase_state_tests {
         applied.clamp_heap_if_locked(&mut retry_heap);
         assert!(retry_heap.native_string_enabled);
         assert!(retry_heap.native_vec_enabled);
+    }
+
+    #[test]
+    fn prune_drops_assumptions_detects_every_post_repr_downgrade_and_allows_upgrades() {
+        let unreg = HeapPlan {
+            typed_heap_enabled: true,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::Unregistered,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            raw_alloc_reachable: false,
+            non_rc_raw_alloc_reachable: false,
+            ..HeapPlan::default()
+        };
+        let blk = HeapPlan {
+            typed_heap_enabled: false,
+            typed_heap_mode: crate::analysis::heap::TypedHeapMode::BlkRegistered,
+            native_string_enabled: true,
+            native_vec_enabled: false,
+            raw_alloc_reachable: true,
+            non_rc_raw_alloc_reachable: true,
+            ..HeapPlan::default()
+        };
+        let off = HeapPlan::default();
+        let rc_raw_only = HeapPlan {
+            raw_alloc_reachable: true,
+            ..unreg.clone()
+        };
+        let no_nstr = HeapPlan {
+            native_string_enabled: false,
+            ..unreg.clone()
+        };
+
+        let a_unreg = PruneDropsAssumptions::from_heap(&unreg);
+        let a_blk = PruneDropsAssumptions::from_heap(&blk);
+        let a_off = PruneDropsAssumptions::from_heap(&off);
+        let a_rc_raw = PruneDropsAssumptions::from_heap(&rc_raw_only);
+        let a_no_nstr = PruneDropsAssumptions::from_heap(&no_nstr);
+
+        assert!(a_unreg.downgraded_by(a_blk));
+        assert!(a_unreg.downgraded_by(a_off));
+        assert!(a_unreg.downgraded_by(a_rc_raw));
+        assert!(a_unreg.downgraded_by(a_no_nstr));
+        assert!(a_blk.downgraded_by(a_off));
+
+        assert!(!a_unreg.downgraded_by(a_unreg));
+        assert!(!a_off.downgraded_by(a_blk));
+        assert!(!a_blk.downgraded_by(a_unreg));
+        assert!(!a_off.downgraded_by(a_unreg));
     }
 }

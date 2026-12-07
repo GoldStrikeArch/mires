@@ -305,7 +305,7 @@ Three crates cover calling into JavaScript and browser APIs:
 - **`#[js_extern]` (`js-extern-macro`)** — declares zero-marshalling bindings for constructors (`new`), methods, properties (`get`/`set`), indexed collections (`index`), and static/global calls, emitting direct JS syntax and ES module imports.
 - **`js!{}` (`js-macro`)** — embeds inline JavaScript expressions with lexically analyzed Rust variable captures for ad-hoc interop (such as options objects with hyphenated keys like `"content-type"`).
 
-See [`contract/JS-EXTERN.md`](contract/JS-EXTERN.md) and [`CONTRACT.md`](CONTRACT.md) for the exact FFI and byte-buffer copy contracts.
+See [`CONTRACT.md`](CONTRACT.md) for the exact FFI, `#[js_extern]` descriptor, and byte-buffer copy contracts.
 
 ## Profiles
 
@@ -333,9 +333,9 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 | --- | --- |
 | [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
 | [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
-| [`rcgjs-object/`](rcgjs-object/README.md) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 31`), and shared options |
+| [`rcgjs-object/`](rcgjs-object/) | Slim `rustc`-independent wire object format, JIR-S schemas (`JIR_SCHEMA = 31`), and shared options |
 | `mires-jir-ssa/`, `mires-jsast/`, `jsc-runtime/` | Link-time JIR-R SSA & conflict autopsy (`--example jir-conflicts`), JS AST/printer/minifier/source maps/`.d.ts`, and bundled `runtime/shim.js` emitter |
-| [`jsc-link/`](jsc-link/README.md) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
+| [`jsc-link/`](jsc-link/) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
 | [`mires/`](mires/) | Ergonomic facade crate (`#[js_export]`, `#[js_opaque]`, `JsFn`, `Promise`, `prelude`) |
 | [`mires-std/`](mires-std/) | Pure-Rust `std` sysroot crate (`HashMap`/`HashSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind`) |
@@ -371,15 +371,12 @@ bash scripts/apps-e2e.sh
 
 ## Documentation
 
-- [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, and FFI contracts
+- [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, FFI contracts, and statically enforced Rust contract index
 - [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 31`), body normalization, and duplicate/alias merging
 - [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
+- [`AGENTS.md`](AGENTS.md) — Compiler architecture boundaries, Rust invariant patterns, and build/test workflows
 - [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
-- [`jsc-link/README.md`](jsc-link/README.md) — Linker phases, manifest format, and crate structure
-- [`rcgjs-object/README.md`](rcgjs-object/README.md) — Object file sections, JIR schemas, and baseline carrier model
-- [`contract/JS-EXTERN.md`](contract/JS-EXTERN.md) — `#[js_extern]` call shapes and descriptor grammar
-- [`examples/core-tests/README.md`](examples/core-tests/README.md) — Core test suite coverage, sysroot patches, and known compiler limits
-- [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` output against `mires`
+- [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` / native `rustc` output against `mires`
 - [`docs/COMPARATORS.md`](docs/COMPARATORS.md) — Running the eight other-language comparator builds
 
 ## Experiments

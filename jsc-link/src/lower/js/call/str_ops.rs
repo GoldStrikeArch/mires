@@ -14,11 +14,11 @@ use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, ItemId, StandardOperation,
 };
-use rcgjs_object::jir::types::{TypeId, TypeKind};
+use rcgjs_object::jir::types::{IntWidth, TypeId, TypeKind};
 
 use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind};
 
-use super::super::{shim_call, value, ByteView, JsCx, Res};
+use super::super::{match_shim_member, shim_call, value, ByteView, JsCx, Res};
 use super::Lowered;
 
 enum StrRange {
@@ -386,6 +386,41 @@ impl JsCx<'_> {
             None
         };
         let s = self.hold_str_val(*s, prelude)?;
+        if self.opts.is_optimized()
+            && self.bstr_enabled()
+            && matches!(
+                operation,
+                StandardOperation::StrStartsWith | StandardOperation::StrEndsWith
+            )
+        {
+            let is_starts = matches!(operation, StandardOperation::StrStartsWith);
+            if self.is_char_val(*pattern)? && self.const_char_value(*pattern).is_none() {
+                let ch_expr = self.expr_of(*pattern)?;
+                if !matches!(
+                    ch_expr,
+                    Expr::Num(p) if p.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(&p)
+                ) {
+                    let expr = self.lower_bstr_char_affix(is_starts, s, ch_expr, prelude);
+                    return Ok(Some(Lowered::Value(std::mem::take(prelude), expr)));
+                }
+            } else if self.is_str_val(*pattern)?
+                && self.const_utf8_from_encoded_str(*pattern).is_none()
+            {
+                let pat_expr = self.expr_of(*pattern)?;
+                if let Some(ch_expr) = match_bstr_char_arg(&pat_expr) {
+                    let expr = self.lower_bstr_char_affix(is_starts, s, ch_expr, prelude);
+                    return Ok(Some(Lowered::Value(std::mem::take(prelude), expr)));
+                }
+                if !matches!(pat_expr, Expr::Str(_)) {
+                    let pat = self.hold_str_atom(pat_expr, prelude);
+                    let method = if is_starts { "startsWith" } else { "endsWith" };
+                    return Ok(Some(Lowered::Value(
+                        std::mem::take(prelude),
+                        jsast::method_call(s, method, vec![pat]),
+                    )));
+                }
+            }
+        }
         let Some(pattern) = self.str_needle_expr(*pattern, prelude)? else {
             return Ok(None);
         };
@@ -1010,6 +1045,20 @@ impl JsCx<'_> {
                     prelude,
                     guarded_str_affix(is_starts, h, lit, None),
                 )));
+            }
+        }
+        if self.opts.is_optimized()
+            && self.bstr_enabled()
+            && matches!(
+                operation,
+                StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith
+            )
+        {
+            if let Some(ch_expr) = match_bstr_char_arg(&n) {
+                let is_starts = operation == StandardOperation::BstrStartsWith;
+                let mut prelude = Vec::new();
+                let expr = self.lower_bstr_char_affix(is_starts, h, ch_expr, &mut prelude);
+                return Ok(Some(Lowered::Value(prelude, expr)));
             }
         }
         let method = match operation {
@@ -1752,24 +1801,16 @@ impl JsCx<'_> {
             .is_some_and(is_core_encode_utf8_raw_link_name)
     }
 
-    /// Recognizes a constant-char call to authenticated `core::char::methods::encode_utf8_raw*` /
-    /// `encode_utf8` whose destination buffer is statically proven large enough for the encoded
-    /// UTF-8 bytes (meaning the panic branch is unreachable and any `#[track_caller]` `$loc` is
-    /// dead).
-    fn encode_utf8_const_call(&self, op: &Op) -> Option<(char, ValueId)> {
+    /// Recognizes a call to authenticated `core::char::methods::encode_utf8_raw*` / `encode_utf8`
+    /// whose destination buffer is statically proven large enough for the encoded UTF-8 bytes
+    /// (meaning the panic branch is unreachable and any `#[track_caller]` `$loc` is dead):
+    /// - Constant `char`: `min_len >= ch.len_utf8()`;
+    /// - Dynamic `char` / `u32` scalar on a stack `[u8; N]` cell: `min_len >= 4`.
+    fn encode_utf8_call(&self, op: &Op) -> Option<(ValueId, ValueId, Option<char>)> {
         let OpKind::Call { callee, args, .. } = &op.kind else {
             return None;
         };
         if !self.is_core_encode_utf8_callee(callee) {
-            return None;
-        }
-        let RCallee::Direct { item, .. } = callee else {
-            return None;
-        };
-        if self.abi_plan().is_some_and(|abi| {
-            abi.call_signature(*item)
-                .is_some_and(|sig| sig.result.is_some() || sig.params.iter().any(|p| p.is_some()))
-        }) {
             return None;
         }
         let [ch_v, dst_v] = args.as_slice() else {
@@ -1791,12 +1832,79 @@ impl JsCx<'_> {
         if !is_mut_byte_slice_or_str {
             return None;
         }
-        let ch = self.const_char_value(*ch_v)?;
         let min_len = self.static_slice_min_len(*dst_v)?;
-        if min_len < ch.len_utf8() {
+        if let Some(ch) = self.const_char_value(*ch_v) {
+            if min_len < ch.len_utf8() {
+                return None;
+            }
+            return Some((*ch_v, *dst_v, Some(ch)));
+        }
+        if min_len < 4 || self.cell_of_encode_utf8_dst(*dst_v).is_none() {
             return None;
         }
-        Some((ch, *dst_v))
+        let ch_ty = self.table.peeled(self.ty_of(*ch_v).ok()?);
+        let is_char_or_u32 = matches!(
+            value::kind(self.table, ch_ty),
+            Some(
+                TypeKind::Char
+                    | TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }
+            )
+        );
+        if !is_char_or_u32 {
+            return None;
+        }
+        Some((*ch_v, *dst_v, None))
+    }
+
+    /// Recognizes a constant-char call to authenticated `core::char::methods::encode_utf8_raw*` /
+    /// `encode_utf8` whose destination buffer is statically proven large enough for the encoded
+    /// UTF-8 bytes (meaning the panic branch is unreachable and any `#[track_caller]` `$loc` is
+    /// dead).
+    fn encode_utf8_const_call(&self, op: &Op) -> Option<(char, ValueId)> {
+        let (_, dst_v, ch_opt) = self.encode_utf8_call(op)?;
+        Some((ch_opt?, dst_v))
+    }
+
+    /// Fast ASCII `charCodeAt` guard for `s.startsWith(__rt.bstr_char(c))` /
+    /// `s.endsWith(__rt.bstr_char(c))` (`charCodeAt` returns `NaN` on empty strings so `=== c` is
+    /// safely `false`).
+    fn lower_bstr_char_affix(
+        &mut self,
+        is_starts: bool,
+        s: Expr,
+        ch: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        let s = self.hold_str_atom(s, prelude);
+        let c = self.hold_str_atom(ch, prelude);
+        let idx = if is_starts {
+            jsast::num(0)
+        } else {
+            jsast::binary(
+                jsast::BinOp::Sub,
+                jsast::member(s.clone(), "length"),
+                jsast::num(1),
+            )
+        };
+        let ascii_check = jsast::binary(
+            jsast::BinOp::StrictEq,
+            jsast::method_call(s.clone(), "charCodeAt", vec![idx]),
+            c.clone(),
+        );
+        let method = if is_starts { "startsWith" } else { "endsWith" };
+        let non_ascii = jsast::method_call(
+            s,
+            method,
+            vec![shim_call(ShimHelper::BstrChar, vec![c.clone()])],
+        );
+        jsast::cond(
+            jsast::binary(jsast::BinOp::Lt, c, jsast::num(128.0)),
+            ascii_check,
+            non_ascii,
+        )
     }
 
     /// Resolves a `&str` / `&mut str` / `&[u8]` value produced by constant `char::encode_utf8`
@@ -2376,10 +2484,187 @@ impl JsCx<'_> {
         }
     }
 
+    /// Returns all `(block, op_idx)` sites that materialize `orig_src` into an immutable `&str`
+    /// (`BorrowView([Deref], mutable: false)` or non-`&str` -> `&str` `Cast`).
+    fn immutable_str_materialization_sites(&self, orig_src: ValueId) -> Vec<(RBlockId, usize)> {
+        let mut sites = Vec::new();
+        for (bi, block) in self.func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                if self.is_folded_immutable_str_conversion(op, orig_src) {
+                    sites.push((bi, oi));
+                }
+            }
+        }
+        sites
+    }
+
+    /// True when every op between `enc_val` and every `&str` materialization of `orig_src` is
+    /// provably non-mutating, guaranteeing the scratch buffer bytes written by `encode_utf8*` are
+    /// intact when read (even if the scratch cell stays live afterward, e.g. `CharSearcher::new`).
+    fn encode_utf8_unmutated_before_str_materialization(
+        &self,
+        enc_val: ValueId,
+        orig_src: ValueId,
+    ) -> bool {
+        let Some((enc_blk_u32, enc_idx_u32)) = self.def_loc(enc_val) else {
+            return false;
+        };
+        let enc_blk = RBlockId(enc_blk_u32);
+        let enc_idx = enc_idx_u32 as usize;
+        let sites = self.immutable_str_materialization_sites(orig_src);
+        if sites.is_empty() {
+            return false;
+        }
+        let is_non_mutating = |op: &Op| {
+            crate::lower::fuse::op_purity(&op.kind) != crate::lower::fuse::Purity::Effect
+                || matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                )
+        };
+        for (mat_blk, mat_idx) in sites {
+            if mat_blk == enc_blk {
+                if mat_idx <= enc_idx {
+                    return false;
+                }
+                if !self.func.blocks[enc_blk]
+                    .all_ops()
+                    .skip(enc_idx + 1)
+                    .take(mat_idx - enc_idx - 1)
+                    .all(is_non_mutating)
+                {
+                    return false;
+                }
+            } else {
+                let Some((pred_blk, _)) = self.single_pred_non_invoke(mat_blk) else {
+                    return false;
+                };
+                if pred_blk != enc_blk {
+                    return false;
+                }
+                if !self.func.blocks[enc_blk]
+                    .all_ops()
+                    .skip(enc_idx + 1)
+                    .all(is_non_mutating)
+                    || !self.func.blocks[mat_blk]
+                        .all_ops()
+                        .take(mat_idx)
+                        .all(is_non_mutating)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Resolves a dynamic `char` / `u32` operand `ch_v` of `encode_utf8*` to a pure JS atom valid
+    /// at every `&str` materialization site of `orig_src` (guarding against register-coalescing
+    /// reuse of the variable name between `enc_val` and the materialization).
+    fn try_dynamic_char_expr_at(
+        &self,
+        mut ch_v: ValueId,
+        enc_val: ValueId,
+        orig_src: ValueId,
+    ) -> Option<Expr> {
+        for _ in 0..8 {
+            if !self.is_inline(ch_v) {
+                break;
+            }
+            let def = self.def_of(ch_v)?;
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => ch_v = *inner,
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: inner,
+                    from,
+                    to,
+                } if matches!(
+                    value::kind(self.table, self.table.peeled(*from)),
+                    Some(
+                        TypeKind::Char
+                            | TypeKind::Integer {
+                                signed: false,
+                                width: IntWidth::W32,
+                            }
+                    )
+                ) && matches!(
+                    value::kind(self.table, self.table.peeled(*to)),
+                    Some(
+                        TypeKind::Char
+                            | TypeKind::Integer {
+                                signed: false,
+                                width: IntWidth::W32,
+                            }
+                    )
+                ) =>
+                {
+                    ch_v = *inner;
+                }
+                _ => return None,
+            }
+        }
+        if self.is_inline(ch_v) {
+            return None;
+        }
+        let name = self.plan.names.get(&ch_v)?;
+        let (enc_blk_u32, enc_idx_u32) = self.def_loc(enc_val)?;
+        let enc_blk = RBlockId(enc_blk_u32);
+        let enc_idx = enc_idx_u32 as usize;
+        let sites = self.immutable_str_materialization_sites(orig_src);
+        if sites.is_empty() {
+            return None;
+        }
+        let overwrites_name = |op: &Op| {
+            op.result
+                .is_some_and(|r| r != ch_v && self.plan.names.get(&r).is_some_and(|n| n == name))
+        };
+        for (mat_blk, mat_idx) in sites {
+            if mat_blk == enc_blk {
+                if mat_idx <= enc_idx {
+                    return None;
+                }
+                if self.func.blocks[enc_blk]
+                    .all_ops()
+                    .skip(enc_idx)
+                    .take(mat_idx - enc_idx)
+                    .any(overwrites_name)
+                {
+                    return None;
+                }
+            } else {
+                let (pred_blk, _) = self.single_pred_non_invoke(mat_blk)?;
+                if pred_blk != enc_blk {
+                    return None;
+                }
+                if self.func.blocks[mat_blk]
+                    .params
+                    .iter()
+                    .any(|p| *p != ch_v && self.plan.names.get(p).is_some_and(|n| n == name))
+                    || self.func.blocks[enc_blk]
+                        .all_ops()
+                        .skip(enc_idx)
+                        .any(overwrites_name)
+                    || self.func.blocks[mat_blk]
+                        .all_ops()
+                        .take(mat_idx)
+                        .any(overwrites_name)
+                {
+                    return None;
+                }
+            }
+        }
+        Some(jsast::id(name.clone()))
+    }
+
     /// Folds an immutable `&str` conversion (`BorrowView(&*m, mutable: false)` or `Cast` to `&str`)
-    /// from a constant-char `core::char::methods::encode_utf8*` call directly into a constant
-    /// byte-string literal (e.g. `"/"`) when its scratch buffer and mutable result are proven
-    /// never mutated or otherwise observed.
+    /// from an authenticated `core::char::methods::encode_utf8*` call whenever the scratch buffer
+    /// is dead or proven unmutated between `encode_utf8*` and the read:
+    /// - a constant byte-string literal (e.g. `"/"`) when `ch` is constant, or
+    /// - `__rt.bstr_char(c)` when `ch` is dynamic on a stack `[u8; N]` (`N >= 4`) scratch buffer.
     pub(in super::super) fn try_fold_const_encoded_str_materialization(
         &self,
         mut src: ValueId,
@@ -2392,6 +2677,7 @@ impl JsCx<'_> {
         {
             return None;
         }
+        let orig_src = src;
         for _ in 0..16 {
             let def = self.def_of(src)?;
             match &def.kind {
@@ -2417,23 +2703,83 @@ impl JsCx<'_> {
                     ..
                 } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => src = *prev,
                 OpKind::Call { .. } => {
-                    let (ch, dst_v) = self.encode_utf8_const_call(def)?;
-                    let scratch_dead = self
-                        .cell_of_encode_utf8_dst(dst_v)
-                        .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
+                    let (ch_v, dst_v, ch_opt) = self.encode_utf8_call(def)?;
+                    let enc_res = def.result?;
+                    let unmutated = self
+                        .encode_utf8_unmutated_before_str_materialization(enc_res, orig_src)
+                        || self
+                            .cell_of_encode_utf8_dst(dst_v)
+                            .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
                         || self.is_dead_encode_utf8_scratch_val(dst_v);
-                    if !scratch_dead {
+                    if !unmutated {
                         return None;
                     }
-                    let mut buf = [0u8; 4];
-                    return Some(jsast::string(crate::lower::bstr::byte_string(
-                        ch.encode_utf8(&mut buf),
-                    )));
+                    if let Some(ch) = ch_opt {
+                        let mut buf = [0u8; 4];
+                        return Some(jsast::string(crate::lower::bstr::byte_string(
+                            ch.encode_utf8(&mut buf),
+                        )));
+                    }
+                    let ch_expr = self.try_dynamic_char_expr_at(ch_v, enc_res, orig_src)?;
+                    return Some(shim_call(ShimHelper::BstrChar, vec![ch_expr]));
                 }
                 _ => return None,
             }
         }
         None
+    }
+
+    /// True iff dynamic-char `encode_utf8*` result `root_val` is ONLY consumed by a single
+    /// immutable `&str` materialization guaranteed to fold directly to `__rt.bstr_char(ch_v)`.
+    fn all_uses_consumed_by_single_dynamic_str_mat_in(
+        &self,
+        graph: &EncodeUtf8UseGraph<'_>,
+        ch_v: ValueId,
+        root_val: ValueId,
+    ) -> bool {
+        let mut tracked = HashSet::from([root_val]);
+        let mut worklist = vec![root_val];
+        let mut mat_src: Option<ValueId> = None;
+        while let Some(v) = worklist.pop() {
+            if graph.term_uses.contains(&v) {
+                return false;
+            }
+            for &op in graph.op_uses.get(&v).into_iter().flatten() {
+                if self.is_folded_immutable_str_conversion(op, v) {
+                    if mat_src.is_some() {
+                        return false;
+                    }
+                    mat_src = Some(v);
+                } else if Self::forwards_encoded_str(op, v) {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if !self.is_inline(res) {
+                        return false;
+                    }
+                    if tracked.insert(res) {
+                        worklist.push(res);
+                    }
+                } else if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    // No-op drop does not observe the buffer.
+                } else {
+                    return false;
+                }
+            }
+        }
+        let Some(orig_src) = mat_src else {
+            return false;
+        };
+        self.encode_utf8_unmutated_before_str_materialization(root_val, orig_src)
+            && self
+                .try_dynamic_char_expr_at(ch_v, root_val, orig_src)
+                .is_some()
     }
 
     /// True iff `root_val` (an `encode_utf8_raw` result) is ONLY consumed by folded string
@@ -2506,12 +2852,17 @@ impl JsCx<'_> {
                     if tracked.insert(res) {
                         worklist.push(res);
                     }
-                } else if let Some((_, call_dst)) = self.encode_utf8_const_call(op) {
-                    if call_dst != v
-                        || !op.result.is_some_and(|r| {
-                            self.all_uses_consumed_by_folded_str_pred_in(&graph, r)
-                        })
-                    {
+                } else if let Some((ch_v, call_dst, ch_opt)) = self.encode_utf8_call(op) {
+                    if call_dst != v {
+                        return false;
+                    }
+                    let consumed_ok = op.result.is_some_and(|r| match ch_opt {
+                        Some(_) => self.all_uses_consumed_by_folded_str_pred_in(&graph, r),
+                        None => {
+                            self.all_uses_consumed_by_single_dynamic_str_mat_in(&graph, ch_v, r)
+                        }
+                    });
+                    if !consumed_ok {
                         return false;
                     }
                     saw_folded_call = true;
@@ -2651,18 +3002,19 @@ impl JsCx<'_> {
         self.verify_dead_encode_utf8_scratch_ptrs(vec![arr_v], true)
     }
 
-    /// Lowers authenticated constant-char `core::char::methods::encode_utf8_raw*` / `encode_utf8`:
-    /// - Elides the call completely when its result only feeds folded string predicates and its
-    ///   scratch `[u8; N]` cell is otherwise dead;
-    /// - Otherwise inlines the 1..=4 constant UTF-8 byte writes directly without a bounds check
-    ///   or helper call when the destination buffer is statically proven large enough.
+    /// Lowers authenticated `core::char::methods::encode_utf8_raw*` / `encode_utf8`:
+    /// - Elides the call completely when its result only feeds folded string predicates or a
+    ///   folded immutable `&str` materialization and its scratch `[u8; N]` cell is otherwise dead;
+    /// - Otherwise inlines the 1..=4 UTF-8 byte writes directly into the destination buffer
+    ///   without a bounds check or helper call (both constant `char` and dynamic `char` on stack
+    ///   `[u8; N]` with `N >= 4`).
     pub(super) fn try_lower_encode_utf8_raw(
         &mut self,
         op: &Op,
         _callee: &RCallee,
         _args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        let Some((ch, dst_v)) = self.encode_utf8_const_call(op) else {
+        let Some((ch_v, dst_v, ch_opt)) = self.encode_utf8_call(op) else {
             return Ok(None);
         };
         if self
@@ -2672,8 +3024,6 @@ impl JsCx<'_> {
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
-        let mut utf8_buf = [0u8; 4];
-        let utf8 = ch.encode_utf8(&mut utf8_buf).as_bytes();
         let mut prelude = Vec::new();
         let dst_expr = self.expr_of(dst_v)?;
         let (buf, off) = match dst_expr {
@@ -2713,22 +3063,96 @@ impl JsCx<'_> {
                 )
             }
         };
-        for (i, &byte) in utf8.iter().enumerate() {
-            let idx = if i == 0 {
+        let idx_at = |i: usize| -> Expr {
+            if i == 0 {
                 off.clone()
             } else if matches!(off, Expr::Num(v) if v == 0.0) {
                 jsast::num(i as f64)
             } else {
                 jsast::binary(jsast::BinOp::Add, off.clone(), jsast::num(i as f64))
-            };
-            prelude.push(jsast::assign_stmt(
-                jsast::AssignTarget::index(buf.clone(), idx),
-                jsast::num(f64::from(byte)),
-            ));
+            }
+        };
+        if let Some(ch) = ch_opt {
+            let mut utf8_buf = [0u8; 4];
+            let utf8 = ch.encode_utf8(&mut utf8_buf).as_bytes();
+            for (i, &byte) in utf8.iter().enumerate() {
+                prelude.push(jsast::assign_stmt(
+                    jsast::AssignTarget::index(buf.clone(), idx_at(i)),
+                    jsast::num(f64::from(byte)),
+                ));
+            }
+            return Ok(Some(Lowered::Value(
+                prelude,
+                ptr::fat_slice(buf, off, jsast::num(utf8.len() as f64)),
+            )));
         }
+        // Dynamic `char` / `u32` scalar on a stack `[u8; N]` (`N >= 4`) buffer: inline the 1..=4
+        // byte UTF-8 write directly without calling `encode_utf8_raw` or `byte_slice_from_raw_parts`.
+        let ch_expr = self.expr_of(ch_v)?;
+        let c = self.bind_atom(ch_expr, &mut prelude);
+        let len_var = self.alloc_temp();
+        let len_id = jsast::id(len_var.clone());
+        let store = |i: usize, val: Expr| -> Stmt {
+            jsast::assign_stmt(jsast::AssignTarget::index(buf.clone(), idx_at(i)), val)
+        };
+        let set_len = |n: f64| -> Stmt {
+            jsast::assign_stmt(jsast::AssignTarget::ident(len_var.clone()), jsast::num(n))
+        };
+        let shr = |k: f64| jsast::binary(jsast::BinOp::Shr, c.clone(), jsast::num(k));
+        let cont = |e: Expr| {
+            jsast::binary(
+                jsast::BinOp::BitOr,
+                jsast::num(0x80_u32 as f64),
+                jsast::binary(jsast::BinOp::BitAnd, e, jsast::num(0x3F_u32 as f64)),
+            )
+        };
+        let b1 = vec![store(0, c.clone()), set_len(1.0)];
+        let b2 = vec![
+            store(
+                0,
+                jsast::binary(jsast::BinOp::BitOr, jsast::num(0xC0_u32 as f64), shr(6.0)),
+            ),
+            store(1, cont(c.clone())),
+            set_len(2.0),
+        ];
+        let b3 = vec![
+            store(
+                0,
+                jsast::binary(jsast::BinOp::BitOr, jsast::num(0xE0_u32 as f64), shr(12.0)),
+            ),
+            store(1, cont(shr(6.0))),
+            store(2, cont(c.clone())),
+            set_len(3.0),
+        ];
+        let b4 = vec![
+            store(
+                0,
+                jsast::binary(jsast::BinOp::BitOr, jsast::num(0xF0_u32 as f64), shr(18.0)),
+            ),
+            store(1, cont(shr(12.0))),
+            store(2, cont(shr(6.0))),
+            store(3, cont(c.clone())),
+            set_len(4.0),
+        ];
+        let if_3_4 = jsast::if_else(
+            jsast::binary(jsast::BinOp::Lt, c.clone(), jsast::num(0x1_0000_u32 as f64)),
+            b3,
+            b4,
+        );
+        let if_2_34 = jsast::if_else(
+            jsast::binary(jsast::BinOp::Lt, c.clone(), jsast::num(0x800_u32 as f64)),
+            b2,
+            vec![if_3_4],
+        );
+        let if_1_234 = jsast::if_else(
+            jsast::binary(jsast::BinOp::Lt, c, jsast::num(0x80_u32 as f64)),
+            b1,
+            vec![if_2_34],
+        );
+        prelude.push(if_1_234);
         Ok(Some(Lowered::Value(
             prelude,
-            ptr::fat_slice(buf, off, jsast::num(utf8.len() as f64)),
+            ptr::fat_slice(buf, off, len_id),
         )))
     }
 
@@ -3196,6 +3620,20 @@ fn has_16_hex_hash(s: &str) -> bool {
         || tail
             .strip_prefix("$n")
             .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Extracts `c` from `__rt.bstr_char(c)`.
+fn match_bstr_char_arg(expr: &Expr) -> Option<Expr> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    if match_shim_member(callee) != Some(ShimHelper::BstrChar) {
+        return None;
+    }
+    match args.as_slice() {
+        [jsast::ArgOrElem::Value(arg)] => Some(arg.clone()),
+        _ => None,
+    }
 }
 
 fn is_core_encode_utf8_raw_link_name(name: &str) -> bool {
@@ -3799,7 +4237,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end JIR fixture for RawView encode_utf8_raw folding and StrSliceUnchecked"
     )]
@@ -4174,7 +4612,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "multi-block JIR fixture for cross-block inlined encode_utf8 slice view folding"
     )]
@@ -4491,7 +4929,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end JIR fixture testing constant char::encode_utf8 folding for opaque &str calls and mutation guard"
     )]
@@ -4806,7 +5244,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
+    #[expect(
         clippy::too_many_lines,
         reason = "end-to-end JIR fixture verifying #[track_caller] const char::encode_utf8 folding and too-small buffer fail-closed guard"
     )]

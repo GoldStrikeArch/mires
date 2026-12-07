@@ -233,7 +233,7 @@ impl FixtureBuilder {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "test fixture builder specifies explicit LinkItem metadata fields"
     )]
@@ -1595,7 +1595,7 @@ fn decoupled_str_prov_string_as_ptr_and_ptr_eq_fail_closed() {
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "builds 4-function region graph fixture inline for both small clone and large exit cases"
 )]
@@ -2048,7 +2048,7 @@ fn fat_region_ty_may_carry_str_excludes_owned_arc_str_and_fails_closed_on_export
 }
 
 #[test]
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "self-contained fixture constructing functions, types, and vtable for inlined-unsize region test"
 )]
@@ -2385,10 +2385,6 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained fixture constructing functions and nested statics for transitive !R static closure test"
-)]
 fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static() {
     // `!R` (`main`) references `OUTER_STATIC` whose initializer points to `INNER_STR_STATIC`
     // (carrying `&str`). `R` (`fat_entry`) directly references `INNER_STR_STATIC`. Transitive
@@ -2645,10 +2641,6 @@ fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static()
 }
 
 #[test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "self-contained fixture constructing functions for transitive shared_clones region test"
-)]
 fn shared_clone_callee_propagates_transitively_into_shared_clones() {
     // Regression test for the `DebugTuple` region-leak bug (`coretests::result::test_fmt_default`):
     // When `!R` (`main`) calls `shared_mid` (which is also called from `R_up` `fat_entry`, so

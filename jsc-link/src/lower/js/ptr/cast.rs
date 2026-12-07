@@ -1,7 +1,10 @@
 //! Core pointer cast matrix: ZST erasure, slice/array/scalar pointer casts, byte-pointer
 //! unscaling, and identity-free `raw_array_to_ref` lowering.
 
+use std::collections::BTreeSet;
+
 use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{Func, OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, OFF, PTR};
 use rcgjs_object::jir::types::{
@@ -22,6 +25,70 @@ use super::{
 
 /// The depth at which a cast stops peeling and reports (`ptr.rs::CAST_DEPTH`).
 pub(super) const CAST_DEPTH: u32 = 16;
+
+/// Collects peeled non-ZST target pointee types of all ZST-to-non-ZST pointer casts across
+/// `funcs` (`*const/mut () -> *const/mut T` via `Cast`, single-arg `Intrinsic` transmute,
+/// `aggregate_raw_ptr`, or `RawPointer` `Aggregate`).
+///
+/// Passed into `LowerEnv::erased_cast_targets` so `__rt.note_prefix` is emitted only when at least
+/// one strict offset-0 prefix field type of the erased aggregate is recovered somewhere in the
+/// program.
+pub(crate) fn compute_erased_cast_targets<'a>(
+    table: &TypeTable,
+    funcs: impl Iterator<Item = &'a Func>,
+) -> BTreeSet<TypeId> {
+    let mut targets = BTreeSet::new();
+    let mut record = |from_ty: TypeId, to_ty: TypeId| {
+        let (Some(from_pt), Some(to_pt)) = (
+            value::pointee_of(table, from_ty),
+            value::pointee_of(table, to_ty),
+        ) else {
+            return;
+        };
+        if !table.is_zst(from_pt) || table.is_zst(to_pt) {
+            return;
+        }
+        let peeled_to = table.peeled(to_pt);
+        targets.insert(peeled_to);
+        if let Some(TypeKind::Slice(elem)) = value::kind(table, peeled_to) {
+            let peeled_elem = table.peeled(*elem);
+            if !table.is_zst(peeled_elem) {
+                targets.insert(peeled_elem);
+            }
+        }
+    };
+    for func in funcs {
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Cast { from, to, .. } => record(*from, *to),
+                    OpKind::Intrinsic { args, .. } => {
+                        if let (Some(&first_arg), Some(res)) = (args.first(), op.result) {
+                            if let (Some(from_ty), Some(to_ty)) = (func.ty(first_arg), func.ty(res))
+                            {
+                                record(from_ty, to_ty);
+                            }
+                        }
+                    }
+                    OpKind::Aggregate { ty, fields, .. }
+                        if matches!(
+                            value::kind(table, table.peeled(*ty)),
+                            Some(TypeKind::RawPointer { .. })
+                        ) =>
+                    {
+                        if let Some(&first) = fields.first() {
+                            if let Some(from_ty) = func.ty(first) {
+                                record(from_ty, *ty);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    targets
+}
 
 /// Arguments to [`JsCx::cast_pointer_sized`].
 struct PointerCast {
@@ -579,15 +646,26 @@ impl<'a> JsCx<'a> {
 
     /// Lowers a raw array pointer (`*const/mut [E; N]`) to a JS array reference (`&[E; N]` /
     /// `&mut [E; N]`). When `opts.is_optimized()`, `!byte_views.raw_byte_derefs`, `E` is a
-    /// TypedArray-eligible scalar, and every `&[E; N]` reference in `self.func` is provably
-    /// identity-free (never observed by `ptr_eq`, `addr`, `offset_from`, or escaping calls),
-    /// emits a zero-Proxy `buf.subarray(off, off + N)` fast path with `__rt.array_ref` fallback.
+    /// TypedArray-eligible scalar, and the array reference SSA value(s) at this site (falling back
+    /// to all `&[E; N]` references in `self.func`) are provably identity-free, emits a zero-Proxy
+    /// `buf.subarray(off, off + N)` fast path with `__rt.array_ref` fallback.
     pub(in super::super) fn raw_array_to_ref(
         &mut self,
         pointee: TypeId,
         element: TypeId,
         length: u64,
         raw: Expr,
+    ) -> Expr {
+        self.raw_array_to_ref_for(pointee, element, length, raw, None)
+    }
+
+    pub(in super::super) fn raw_array_to_ref_for(
+        &mut self,
+        pointee: TypeId,
+        element: TypeId,
+        length: u64,
+        raw: Expr,
+        seed_vals: Option<&[ValueId]>,
     ) -> Expr {
         let elem_size = size_of(self.table, element).filter(|&s| s > 0);
         let fallback_args = |p: Expr| -> Expr {
@@ -603,7 +681,14 @@ impl<'a> JsCx<'a> {
         let Some((ctor, _)) = super::super::rvalue::typed_array_ctor(self.table, element) else {
             return fallback_args(raw);
         };
-        if !self.all_array_refs_identity_free(pointee) {
+        let identity_free = if let Some(seeds) = seed_vals {
+            !seeds.is_empty() && self.array_ref_values_identity_free(seeds)
+        } else if let Some(inferred) = self.infer_raw_array_ref_seeds(pointee, &raw) {
+            self.array_ref_values_identity_free(&inferred)
+        } else {
+            self.all_array_refs_identity_free(pointee)
+        };
+        if !identity_free {
             return fallback_args(raw);
         }
         let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
@@ -736,6 +821,16 @@ impl<'a> JsCx<'a> {
         {
             return None;
         }
+        // Outer-1 wrapping `[T; N] -> [[T; N]; 1]` (e.g. `slice::from_ref(&[u8; N])`) is a
+        // trivial 1-element window handled by `cast_pointer_to_array` (`PodWindowSlot`), avoiding
+        // a `PodUnelemView` Proxy (`JSON.stringify` + `Object.defineProperty`).
+        if to_dims.first() == Some(&1) && to_dims[1..] == from_dims[..] {
+            if let Some(TypeKind::Array { element, .. }) = value::kind(table, to) {
+                if same_array_repr(table, table.peeled(*element), from, 0) {
+                    return None;
+                }
+            }
+        }
         let (count, dag) = super::super::pod_codec::classify_nested_array_elem_dag(
             table,
             self.interns,
@@ -753,7 +848,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// 1-byte pointer re-keyed to `E` (`ptr.rs::cast_pointer_to_array`).
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "mirrors PointerCast fields plus precomputed pointee size and hook flag"
     )]

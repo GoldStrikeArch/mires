@@ -1,0 +1,687 @@
+//! TypeScript type algebra: utility predicates, instantiation, substitution, and declaration merging.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{
+    TsClass, TsClassMember, TsInterface, TsInterfaceMember, TsLiteral, TsParam, TsPrimitive,
+    TsType, TsTypeAlias, TsTypeParam, TsTypeRef, TypePredicate,
+};
+
+use super::ident::{is_rust_non_raw_keyword, is_rust_raw_keyword};
+
+pub(super) fn is_utility_name(name: &str) -> bool {
+    matches!(name, "Partial" | "Required" | "Readonly" | "Pick" | "Omit")
+}
+
+pub(super) fn is_utility_type_ref(ty: &TsType) -> bool {
+    matches!(unwrap_parens(ty), TsType::Reference(r) if r.path.len() == 1 && is_utility_name(&r.path[0]))
+}
+
+/// Returns `true` for the TS autocomplete idiom `string & {}` (or `string & Record<never, never>`).
+pub(super) fn is_string_branded_intersection(ty: &TsType) -> bool {
+    let TsType::Intersection(parts) = unwrap_parens(ty) else {
+        return false;
+    };
+    let has_string = parts
+        .iter()
+        .any(|p| matches!(unwrap_parens(p), TsType::Primitive(TsPrimitive::String)));
+    let rest_are_empty_objs = parts.iter().all(|p| match unwrap_parens(p) {
+        TsType::Primitive(TsPrimitive::String) => true,
+        TsType::Object(ms) => ms.is_empty(),
+        TsType::Reference(r) if r.path.len() == 1 && r.path[0] == "Record" => true,
+        _ => false,
+    });
+    has_string && rest_are_empty_objs
+}
+
+/// Extracts a pure string-literal union with `>= 2` distinct string literals (optionally nullable).
+///
+/// Mixed unions like `'auto' | string` or `'auto' | (string & {})` or template literal unions
+/// return `None` so they stay `&str` / `JsString`.
+pub(super) fn extract_string_literal_union(ty: &TsType) -> Option<(Vec<String>, bool)> {
+    let TsType::Union(members) = unwrap_parens(ty) else {
+        return None;
+    };
+    let mut flat = Vec::new();
+    flatten_union(members, &mut flat);
+
+    let mut has_nullish = false;
+    let mut seen = HashSet::new();
+    let mut literals = Vec::new();
+    for m in flat {
+        match m {
+            TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
+                has_nullish = true;
+            }
+            TsType::Literal(TsLiteral::String(s)) => {
+                if seen.insert(s.clone()) {
+                    literals.push(s.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+    if literals.len() >= 2 {
+        Some((literals, has_nullish))
+    } else {
+        None
+    }
+}
+
+/// Converts an arbitrary TS string literal into a unique, valid PascalCase Rust enum variant ident.
+pub(super) fn string_literal_to_variant_ident(lit: &str, used: &mut HashSet<String>) -> String {
+    let base = if lit.is_empty() {
+        "Empty".to_owned()
+    } else {
+        let mut pascal = String::with_capacity(lit.len() + 2);
+        let mut new_word = true;
+        for ch in lit.chars() {
+            if ch.is_ascii_alphanumeric() {
+                if new_word {
+                    pascal.push(ch.to_ascii_uppercase());
+                    new_word = false;
+                } else {
+                    pascal.push(ch);
+                }
+            } else {
+                new_word = true;
+            }
+        }
+        if pascal.is_empty() {
+            match lit {
+                "*" => "Star".to_owned(),
+                "+" => "Plus".to_owned(),
+                "-" => "Minus".to_owned(),
+                "/" => "Slash".to_owned(),
+                "." => "Dot".to_owned(),
+                "_" => "Underscore".to_owned(),
+                _ => "Symbol".to_owned(),
+            }
+        } else {
+            if pascal.as_bytes()[0].is_ascii_digit() {
+                pascal.insert(0, 'V');
+            }
+            if is_rust_non_raw_keyword(&pascal) || is_rust_raw_keyword(&pascal) {
+                pascal.push('_');
+            }
+            pascal
+        }
+    };
+
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+pub(super) fn strip_undefined(ty: &TsType) -> TsType {
+    match unwrap_parens(ty) {
+        TsType::Union(members) => {
+            let mut flat = Vec::new();
+            flatten_union(members, &mut flat);
+            let remaining: Vec<TsType> = flat
+                .into_iter()
+                .filter(|t| !matches!(t, TsType::Primitive(TsPrimitive::Undefined)))
+                .cloned()
+                .collect();
+            match remaining.len() {
+                0 => TsType::Primitive(TsPrimitive::Never),
+                1 => remaining.into_iter().next().expect("checked len == 1"),
+                _ => TsType::Union(remaining),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+pub(super) fn build_type_param_subst(
+    type_params: &[TsTypeParam],
+    type_args: &[TsType],
+) -> Option<HashMap<String, TsType>> {
+    if type_params.is_empty() {
+        return Some(HashMap::new());
+    }
+    let mut subst = HashMap::new();
+    for (idx, tp) in type_params.iter().enumerate() {
+        if let Some(arg) = type_args.get(idx) {
+            subst.insert(tp.name.clone(), arg.clone());
+        } else if let Some(def) = &tp.default {
+            subst.insert(tp.name.clone(), def.clone());
+        } else {
+            return None;
+        }
+    }
+    Some(subst)
+}
+
+pub(super) fn instantiate_type_alias(alias: &TsTypeAlias, type_args: &[TsType]) -> Option<TsType> {
+    let subst = build_type_param_subst(&alias.type_params, type_args)?;
+    if subst.is_empty() {
+        Some(alias.ty.clone())
+    } else {
+        Some(substitute_type(&alias.ty, &subst))
+    }
+}
+
+pub(super) fn type_param_ref(name: String) -> TsType {
+    TsType::Reference(TsTypeRef {
+        path: vec![name],
+        type_args: Vec::new(),
+    })
+}
+
+pub(super) fn shadow_subst<'a>(
+    subst: &'a HashMap<String, TsType>,
+    type_params: &[TsTypeParam],
+) -> Option<Cow<'a, HashMap<String, TsType>>> {
+    if subst.is_empty() {
+        return None;
+    }
+    if !type_params.iter().any(|tp| subst.contains_key(&tp.name)) {
+        return Some(Cow::Borrowed(subst));
+    }
+    let mut local = subst.clone();
+    for tp in type_params {
+        local.remove(&tp.name);
+    }
+    (!local.is_empty()).then_some(Cow::Owned(local))
+}
+
+pub(super) fn substitute_param(p: &TsParam, subst: &HashMap<String, TsType>) -> TsParam {
+    TsParam {
+        name: p.name.clone(),
+        ty: substitute_type(&p.ty, subst),
+        kind: p.kind,
+    }
+}
+
+pub(super) fn substitute_type(ty: &TsType, subst: &HashMap<String, TsType>) -> TsType {
+    match ty {
+        TsType::Reference(r) if r.path.len() == 1 && r.type_args.is_empty() => {
+            if let Some(replacement) = subst.get(&r.path[0]) {
+                replacement.clone()
+            } else {
+                ty.clone()
+            }
+        }
+        TsType::Reference(r) => TsType::Reference(substitute_type_ref(r, subst)),
+        TsType::Array(inner) => TsType::Array(Box::new(substitute_type(inner, subst))),
+        TsType::Parenthesized(inner) => {
+            TsType::Parenthesized(Box::new(substitute_type(inner, subst)))
+        }
+        TsType::Tuple(elems) => {
+            TsType::Tuple(elems.iter().map(|e| substitute_type(e, subst)).collect())
+        }
+        TsType::Union(elems) => {
+            TsType::Union(elems.iter().map(|e| substitute_type(e, subst)).collect())
+        }
+        TsType::Intersection(elems) => {
+            TsType::Intersection(elems.iter().map(|e| substitute_type(e, subst)).collect())
+        }
+        TsType::Object(members) => TsType::Object(
+            members
+                .iter()
+                .map(|m| substitute_iface_member(m, subst))
+                .collect(),
+        ),
+        TsType::Function {
+            type_params,
+            params,
+            return_type,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return ty.clone();
+            };
+            TsType::Function {
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: Box::new(substitute_type(return_type, &local_subst)),
+            }
+        }
+        TsType::Constructor {
+            type_params,
+            params,
+            return_type,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return ty.clone();
+            };
+            TsType::Constructor {
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: Box::new(substitute_type(return_type, &local_subst)),
+            }
+        }
+        TsType::TypePredicate(TypePredicate::Is(inner)) => {
+            TsType::TypePredicate(TypePredicate::Is(Box::new(substitute_type(inner, subst))))
+        }
+        TsType::TypePredicate(TypePredicate::Asserts(Some(inner))) => TsType::TypePredicate(
+            TypePredicate::Asserts(Some(Box::new(substitute_type(inner, subst)))),
+        ),
+        _ => ty.clone(),
+    }
+}
+
+pub(super) fn substitute_type_ref(r: &TsTypeRef, subst: &HashMap<String, TsType>) -> TsTypeRef {
+    TsTypeRef {
+        path: r.path.clone(),
+        type_args: r
+            .type_args
+            .iter()
+            .map(|a| substitute_type(a, subst))
+            .collect(),
+    }
+}
+
+pub(super) fn substitute_iface_member(
+    member: &TsInterfaceMember,
+    subst: &HashMap<String, TsType>,
+) -> TsInterfaceMember {
+    match member {
+        TsInterfaceMember::Property {
+            doc,
+            name,
+            ty,
+            optional,
+            readonly,
+        } => TsInterfaceMember::Property {
+            doc: doc.clone(),
+            name: name.clone(),
+            ty: substitute_type(ty, subst),
+            optional: *optional,
+            readonly: *readonly,
+        },
+        TsInterfaceMember::Method {
+            doc,
+            name,
+            type_params,
+            params,
+            return_type,
+            optional,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return member.clone();
+            };
+            TsInterfaceMember::Method {
+                doc: doc.clone(),
+                name: name.clone(),
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: return_type
+                    .as_ref()
+                    .map(|r| substitute_type(r, &local_subst)),
+                optional: *optional,
+            }
+        }
+        TsInterfaceMember::IndexSignature {
+            doc,
+            key_name,
+            key_type,
+            value_type,
+            readonly,
+        } => TsInterfaceMember::IndexSignature {
+            doc: doc.clone(),
+            key_name: key_name.clone(),
+            key_type: substitute_type(key_type, subst),
+            value_type: substitute_type(value_type, subst),
+            readonly: *readonly,
+        },
+        other => other.clone(),
+    }
+}
+
+pub(super) fn substitute_class_member(
+    member: &TsClassMember,
+    subst: &HashMap<String, TsType>,
+) -> TsClassMember {
+    match member {
+        TsClassMember::Constructor { doc, params } => TsClassMember::Constructor {
+            doc: doc.clone(),
+            params: params.iter().map(|p| substitute_param(p, subst)).collect(),
+        },
+        TsClassMember::Property {
+            doc,
+            name,
+            ty,
+            optional,
+            readonly,
+            is_static,
+        } => TsClassMember::Property {
+            doc: doc.clone(),
+            name: name.clone(),
+            ty: substitute_type(ty, subst),
+            optional: *optional,
+            readonly: *readonly,
+            is_static: *is_static,
+        },
+        TsClassMember::Getter {
+            doc,
+            name,
+            ty,
+            is_static,
+        } => TsClassMember::Getter {
+            doc: doc.clone(),
+            name: name.clone(),
+            ty: substitute_type(ty, subst),
+            is_static: *is_static,
+        },
+        TsClassMember::Setter {
+            doc,
+            name,
+            param,
+            is_static,
+        } => TsClassMember::Setter {
+            doc: doc.clone(),
+            name: name.clone(),
+            param: substitute_param(param, subst),
+            is_static: *is_static,
+        },
+        TsClassMember::Method {
+            doc,
+            name,
+            type_params,
+            params,
+            return_type,
+            is_static,
+        } => {
+            let Some(local_subst) = shadow_subst(subst, type_params) else {
+                return member.clone();
+            };
+            TsClassMember::Method {
+                doc: doc.clone(),
+                name: name.clone(),
+                type_params: type_params.clone(),
+                params: params
+                    .iter()
+                    .map(|p| substitute_param(p, &local_subst))
+                    .collect(),
+                return_type: return_type
+                    .as_ref()
+                    .map(|r| substitute_type(r, &local_subst)),
+                is_static: *is_static,
+            }
+        }
+        TsClassMember::IndexSignature {
+            doc,
+            key_name,
+            key_type,
+            value_type,
+            readonly,
+        } => TsClassMember::IndexSignature {
+            doc: doc.clone(),
+            key_name: key_name.clone(),
+            key_type: substitute_type(key_type, subst),
+            value_type: substitute_type(value_type, subst),
+            readonly: *readonly,
+        },
+    }
+}
+
+pub(super) fn insert_or_override_member(
+    combined: &mut Vec<TsInterfaceMember>,
+    seen_idx: &mut HashMap<String, usize>,
+    member: TsInterfaceMember,
+) {
+    let key = match &member {
+        TsInterfaceMember::Property { name, .. } | TsInterfaceMember::Method { name, .. } => {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    if let Some(k) = key {
+        if let Some(&prev) = seen_idx.get(&k) {
+            combined[prev] = member;
+        } else {
+            seen_idx.insert(k, combined.len());
+            combined.push(member);
+        }
+    } else {
+        combined.push(member);
+    }
+}
+
+pub(super) fn has_construct_signature(members: &[TsInterfaceMember]) -> bool {
+    members
+        .iter()
+        .any(|m| matches!(m, TsInterfaceMember::ConstructSignature { .. }))
+}
+
+pub(super) fn merge_ctor_interface_into_class(
+    target: &mut TsClass,
+    ctor_members: &[TsInterfaceMember],
+    same_as_instance: bool,
+) {
+    for member in ctor_members {
+        match member {
+            TsInterfaceMember::ConstructSignature { params, .. } => {
+                target.members.push(TsClassMember::Constructor {
+                    doc: None,
+                    params: params.clone(),
+                });
+            }
+            TsInterfaceMember::Property {
+                doc,
+                name,
+                ty,
+                optional,
+                readonly,
+            } if !same_as_instance && name != "prototype" => {
+                target.members.push(TsClassMember::Property {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    optional: *optional,
+                    readonly: *readonly,
+                    is_static: true,
+                });
+            }
+            TsInterfaceMember::Method {
+                doc,
+                name,
+                type_params,
+                params,
+                return_type,
+                ..
+            } if !same_as_instance => {
+                target.members.push(TsClassMember::Method {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    type_params: type_params.clone(),
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    is_static: true,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn is_object_interface_alias(ty: &TsType) -> bool {
+    extract_object_interface_parts(ty).is_some()
+}
+
+/// Recognizes `type Foo = { ... }` and `type Foo = Base1 & Base2 & { ... }` so they emit as
+/// `#[js_interface]` structs rather than opaque `JsObject` / `JsValue` aliases.
+pub(super) fn extract_object_interface_parts(
+    ty: &TsType,
+) -> Option<(Vec<TsTypeRef>, Vec<TsInterfaceMember>)> {
+    match unwrap_parens(ty) {
+        TsType::Object(members) => Some((Vec::new(), members.clone())),
+        TsType::Intersection(parts) => {
+            let mut bases = Vec::new();
+            let mut members = Vec::new();
+            let mut saw_object = false;
+            for part in parts {
+                match unwrap_parens(part) {
+                    TsType::Reference(r) => bases.push(r.clone()),
+                    TsType::Object(ms) => {
+                        saw_object = true;
+                        members.extend(ms.iter().cloned());
+                    }
+                    _ => return None,
+                }
+            }
+            if saw_object {
+                Some((bases, members))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn describe_literal_union(ty: &TsType) -> Option<String> {
+    let TsType::Union(members) = unwrap_parens(ty) else {
+        return None;
+    };
+    let mut flat = Vec::new();
+    flatten_union(members, &mut flat);
+    let mut labels = Vec::new();
+    for m in flat {
+        match m {
+            TsType::Literal(TsLiteral::String(s)) => labels.push(format!("\"{s}\"")),
+            TsType::Literal(TsLiteral::Number(n)) => labels.push(n.clone()),
+            TsType::Literal(TsLiteral::Boolean(b)) => labels.push(b.to_string()),
+            _ => return None,
+        }
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "TypeScript literal union: `{}`.",
+            labels.join(" | ")
+        ))
+    }
+}
+
+pub(super) fn unwrap_parens(mut ty: &TsType) -> &TsType {
+    while let TsType::Parenthesized(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+
+pub(super) fn flatten_union<'a>(members: &'a [TsType], out: &mut Vec<&'a TsType>) {
+    for member in members {
+        match unwrap_parens(member) {
+            TsType::Union(nested) => flatten_union(nested, out),
+            other => out.push(other),
+        }
+    }
+}
+
+pub(super) fn strip_nullish(ty: &TsType) -> TsType {
+    match unwrap_parens(ty) {
+        TsType::Union(members) => {
+            let mut flat = Vec::new();
+            flatten_union(members, &mut flat);
+            let remaining: Vec<TsType> = flat
+                .into_iter()
+                .filter(|t| {
+                    !matches!(
+                        t,
+                        TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined)
+                    )
+                })
+                .cloned()
+                .collect();
+            match remaining.len() {
+                0 => TsType::Primitive(TsPrimitive::Never),
+                1 => remaining.into_iter().next().expect("checked len == 1"),
+                _ => TsType::Union(remaining),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+pub(super) fn merge_interface_into_interface(target: &mut TsInterface, extra: &TsInterface) {
+    if target.doc.is_none() {
+        target.doc.clone_from(&extra.doc);
+    }
+    if extra.type_params.len() > target.type_params.len() {
+        target.type_params.clone_from(&extra.type_params);
+    }
+    target.extends.extend(extra.extends.iter().cloned());
+    target.members.extend(extra.members.iter().cloned());
+}
+
+pub(super) fn merge_interface_into_class(target: &mut TsClass, iface: &TsInterface) {
+    if target.doc.is_none() {
+        target.doc.clone_from(&iface.doc);
+    }
+    for member in &iface.members {
+        match member {
+            TsInterfaceMember::Property {
+                doc,
+                name,
+                ty,
+                optional,
+                readonly,
+            } => {
+                target.members.push(TsClassMember::Property {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    optional: *optional,
+                    readonly: *readonly,
+                    is_static: false,
+                });
+            }
+            TsInterfaceMember::Method {
+                doc,
+                name,
+                type_params,
+                params,
+                return_type,
+                ..
+            } => {
+                target.members.push(TsClassMember::Method {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    type_params: type_params.clone(),
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    is_static: false,
+                });
+            }
+            TsInterfaceMember::IndexSignature {
+                doc,
+                key_name,
+                key_type,
+                value_type,
+                readonly,
+            } => {
+                target.members.push(TsClassMember::IndexSignature {
+                    doc: doc.clone(),
+                    key_name: key_name.clone(),
+                    key_type: key_type.clone(),
+                    value_type: value_type.clone(),
+                    readonly: *readonly,
+                });
+            }
+            TsInterfaceMember::CallSignature { .. }
+            | TsInterfaceMember::ConstructSignature { .. } => {}
+        }
+    }
+}

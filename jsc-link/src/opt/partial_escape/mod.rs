@@ -43,8 +43,11 @@
 //! trivial-parameter removal deletes the invariant ones. The result is built with a `FuncBuilder`
 //! rather than edited in place, and the pipeline verifies it afterwards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use rcgjs_object::index_vec::IndexVec;
+
+use crate::jir::interns::Interns;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
     BlockTarget, Carrier, CellId, Func, FuncBuilder, InvokeOp, Op, OpKind, Proj, RBlockId, RTerm,
@@ -85,22 +88,35 @@ mod copy_elide;
 mod slice_sink;
 
 /// Scalarizes every non-escaping aggregate of `func`, in place.
+#[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
+    run_with_interns(func, table, None)
+}
+
+/// Interns-aware entry point for [`run`], forwarding `interns` into slice-view forwarding so
+/// `offset`/`arith_offset` intrinsics can be fused.
+pub(crate) fn run_with_interns(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+) -> PeaStats {
     let mut ref_cache = RefTypeCache::default();
     let cfg = Cfg::of(func);
     let mut reach_cache: Option<CfgReach<'_>> = None;
-    let mut aux_changed = slice_sink::forward_slice_views(func, table, &cfg, false);
-    aux_changed |= copy_elide::elide_non_scalarizable_copies(
+    let pre_slice_changed =
+        slice_sink::forward_slice_views_with_interns(func, table, interns, &cfg, false);
+    let pre_copy_changed = copy_elide::elide_non_scalarizable_copies(
         func,
         table,
         &cfg,
         &mut reach_cache,
         &mut ref_cache,
     );
+    let mut aux_changed = pre_slice_changed || pre_copy_changed;
 
     let analysis = Analysis::of(func, table, &cfg);
     let objects = analysis.nodes.len() as u32;
-    let escaped = analysis.escaped.len() as u32;
+    let escaped = analysis.escaped_count as u32;
     let mut stats = PeaStats {
         objects,
         scalarized: objects - escaped,
@@ -126,30 +142,50 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
             }
         }
     }
-    let final_cfg = match &rebuilt_cfg {
+    let (final_cfg, post_copy_changed) = match &rebuilt_cfg {
         Some(new_cfg) => {
             let mut new_reach: Option<CfgReach<'_>> = None;
-            aux_changed |= copy_elide::elide_cross_block_copies(
+            let changed = copy_elide::elide_cross_block_copies(
                 func,
                 table,
                 new_cfg,
                 &mut new_reach,
                 &mut ref_cache,
             );
-            new_cfg
+            (new_cfg, changed)
         }
         None => {
-            aux_changed |= copy_elide::elide_cross_block_copies(
-                func,
-                table,
-                &cfg,
-                &mut reach_cache,
-                &mut ref_cache,
-            );
-            &cfg
+            // If PEA made no scalarization, `elide_non_scalarizable_copies` made no changes, and
+            // there is no `needs_clone` `Copy` in the function, `elide_cross_block_copies` is
+            // guaranteed to be a no-op (`dedup_block_params` already reached fixpoint and
+            // `has_any_clone_copy` is false).
+            let changed = if pre_copy_changed || analysis.has_clone_copy {
+                copy_elide::elide_cross_block_copies(
+                    func,
+                    table,
+                    &cfg,
+                    &mut reach_cache,
+                    &mut ref_cache,
+                )
+            } else {
+                false
+            };
+            (&cfg, changed)
         }
     };
-    aux_changed |= slice_sink::forward_slice_views(func, table, final_cfg, true);
+    aux_changed |= post_copy_changed;
+    // Skip the second `forward_slice_views` pass when nothing changed since the first call
+    // returned false and `fold_immutable_aggregate_fields` cannot match (missing `Field` or
+    // `Aggregate`).
+    if rebuilt_cfg.is_some()
+        || pre_slice_changed
+        || pre_copy_changed
+        || post_copy_changed
+        || (analysis.has_field && analysis.has_aggregate)
+    {
+        aux_changed |=
+            slice_sink::forward_slice_views_with_interns(func, table, interns, final_cfg, true);
+    }
     aux_changed |= slice_sink::sink_pure_ops(func, table, final_cfg);
     stats.aux_changed = aux_changed;
     debug_assert_eq!(stats.scalarized + stats.escaped, stats.objects);
@@ -261,17 +297,40 @@ enum CellRewrite {
 ///
 /// Dead `BorrowView` / alias ops are left unused for `dce` to sweep so `Func::verify` stays valid.
 pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
-    let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
-    let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+    if func.cells.is_empty() {
+        return false;
+    }
+    let has_cell_borrow = func.blocks.iter().any(|block| {
+        block.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::BorrowView {
+                    root: Root::Cell(_),
+                    ..
+                }
+            )
+        })
+    });
+    if !has_cell_borrow {
+        return false;
+    }
+
+    let n_values = func.values.len();
+    let mut term_uses: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+    let mut value_uses: IndexVec<ValueId, Vec<(RBlockId, usize)>> =
+        IndexVec::from_elem(Vec::new(), n_values);
     for (block_id, block) in func.blocks.iter_enumerated() {
         block.term.for_each_use(|v| {
-            term_uses.insert(v);
+            if let Some(slot) = term_uses.get_mut(v) {
+                *slot = true;
+            }
         });
         for (op_idx, op) in block.all_ops().enumerate() {
             op.kind.for_each_use(|v| {
-                let list = value_uses.entry(v).or_default();
-                if list.last().copied() != Some((block_id, op_idx)) {
-                    list.push((block_id, op_idx));
+                if let Some(list) = value_uses.get_mut(v) {
+                    if list.last().copied() != Some((block_id, op_idx)) {
+                        list.push((block_id, op_idx));
+                    }
                 }
             });
         }
@@ -320,16 +379,19 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             let mut ok = true;
 
             while let Some(ptr) = queue.pop() {
-                if term_uses.contains(&ptr) {
+                if term_uses.get(ptr).copied().unwrap_or(false) {
                     ok = false;
                     break;
                 }
                 let Some((ptr_steps, ptr_ty)) = aliases.get(&ptr).cloned() else {
                     continue;
                 };
-                let Some(uses) = value_uses.get(&ptr) else {
+                let Some(uses) = value_uses.get(ptr) else {
                     continue;
                 };
+                if uses.is_empty() {
+                    continue;
+                }
                 for &(b_id, o_idx) in uses {
                     let Some(use_op) = func.blocks[b_id].op(o_idx) else {
                         ok = false;
@@ -445,6 +507,12 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     if rewrites.is_empty() {
         return false;
     }
+    apply_cell_borrow_rewrites(func, rewrites);
+    guard_mutated_param_cells(func, table);
+    true
+}
+
+fn apply_cell_borrow_rewrites(func: &mut Func, rewrites: BTreeMap<(RBlockId, usize), CellRewrite>) {
     let mut by_block: BTreeMap<RBlockId, BTreeMap<usize, CellRewrite>> = BTreeMap::new();
     for ((b_id, o_idx), rw) in rewrites {
         by_block.entry(b_id).or_default().insert(o_idx, rw);
@@ -508,8 +576,6 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
         }
         func.blocks[b_id].plain_ops = new_ops;
     }
-    guard_mutated_param_cells(func, table);
-    true
 }
 
 /// Computes the set of strictly acyclic diverging cold blocks (panic/throw/unreachable regions):
@@ -746,8 +812,11 @@ fn sink_cold_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
 /// `Root::Cell(c)` (no `BorrowView`, `RawView`, or `Drop` references the cell), first splitting
 /// any cells that are only immutably borrowed inside acyclic cold diverging (panic) blocks.
 pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
+    if !func.cells.iter().any(|c| c.boxed) {
+        return false;
+    }
     let sunk = sink_cold_cell_borrows(func, table);
-    let mut cell_rooted = BTreeSet::new();
+    let mut cell_rooted: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -759,14 +828,18 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
                     root: Root::Cell(cell),
                     ..
                 } => {
-                    cell_rooted.insert(*cell);
+                    if let Some(slot) = cell_rooted.get_mut(*cell) {
+                        *slot = true;
+                    }
                 }
                 OpKind::Drop {
                     root: Root::Cell(cell),
                     glue,
                     ..
                 } if !matches!(glue, DropGlue::None) => {
-                    cell_rooted.insert(*cell);
+                    if let Some(slot) = cell_rooted.get_mut(*cell) {
+                        *slot = true;
+                    }
                 }
                 _ => {}
             }
@@ -777,7 +850,7 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
         if cell.boxed
             && !table.is_indirect(cell.ty)
             && !table.needs_clone(cell.ty)
-            && !cell_rooted.contains(&id)
+            && !cell_rooted[id]
         {
             cell.boxed = false;
             changed = true;
@@ -1133,109 +1206,365 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
     }
 }
 
-fn enum_discr_type(
-    func: &Func,
-    table: &TypeTable,
-    enum_ty: TypeId,
-    shape: &candidates::EnumShape,
-) -> Option<(TypeId, u8)> {
-    let fits_all = |ty: TypeId| -> Option<u8> {
-        let (signed, bits) = table.int_info(ty)?;
-        let bytes = u8::try_from((bits / 8).max(1)).ok()?;
-        shape
-            .variants
-            .iter()
-            .all(|v| fits_int(v.logical_discr, signed, bits))
-            .then_some(bytes)
-    };
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            if let OpKind::Discriminant(v) = op.kind {
-                if func.values.get(v).is_some_and(|d| d.ty == enum_ty) {
-                    if let Some(res) = op.result {
-                        let res_ty = func.values[res].ty;
-                        if let Some(bytes) = fits_all(res_ty) {
+/// Cached integer descriptors from `TypeTable::descriptors()`, built at most once per
+/// [`Analysis`] to avoid repeated `O(|TypeTable|)` scans in [`DiscoverCx::enum_discr_type`].
+struct IntTypeTableCache {
+    /// First `TypeKind::Integer { signed: true, width: IntWidth::W32 }` with valid `int_info`.
+    first_i32: Option<(TypeId, bool, u32, u8)>,
+    /// First descriptor for each distinct `(signed, IntWidth)` pair in exact `descriptors()` order.
+    first_by_int_kind: Vec<(TypeId, bool, u32, u8)>,
+}
+
+impl IntTypeTableCache {
+    fn build(table: &TypeTable) -> Self {
+        let mut first_i32 = None;
+        let mut seen = [[false; 5]; 2];
+        let mut seen_count = 0u8;
+        let mut first_by_int_kind = Vec::with_capacity(10);
+        for d in table.descriptors() {
+            let Some(int) = d.js.int else {
+                continue;
+            };
+            let signed = int.signed;
+            let bits = int.bits();
+            let bytes = int.width.bytes();
+            if first_i32.is_none()
+                && matches!(
+                    d.kind,
+                    TypeKind::Integer {
+                        signed: true,
+                        width: IntWidth::W32,
+                    }
+                )
+            {
+                first_i32 = Some((d.id, signed, bits, bytes));
+            }
+            let width_idx = match int.width {
+                IntWidth::W8 => 0,
+                IntWidth::W16 => 1,
+                IntWidth::W32 => 2,
+                IntWidth::W64 => 3,
+                IntWidth::W128 => 4,
+            };
+            let sign_idx = usize::from(signed);
+            if !seen[sign_idx][width_idx] {
+                seen[sign_idx][width_idx] = true;
+                seen_count += 1;
+                first_by_int_kind.push((d.id, signed, bits, bytes));
+            }
+            if seen_count == 10 && first_i32.is_some() {
+                break;
+            }
+        }
+        Self {
+            first_i32,
+            first_by_int_kind,
+        }
+    }
+}
+
+/// Precomputed single-pass function indices and caches used during [`Analysis::discover`].
+struct DiscoverCx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    built_variant: IndexVec<ValueId, Option<u32>>,
+    is_call_result: IndexVec<ValueId, bool>,
+    store_through_tys: BTreeSet<TypeId>,
+    discriminant_tys: HashMap<TypeId, Vec<TypeId>>,
+    int_types: Option<IntTypeTableCache>,
+    enum_info_cache: HashMap<TypeId, Option<EnumInfo>>,
+    agg_nodes: Vec<(NodeId, RBlockId, usize)>,
+    has_clone_copy: bool,
+    has_field: bool,
+    has_aggregate: bool,
+}
+
+impl<'a> DiscoverCx<'a> {
+    fn new(func: &'a Func, table: &'a TypeTable) -> Self {
+        let n_values = func.values.len();
+        let mut built_variant: IndexVec<ValueId, Option<u32>> = IndexVec::from_elem(None, n_values);
+        let mut is_call_result: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_values);
+        let mut store_through_tys: BTreeSet<TypeId> = BTreeSet::new();
+        let mut discriminant_tys: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
+        let mut has_clone_copy = false;
+        let mut has_field = false;
+        let mut has_aggregate = false;
+
+        for block in &func.blocks {
+            for op in &block.plain_ops {
+                match &op.kind {
+                    OpKind::StoreThrough { v, .. } => {
+                        store_through_tys.insert(func.values[*v].ty);
+                    }
+                    OpKind::Copy(_)
+                        if !has_clone_copy
+                            && op.result.is_some_and(|r| {
+                                func.values[r].carrier == Carrier::Baseline
+                                    && table.needs_clone(func.values[r].ty)
+                            }) =>
+                    {
+                        has_clone_copy = true;
+                    }
+                    _ => {}
+                }
+            }
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Field { .. } => has_field = true,
+                    OpKind::Aggregate { .. } => has_aggregate = true,
+                    _ => {}
+                }
+                let Some(result) = op.result else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Aggregate {
+                        variant,
+                        active_field: None,
+                        ..
+                    } => {
+                        built_variant[result] = Some(*variant);
+                    }
+                    OpKind::Const(ConstTree::Aggregate(_)) => {
+                        built_variant[result] = Some(0);
+                    }
+                    OpKind::Const(ConstTree::Variant { variant, .. }) => {
+                        built_variant[result] = Some(*variant);
+                    }
+                    OpKind::Call { .. } => {
+                        is_call_result[result] = true;
+                    }
+                    OpKind::Discriminant(v) => {
+                        if let Some(def) = func.values.get(*v) {
+                            let res_ty = func.values[result].ty;
+                            let entry = discriminant_tys.entry(def.ty).or_default();
+                            if !entry.contains(&res_ty) {
+                                entry.push(res_ty);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            func,
+            table,
+            built_variant,
+            is_call_result,
+            store_through_tys,
+            discriminant_tys,
+            int_types: None,
+            enum_info_cache: HashMap::new(),
+            agg_nodes: Vec::new(),
+            has_clone_copy,
+            has_field,
+            has_aggregate,
+        }
+    }
+
+    fn enum_discr_type(
+        &mut self,
+        enum_ty: TypeId,
+        shape: &candidates::EnumShape,
+    ) -> Option<(TypeId, u8)> {
+        let table = self.table;
+        let fits_all_int = |signed: bool, bits: u32| -> bool {
+            shape
+                .variants
+                .iter()
+                .all(|v| fits_int(v.logical_discr, signed, bits))
+        };
+        if let Some(res_tys) = self.discriminant_tys.get(&enum_ty) {
+            for &res_ty in res_tys {
+                if let Some((signed, bits)) = table.int_info(res_ty) {
+                    if let Ok(bytes) = u8::try_from((bits / 8).max(1)) {
+                        if fits_all_int(signed, bits) {
                             return Some((res_ty, bytes));
                         }
                     }
                 }
             }
         }
+        let int_cache = self
+            .int_types
+            .get_or_insert_with(|| IntTypeTableCache::build(table));
+        if let Some((ty, signed, bits, bytes)) = int_cache.first_i32 {
+            if fits_all_int(signed, bits) {
+                return Some((ty, bytes));
+            }
+        }
+        for &(ty, signed, bits, bytes) in &int_cache.first_by_int_kind {
+            if fits_all_int(signed, bits) {
+                return Some((ty, bytes));
+            }
+        }
+        None
     }
-    if let Some((ty, bytes)) = table
-        .descriptors()
-        .iter()
-        .filter(|d| {
-            matches!(
-                d.kind,
-                TypeKind::Integer {
-                    signed: true,
-                    width: IntWidth::W32,
-                }
-            )
+
+    fn enum_info(&mut self, ty: TypeId) -> Option<&EnumInfo> {
+        if !self.enum_info_cache.contains_key(&ty) {
+            let built = self.compute_enum_info(ty);
+            self.enum_info_cache.insert(ty, built);
+        }
+        self.enum_info_cache.get(&ty).and_then(Option::as_ref)
+    }
+
+    fn compute_enum_info(&mut self, ty: TypeId) -> Option<EnumInfo> {
+        let table = self.table;
+        let shape = candidates::enum_shape(table, ty)?;
+        for variant in &shape.variants {
+            for &field_ty in &variant.fields {
+                default_const_tree(table, field_ty)?;
+            }
+        }
+        let (discr_ty, discr_bytes) = self.enum_discr_type(ty, &shape)?;
+        let mut offset = 1usize;
+        let mut variants = Vec::with_capacity(shape.variants.len());
+        let mut slots =
+            Vec::with_capacity(1 + shape.variants.iter().map(|v| v.fields.len()).sum::<usize>());
+        slots.push(Shape::baseline(discr_ty));
+        for variant in shape.variants {
+            let len = variant.fields.len();
+            slots.extend(variant.fields.iter().copied().map(Shape::baseline));
+            variants.push(EnumVariantSlots {
+                logical_discr: variant.logical_discr,
+                slot_offset: offset,
+                fields: variant.fields,
+            });
+            offset += len;
+        }
+        Some(EnumInfo {
+            discr_ty,
+            discr_bytes,
+            variants,
+            slots,
         })
-        .find_map(|d| fits_all(d.id).map(|bytes| (d.id, bytes)))
-    {
-        return Some((ty, bytes));
     }
-    table
-        .descriptors()
-        .iter()
-        .find_map(|d| fits_all(d.id).map(|bytes| (d.id, bytes)))
 }
 
-fn build_enum_info(func: &Func, table: &TypeTable, ty: TypeId) -> Option<EnumInfo> {
-    let shape = candidates::enum_shape(table, ty)?;
-    for variant in &shape.variants {
-        for &field_ty in &variant.fields {
-            default_const_tree(table, field_ty)?;
+/// Compact flat `[blocks × words]` bitset matrix over [`NodeId`]s (`0..n_nodes`).
+struct NodeBitMatrix {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl NodeBitMatrix {
+    fn new(blocks: usize, n_nodes: usize) -> Self {
+        let words = n_nodes.div_ceil(64);
+        Self {
+            words,
+            bits: vec![0u64; blocks * words],
         }
     }
-    let (discr_ty, discr_bytes) = enum_discr_type(func, table, ty, &shape)?;
-    let mut offset = 1usize;
-    let mut variants = Vec::with_capacity(shape.variants.len());
-    let mut slots =
-        Vec::with_capacity(1 + shape.variants.iter().map(|v| v.fields.len()).sum::<usize>());
-    slots.push(Shape::baseline(discr_ty));
-    for variant in shape.variants {
-        let len = variant.fields.len();
-        slots.extend(variant.fields.iter().copied().map(Shape::baseline));
-        variants.push(EnumVariantSlots {
-            logical_discr: variant.logical_discr,
-            slot_offset: offset,
-            fields: variant.fields,
-        });
-        offset += len;
+
+    #[inline]
+    fn insert(&mut self, block: usize, node: NodeId) -> bool {
+        let idx = block * self.words + (node / 64);
+        let mask = 1u64 << (node % 64);
+        let slot = &mut self.bits[idx];
+        let fresh = (*slot & mask) == 0;
+        *slot |= mask;
+        fresh
     }
-    Some(EnumInfo {
-        discr_ty,
-        discr_bytes,
-        variants,
-        slots,
-    })
+
+    fn iter_block(&self, block: usize) -> impl Iterator<Item = NodeId> + '_ {
+        let start = block * self.words;
+        let row = &self.bits[start..start + self.words];
+        row.iter().enumerate().flat_map(|(w_idx, &word)| {
+            let base = w_idx * 64;
+            let mut rem = word;
+            std::iter::from_fn(move || {
+                if rem == 0 {
+                    None
+                } else {
+                    let tz = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    Some(base + tz)
+                }
+            })
+        })
+    }
+}
+
+/// Stack-allocated multiset of operand values allowed to use a node/view without escaping.
+enum AllowedUses {
+    None,
+    One(ValueId),
+    Two(ValueId, ValueId),
+    Many(Vec<ValueId>),
+}
+
+impl AllowedUses {
+    #[inline]
+    fn single(value: ValueId, ok: bool) -> Self {
+        if ok {
+            Self::One(value)
+        } else {
+            Self::None
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, target: ValueId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(a) if *a == target => {
+                *self = Self::None;
+                true
+            }
+            Self::Two(a, b) if *a == target => {
+                *self = Self::One(*b);
+                true
+            }
+            Self::Two(a, b) if *b == target => {
+                *self = Self::One(*a);
+                true
+            }
+            Self::Many(values) => {
+                if let Some(pos) = values.iter().position(|v| *v == target) {
+                    values.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The escape fixpoint's result.
 struct Analysis {
     nodes: Vec<Node>,
     /// Every value that is an alias of a node.
-    node_of: BTreeMap<ValueId, NodeId>,
+    node_of: IndexVec<ValueId, Option<NodeId>>,
     /// Every value that is a tracked view.
-    view_of: BTreeMap<ValueId, ViewTarget>,
+    view_of: IndexVec<ValueId, Option<ViewTarget>>,
+    /// Whether any value was recorded in `view_of`.
+    has_views: bool,
     /// The node a node's field holds, for the fields that hold one.
     nested: BTreeMap<(NodeId, u32), NodeId>,
     /// `(child, parent)` links where a `BorrowView` rooted at `parent` stepped through `nested`
     /// into `child`; `child` and `parent` must agree on escape.
     view_parent_links: Vec<(NodeId, NodeId)>,
     /// Nodes mutated via `SetField`/`SetDiscriminant` or `StoreThrough` through a tracked view.
-    mutated_nodes: BTreeSet<NodeId>,
-    escaped: BTreeSet<NodeId>,
+    mutated_nodes: Vec<bool>,
+    escaped: Vec<bool>,
+    escaped_count: usize,
+    /// Cached all-node backward liveness computed when `func.has_invoke()`, reusable by
+    /// `live_nodes` whenever no escaped parent owns a virtual nested child.
+    invoke_bwd_live: Option<NodeBitMatrix>,
+    /// Pre-scanned presence flags for post-PEA auxiliary-pass skipping.
+    has_clone_copy: bool,
+    has_field: bool,
+    has_aggregate: bool,
 }
 
 /// Escape seeds, implications, and unpinned-slot constraints accumulated by [`Analysis::decide`].
-#[derive(Default)]
 struct EscapeConstraints {
-    escaped: BTreeSet<NodeId>,
+    escaped: Vec<bool>,
+    escaped_count: usize,
     worklist: Vec<NodeId>,
     implications: Vec<(NodeId, NodeId)>,
     /// Slots whose contents the analysis cannot pin to one node: a `Field` read of one is a
@@ -1245,8 +1574,22 @@ struct EscapeConstraints {
 }
 
 impl EscapeConstraints {
+    fn new(n_nodes: usize) -> Self {
+        Self {
+            escaped: vec![false; n_nodes],
+            escaped_count: 0,
+            worklist: Vec::new(),
+            implications: Vec::new(),
+            unpinned: BTreeSet::new(),
+            deferred_unpinned: Vec::new(),
+        }
+    }
+
+    #[inline]
     fn seed_node(&mut self, node: NodeId) {
-        if self.escaped.insert(node) {
+        if !self.escaped[node] {
+            self.escaped[node] = true;
+            self.escaped_count += 1;
             self.worklist.push(node);
         }
     }
@@ -1256,19 +1599,21 @@ impl EscapeConstraints {
             .extend((0..arity as u32).map(|field| (node, field)));
     }
 
-    fn build_edges(&self) -> BTreeMap<NodeId, Vec<NodeId>> {
-        let mut edges: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    fn build_edges(&self, n_nodes: usize) -> Vec<Vec<NodeId>> {
+        let mut edges = vec![Vec::new(); n_nodes];
         for &(from, to) in &self.implications {
-            edges.entry(from).or_default().push(to);
+            edges[from].push(to);
         }
         edges
     }
 
-    fn close_worklist(&mut self, edges: &BTreeMap<NodeId, Vec<NodeId>>) {
+    fn close_worklist(&mut self, edges: &[Vec<NodeId>]) {
         while let Some(node) = self.worklist.pop() {
-            for next in edges.get(&node).into_iter().flatten() {
-                if self.escaped.insert(*next) {
-                    self.worklist.push(*next);
+            for &next in &edges[node] {
+                if !self.escaped[next] {
+                    self.escaped[next] = true;
+                    self.escaped_count += 1;
+                    self.worklist.push(next);
                 }
             }
         }
@@ -1277,19 +1622,49 @@ impl EscapeConstraints {
 
 impl Analysis {
     fn of(func: &Func, table: &TypeTable, cfg: &Cfg) -> Self {
+        let n_values = func.values.len();
         let mut analysis = Self {
             nodes: Vec::new(),
-            node_of: BTreeMap::new(),
-            view_of: BTreeMap::new(),
+            node_of: IndexVec::from_elem(None, n_values),
+            view_of: IndexVec::from_elem(None, n_values),
+            has_views: false,
             nested: BTreeMap::new(),
             view_parent_links: Vec::new(),
-            mutated_nodes: BTreeSet::new(),
-            escaped: BTreeSet::new(),
+            mutated_nodes: Vec::new(),
+            escaped: Vec::new(),
+            escaped_count: 0,
+            invoke_bwd_live: None,
+            has_clone_copy: false,
+            has_field: false,
+            has_aggregate: false,
         };
         let incoming = cfg.reachable_incoming_args(func);
         analysis.discover(func, table, &incoming);
-        analysis.decide(func, table, &incoming, cfg);
+        if !analysis.nodes.is_empty() {
+            analysis.decide(func, table, &incoming, cfg);
+        }
         analysis
+    }
+
+    #[inline]
+    fn node_of(&self, v: ValueId) -> Option<NodeId> {
+        self.node_of.get(v).copied().flatten()
+    }
+
+    #[inline]
+    fn view_of(&self, v: ValueId) -> Option<ViewTarget> {
+        self.view_of.get(v).copied().flatten()
+    }
+
+    #[inline]
+    fn is_escaped(&self, node: NodeId) -> bool {
+        self.escaped.get(node).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn record_view(&mut self, value: ValueId, view: ViewTarget) {
+        self.view_of[value] = Some(view);
+        self.has_views = true;
     }
 
     /// Whether `node` is an immutable baseline single-variant aggregate of plain non-cloning
@@ -1297,7 +1672,7 @@ impl Analysis {
     /// lazily at an escaping `OpKind::Aggregate` or `RTerm::Return` without escaping its defining
     /// loop. Read-only `BorrowView`s are allowed because they stay virtual and never mutate `node`.
     fn can_late_materialize(&self, node: NodeId, table: &TypeTable) -> bool {
-        if self.mutated_nodes.contains(&node) {
+        if self.mutated_nodes[node] {
             return false;
         }
         let info = &self.nodes[node];
@@ -1313,19 +1688,15 @@ impl Analysis {
     }
 
     /// The node `v` is an alias of, if the fixpoint kept it virtual.
+    #[inline]
     fn live_node(&self, v: ValueId) -> Option<NodeId> {
-        self.node_of
-            .get(&v)
-            .copied()
-            .filter(|node| !self.escaped.contains(node))
+        self.node_of(v).filter(|&node| !self.is_escaped(node))
     }
 
     /// The view `v` is, if its node stayed virtual.
+    #[inline]
     fn live_view(&self, v: ValueId) -> Option<ViewTarget> {
-        self.view_of
-            .get(&v)
-            .copied()
-            .filter(|view| !self.escaped.contains(&view.node()))
+        self.view_of(v).filter(|view| !self.is_escaped(view.node()))
     }
 
     fn arity(&self, node: NodeId) -> usize {
@@ -1335,34 +1706,14 @@ impl Analysis {
     /// Assigns nodes and views to values, to a fixpoint. Monotone and independent of escapes: a
     /// `Copy`, a `Move`, a `Deref` or a nested `BorrowView` is classified once its operand is.
     fn discover(&mut self, func: &Func, table: &TypeTable, incoming: &[Vec<&[ValueId]>]) {
+        let mut cx = DiscoverCx::new(func, table);
+        self.has_clone_copy = cx.has_clone_copy;
+        self.has_field = cx.has_field;
+        self.has_aggregate = cx.has_aggregate;
+
         // A block parameter is a node by its type alone — but only where it really is bound from
         // an incoming edge. The entry parameters come from the caller, and an unreachable block's
         // come from nowhere.
-        // The variant each aggregate-building definition fixes, for the parameter rule below.
-        let mut built_variant: BTreeMap<ValueId, u32> = BTreeMap::new();
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                let Some(result) = op.result else {
-                    continue;
-                };
-                match &op.kind {
-                    OpKind::Aggregate {
-                        variant,
-                        active_field: None,
-                        ..
-                    } => {
-                        built_variant.insert(result, *variant);
-                    }
-                    OpKind::Const(ConstTree::Aggregate(_)) => {
-                        built_variant.insert(result, 0);
-                    }
-                    OpKind::Const(ConstTree::Variant { variant, .. }) => {
-                        built_variant.insert(result, *variant);
-                    }
-                    _ => {}
-                }
-            }
-        }
         for (block_id, block) in func.blocks.iter_enumerated() {
             if block_id.0 == 0 || incoming[block_id.0 as usize].is_empty() {
                 continue;
@@ -1378,7 +1729,7 @@ impl Analysis {
                     self.add_node(*param, block_id, ty, 0, shape.fields, NodeOrigin::Direct);
                     continue;
                 }
-                if let Some(info) = build_enum_info(func, table, ty) {
+                if let Some(info) = cx.enum_info(ty).cloned() {
                     self.add_enum_node(*param, block_id, ty, info, NodeOrigin::Direct);
                     continue;
                 }
@@ -1395,9 +1746,9 @@ impl Analysis {
                     if arg == param {
                         continue;
                     }
-                    match (agreed, built_variant.get(arg)) {
-                        (None, Some(&variant)) => agreed = Some(variant),
-                        (Some(seen), Some(&variant)) if seen == variant => {}
+                    match (agreed, cx.built_variant.get(*arg).copied().flatten()) {
+                        (None, Some(variant)) => agreed = Some(variant),
+                        (Some(seen), Some(variant)) if seen == variant => {}
                         _ => {
                             all_known = false;
                             break;
@@ -1418,21 +1769,12 @@ impl Analysis {
             // depth-2 `BorrowView` classification always sees complete nested parent->child edges.
             loop {
                 let mut changed = false;
-                for block in &func.blocks {
-                    for op in &block.plain_ops {
-                        let (Some(result), OpKind::Aggregate { fields, .. }) =
-                            (op.result, &op.kind)
-                        else {
-                            continue;
-                        };
-                        let Some(&parent) = self.node_of.get(&result) else {
-                            continue;
-                        };
-                        if self.nodes[parent].enum_info().is_some() {
-                            continue;
-                        }
+                for &(parent, blk, op_idx) in &cx.agg_nodes {
+                    if let OpKind::Aggregate { fields, .. } =
+                        &func.blocks[blk].plain_ops[op_idx].kind
+                    {
                         for (index, field) in fields.iter().enumerate() {
-                            if let Some(&child) = self.node_of.get(field) {
+                            if let Some(child) = self.node_of(*field) {
                                 changed |=
                                     self.nested.insert((parent, index as u32), child).is_none();
                             }
@@ -1440,18 +1782,17 @@ impl Analysis {
                     }
                 }
                 for (block_id, block) in func.blocks.iter_enumerated() {
-                    for op in &block.plain_ops {
+                    for (op_idx, op) in block.plain_ops.iter().enumerate() {
                         if matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
                             continue;
                         }
                         let Some(result) = op.result else {
                             continue;
                         };
-                        if self.node_of.contains_key(&result) || self.view_of.contains_key(&result)
-                        {
+                        if self.node_of[result].is_some() || self.view_of[result].is_some() {
                             continue;
                         }
-                        changed |= self.discover_op(result, block_id, &op.kind, func, table);
+                        changed |= self.discover_op(result, block_id, op_idx, &op.kind, &mut cx);
                     }
                 }
                 if !changed {
@@ -1459,20 +1800,23 @@ impl Analysis {
                 }
                 outer_changed = true;
             }
+            if self.nodes.is_empty() {
+                return;
+            }
             // Phase 2: discover `BorrowView` and pointer `Cast` views now that `self.nested` is
             // settled for all currently discovered nodes.
             for (block_id, block) in func.blocks.iter_enumerated() {
-                for op in &block.plain_ops {
+                for (op_idx, op) in block.plain_ops.iter().enumerate() {
                     if !matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
                         continue;
                     }
                     let Some(result) = op.result else {
                         continue;
                     };
-                    if self.node_of.contains_key(&result) || self.view_of.contains_key(&result) {
+                    if self.node_of[result].is_some() || self.view_of[result].is_some() {
                         continue;
                     }
-                    outer_changed |= self.discover_op(result, block_id, &op.kind, func, table);
+                    outer_changed |= self.discover_op(result, block_id, op_idx, &op.kind, &mut cx);
                 }
             }
             if !outer_changed {
@@ -1486,10 +1830,12 @@ impl Analysis {
         &mut self,
         result: ValueId,
         block: RBlockId,
+        op_idx: usize,
         kind: &OpKind,
-        func: &Func,
-        table: &TypeTable,
+        cx: &mut DiscoverCx<'_>,
     ) -> bool {
+        let func = cx.func;
+        let table = cx.table;
         // D10a: a committed non-baseline value is a pre-escaped root, never a node or a view.
         if func.values[result].carrier != Carrier::Baseline {
             return false;
@@ -1502,7 +1848,7 @@ impl Analysis {
                 active_field: None,
                 fields,
             } => {
-                if let Some(info) = build_enum_info(func, table, *aggregate_ty) {
+                if let Some(info) = cx.enum_info(*aggregate_ty) {
                     let Some(vinfo) = info.variants.get(*variant as usize) else {
                         return false;
                     };
@@ -1513,6 +1859,7 @@ impl Analysis {
                     {
                         return false;
                     }
+                    let info = info.clone();
                     self.add_enum_node(result, block, *aggregate_ty, info, NodeOrigin::Direct);
                     return true;
                 }
@@ -1526,7 +1873,7 @@ impl Analysis {
                 {
                     return false;
                 }
-                self.add_node(
+                let node_id = self.add_node(
                     result,
                     block,
                     *aggregate_ty,
@@ -1534,6 +1881,7 @@ impl Analysis {
                     shape,
                     NodeOrigin::Direct,
                 );
+                cx.agg_nodes.push((node_id, block, op_idx));
                 true
             }
             OpKind::Const(tree) => {
@@ -1546,13 +1894,14 @@ impl Analysis {
                     _ => return false,
                 };
                 if matches!(tree, ConstTree::Variant { .. }) {
-                    if let Some(info) = build_enum_info(func, table, ty) {
+                    if let Some(info) = cx.enum_info(ty) {
                         let Some(vinfo) = info.variants.get(variant as usize) else {
                             return false;
                         };
                         if vinfo.fields.len() != arity {
                             return false;
                         }
+                        let info = info.clone();
                         self.add_enum_node(result, block, ty, info, NodeOrigin::Direct);
                         return true;
                     }
@@ -1569,16 +1918,16 @@ impl Analysis {
             // A copy is a *fresh* node over the same field values: mutating it must not touch the
             // original. A move renames, so it stays the same node.
             OpKind::Copy(v) if Shape::of(func, *v) == Shape::of(func, result) => {
-                self.discover_copy(result, block, *v, ty, func, table)
+                self.discover_copy(result, block, *v, ty, cx)
             }
             OpKind::Move(v) if Shape::of(func, *v) == Shape::of(func, result) => {
-                match (self.node_of.get(v).copied(), self.view_of.get(v).copied()) {
+                match (self.node_of(*v), self.view_of(*v)) {
                     (Some(node), _) => {
-                        self.node_of.insert(result, node);
+                        self.node_of[result] = Some(node);
                         true
                     }
                     (None, Some(view)) => {
-                        self.view_of.insert(result, view);
+                        self.record_view(result, view);
                         true
                     }
                     (None, None) => false,
@@ -1590,7 +1939,7 @@ impl Analysis {
                 variant,
                 field,
             } => {
-                let Some(&parent) = self.node_of.get(base) else {
+                let Some(parent) = self.node_of(*base) else {
                     return false;
                 };
                 let NodeLayout::Single {
@@ -1605,7 +1954,7 @@ impl Analysis {
                 }
                 match self.nested.get(&(parent, *field)) {
                     Some(&child) if self.nodes[child].shape == Shape::of(func, result) => {
-                        self.node_of.insert(result, child);
+                        self.node_of[result] = Some(child);
                         true
                     }
                     _ => false,
@@ -1614,7 +1963,7 @@ impl Analysis {
             // Reading through a view of the whole object is the object itself (or a snapshot
             // node for a multi-variant enum or non-cloning Copy aggregate so later whole-object
             // `StoreThrough` writes do not alias the dereferenced snapshot).
-            OpKind::Deref(pointer) => match self.view_of.get(pointer).copied() {
+            OpKind::Deref(pointer) => match self.view_of(*pointer) {
                 Some(ViewTarget::Whole(node))
                     if self.nodes[node].shape == Shape::of(func, result) =>
                 {
@@ -1630,11 +1979,7 @@ impl Analysis {
                         }
                         NodeLayout::Single { variant, fields }
                             if !fields.iter().any(|f| table.needs_clone(f.ty))
-                                && func.blocks.iter().any(|blk| {
-                                    blk.plain_ops.iter().any(|op| {
-                                        matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == ty)
-                                    })
-                                }) =>
+                                && cx.store_through_tys.contains(&ty) =>
                         {
                             self.add_node(
                                 result,
@@ -1646,7 +1991,7 @@ impl Analysis {
                             );
                         }
                         NodeLayout::Single { .. } => {
-                            self.node_of.insert(result, node);
+                            self.node_of[result] = Some(node);
                         }
                     }
                     true
@@ -1659,10 +2004,10 @@ impl Analysis {
                 from,
                 to,
             } => {
-                if let Some(&view) = self.view_of.get(v) {
+                if let Some(view) = self.view_of(*v) {
                     if table.pointee(*from).is_some() && table.pointee(*from) == table.pointee(*to)
                     {
-                        self.view_of.insert(result, view);
+                        self.record_view(result, view);
                         return true;
                     }
                 }
@@ -1673,12 +2018,12 @@ impl Analysis {
                 path,
                 ..
             } => {
-                let (view, parent_link) = if let Some(&node) = self.node_of.get(root) {
+                let (view, parent_link) = if let Some(node) = self.node_of(*root) {
                     match self.resolve_view_path(node, path) {
                         Some(found) => found,
                         None => return false,
                     }
-                } else if let Some(&target) = self.view_of.get(root) {
+                } else if let Some(target) = self.view_of(*root) {
                     match (target, path.split_first()) {
                         // Through a view of the whole object, the path names the field (depth 1 or 2).
                         (ViewTarget::Whole(node), Some((Proj::Deref, rest))) => {
@@ -1702,7 +2047,7 @@ impl Analysis {
                 if let Some(parent) = parent_link {
                     self.view_parent_links.push((view.node(), parent));
                 }
-                self.view_of.insert(result, view);
+                self.record_view(result, view);
                 true
             }
             _ => false,
@@ -1715,13 +2060,10 @@ impl Analysis {
         block: RBlockId,
         src: ValueId,
         ty: TypeId,
-        func: &Func,
-        table: &TypeTable,
+        cx: &DiscoverCx<'_>,
     ) -> bool {
-        match (
-            self.node_of.get(&src).copied(),
-            self.view_of.get(&src).copied(),
-        ) {
+        let table = cx.table;
+        match (self.node_of(src), self.view_of(src)) {
             (Some(node), _) => {
                 let source = self.nodes[node].clone();
                 match source.layout {
@@ -1748,7 +2090,7 @@ impl Analysis {
                 true
             }
             (None, Some(view)) => {
-                self.view_of.insert(result, view);
+                self.record_view(result, view);
                 true
             }
             (None, None) => {
@@ -1756,14 +2098,11 @@ impl Analysis {
                 // single-variant product can still be virtual. Read and copy its fields
                 // once at the copy site; later field mutation then changes only the virtual
                 // copy. This is the common `let mut chunks = slice.chunks_exact(n)` shape.
-                let from_call = func
-                    .blocks
-                    .iter()
-                    .flat_map(|block| block.all_ops())
-                    .any(|op| op.result == Some(src) && matches!(op.kind, OpKind::Call { .. }));
-                let Some(fields) = from_call
-                    .then(|| candidates::scalar_shape(table, ty).map(|s| s.fields))
-                    .flatten()
+                if !cx.is_call_result.get(src).copied().unwrap_or(false) {
+                    return false;
+                }
+                let Some(fields) = candidates::scalar_shape(table, ty)
+                    .map(|s| s.fields)
                     .filter(|fields| candidates::field_reads_resolve(table, ty, 0, fields.len()))
                 else {
                     return false;
@@ -1819,7 +2158,7 @@ impl Analysis {
         variant: u32,
         fields: Vec<TypeId>,
         origin: NodeOrigin,
-    ) {
+    ) -> NodeId {
         let id = self.nodes.len();
         self.nodes.push(Node {
             shape: Shape::baseline(ty),
@@ -1831,7 +2170,8 @@ impl Analysis {
             block,
             origin,
         });
-        self.node_of.insert(value, id);
+        self.node_of[value] = Some(id);
+        id
     }
 
     fn add_enum_node(
@@ -1850,21 +2190,25 @@ impl Analysis {
             block,
             origin,
         });
-        self.node_of.insert(value, id);
+        self.node_of[value] = Some(id);
     }
 
     /// Walks every use, seeds the nodes that need a real object, and closes the implications over
     /// block parameters and copies.
     fn decide(&mut self, func: &Func, table: &TypeTable, incoming: &[Vec<&[ValueId]>], cfg: &Cfg) {
+        let n_nodes = self.nodes.len();
+        self.mutated_nodes = vec![false; n_nodes];
         self.collect_mutated_nodes(func);
-        let mut constraints = EscapeConstraints::default();
-        self.seed_op_and_term_escapes(func, table, cfg, &mut constraints);
+        let mut constraints = EscapeConstraints::new(n_nodes);
+        let invoke_bwd_live = self.seed_op_and_term_escapes(func, table, cfg, &mut constraints);
         self.unpin_merges_and_loops(func, table, cfg, &mut constraints);
         self.add_param_and_copy_implications(func, table, incoming, &mut constraints);
-        let edges = constraints.build_edges();
+        let edges = constraints.build_edges(n_nodes);
         constraints.close_worklist(&edges);
         self.refine_late_materializable_parents(func, &edges, &mut constraints);
         self.escaped = constraints.escaped;
+        self.escaped_count = constraints.escaped_count;
+        self.invoke_bwd_live = invoke_bwd_live;
     }
 
     fn collect_mutated_nodes(&mut self, func: &Func) {
@@ -1872,13 +2216,13 @@ impl Analysis {
             for op in block.all_ops() {
                 match &op.kind {
                     OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
-                        if let Some(&node) = self.node_of.get(base) {
-                            self.mutated_nodes.insert(node);
+                        if let Some(node) = self.node_of(*base) {
+                            self.mutated_nodes[node] = true;
                         }
                     }
                     OpKind::StoreThrough { ptr, .. } => {
-                        if let Some(view) = self.view_of.get(ptr) {
-                            self.mutated_nodes.insert(view.node());
+                        if let Some(view) = self.view_of(*ptr) {
+                            self.mutated_nodes[view.node()] = true;
                         }
                     }
                     _ => {}
@@ -1913,7 +2257,7 @@ impl Analysis {
         for block in &func.blocks {
             let mut bad = false;
             block.term.for_each_use(|v| {
-                if self.node_of.get(&v) == Some(&child) {
+                if self.node_of(v) == Some(child) {
                     bad = true;
                 }
             });
@@ -1923,7 +2267,7 @@ impl Analysis {
             for op in block.all_ops() {
                 let mut uses_child = 0usize;
                 op.kind.for_each_use(|v| {
-                    if self.node_of.get(&v) == Some(&child) {
+                    if self.node_of(v) == Some(child) {
                         uses_child += 1;
                     }
                 });
@@ -1932,7 +2276,7 @@ impl Analysis {
                 }
                 let allowed = match &op.kind {
                     OpKind::Move(_) if uses_child == 1 => {
-                        op.result.and_then(|r| self.node_of.get(&r)) == Some(&child)
+                        op.result.and_then(|r| self.node_of(r)) == Some(child)
                     }
                     OpKind::Aggregate { .. } if uses_child == 1 => op.result == Some(parent_def),
                     _ => false,
@@ -1952,7 +2296,7 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
     ) -> bool {
-        if self.node_of.contains_key(&v) || self.view_of.contains_key(&v) {
+        if self.node_of(v).is_some() || self.view_of(v).is_some() {
             return false;
         }
         let target = &self.nodes[target_node];
@@ -1971,16 +2315,18 @@ impl Analysis {
         table: &TypeTable,
         cfg: &Cfg,
         constraints: &mut EscapeConstraints,
-    ) {
-        for &view in self.view_of.values() {
-            if let ViewTarget::Field { node, field } = view {
-                constraints.unpinned.insert((node, field));
+    ) -> Option<NodeBitMatrix> {
+        if self.has_views {
+            for view in self.view_of.iter().flatten() {
+                if let ViewTarget::Field { node, field } = *view {
+                    constraints.unpinned.insert((node, field));
+                }
             }
         }
         for &(child, parent) in &self.view_parent_links {
             constraints.implications.push((child, parent));
             constraints.implications.push((parent, child));
-            if self.mutated_nodes.contains(&child)
+            if self.mutated_nodes[child]
                 && !self.child_exclusively_owned_by_parent(func, child, parent)
             {
                 constraints.seed_node(child);
@@ -1992,24 +2338,37 @@ impl Analysis {
                 constraints.unpin_all(src, self.arity(src));
             }
         }
-        if func.has_invoke() {
-            let all: BTreeSet<NodeId> = (0..self.nodes.len()).collect();
-            let bwd_live = backward_node_liveness(func, self, cfg, &all);
+        let invoke_bwd_live = if func.has_invoke() {
+            let all_active = vec![true; self.nodes.len()];
+            let bwd_live = backward_node_liveness(func, self, cfg, &all_active);
             for &id in &cfg.doms.rpo {
                 if let RTerm::Invoke { unwind, .. } = &func.blocks[id].term {
                     for &arg in &unwind.args {
                         self.seed(constraints, arg);
                     }
-                    if let Some(live_at_unwind) = bwd_live.get(unwind.block.0 as usize) {
-                        for &node in live_at_unwind {
+                    let ubi = unwind.block.0 as usize;
+                    if ubi < func.blocks.len() {
+                        for node in bwd_live.iter_block(ubi) {
                             constraints.seed_node(node);
                         }
                     }
                 }
             }
-        }
+            Some(bwd_live)
+        } else {
+            None
+        };
         for block in &func.blocks {
             for op in block.all_ops() {
+                let mut has_tracked_use = false;
+                op.kind.for_each_use(|used| {
+                    if self.node_of(used).is_some() || self.view_of(used).is_some() {
+                        has_tracked_use = true;
+                    }
+                });
+                if !has_tracked_use {
+                    continue;
+                }
                 if let OpKind::SetField {
                     base,
                     variant,
@@ -2017,15 +2376,15 @@ impl Analysis {
                     ..
                 } = &op.kind
                 {
-                    if let Some(&node) = self.node_of.get(base) {
+                    if let Some(node) = self.node_of(*base) {
                         if let Some(slot) = self.nodes[node].slot_of(*variant, *field) {
                             constraints.unpinned.insert((node, slot as u32));
                         }
                     }
                 }
                 if let OpKind::StoreThrough { ptr, v } = &op.kind {
-                    if let Some(&ViewTarget::Whole(target_node)) = self.view_of.get(ptr) {
-                        if let Some(&src_node) = self.node_of.get(v) {
+                    if let Some(ViewTarget::Whole(target_node)) = self.view_of(*ptr) {
+                        if let Some(src_node) = self.node_of(*v) {
                             if self.same_shape(target_node, src_node) {
                                 if self.nodes[src_node]
                                     .slots()
@@ -2048,9 +2407,9 @@ impl Analysis {
                 }
                 let mut allowed = self.allowed_uses(op, func, table);
                 if let OpKind::Aggregate { fields, .. } = &op.kind {
-                    if op.result.and_then(|r| self.node_of.get(&r)).is_none() {
+                    if op.result.and_then(|r| self.node_of(r)).is_none() {
                         for v in fields {
-                            if let Some(&child) = self.node_of.get(v) {
+                            if let Some(child) = self.node_of(*v) {
                                 if self.can_late_materialize(child, table) {
                                     constraints.unpin_all(child, self.arity(child));
                                 }
@@ -2059,29 +2418,26 @@ impl Analysis {
                     }
                 }
                 op.kind.for_each_use(|used| {
-                    match allowed.iter().position(|value| *value == used) {
-                        Some(position) => {
-                            allowed.remove(position);
-                        }
-                        None => {
-                            self.seed(constraints, used);
-                        }
+                    if !allowed.take(used) {
+                        self.seed(constraints, used);
                     }
                 });
             }
             // Block arguments are fine for a node (the parameter links them below) and never for
             // a view; everything else a terminator reads needs a real object.
-            for (_, args) in block.term.edges() {
-                for arg in args {
-                    if let Some(view) = self.view_of.get(arg) {
-                        constraints.seed_node(view.node());
+            if self.has_views {
+                for (_, args) in block.term.edges() {
+                    for arg in args {
+                        if let Some(view) = self.view_of(*arg) {
+                            constraints.seed_node(view.node());
+                        }
                     }
                 }
             }
             match &block.term {
                 RTerm::Switch { scrut, .. } => self.seed(constraints, *scrut),
                 RTerm::Return(Some(v)) => {
-                    if let Some(&node) = self.node_of.get(v) {
+                    if let Some(node) = self.node_of(*v) {
                         if self.can_late_materialize(node, table) {
                             constraints.unpin_all(node, self.arity(node));
                         } else {
@@ -2095,6 +2451,7 @@ impl Analysis {
                 _ => {}
             }
         }
+        invoke_bwd_live
     }
 
     fn unpin_merges_and_loops(
@@ -2109,13 +2466,13 @@ impl Analysis {
         // values, so a node that would sit in one becomes a real object instead.
         for block in &func.blocks {
             for param in &block.params {
-                if let Some(&node) = self.node_of.get(param) {
+                if let Some(node) = self.node_of(*param) {
                     constraints.unpin_all(node, self.arity(node));
                 }
             }
             for (_, args) in block.term.edges() {
                 for arg in args {
-                    if let Some(&node) = self.node_of.get(arg) {
+                    if let Some(node) = self.node_of(*arg) {
                         constraints.unpin_all(node, self.arity(node));
                     }
                 }
@@ -2124,24 +2481,25 @@ impl Analysis {
 
         // A merge cannot carry a nested node, and a loop header merges everything live at it, so
         // a node whose block dominates a header — and so is live there — unpins its fields.
-        let headers: BTreeSet<RBlockId> = func
-            .blocks
-            .iter_enumerated()
-            .flat_map(|(block_id, block)| {
-                block
-                    .term
-                    .successors()
-                    .into_iter()
-                    .filter(move |target| doms.dominates(*target, block_id))
-            })
-            .collect();
-        for (index, node) in self.nodes.iter().enumerate() {
-            if self.mutated_nodes.contains(&index)
-                && headers
-                    .iter()
-                    .any(|header| node.block != *header && doms.dominates(node.block, *header))
-            {
-                constraints.unpin_all(index, node.slots().len());
+        let mut is_header: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
+        let mut headers: Vec<RBlockId> = Vec::new();
+        for (block_id, succs) in doms.succs.iter_enumerated() {
+            for &target in succs {
+                if doms.dominates(target, block_id) && !is_header[target] {
+                    is_header[target] = true;
+                    headers.push(target);
+                }
+            }
+        }
+        if !headers.is_empty() {
+            for (index, node) in self.nodes.iter().enumerate() {
+                if self.mutated_nodes[index]
+                    && headers
+                        .iter()
+                        .any(|&header| node.block != header && doms.dominates(node.block, header))
+                {
+                    constraints.unpin_all(index, node.slots().len());
+                }
             }
         }
 
@@ -2182,11 +2540,9 @@ impl Analysis {
         // real object, so it is seeded; its virtual arguments stay virtual.
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (position, param) in block.params.iter().enumerate() {
-                let param_node = self.node_of.get(param).copied();
+                let param_node = self.node_of(*param);
                 for args in &incoming[block_id.0 as usize] {
-                    let arg_node = args
-                        .get(position)
-                        .and_then(|arg| self.node_of.get(arg).copied());
+                    let arg_node = args.get(position).and_then(|arg| self.node_of(*arg));
                     match (param_node, arg_node) {
                         (Some(p), Some(a)) if self.same_shape(p, a) => {
                             constraints.implications.push((a, p));
@@ -2222,18 +2578,14 @@ impl Analysis {
                 }
                 NodeOrigin::CopyOf(source) => {
                     // Sharing the field values is a duplicate only when no field is an object of its own.
-                    if node.slots().iter().any(|field| table.needs_clone(field.ty))
-                        && self.node_of.contains_key(&source)
-                    {
-                        constraints.seed_node(id);
-                        if let Some(&from) = self.node_of.get(&source) {
-                            constraints.seed_node(from);
-                        }
-                        continue;
-                    }
-                    let Some(&from) = self.node_of.get(&source) else {
+                    let Some(from) = self.node_of(source) else {
                         continue;
                     };
+                    if node.slots().iter().any(|field| table.needs_clone(field.ty)) {
+                        constraints.seed_node(id);
+                        constraints.seed_node(from);
+                        continue;
+                    }
                     constraints.implications.push((id, from));
                     // A copy fixes its variant at the copy site. An object the copy reads its fields back
                     // out of can be *given another variant* behind its back — `*r = None`, a `&mut` call,
@@ -2261,7 +2613,7 @@ impl Analysis {
     fn refine_late_materializable_parents(
         &self,
         func: &Func,
-        edges: &BTreeMap<NodeId, Vec<NodeId>>,
+        edges: &[Vec<NodeId>],
         constraints: &mut EscapeConstraints,
     ) {
         // If a virtual `parent` holding late-materializable children is itself a pure packaging
@@ -2271,21 +2623,24 @@ impl Analysis {
         // `can_late_materialize` children virtual (materialized once at `parent`'s `Aggregate` in
         // `ops()`) instead of escaping them back into their defining loop.
         if !constraints.deferred_unpinned.is_empty() {
-            let mut candidate_parents: BTreeSet<NodeId> = constraints
-                .deferred_unpinned
-                .iter()
-                .map(|&(parent, _)| parent)
-                .filter(|parent| !constraints.escaped.contains(parent))
-                .collect();
-            if !candidate_parents.is_empty() {
-                let mut aggregate_defined: BTreeSet<NodeId> = BTreeSet::new();
-                let mut has_virtual_access: BTreeSet<NodeId> = BTreeSet::new();
+            let n_nodes = self.nodes.len();
+            let mut is_candidate = vec![false; n_nodes];
+            let mut any_candidate = false;
+            for &(parent, _) in &constraints.deferred_unpinned {
+                if !constraints.escaped[parent] {
+                    is_candidate[parent] = true;
+                    any_candidate = true;
+                }
+            }
+            if any_candidate {
+                let mut aggregate_defined = vec![false; n_nodes];
+                let mut has_virtual_access = vec![false; n_nodes];
                 for block in &func.blocks {
                     for op in block.all_ops() {
                         if let (Some(res), OpKind::Aggregate { .. }) = (op.result, &op.kind) {
-                            if let Some(&node) = self.node_of.get(&res) {
-                                if candidate_parents.contains(&node) {
-                                    aggregate_defined.insert(node);
+                            if let Some(node) = self.node_of(res) {
+                                if is_candidate[node] {
+                                    aggregate_defined[node] = true;
                                 }
                             }
                         }
@@ -2295,53 +2650,53 @@ impl Analysis {
                             | OpKind::Discriminant(base)
                             | OpKind::SetDiscriminant { base, .. }
                             | OpKind::Copy(base) => {
-                                if let Some(&node) = self.node_of.get(base) {
-                                    has_virtual_access.insert(node);
+                                if let Some(node) = self.node_of(*base) {
+                                    has_virtual_access[node] = true;
                                 }
                             }
                             OpKind::BorrowView {
                                 root: Root::Value(base),
                                 ..
                             } => {
-                                if let Some(&node) = self.node_of.get(base) {
-                                    has_virtual_access.insert(node);
+                                if let Some(node) = self.node_of(*base) {
+                                    has_virtual_access[node] = true;
                                 }
                             }
                             _ => {}
                         }
                     }
                 }
-                let mut edge_materialized: BTreeSet<NodeId> = BTreeSet::new();
+                let mut edge_materialized = vec![false; n_nodes];
                 for block in &func.blocks {
                     for (target, args) in block.term.edges() {
                         let target_params = &func.blocks[target].params;
                         for (pos, arg) in args.iter().enumerate() {
-                            let Some(&arg_node) = self.node_of.get(arg) else {
+                            let Some(arg_node) = self.node_of(*arg) else {
                                 continue;
                             };
-                            if !candidate_parents.contains(&arg_node) {
+                            if !is_candidate[arg_node] {
                                 continue;
                             }
                             let param_virtual_same = target_params
                                 .get(pos)
-                                .and_then(|p| self.node_of.get(p).copied())
+                                .and_then(|p| self.node_of(*p))
                                 .is_some_and(|p| {
-                                    !constraints.escaped.contains(&p)
-                                        && self.same_shape(arg_node, p)
+                                    !constraints.escaped[p] && self.same_shape(arg_node, p)
                                 });
                             if !param_virtual_same {
-                                edge_materialized.insert(arg_node);
+                                edge_materialized[arg_node] = true;
                             }
                         }
                     }
                 }
-                candidate_parents.retain(|node| {
-                    aggregate_defined.contains(node)
-                        && edge_materialized.contains(node)
-                        && !has_virtual_access.contains(node)
-                });
-                for parent in candidate_parents {
-                    constraints.seed_node(parent);
+                for parent in 0..n_nodes {
+                    if is_candidate[parent]
+                        && aggregate_defined[parent]
+                        && edge_materialized[parent]
+                        && !has_virtual_access[parent]
+                    {
+                        constraints.seed_node(parent);
+                    }
                 }
                 constraints.close_worklist(edges);
             }
@@ -2351,7 +2706,7 @@ impl Analysis {
         // `FieldVal::Node`. Escaped parents materialize the child directly in `ops()`.
         let deferred = std::mem::take(&mut constraints.deferred_unpinned);
         for (parent, child) in deferred {
-            if !constraints.escaped.contains(&parent) {
+            if !constraints.escaped[parent] {
                 constraints.seed_node(child);
             }
         }
@@ -2359,11 +2714,12 @@ impl Analysis {
     }
 
     /// Marks whatever `v` names — a node or a view's node — as needing a real object.
+    #[inline]
     fn seed(&self, constraints: &mut EscapeConstraints, v: ValueId) {
-        if let Some(&node) = self.node_of.get(&v) {
+        if let Some(node) = self.node_of(v) {
             constraints.seed_node(node);
         }
-        if let Some(view) = self.view_of.get(&v) {
+        if let Some(view) = self.view_of(v) {
             constraints.seed_node(view.node());
         }
     }
@@ -2377,13 +2733,13 @@ impl Analysis {
     ///
     /// Anything not listed here escapes, which is the point: a use this pass has never heard of
     /// falls through to the default arm and the object stays an object.
-    fn allowed_uses(&self, op: &Op, func: &Func, table: &TypeTable) -> Vec<ValueId> {
+    fn allowed_uses(&self, op: &Op, func: &Func, table: &TypeTable) -> AllowedUses {
         let shape_of = |v| Shape::of(func, v);
         // A virtual field has one physical shape. Unsupported reads or writes leave the object
         // materialized; they cannot relabel its saved field values or introduce an implicit
         // conversion when a merge or copy reconstructs it.
-        let field_ok = |base: &ValueId, variant: &Option<u32>, field: u32, shape: Shape| -> bool {
-            let Some(&id) = self.node_of.get(base) else {
+        let field_ok = |base: ValueId, variant: &Option<u32>, field: u32, shape: Shape| -> bool {
+            let Some(id) = self.node_of(base) else {
                 return false;
             };
             let node = &self.nodes[id];
@@ -2402,16 +2758,15 @@ impl Analysis {
                     node.variant_arity(*variant),
                 )
         };
-        let single = |value: ValueId, ok: bool| if ok { vec![value] } else { Vec::new() };
         match &op.kind {
-            OpKind::Copy(v) | OpKind::Move(v) => single(
+            OpKind::Copy(v) | OpKind::Move(v) => AllowedUses::single(
                 *v,
                 op.result
                     .is_some_and(|result| shape_of(result) == shape_of(*v)),
             ),
-            OpKind::Discriminant(v) => single(
+            OpKind::Discriminant(v) => AllowedUses::single(
                 *v,
-                self.node_of.get(v).is_some_and(|&id| {
+                self.node_of(*v).is_some_and(|id| {
                     op.result.is_some_and(|result| {
                         let shape = shape_of(result);
                         shape.carrier == Carrier::Baseline
@@ -2420,10 +2775,10 @@ impl Analysis {
                     })
                 }),
             ),
-            OpKind::SetDiscriminant { base, variant } => single(
+            OpKind::SetDiscriminant { base, variant } => AllowedUses::single(
                 *base,
                 op.result.is_none()
-                    && self.node_of.get(base).is_some_and(|&id| {
+                    && self.node_of(*base).is_some_and(|id| {
                         self.nodes[id]
                             .enum_info()
                             .is_some_and(|info| (*variant as usize) < info.variants.len())
@@ -2433,30 +2788,30 @@ impl Analysis {
                 base,
                 variant,
                 field,
-            } => single(
+            } => AllowedUses::single(
                 *base,
                 op.result
-                    .is_some_and(|result| field_ok(base, variant, *field, shape_of(result))),
+                    .is_some_and(|result| field_ok(*base, variant, *field, shape_of(result))),
             ),
             OpKind::SetField {
                 base,
                 variant,
                 field,
                 v,
-            } => single(*base, field_ok(base, variant, *field, shape_of(*v))),
+            } => AllowedUses::single(*base, field_ok(*base, variant, *field, shape_of(*v))),
             // A view was recorded during discovery exactly when its shape is one this pass
             // follows, so a recorded result is the whole condition.
             OpKind::BorrowView {
                 root: Root::Value(root),
                 ..
-            } => single(
+            } => AllowedUses::single(
                 *root,
                 op.result
-                    .is_some_and(|result| self.view_of.contains_key(&result)),
+                    .is_some_and(|result| self.view_of(result).is_some()),
             ),
-            OpKind::Deref(pointer) => single(
+            OpKind::Deref(pointer) => AllowedUses::single(
                 *pointer,
-                match (self.view_of.get(pointer).copied(), op.result) {
+                match (self.view_of(*pointer), op.result) {
                     // Through a whole-object view the result is the object itself.
                     (Some(ViewTarget::Whole(node)), Some(result)) => {
                         self.nodes[node].shape == shape_of(result)
@@ -2467,71 +2822,79 @@ impl Analysis {
                     _ => false,
                 },
             ),
-            OpKind::StoreThrough { ptr, v } => match self.view_of.get(ptr).copied() {
+            OpKind::StoreThrough { ptr, v } => match self.view_of(*ptr) {
                 Some(ViewTarget::Field { node, field }) => {
                     let field_shape = self.nodes[node].slots().get(field as usize);
                     let ok = field_shape == Some(&shape_of(*v))
                         && field_shape.is_some_and(|s| !table.is_indirect(s.ty));
-                    single(*ptr, ok)
+                    AllowedUses::single(*ptr, ok)
                 }
                 Some(ViewTarget::Whole(target_node)) => {
-                    if let Some(&src_node) = self.node_of.get(v) {
+                    if let Some(src_node) = self.node_of(*v) {
                         if self.same_shape(target_node, src_node)
                             && !self.nodes[src_node]
                                 .slots()
                                 .iter()
                                 .any(|field| table.needs_clone(field.ty))
                         {
-                            vec![*ptr, *v]
+                            AllowedUses::Two(*ptr, *v)
                         } else {
-                            Vec::new()
+                            AllowedUses::None
                         }
                     } else if self.can_store_whole_value(target_node, *v, func, table) {
-                        vec![*ptr]
+                        AllowedUses::One(*ptr)
                     } else {
-                        Vec::new()
+                        AllowedUses::None
                     }
                 }
-                None => Vec::new(),
+                None => AllowedUses::None,
             },
             // A node in another node's field: the outer object holding it is what decides.
             // If the outer `Aggregate` is not a tracked node (e.g. a `[Word; 8]` array built
             // after an 80-round loop), an immutable scalar `Copy` struct can be materialized
             // right at this aggregate site without escaping its defining loop.
             OpKind::Aggregate { fields, .. } => {
-                match op.result.and_then(|r| self.node_of.get(&r)) {
-                    Some(&parent) => fields
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, v)| {
+                let mut out = AllowedUses::None;
+                let push_allowed = |out: &mut AllowedUses, v: ValueId| match out {
+                    AllowedUses::None => *out = AllowedUses::One(v),
+                    AllowedUses::One(a) => *out = AllowedUses::Two(*a, v),
+                    AllowedUses::Two(a, b) => *out = AllowedUses::Many(vec![*a, *b, v]),
+                    AllowedUses::Many(list) => list.push(v),
+                };
+                match op.result.and_then(|r| self.node_of(r)) {
+                    Some(parent) => {
+                        for (index, v) in fields.iter().enumerate() {
                             // `None == None` would let a *view* sit here unnoticed, and the
                             // rewrite has no value to put in its place.
-                            matches!(
-                                self.nested.get(&(parent, *index as u32)),
-                                Some(child) if self.node_of.get(v) == Some(child)
-                            )
-                        })
-                        .map(|(_, v)| *v)
-                        .collect(),
-                    None => fields
-                        .iter()
-                        .copied()
-                        .filter(|v| {
-                            self.node_of
-                                .get(v)
-                                .is_some_and(|&child| self.can_late_materialize(child, table))
-                        })
-                        .collect(),
+                            if matches!(
+                                self.nested.get(&(parent, index as u32)),
+                                Some(&child) if self.node_of(*v) == Some(child)
+                            ) {
+                                push_allowed(&mut out, *v);
+                            }
+                        }
+                    }
+                    None => {
+                        for &v in fields {
+                            if self
+                                .node_of(v)
+                                .is_some_and(|child| self.can_late_materialize(child, table))
+                            {
+                                push_allowed(&mut out, v);
+                            }
+                        }
+                    }
                 }
+                out
             }
             OpKind::Cast {
                 kind: CastKind::PtrToPtr | CastKind::Subtype,
                 v,
                 ..
-            } => single(
+            } => AllowedUses::single(
                 *v,
                 op.result
-                    .is_some_and(|result| self.view_of.contains_key(&result)),
+                    .is_some_and(|result| self.view_of(result).is_some()),
             ),
             // `[u8; N]` to `uN`: the bytes are consumed one at a time, so the array never exists.
             OpKind::Cast {
@@ -2539,16 +2902,16 @@ impl Analysis {
                 v,
                 to,
                 ..
-            } => single(
+            } => AllowedUses::single(
                 *v,
-                self.node_of.get(v).is_some_and(|node| {
+                self.node_of(*v).is_some_and(|node| {
                     op.result
                         .is_some_and(|result| shape_of(result) == Shape::baseline(*to))
-                        && candidates::byte_array_transmute(table, self.nodes[*node].shape.ty, *to)
+                        && candidates::byte_array_transmute(table, self.nodes[node].shape.ty, *to)
                             .is_some()
                 }),
             ),
-            _ => Vec::new(),
+            _ => AllowedUses::None,
         }
     }
 }
@@ -2600,7 +2963,7 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         analysis,
         cfg,
         builder: FuncBuilder::new(func.item, func.sig.clone()),
-        map: BTreeMap::new(),
+        map: IndexVec::from_elem(None, func.values.len()),
         carriers: BTreeMap::new(),
         exit: vec![BTreeMap::new(); func.blocks.len()],
         merged: vec![Vec::new(); func.blocks.len()],
@@ -2617,9 +2980,11 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
     }
     // Eliminating a projection may alias an existing field, but cannot relabel it. Newly
     // generated fields already have their reconstruction shape, independently of their readers.
-    for (old, new) in rewriter.map {
-        if Shape::of(func, old) != Shape::of(&built, new) {
-            return None;
+    for (old, new) in rewriter.map.iter_enumerated() {
+        if let Some(new) = *new {
+            if Shape::of(func, old) != Shape::of(&built, new) {
+                return None;
+            }
         }
     }
     built
@@ -2635,36 +3000,52 @@ fn backward_node_liveness(
     func: &Func,
     analysis: &Analysis,
     cfg: &Cfg,
-    active: &BTreeSet<NodeId>,
-) -> Vec<BTreeSet<NodeId>> {
+    active: &[bool],
+) -> NodeBitMatrix {
     let blocks = func.blocks.len();
-    let mut nested_children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for (&(parent, _), &child) in &analysis.nested {
-        if active.contains(&child) {
-            nested_children.entry(parent).or_default().push(child);
+    let n_nodes = analysis.nodes.len();
+    let mut live_in = NodeBitMatrix::new(blocks, n_nodes);
+    let words = live_in.words;
+    if words == 0 {
+        return live_in;
+    }
+    let has_nested = !analysis.nested.is_empty();
+    let nested_children: Vec<Vec<NodeId>> = if has_nested {
+        let mut children = vec![Vec::new(); n_nodes];
+        for (&(parent, _), &child) in &analysis.nested {
+            if active[child] {
+                children[parent].push(child);
+            }
+        }
+        children
+    } else {
+        Vec::new()
+    };
+    let mut used = NodeBitMatrix::new(blocks, n_nodes);
+    let mut defined = NodeBitMatrix::new(blocks, n_nodes);
+    for (node, &is_active) in active.iter().enumerate() {
+        if is_active {
+            let bi = analysis.nodes[node].block.0 as usize;
+            if bi < blocks {
+                defined.insert(bi, node);
+            }
         }
     }
-    let mut used: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
-    let mut defined: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
-    for &node in active {
-        let bi = analysis.nodes[node].block.0 as usize;
-        if bi < blocks {
-            defined[bi].insert(node);
-        }
-    }
+    let mut work: Vec<NodeId> = Vec::new();
     for &id in &cfg.doms.rpo {
         let bi = id.0 as usize;
         let block = &func.blocks[id];
+        work.clear();
         let mut record = |v: ValueId| {
-            if let Some(&n) = analysis.node_of.get(&v) {
-                if active.contains(&n) {
-                    used[bi].insert(n);
+            if let Some(n) = analysis.node_of(v) {
+                if active[n] && used.insert(bi, n) && has_nested {
+                    work.push(n);
                 }
             }
-            if let Some(view) = analysis.view_of.get(&v) {
+            if let Some(view) = analysis.view_of(v) {
                 let n = view.node();
-                if active.contains(&n) {
-                    used[bi].insert(n);
+                if active[n] && used.insert(bi, n) && has_nested {
+                    work.push(n);
                 }
             }
         };
@@ -2673,32 +3054,33 @@ fn backward_node_liveness(
         }
         block.term.for_each_use(record);
         // Close `used[bi]` under nested children so any parent use keeps its nested children live.
-        let mut work: Vec<NodeId> = used[bi].iter().copied().collect();
-        while let Some(parent) = work.pop() {
-            if let Some(children) = nested_children.get(&parent) {
-                for &child in children {
-                    if used[bi].insert(child) {
+        if has_nested {
+            while let Some(parent) = work.pop() {
+                for &child in &nested_children[parent] {
+                    if used.insert(bi, child) {
                         work.push(child);
                     }
                 }
             }
         }
     }
-    let mut live_in: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
     loop {
         let mut changed = false;
         for &id in cfg.doms.rpo.iter().rev() {
             let bi = id.0 as usize;
-            let mut next = used[bi].clone();
-            for &succ in &cfg.doms.succs[id] {
-                next.extend(live_in[succ.0 as usize].iter().copied());
-            }
-            for &def in &defined[bi] {
-                next.remove(&def);
-            }
-            if next != live_in[bi] {
-                live_in[bi] = next;
-                changed = true;
+            let row = bi * words;
+            let succs = &cfg.doms.succs[id];
+            for w in 0..words {
+                let mut next = used.bits[row + w];
+                for &succ in succs {
+                    next |= live_in.bits[succ.0 as usize * words + w];
+                }
+                next &= !defined.bits[row + w];
+                let slot = &mut live_in.bits[row + w];
+                if *slot != next {
+                    *slot = next;
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -2709,54 +3091,47 @@ fn backward_node_liveness(
 
 /// The live-node dataflow: which virtual nodes have field values on entry to each block.
 ///
-/// Intersects forward dominance ("created in a block that dominates this one") with backward
-/// liveness ("reachable from this block to an actual use"), so dead virtual nodes never acquire
-/// superfluous merge/unwind block parameters.
-fn live_nodes(func: &Func, analysis: &Analysis, cfg: &Cfg) -> Vec<BTreeSet<NodeId>> {
+/// Intersects strict forward dominance ("created in a block that strictly dominates this one")
+/// with backward liveness ("reachable from this block to an actual use"), so dead virtual nodes
+/// never acquire superfluous merge/unwind block parameters.
+fn live_nodes(func: &Func, analysis: &Analysis, cfg: &Cfg) -> Vec<Vec<NodeId>> {
     let blocks = func.blocks.len();
-    let all: BTreeSet<NodeId> = (0..analysis.nodes.len())
-        .filter(|node| !analysis.escaped.contains(node))
-        .collect();
-    let mut created: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
-    for node in &all {
-        created[analysis.nodes[*node].block.0 as usize].insert(*node);
+    let n_nodes = analysis.nodes.len();
+    let mut result: Vec<Vec<NodeId>> = vec![Vec::new(); blocks];
+    if n_nodes == 0 {
+        return result;
     }
-    let mut live_in: Vec<BTreeSet<NodeId>> = vec![all.clone(); blocks];
-    live_in[0] = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for &id in &cfg.doms.rpo {
-            let index = id.0 as usize;
-            if index == 0 {
+    let can_reuse_invoke_bwd = analysis.invoke_bwd_live.is_some()
+        && !analysis.nested.iter().any(|(&(parent, _), &child)| {
+            analysis.is_escaped(parent) && !analysis.is_escaped(child)
+        });
+    let owned_bwd;
+    let bwd = if can_reuse_invoke_bwd {
+        analysis
+            .invoke_bwd_live
+            .as_ref()
+            .expect("checked invoke_bwd_live is_some")
+    } else {
+        let active: Vec<bool> = (0..n_nodes).map(|n| !analysis.is_escaped(n)).collect();
+        owned_bwd = backward_node_liveness(func, analysis, cfg, &active);
+        &owned_bwd
+    };
+    for &id in &cfg.doms.rpo {
+        if id.0 == 0 {
+            continue;
+        }
+        let bi = id.0 as usize;
+        for node in bwd.iter_block(bi) {
+            if analysis.is_escaped(node) {
                 continue;
             }
-            let mut next: Option<BTreeSet<NodeId>> = None;
-            for pred in cfg.reachable_preds(id) {
-                let pred_idx = pred.0 as usize;
-                let out: BTreeSet<NodeId> = live_in[pred_idx]
-                    .union(&created[pred_idx])
-                    .copied()
-                    .collect();
-                next = Some(match next {
-                    None => out,
-                    Some(current) => current.intersection(&out).copied().collect(),
-                });
-            }
-            let next = next.unwrap_or_default();
-            if next != live_in[index] {
-                live_in[index] = next;
-                changed = true;
+            let def_block = analysis.nodes[node].block;
+            if def_block != id && cfg.doms.dominates(def_block, id) {
+                result[bi].push(node);
             }
         }
-        if !changed {
-            break;
-        }
     }
-    let bwd = backward_node_liveness(func, analysis, cfg, &all);
-    for (dom_set, bwd_set) in live_in.iter_mut().zip(&bwd) {
-        dom_set.retain(|node| bwd_set.contains(node));
-    }
-    live_in
+    result
 }
 
 struct Rewriter<'a> {
@@ -2766,7 +3141,7 @@ struct Rewriter<'a> {
     cfg: &'a Cfg,
     builder: FuncBuilder,
     /// Old value to new value, for every value that survives.
-    map: BTreeMap<ValueId, ValueId>,
+    map: IndexVec<ValueId, Option<ValueId>>,
     /// Explicit carriers of retained values and generated field parameters. Other generated
     /// scalar operations use the builder's baseline carrier.
     carriers: BTreeMap<ValueId, Carrier>,
@@ -2775,7 +3150,7 @@ struct Rewriter<'a> {
     /// Per block, the merged nodes it takes parameters for and which of their fields are passed on
     /// every incoming edge.
     merged: Vec<Vec<(NodeId, Vec<bool>)>>,
-    live_in: Vec<BTreeSet<NodeId>>,
+    live_in: Vec<Vec<NodeId>>,
     /// The bit pattern of every scalar constant the rewrite has a *new* value for, which is what
     /// lets a `[u8; N]` of literals become one literal rather than a chain of shifts.
     constants: BTreeMap<ValueId, u128>,
@@ -2860,7 +3235,8 @@ impl Rewriter<'_> {
         if processed.is_empty() {
             return Some(state);
         }
-        for node in self.live_in[id.0 as usize].clone() {
+        let live_nodes = std::mem::take(&mut self.live_in[id.0 as usize]);
+        for node in live_nodes {
             let arity = self.analysis.arity(node);
             let origin = self.old.values[self.analysis.nodes[node].def].origin;
             let mut flags = Vec::with_capacity(arity);
@@ -2871,7 +3247,7 @@ impl Rewriter<'_> {
                     incoming.push(*self.exit[pred.0 as usize].get(&node)?.get(field)?);
                 }
                 let first = *incoming.first()?;
-                if (!header || !self.analysis.mutated_nodes.contains(&node))
+                if (!header || !self.analysis.mutated_nodes[node])
                     && incoming.iter().all(|value| *value == first)
                 {
                     flags.push(false);
@@ -2931,7 +3307,7 @@ impl Rewriter<'_> {
     /// bypass this method because their field's carrier is already fixed.
     fn retain(&mut self, old: ValueId, new: ValueId) {
         self.carriers.insert(new, self.old.values[old].carrier);
-        self.map.insert(old, new);
+        self.map[old] = Some(new);
     }
 
     fn shape(&self, value: ValueId) -> Shape {
@@ -2959,8 +3335,9 @@ impl Rewriter<'_> {
             .collect()
     }
 
+    #[inline]
     fn value(&self, old: ValueId) -> Option<ValueId> {
-        self.map.get(&old).copied()
+        self.map.get(old).copied().flatten()
     }
 
     /// [`Rewriter::value`] over an optional operand: `None` stays `None`, and a value that did not
@@ -2996,7 +3373,7 @@ impl Rewriter<'_> {
             let mut kind = op.kind.clone();
             if let OpKind::Aggregate { fields, .. } = &mut kind {
                 for field in fields.iter_mut() {
-                    if let Some(new) = self.map.get(field).copied() {
+                    if let Some(new) = self.value(*field) {
                         *field = new;
                     } else {
                         let child = self.analysis.live_node(*field)?;
@@ -3243,7 +3620,7 @@ impl Rewriter<'_> {
                 };
                 let slot = self.analysis.nodes[node].slot_of(*variant, *field)?;
                 let value = state.get(&node)?.get(slot)?.value()?;
-                self.map.insert(op.result?, value);
+                self.map[op.result?] = Some(value);
             }
             OpKind::SetField {
                 base,
@@ -3264,7 +3641,7 @@ impl Rewriter<'_> {
                     return Some(false);
                 };
                 let value = state.get(&node)?.get(field as usize)?.value()?;
-                self.map.insert(op.result?, value);
+                self.map[op.result?] = Some(value);
             }
             OpKind::StoreThrough { ptr, v } => match self.analysis.live_view(*ptr) {
                 Some(ViewTarget::Field { node, field }) => {
@@ -3331,7 +3708,7 @@ impl Rewriter<'_> {
                                 op.origin,
                             )
                         };
-                        self.map.insert(result, out);
+                        self.map[result] = Some(out);
                     }
                     NodeLayout::Single { variant, .. } => {
                         let (_, bits) = self.table.int_info(ty)?;
@@ -3343,7 +3720,7 @@ impl Rewriter<'_> {
                             bytes,
                         });
                         let new = self.builder.op(id, kind, ty, op.origin);
-                        self.map.insert(result, new);
+                        self.map[result] = Some(new);
                     }
                 }
             }
@@ -3383,7 +3760,7 @@ impl Rewriter<'_> {
                     .collect::<Option<_>>()?;
                 let result = op.result?;
                 let value = self.bytes_to_int(id, &bytes, (element, *to, bits), op.origin)?;
-                self.map.insert(result, value);
+                self.map[result] = Some(value);
             }
             _ => return Some(false),
         }
@@ -3652,7 +4029,7 @@ impl Rewriter<'_> {
     fn remap(&self, kind: &mut OpKind) -> Option<()> {
         let mut all_mapped = true;
         kind.for_each_use(|v| {
-            if !self.map.contains_key(&v) {
+            if self.value(v).is_none() {
                 all_mapped = false;
             }
         });
@@ -3660,7 +4037,7 @@ impl Rewriter<'_> {
             return None;
         }
         kind.visit_values_mut(|v| {
-            if let Some(&new) = self.map.get(v) {
+            if let Some(new) = self.value(*v) {
                 *v = new;
             }
         });

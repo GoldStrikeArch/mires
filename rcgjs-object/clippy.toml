@@ -1,0 +1,11 @@
+# Inherits root thresholds and bans non-deterministic hash collections/hashers
+# in the wire-schema crate so serialized objects and hashes remain canonical.
+too-many-lines-threshold = 250
+too-many-arguments-threshold = 7
+max-fn-params-bools = 3
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use BTreeMap/IndexVec for deterministic wire schemas and serialization" },
+    { path = "std::collections::HashSet", reason = "use BTreeSet for deterministic wire schemas and serialization" },
+    { path = "std::collections::hash_map::DefaultHasher", reason = "use fixed-key Hash128 so digests are stable across builds and platforms" },
+]

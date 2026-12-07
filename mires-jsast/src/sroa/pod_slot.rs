@@ -1,13 +1,13 @@
 //! `pod_init_slot` Copy-struct swap scalarization for non-escaping 1-element local slot arrays.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::jsast::{
     self, walk_assign_target, walk_assign_target_mut, walk_expr, walk_expr_mut, walk_stmt,
     walk_stmt_mut, ArgOrElem, AssignTarget, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::analyze::{collect_try_catch_opaque, identifiers};
+use super::analyze::{identifiers, TryCatchOpaqueCache};
 use super::SnapshotSink;
 
 fn is_single_slot_array_init(expr: &Expr) -> bool {
@@ -307,107 +307,268 @@ fn overwritten_before_read(tail: &[Stmt], arr: &str, wrappers: &BTreeMap<String,
     false
 }
 
-/// Verifies every `pod_init_slot` call on surviving candidate arrays is provably a no-op because
-/// the slot is either already definitely non-`undefined` or unconditionally overwritten before any
-/// read in the same straight-line block. Marks any candidate that fails verification in `bad`.
+/// Compact candidate bitset: inline `u64` (zero heap allocations) for up to 64 surviving
+/// candidates, falling back to `Vec<u64>` for larger sets.
+enum CandBits {
+    Inline(u64),
+    Heap(Vec<u64>),
+}
+
+impl CandBits {
+    fn empty(count: usize) -> Self {
+        if count <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Heap(vec![0; count.div_ceil(64)])
+        }
+    }
+
+    #[inline]
+    fn contains(&self, id: usize) -> bool {
+        match self {
+            Self::Inline(bits) => (*bits & (1u64 << id)) != 0,
+            Self::Heap(words) => (words[id / 64] & (1u64 << (id % 64))) != 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: usize) {
+        match self {
+            Self::Inline(bits) => *bits |= 1u64 << id,
+            Self::Heap(words) => words[id / 64] |= 1u64 << (id % 64),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: usize) {
+        match self {
+            Self::Inline(bits) => *bits &= !(1u64 << id),
+            Self::Heap(words) => words[id / 64] &= !(1u64 << (id % 64)),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        match self {
+            Self::Inline(bits) => *bits = 0,
+            Self::Heap(words) => words.fill(0),
+        }
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => *a |= *b,
+            (Self::Heap(a), Self::Heap(b)) => {
+                for (w, &o) in a.iter_mut().zip(b.iter()) {
+                    *w |= o;
+                }
+            }
+            _ => unreachable!("mismatched CandBits representations"),
+        }
+    }
+
+    #[inline]
+    fn difference_with(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => *a &= !*b,
+            (Self::Heap(a), Self::Heap(b)) => {
+                for (w, &o) in a.iter_mut().zip(b.iter()) {
+                    *w &= !o;
+                }
+            }
+            _ => unreachable!("mismatched CandBits representations"),
+        }
+    }
+}
+
+struct PodVerifyCtx<'a> {
+    arrs: Vec<&'a str>,
+    arr_to_id: HashMap<&'a str, usize>,
+    wrapper_to_id: HashMap<&'a str, usize>,
+    wrappers: &'a BTreeMap<String, String>,
+}
+
+impl<'a> PodVerifyCtx<'a> {
+    fn new(candidates: &'a BTreeSet<String>, wrappers: &'a BTreeMap<String, String>) -> Self {
+        let mut arrs = Vec::with_capacity(candidates.len());
+        let mut arr_to_id = HashMap::with_capacity(candidates.len());
+        for arr in candidates {
+            let id = arrs.len();
+            arrs.push(arr.as_str());
+            arr_to_id.insert(arr.as_str(), id);
+        }
+        let mut wrapper_to_id = HashMap::new();
+        for (wrapper, arr) in wrappers {
+            if let Some(&id) = arr_to_id.get(arr.as_str()) {
+                wrapper_to_id.insert(wrapper.as_str(), id);
+            }
+        }
+        Self {
+            arrs,
+            arr_to_id,
+            wrapper_to_id,
+            wrappers,
+        }
+    }
+
+    fn empty_bits(&self) -> CandBits {
+        CandBits::empty(self.arrs.len())
+    }
+
+    fn slot_target_id(&self, target: &AssignTarget) -> Option<usize> {
+        if let Some(arr) = match_index_zero_target(target) {
+            if let Some(&id) = self.arr_to_id.get(arr) {
+                return Some(id);
+            }
+        }
+        match_slot_deref_target(target).and_then(|p| self.wrapper_to_id.get(p).copied())
+    }
+
+    #[inline]
+    fn record_ident(&self, name: &str, out: &mut CandBits) {
+        if let Some(&id) = self.arr_to_id.get(name) {
+            out.insert(id);
+        }
+        if let Some(&id) = self.wrapper_to_id.get(name) {
+            out.insert(id);
+        }
+    }
+}
+
+struct FamilyMentionCollector<'a, 'b> {
+    ctx: &'a PodVerifyCtx<'b>,
+    out: &'a mut CandBits,
+}
+
+impl Visit for FamilyMentionCollector<'_, '_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Ident(n) = expr {
+            self.ctx.record_ident(n, self.out);
+            return;
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_assign_target(&mut self, target: &AssignTarget) {
+        if let AssignTarget::Ident(n) = target {
+            self.ctx.record_ident(n, self.out);
+            return;
+        }
+        walk_assign_target(self, target);
+    }
+}
+
+fn collect_expr_family_mentions(expr: &Expr, ctx: &PodVerifyCtx<'_>, out: &mut CandBits) {
+    FamilyMentionCollector { ctx, out }.visit_expr(expr);
+}
+
+fn collect_target_family_mentions(
+    target: &AssignTarget,
+    ctx: &PodVerifyCtx<'_>,
+    out: &mut CandBits,
+) {
+    FamilyMentionCollector { ctx, out }.visit_assign_target(target);
+}
+
+fn collect_stmt_family_mentions(stmt: &Stmt, ctx: &PodVerifyCtx<'_>, out: &mut CandBits) {
+    FamilyMentionCollector { ctx, out }.visit_stmt(stmt);
+}
+
+/// Verifies every `pod_init_slot` call on surviving candidate arrays in a single fused bottom-up
+/// `O(AST)` pass: each call must be provably a no-op because the slot is either already definitely
+/// non-`undefined` or unconditionally overwritten before any read in the same straight-line block.
+/// Marks any candidate that fails verification in `bad` and returns the bitset of candidate slot
+/// families mentioned anywhere in `stmts`.
 fn verify_pod_inits_in_stmts(
     stmts: &[Stmt],
-    candidates: &BTreeSet<String>,
-    wrappers: &BTreeMap<String, String>,
-    bad: &mut BTreeSet<String>,
-) {
-    let mut defined: BTreeSet<String> = BTreeSet::new();
+    ctx: &PodVerifyCtx<'_>,
+    bad: &mut CandBits,
+) -> CandBits {
+    let mut defined = ctx.empty_bits();
+    let mut mentioned = ctx.empty_bits();
     for (idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                collect_target_family_mentions(lhs, ctx, &mut mentioned);
+                collect_expr_family_mentions(rhs, ctx, &mut mentioned);
                 if let AssignTarget::Ident(p) = lhs {
-                    if let Some(arr) = wrappers.get(p) {
-                        if candidates.contains(arr)
-                            && !bad.contains(arr)
-                            && match_pod_init_slot_call(rhs) == Some(arr.as_str())
-                        {
-                            if !defined.contains(arr)
-                                && !overwritten_before_read(&stmts[idx + 1..], arr, wrappers)
+                    if let Some(&id) = ctx.wrapper_to_id.get(p.as_str()) {
+                        let arr = ctx.arrs[id];
+                        if !bad.contains(id) && match_pod_init_slot_call(rhs) == Some(arr) {
+                            if !defined.contains(id)
+                                && !overwritten_before_read(&stmts[idx + 1..], arr, ctx.wrappers)
                             {
-                                bad.insert(arr.clone());
+                                bad.insert(id);
                             }
                             continue;
                         }
                     }
                 }
-                for arr in candidates {
-                    if bad.contains(arr) {
-                        continue;
-                    }
-                    if is_slot_target_for(lhs, arr, wrappers) {
+                if let Some(id) = ctx.slot_target_id(lhs) {
+                    if !bad.contains(id) {
                         if is_definitely_defined(rhs) {
-                            defined.insert(arr.clone());
+                            defined.insert(id);
                         } else {
-                            defined.remove(arr);
+                            defined.remove(id);
                         }
                     }
                 }
             }
-            Stmt::If(_, then_b, else_b) => {
-                verify_pod_inits_in_stmts(then_b, candidates, wrappers, bad);
+            Stmt::If(test, then_b, else_b) => {
+                let mut bodies_mentioned = verify_pod_inits_in_stmts(then_b, ctx, bad);
                 if let Some(eb) = else_b {
-                    verify_pod_inits_in_stmts(eb, candidates, wrappers, bad);
+                    bodies_mentioned.union_with(&verify_pod_inits_in_stmts(eb, ctx, bad));
                 }
-                defined.retain(|arr| {
-                    !then_b
-                        .iter()
-                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
-                        && !else_b.as_ref().is_some_and(|eb| {
-                            eb.iter()
-                                .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
-                        })
-                });
+                defined.difference_with(&bodies_mentioned);
+                mentioned.union_with(&bodies_mentioned);
+                collect_expr_family_mentions(test, ctx, &mut mentioned);
             }
-            Stmt::Switch(_, cases) => {
+            Stmt::Switch(disc, cases) => {
+                let mut bodies_mentioned = ctx.empty_bits();
                 for c in cases {
-                    verify_pod_inits_in_stmts(c.body(), candidates, wrappers, bad);
+                    bodies_mentioned.union_with(&verify_pod_inits_in_stmts(c.body(), ctx, bad));
+                    for t in c.tests() {
+                        collect_expr_family_mentions(t, ctx, &mut mentioned);
+                    }
                 }
-                defined.retain(|arr| {
-                    !cases.iter().any(|c| {
-                        c.body()
-                            .iter()
-                            .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
-                    })
-                });
+                defined.difference_with(&bodies_mentioned);
+                mentioned.union_with(&bodies_mentioned);
+                collect_expr_family_mentions(disc, ctx, &mut mentioned);
             }
-            Stmt::While(_, body) | Stmt::LoopForever(body) => {
-                verify_pod_inits_in_stmts(body, candidates, wrappers, bad);
-                defined.retain(|arr| {
-                    !body
-                        .iter()
-                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
-                });
+            Stmt::While(test, body) => {
+                let body_mentioned = verify_pod_inits_in_stmts(body, ctx, bad);
+                defined.difference_with(&body_mentioned);
+                mentioned.union_with(&body_mentioned);
+                collect_expr_family_mentions(test, ctx, &mut mentioned);
+            }
+            Stmt::LoopForever(body) => {
+                let body_mentioned = verify_pod_inits_in_stmts(body, ctx, bad);
+                defined.difference_with(&body_mentioned);
+                mentioned.union_with(&body_mentioned);
             }
             Stmt::Block(inner) => {
-                verify_pod_inits_in_stmts(inner, candidates, wrappers, bad);
-                defined.retain(|arr| {
-                    !inner
-                        .iter()
-                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
-                });
+                let inner_mentioned = verify_pod_inits_in_stmts(inner, ctx, bad);
+                defined.difference_with(&inner_mentioned);
+                mentioned.union_with(&inner_mentioned);
             }
             Stmt::Labeled(_, inner) => {
-                verify_pod_inits_in_stmts(
-                    std::slice::from_ref(inner.as_ref()),
-                    candidates,
-                    wrappers,
-                    bad,
-                );
-                defined.retain(|arr| !stmt_mentions_slot_family(inner, arr, wrappers));
+                let inner_mentioned =
+                    verify_pod_inits_in_stmts(std::slice::from_ref(inner.as_ref()), ctx, bad);
+                defined.difference_with(&inner_mentioned);
+                mentioned.union_with(&inner_mentioned);
             }
             Stmt::TryCatch { body, handler, .. } => {
-                verify_pod_inits_in_stmts(body, candidates, wrappers, bad);
-                verify_pod_inits_in_stmts(handler, candidates, wrappers, bad);
+                mentioned.union_with(&verify_pod_inits_in_stmts(body, ctx, bad));
+                mentioned.union_with(&verify_pod_inits_in_stmts(handler, ctx, bad));
                 defined.clear();
             }
-            _ => {}
+            other => {
+                collect_stmt_family_mentions(other, ctx, &mut mentioned);
+            }
         }
     }
+    mentioned
 }
 
 /// Lexical nesting position while scanning a function body.
@@ -604,8 +765,8 @@ struct PodSlotRewriter<'a> {
 impl PodSlotRewriter<'_> {
     fn rewrite_block(&mut self, stmts: &mut Vec<Stmt>) {
         let mut out = Vec::with_capacity(stmts.len());
-        let old = std::mem::take(stmts);
-        for (idx, mut stmt) in old.iter().cloned().enumerate() {
+        let mut iter = std::mem::take(stmts).into_iter();
+        while let Some(mut stmt) = iter.next() {
             if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmt {
                 if let AssignTarget::Ident(p) = lhs {
                     if let Some(arr) = self.wrappers.get(p) {
@@ -617,7 +778,7 @@ impl PodSlotRewriter<'_> {
                 if matches!(rhs.as_ref(), Expr::Undefined) {
                     if let Some(arr) = match_index_zero_target(lhs) {
                         if self.arr_to_scalar.contains_key(arr)
-                            && overwritten_before_read(&old[idx + 1..], arr, self.wrappers)
+                            && overwritten_before_read(iter.as_slice(), arr, self.wrappers)
                         {
                             continue;
                         }
@@ -713,29 +874,25 @@ impl VisitMut for PodSlotRewriter<'_> {
 /// `split_locals` rounds.
 pub(super) fn scalarize_pod_init_slots_in_place(
     decl: &mut Stmt,
+    try_cache: &mut TryCatchOpaqueCache,
     snapshot: &mut SnapshotSink,
 ) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
     };
-    let try_opaque = collect_try_catch_opaque(body);
     let mut candidate_arrs: BTreeSet<String> = BTreeSet::new();
     let mut candidate_wrappers: BTreeSet<String> = BTreeSet::new();
     for stmt in body.iter() {
         match stmt {
-            Stmt::Let(n, Some(init))
-                if !params.contains(n)
-                    && !try_opaque.contains(n)
-                    && is_single_slot_array_init(init) =>
-            {
+            Stmt::Let(n, Some(init)) if !params.contains(n) && is_single_slot_array_init(init) => {
                 candidate_arrs.insert(n.clone());
             }
-            Stmt::Let(n, None) if !params.contains(n) && !try_opaque.contains(n) => {
+            Stmt::Let(n, None) if !params.contains(n) => {
                 candidate_wrappers.insert(n.clone());
             }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
-                    if params.contains(n) || try_opaque.contains(n) {
+                    if params.contains(n) {
                         continue;
                     }
                     match init {
@@ -754,6 +911,14 @@ pub(super) fn scalarize_pod_init_slots_in_place(
     }
     if candidate_arrs.is_empty() || candidate_wrappers.is_empty() {
         return false;
+    }
+    let try_opaque = try_cache.get(body);
+    if !try_opaque.is_empty() {
+        candidate_arrs.retain(|n| !try_opaque.contains(n));
+        candidate_wrappers.retain(|n| !try_opaque.contains(n));
+        if candidate_arrs.is_empty() || candidate_wrappers.is_empty() {
+            return false;
+        }
     }
 
     let mut scan = PodSlotScan {
@@ -784,9 +949,21 @@ pub(super) fn scalarize_pod_init_slots_in_place(
         return false;
     }
 
-    let mut init_bad = BTreeSet::new();
-    verify_pod_inits_in_stmts(body, &surviving, &scan.wrapper_target, &mut init_bad);
-    surviving.retain(|arr| !init_bad.contains(arr));
+    let bad_arrs: Vec<String> = {
+        let verify_ctx = PodVerifyCtx::new(&surviving, &scan.wrapper_target);
+        let mut init_bad = verify_ctx.empty_bits();
+        let _ = verify_pod_inits_in_stmts(body, &verify_ctx, &mut init_bad);
+        verify_ctx
+            .arrs
+            .iter()
+            .enumerate()
+            .filter(|&(id, _)| init_bad.contains(id))
+            .map(|(_, &arr)| arr.to_owned())
+            .collect()
+    };
+    for arr in bad_arrs {
+        surviving.remove(&arr);
+    }
     if surviving.is_empty() {
         return false;
     }
