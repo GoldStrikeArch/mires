@@ -12,8 +12,9 @@ use jsc_runtime::rt_helper::ShimHelper;
 use mires_jsast::jsast::{self, BinOp, Expr, UnOp};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
-    AdtKind, EnumRepr, EnumTagLayout, FieldKey, IntRepr, IntWidth, RepresentationCandidate, TypeId,
-    TypeKind, TypeTable, VariantDescriptor,
+    AdtKind, BoundaryKind, EnumRepr, EnumTagLayout, FieldDescriptor, FieldKey, IntRepr, IntWidth,
+    NominalAbi, PinnedBoundary, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
+    TypeTable, VariantDescriptor,
 };
 
 use crate::item::{JsName, LinkItem};
@@ -25,12 +26,34 @@ use crate::plan::abi_flat::{
 pub const TAG: &str = "TAG";
 
 /// The number of enum variants past which a copy stops being rebuilt inline variant by variant
-/// and instead calls a deduplicated per-type clone helper function (`value.rs:592`).
+/// in speed mode and instead calls a deduplicated per-type clone helper function (`value.rs:592`).
 const MAX_CLONED_VARIANTS: usize = 8;
 
-/// Prefix of synthesized per-type deep-clone helpers for enums with more than
-/// [`MAX_CLONED_VARIANTS`] variants.
+/// Minimum number of deep-cloning enum variants to outline a per-type clone helper in `Size` mode.
+const MIN_SIZE_CLONED_ENUM_VARIANTS: usize = 3;
+
+/// Minimum number of deep-cloning struct fields to outline a per-type clone helper in `Size` mode.
+const MIN_SIZE_CLONED_STRUCT_DEEP_FIELDS: usize = 4;
+
+/// Minimum number of live struct fields (with at least one deep-cloning field) to outline a
+/// per-type clone helper in `Size` mode.
+const MIN_SIZE_CLONED_STRUCT_LIVE_FIELDS: usize = 6;
+
+/// Prefix of synthesized per-type deep-clone helpers for large enums and (in `ReleaseSize`)
+/// medium deep-cloning enums and large deep-cloning structs.
 const LARGE_ENUM_CLONE_PREFIX: &str = "$__mires_clone_";
+
+/// Outlining policy for structural deep clones in [`clone_expr_with_policy`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClonePolicy {
+    /// `ReleaseSpeed` / default: only outline enums with more than [`MAX_CLONED_VARIANTS`]
+    /// variants so hot inline clones pay zero extra call overhead.
+    #[default]
+    Speed,
+    /// `ReleaseSize`: also outline medium deep-cloning enums (`>= 3` deep-cloning variants) and
+    /// large/nested deep-cloning structs so repeated copy sites share one per-type helper.
+    Size,
+}
 
 /// Strips redundant `>>> 0` and `| 0` wrappers from an integer `Number` expression that is about
 /// to be consumed by a JavaScript 32-bit bitwise operator (`&`, `|`, `^`, `~`, `<<`, `>>`, `>>>`,
@@ -737,18 +760,19 @@ fn rebuild_product_node(
                     kind: AdtKind::Struct { .. },
                     ..
                 }) => {
-                    let entries = values
-                        .into_iter()
-                        .enumerate()
-                        .map(|(field, value)| {
-                            let key = product_field_key(table, *ty, field as u32)?;
-                            let name = field_key_name(interns, key)?;
-                            if name == "__proto__" {
-                                return None;
-                            }
-                            Some((name, value))
-                        })
-                        .collect::<Option<Vec<_>>>()?;
+                    let omit_zst = can_omit_zst_struct_fields(table, interns, *ty);
+                    let mut entries = Vec::with_capacity(values.len());
+                    for (field, (node, value)) in fields.iter().zip(values).enumerate() {
+                        if omit_zst && matches!(node, ProductNode::Zst { .. }) {
+                            continue;
+                        }
+                        let key = product_field_key(table, *ty, field as u32)?;
+                        let name = field_key_name(interns, key)?;
+                        if name == "__proto__" {
+                            return None;
+                        }
+                        entries.push((name, value));
+                    }
                     Some(jsast::object(entries))
                 }
                 _ => None,
@@ -892,6 +916,94 @@ pub fn key_name(interns: &Interns, key: FieldKey) -> Option<String> {
         FieldKey::Name(id) => Some(interns.str(id).unwrap_or("").to_owned()),
         _ => None,
     }
+}
+
+/// Whether ZST fields (`table.is_zst(field.ty)`) may be omitted from JS object literals, fresh
+/// containers, and structural clones of struct `ty`.
+///
+/// Reading a missing property on a JS object evaluates to `undefined` (identical to an explicit
+/// `k: undefined` property), and `emit.rs`/`place.rs` already evaluate ZST field reads to
+/// `undefined` and ZST field writes to no-ops. Restricted to internal Rust structs
+/// (`PinnedBoundary::None`, `BoundaryKind::None`, `NominalAbi::Rust`,
+/// `RepresentationCandidate::None`, and no `export_schemas` entry) so host/FFI/export contracts
+/// are preserved.
+pub fn can_omit_zst_struct_fields(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { .. },
+        meta,
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    meta.boundary == PinnedBoundary::None
+        && meta.boundary_kind == BoundaryKind::None
+        && meta.abi == NominalAbi::Rust
+        && meta.candidate == RepresentationCandidate::None
+        && !interns.export_schemas.contains_key(&peeled)
+        && !interns.export_schemas.contains_key(&ty)
+}
+
+/// Strips pure/droppable ZST field entries (such as `_marker: undefined` and `alloc: undefined`)
+/// from an internal struct object literal (recursing into nested struct object literals).
+pub fn strip_zst_struct_fields(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    expr: Expr,
+) -> Expr {
+    strip_zst_struct_fields_at(table, interns, ty, expr, 0)
+}
+
+fn strip_zst_struct_fields_at(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    expr: Expr,
+    depth: u8,
+) -> Expr {
+    if depth >= 8 {
+        return expr;
+    }
+    let Expr::Object(entries) = expr else {
+        return expr;
+    };
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return Expr::Object(entries);
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    } = &desc.kind
+    else {
+        return Expr::Object(entries);
+    };
+    let omit_here = can_omit_zst_struct_fields(table, interns, peeled);
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if let Some(f) = fields
+            .iter()
+            .find(|f| field_key_name(interns, f.key).as_deref() == Some(k.as_str()))
+        {
+            if omit_here && table.is_zst(f.ty) && jsast::is_droppable(&v) {
+                continue;
+            }
+            let v = if matches!(v, Expr::Object(_)) {
+                strip_zst_struct_fields_at(table, interns, f.ty, v, depth + 1)
+            } else {
+                v
+            };
+            out.push((k, v));
+        } else {
+            out.push((k, v));
+        }
+    }
+    Expr::Object(out)
 }
 
 /// Maximum number of distinct non-ZST payload keys for a uniform monomorphic
@@ -1262,6 +1374,20 @@ pub fn clone_expr_with(
     value: Expr,
     nested_clone: crate::lower::NestedClone,
 ) -> Expr {
+    clone_expr_with_policy(table, interns, ty, value, nested_clone, ClonePolicy::Speed)
+}
+
+/// Like [`clone_expr_with`], parameterized by [`ClonePolicy`] so `ReleaseSize` can outline
+/// repeated medium-enum and large/nested-struct deep clones into shared per-type helpers while
+/// keeping `ReleaseSpeed` inline thresholds unchanged.
+pub fn clone_expr_with_policy(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    value: Expr,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> Expr {
     if is_fresh_shallow_value(table, interns, ty, &value) {
         return value;
     }
@@ -1270,7 +1396,8 @@ pub fn clone_expr_with(
         if !table.needs_clone(peeled) {
             return value;
         }
-        let copy = clone_expr_with(table, interns, peeled, value.clone(), nested_clone);
+        let copy =
+            clone_expr_with_policy(table, interns, peeled, value.clone(), nested_clone, policy);
         if !table.crosses_transparent_union(ty) {
             return copy;
         }
@@ -1282,7 +1409,7 @@ pub fn clone_expr_with(
     }
     let clone_field = |field_ty: TypeId, read: Expr| {
         if table.needs_clone(field_ty) {
-            clone_expr_with(table, interns, field_ty, read, nested_clone)
+            clone_expr_with_policy(table, interns, field_ty, read, nested_clone, policy)
         } else {
             read
         }
@@ -1296,89 +1423,24 @@ pub fn clone_expr_with(
             ..
         } => {
             let is_union = matches!(kind, AdtKind::Union { .. });
-            let struct_clone = |src: Expr| {
-                let entries = fields
-                    .iter()
-                    .map(|field| {
-                        let key = key_name(interns, field.key).unwrap_or_default();
-                        let field_read = jsast::member(src.clone(), key.clone());
-                        let read = if is_union && table.needs_clone(field.ty) {
-                            // Only one union field is active at runtime; inactive fields are
-                            // `undefined` and must not invoke `.slice()` / field clones.
-                            clone_once(field_read, "$cu", |v| {
-                                jsast::cond(
-                                    jsast::binary(BinOp::StrictNe, v.clone(), jsast::undefined()),
-                                    clone_field(field.ty, v),
-                                    jsast::undefined(),
-                                )
-                            })
-                        } else {
-                            clone_field(field.ty, field_read)
-                        };
-                        (key, read)
-                    })
-                    .collect();
-                jsast::object(entries)
-            };
-            // A struct/enum containing a Vec or String field may carry a native carrier
-            // (`NativeVec`, `SliceView`, `HostString`, `StringBuilder`) at runtime when cloned
-            // via `OpKind::Copy` (e.g. `Result::branch`, `Option::take`, `mem::replace`). Only
-            // emit the native-shape guard in functions that actually carry nested native carriers.
-            match descriptor.candidate() {
-                RepresentationCandidate::Vec
-                    if nested_clone.native_vec
-                        && descriptor.allocator()
-                            == rcgjs_object::jir::types::AllocatorIdentity::Global =>
-                {
-                    clone_once(value, "$cv", |v| {
-                        jsast::object_of(vec![
-                            ("buf", jsast::member(v.clone(), "buf")),
-                            ("len", jsast::member(v, "len")),
-                        ])
-                    })
-                }
-                RepresentationCandidate::String if nested_clone.native_string => {
-                    clone_once(value, "$cs", |v| {
-                        jsast::object_of(vec![
-                            ("s", jsast::member(v.clone(), "s")),
-                            ("cap", jsast::member(v, "cap")),
-                        ])
-                    })
-                }
-                RepresentationCandidate::BTreeMap if nested_clone.map => {
-                    clone_once(value, "$cm", |v| {
-                        jsast::cond(
-                            jsast::binary(
-                                BinOp::StrictNe,
-                                jsast::member(v.clone(), "size"),
-                                jsast::undefined(),
-                            ),
-                            v.clone(),
-                            struct_clone(v),
-                        )
-                    })
-                }
-                _ if nested_clone.map
-                    && matches!(
-                        descriptor.boundary_kind(),
-                        rcgjs_object::jir::types::BoundaryKind::StdHashMap
-                            | rcgjs_object::jir::types::BoundaryKind::StdHashSet
-                    ) =>
-                {
-                    clone_once(value, "$cm", |v| {
-                        jsast::cond(
-                            jsast::binary(
-                                BinOp::StrictNe,
-                                jsast::member(v.clone(), "size"),
-                                jsast::undefined(),
-                            ),
-                            v.clone(),
-                            struct_clone(v),
-                        )
-                    })
-                }
-                _ => struct_clone(value),
+            if !is_union
+                && policy == ClonePolicy::Size
+                && struct_needs_clone_helper_size(table, interns, ty)
+            {
+                let helper = clone_helper_name(ty, nested_clone, policy);
+                return jsast::call(jsast::id(helper), vec![value]);
             }
+            clone_struct_inline(
+                table,
+                interns,
+                ty,
+                descriptor,
+                fields,
+                is_union,
+                value,
+                nested_clone,
+                policy,
+            )
         }
         TypeKind::Adt {
             kind: AdtKind::Enum { variants, .. },
@@ -1398,7 +1460,14 @@ pub fn clone_expr_with(
                             return clone_once(value, "$co", |v| {
                                 jsast::cond(
                                     jsast::binary(BinOp::StrictNe, v.clone(), none_expr.clone()),
-                                    clone_expr_with(table, interns, payload_ty, v, nested_clone),
+                                    clone_expr_with_policy(
+                                        table,
+                                        interns,
+                                        payload_ty,
+                                        v,
+                                        nested_clone,
+                                        policy,
+                                    ),
                                     none_expr,
                                 )
                             });
@@ -1406,7 +1475,15 @@ pub fn clone_expr_with(
                     }
                 }
             }
-            clone_enum(table, interns, peeled, variants, value, nested_clone)
+            clone_enum(
+                table,
+                interns,
+                peeled,
+                variants,
+                value,
+                nested_clone,
+                policy,
+            )
         }
         TypeKind::Tuple(_) | TypeKind::Closure { .. } => jsast::array(
             descriptor
@@ -1424,17 +1501,124 @@ pub fn clone_expr_with(
             "map",
             vec![jsast::arrow(
                 vec![CLONE_PARAM.to_string()],
-                clone_expr_with(
+                clone_expr_with_policy(
                     table,
                     interns,
                     *element,
                     jsast::id(CLONE_PARAM),
                     nested_clone,
+                    policy,
                 ),
             )],
         ),
         TypeKind::Array { .. } => jsast::method_call(value, "slice", vec![]),
         _ => shallow_clone(value),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared struct/union clone builder parameterized by policy and nested carrier flags"
+)]
+fn clone_struct_inline(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    descriptor: &TypeDescriptor,
+    fields: &[FieldDescriptor],
+    is_union: bool,
+    value: Expr,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> Expr {
+    let omit_zst = !is_union && can_omit_zst_struct_fields(table, interns, ty);
+    let clone_field = |field_ty: TypeId, read: Expr| {
+        if table.needs_clone(field_ty) {
+            clone_expr_with_policy(table, interns, field_ty, read, nested_clone, policy)
+        } else {
+            read
+        }
+    };
+    let struct_clone = |src: Expr| {
+        let entries = fields
+            .iter()
+            .filter(|field| !(omit_zst && table.is_zst(field.ty)))
+            .map(|field| {
+                let key = key_name(interns, field.key).unwrap_or_default();
+                let field_read = jsast::member(src.clone(), key.clone());
+                let read = if is_union && table.needs_clone(field.ty) {
+                    // Only one union field is active at runtime; inactive fields are
+                    // `undefined` and must not invoke `.slice()` / field clones.
+                    clone_once(field_read, "$cu", |v| {
+                        jsast::cond(
+                            jsast::binary(BinOp::StrictNe, v.clone(), jsast::undefined()),
+                            clone_field(field.ty, v),
+                            jsast::undefined(),
+                        )
+                    })
+                } else {
+                    clone_field(field.ty, field_read)
+                };
+                (key, read)
+            })
+            .collect();
+        jsast::object(entries)
+    };
+    // A struct/enum containing a Vec or String field may carry a native carrier
+    // (`NativeVec`, `SliceView`, `HostString`, `StringBuilder`) at runtime when cloned
+    // via `OpKind::Copy` (e.g. `Result::branch`, `Option::take`, `mem::replace`). Only
+    // emit the native-shape guard in functions that actually carry nested native carriers.
+    match descriptor.candidate() {
+        RepresentationCandidate::Vec
+            if nested_clone.native_vec
+                && descriptor.allocator()
+                    == rcgjs_object::jir::types::AllocatorIdentity::Global =>
+        {
+            clone_once(value, "$cv", |v| {
+                jsast::object_of(vec![
+                    ("buf", jsast::member(v.clone(), "buf")),
+                    ("len", jsast::member(v, "len")),
+                ])
+            })
+        }
+        RepresentationCandidate::String if nested_clone.native_string => {
+            clone_once(value, "$cs", |v| {
+                jsast::object_of(vec![
+                    ("s", jsast::member(v.clone(), "s")),
+                    ("cap", jsast::member(v, "cap")),
+                ])
+            })
+        }
+        RepresentationCandidate::BTreeMap if nested_clone.map => clone_once(value, "$cm", |v| {
+            jsast::cond(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(v.clone(), "size"),
+                    jsast::undefined(),
+                ),
+                v.clone(),
+                struct_clone(v),
+            )
+        }),
+        _ if nested_clone.map
+            && matches!(
+                descriptor.boundary_kind(),
+                BoundaryKind::StdHashMap | BoundaryKind::StdHashSet
+            ) =>
+        {
+            clone_once(value, "$cm", |v| {
+                jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(v.clone(), "size"),
+                        jsast::undefined(),
+                    ),
+                    v.clone(),
+                    struct_clone(v),
+                )
+            })
+        }
+        _ => struct_clone(value),
     }
 }
 
@@ -1471,28 +1655,49 @@ fn nested_clone_from_mask(mask: u8) -> Option<crate::lower::NestedClone> {
     })
 }
 
-/// Deterministic link name of the deep-clone helper synthesized for a large enum `ty`.
-pub fn large_enum_clone_helper_name(ty: TypeId, nested_clone: crate::lower::NestedClone) -> String {
+/// Deterministic link name of the deep-clone helper synthesized for `ty` under `policy`.
+pub fn clone_helper_name(
+    ty: TypeId,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> String {
     let mask = nested_clone_mask(nested_clone);
-    if mask == 0 {
-        format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}", ty.0)
-    } else {
-        format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}_m{mask}", ty.0)
+    match (policy, mask) {
+        (ClonePolicy::Speed, 0) => format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}", ty.0),
+        (ClonePolicy::Speed, m) => format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}_m{m}", ty.0),
+        (ClonePolicy::Size, 0) => format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}_s", ty.0),
+        (ClonePolicy::Size, m) => format!("{LARGE_ENUM_CLONE_PREFIX}{:032x}_s{m}", ty.0),
     }
 }
 
-fn parse_large_enum_clone_helper_name(name: &str) -> Option<(TypeId, crate::lower::NestedClone)> {
+/// Deterministic link name of the deep-clone helper synthesized for a large enum `ty`.
+#[cfg(test)]
+pub fn large_enum_clone_helper_name(ty: TypeId, nested_clone: crate::lower::NestedClone) -> String {
+    clone_helper_name(ty, nested_clone, ClonePolicy::Speed)
+}
+
+fn parse_large_enum_clone_helper_name(
+    name: &str,
+) -> Option<(TypeId, crate::lower::NestedClone, ClonePolicy)> {
     let rest = name.strip_prefix(LARGE_ENUM_CLONE_PREFIX)?;
-    let (hex, mask) = match rest.split_once("_m") {
-        Some((hex, mask_str)) => (hex, mask_str.parse::<u8>().ok()?),
-        None => (rest, 0),
+    let (hex, mask, policy) = if let Some((hex, mask_str)) = rest.split_once("_s") {
+        let mask = if mask_str.is_empty() {
+            0
+        } else {
+            mask_str.parse::<u8>().ok()?
+        };
+        (hex, mask, ClonePolicy::Size)
+    } else if let Some((hex, mask_str)) = rest.split_once("_m") {
+        (hex, mask_str.parse::<u8>().ok()?, ClonePolicy::Speed)
+    } else {
+        (rest, 0, ClonePolicy::Speed)
     };
     if hex.len() != 32 {
         return None;
     }
     let raw = u128::from_str_radix(hex, 16).ok()?;
     let nested_clone = nested_clone_from_mask(mask)?;
-    Some((TypeId(raw), nested_clone))
+    Some((TypeId(raw), nested_clone, policy))
 }
 
 fn enum_payload_needs_deep_or_proto_clone(
@@ -1508,9 +1713,94 @@ fn enum_payload_needs_deep_or_proto_clone(
     })
 }
 
-/// Whether `ty` is an enum with more than [`MAX_CLONED_VARIANTS`] variants whose copy uses a
-/// synthesized deep-clone helper function.
-pub fn enum_needs_clone_helper(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+fn ty_has_nested_deep_clone(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    let peeled = table.peeled(ty);
+    if !table.needs_clone(peeled) {
+        return false;
+    }
+    if depth >= 2 {
+        return true;
+    }
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+            ..
+        } => fields
+            .iter()
+            .any(|f| !table.is_zst(f.ty) && table.needs_clone(f.ty)),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => variants.iter().any(|v| {
+            v.fields
+                .iter()
+                .any(|f| !table.is_zst(f.ty) && table.needs_clone(f.ty))
+        }),
+        TypeKind::Array { element, .. } => table.needs_clone(*element),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| !table.is_zst(e) && table.needs_clone(e)),
+        TypeKind::Closure { .. } => desc
+            .js
+            .fields
+            .iter()
+            .any(|f| !table.is_zst(f.ty) && table.needs_clone(f.ty)),
+        _ => false,
+    }
+}
+
+/// Whether `peeled` is a deep-cloning struct large or nested enough to outline into a shared
+/// per-type clone helper in `ReleaseSize`.
+fn struct_needs_clone_helper_size(table: &TypeTable, interns: &Interns, peeled: TypeId) -> bool {
+    if !table.needs_clone(peeled) {
+        return false;
+    }
+    let Some(descriptor) = table.get(peeled) else {
+        return false;
+    };
+    if matches!(
+        descriptor.candidate(),
+        RepresentationCandidate::Vec | RepresentationCandidate::String
+    ) {
+        return false;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    } = &descriptor.kind
+    else {
+        return false;
+    };
+    let omit_zst = can_omit_zst_struct_fields(table, interns, peeled);
+    let mut live_fields = 0usize;
+    let mut cloned_fields = 0usize;
+    let mut has_nested_deep = false;
+    for field in fields {
+        let is_zst = table.is_zst(field.ty);
+        if !(omit_zst && is_zst) {
+            live_fields += 1;
+        }
+        if !is_zst && table.needs_clone(field.ty) {
+            cloned_fields += 1;
+            if ty_has_nested_deep_clone(table, field.ty, 1) {
+                has_nested_deep = true;
+            }
+        }
+    }
+    cloned_fields >= MIN_SIZE_CLONED_STRUCT_DEEP_FIELDS
+        || (live_fields >= MIN_SIZE_CLONED_STRUCT_LIVE_FIELDS && cloned_fields >= 1)
+        || (cloned_fields >= 2 && has_nested_deep)
+}
+
+fn enum_needs_clone_helper_with_policy(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    policy: ClonePolicy,
+) -> bool {
     let peeled = table.peeled(ty);
     let Some(descriptor) = table.get(peeled) else {
         return false;
@@ -1522,24 +1812,54 @@ pub fn enum_needs_clone_helper(table: &TypeTable, interns: &Interns, ty: TypeId)
     else {
         return false;
     };
-    if variants.len() <= MAX_CLONED_VARIANTS {
-        return false;
-    }
     if let Some(repr) = table.enum_repr(peeled) {
         if repr.niche_variants().is_some()
             || matches!(
                 repr,
-                EnumRepr::Tag { fieldless: true } | EnumRepr::IntTag { fieldless: true }
+                EnumRepr::Number { .. }
+                    | EnumRepr::Tag { fieldless: true }
+                    | EnumRepr::IntTag { fieldless: true }
             )
         {
             return false;
         }
     }
-    enum_payload_needs_deep_or_proto_clone(table, interns, variants)
+    if !enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
+        return false;
+    }
+    if variants.len() > MAX_CLONED_VARIANTS {
+        return true;
+    }
+    if policy == ClonePolicy::Size {
+        let deep_variants = variants
+            .iter()
+            .filter(|variant| {
+                variant.fields.iter().any(|field| {
+                    (!table.is_zst(field.ty) && table.needs_clone(field.ty))
+                        || key_name(interns, field.key).as_deref() == Some("__proto__")
+                })
+            })
+            .count();
+        return deep_variants >= MIN_SIZE_CLONED_ENUM_VARIANTS;
+    }
+    false
 }
 
-/// Every synthesized large-enum clone helper name that lowerings over reachable items of
-/// `work_table` may emit.
+/// Whether `ty` outlines its structural copy to a per-type clone helper under `policy`.
+pub fn type_needs_clone_helper(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    policy: ClonePolicy,
+) -> bool {
+    let peeled = table.peeled(ty);
+    enum_needs_clone_helper_with_policy(table, interns, peeled, policy)
+        || (policy == ClonePolicy::Size && struct_needs_clone_helper_size(table, interns, peeled))
+}
+
+/// Every synthesized deep-clone helper name that lowerings over reachable items of `work_table`
+/// may emit (covering both `Speed` large-enum helpers and `Size` medium-enum / large-struct
+/// helpers).
 pub fn all_large_enum_clone_helper_names(
     work_table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -1563,12 +1883,29 @@ pub fn all_large_enum_clone_helper_names(
             continue;
         }
         for desc in table.descriptors() {
-            if !seen_types.contains(&desc.id) && enum_needs_clone_helper(table, interns, desc.id) {
-                seen_types.insert(desc.id);
-                for mask in 0..8u8 {
-                    let nc = nested_clone_from_mask(mask).expect("mask 0..8 is valid");
-                    out.push(JsName::new(large_enum_clone_helper_name(desc.id, nc)));
+            let peeled = table.peeled(desc.id);
+            if !seen_types.insert(peeled) {
+                continue;
+            }
+            let speed = type_needs_clone_helper(table, interns, peeled, ClonePolicy::Speed);
+            let size = speed || type_needs_clone_helper(table, interns, peeled, ClonePolicy::Size);
+            if !size {
+                continue;
+            }
+            for mask in 0..8u8 {
+                let nc = nested_clone_from_mask(mask).expect("mask 0..8 is valid");
+                if speed {
+                    out.push(JsName::new(clone_helper_name(
+                        peeled,
+                        nc,
+                        ClonePolicy::Speed,
+                    )));
                 }
+                out.push(JsName::new(clone_helper_name(
+                    peeled,
+                    nc,
+                    ClonePolicy::Size,
+                )));
             }
         }
     }
@@ -1584,6 +1921,10 @@ fn uniform_shallow_clone_object(src: Expr, union_keys: &[String]) -> Expr {
     jsast::object(entries)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "uniform variant clone helper shares context with clone_enum and clone helper builder"
+)]
 fn uniform_variant_clone_object(
     table: &TypeTable,
     interns: &Interns,
@@ -1592,6 +1933,7 @@ fn uniform_variant_clone_object(
     variant: &VariantDescriptor,
     union_keys: &[String],
     nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
 ) -> Expr {
     let mut by_key: BTreeMap<String, Expr> = BTreeMap::new();
     for field in &variant.fields {
@@ -1603,7 +1945,7 @@ fn uniform_variant_clone_object(
         };
         let read = jsast::member(src.clone(), key.clone());
         let read = if table.needs_clone(field.ty) {
-            clone_expr_with(table, interns, field.ty, read, nested_clone)
+            clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
         } else {
             read
         };
@@ -1618,12 +1960,33 @@ fn uniform_variant_clone_object(
     jsast::object(entries)
 }
 
+fn finish_clone_helper_item(
+    name: &JsName,
+    param: &str,
+    body: Vec<jsast::Stmt>,
+) -> crate::lower::LoweredItem {
+    let decl = jsast::function(name.as_str(), vec![param.to_owned()], body);
+    let refs = crate::link::lane::refs_of(&decl, name);
+    crate::lower::LoweredItem {
+        decl,
+        refs,
+        names: Vec::new(),
+        loc: None,
+        dts: None,
+        zombies: Vec::new(),
+        js_alloc_origins: Vec::new(),
+        bigints: BTreeSet::new(),
+        hoisted_consts: BTreeMap::new(),
+    }
+}
+
 fn build_large_enum_clone_lowering(
     name: &JsName,
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
 ) -> Option<crate::lower::LoweredItem> {
     let peeled = table.peeled(ty);
     let descriptor = table.get(peeled)?;
@@ -1656,6 +2019,7 @@ fn build_large_enum_clone_lowering(
                 variant,
                 union_keys,
                 nested_clone,
+                policy,
             )
         } else {
             let mut entries = vec![(TAG.to_string(), tag.clone())];
@@ -1663,7 +2027,7 @@ fn build_large_enum_clone_lowering(
                 let key = key_name(interns, field.key).unwrap_or_default();
                 let read = jsast::member(jsast::id(param), key.clone());
                 let read = if table.needs_clone(field.ty) {
-                    clone_expr_with(table, interns, field.ty, read, nested_clone)
+                    clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
                 } else {
                     read
                 };
@@ -1680,22 +2044,69 @@ fn build_large_enum_clone_lowering(
     };
     cases.push(jsast::default_case(vec![jsast::ret(default_copy)]));
     let body = vec![jsast::switch(jsast::member(jsast::id(param), TAG), cases)];
-    let decl = jsast::function(name.as_str(), vec![param.to_owned()], body);
-    let refs = crate::link::lane::refs_of(&decl, name);
-    Some(crate::lower::LoweredItem {
-        decl,
-        refs,
-        names: Vec::new(),
-        loc: None,
-        dts: None,
-        zombies: Vec::new(),
-        js_alloc_origins: Vec::new(),
-        bigints: BTreeSet::new(),
-        hoisted_consts: BTreeMap::new(),
-    })
+    Some(finish_clone_helper_item(name, param, body))
 }
 
-/// Synthesizes [`crate::lower::LoweredItem`]s for every large-enum clone helper transitively
+fn build_struct_clone_lowering(
+    name: &JsName,
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> Option<crate::lower::LoweredItem> {
+    let peeled = table.peeled(ty);
+    let descriptor = table.get(peeled)?;
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    } = &descriptor.kind
+    else {
+        return None;
+    };
+    let param = "$v";
+    let body_expr = clone_struct_inline(
+        table,
+        interns,
+        peeled,
+        descriptor,
+        fields,
+        false,
+        jsast::id(param),
+        nested_clone,
+        policy,
+    );
+    Some(finish_clone_helper_item(
+        name,
+        param,
+        vec![jsast::ret(body_expr)],
+    ))
+}
+
+fn build_clone_helper_lowering(
+    name: &JsName,
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
+) -> Option<crate::lower::LoweredItem> {
+    let peeled = table.peeled(ty);
+    let descriptor = table.get(peeled)?;
+    match &descriptor.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        } => build_large_enum_clone_lowering(name, table, interns, peeled, nested_clone, policy),
+        TypeKind::Adt {
+            kind: AdtKind::Struct { .. },
+            ..
+        } => build_struct_clone_lowering(name, table, interns, peeled, nested_clone, policy),
+        _ => None,
+    }
+}
+
+/// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
 /// referenced by `referenced` that is not already in `existing`, using only `reachable` items'
 /// specialized `TypeTable`s (never unreachable items whose `Interns` were not rewritten by
 /// `plan::enum_repr::specialize_table`).
@@ -1733,8 +2144,9 @@ pub fn needed_enum_clone_lowerings(
             continue;
         }
         for desc in table.descriptors() {
-            if enum_needs_clone_helper(table, interns, desc.id) {
-                type_sources.entry(desc.id).or_insert((table, interns));
+            let peeled = table.peeled(desc.id);
+            if type_needs_clone_helper(table, interns, peeled, ClonePolicy::Size) {
+                type_sources.entry(peeled).or_insert((table, interns));
             }
         }
     }
@@ -1744,14 +2156,15 @@ pub fn needed_enum_clone_lowerings(
         if existing.contains(&name) || !emitted.insert(name.clone()) {
             continue;
         }
-        let Some((ty, nested_clone)) = parse_large_enum_clone_helper_name(name.as_str()) else {
+        let Some((ty, nested_clone, policy)) = parse_large_enum_clone_helper_name(name.as_str())
+        else {
             continue;
         };
         let Some(&(table, interns)) = type_sources.get(&ty) else {
             continue;
         };
         let Some(lowering) =
-            build_large_enum_clone_lowering(&name, table, interns, ty, nested_clone)
+            build_clone_helper_lowering(&name, table, interns, ty, nested_clone, policy)
         else {
             continue;
         };
@@ -1769,8 +2182,7 @@ pub fn needed_enum_clone_lowerings(
 }
 
 /// A copy of an enum value: `TAG === "A" ? { TAG: "A", _0: ... } : ...` (`value.rs:700-758`),
-/// or a call to a deduplicated per-type deep-clone helper when the enum has more than
-/// [`MAX_CLONED_VARIANTS`] variants.
+/// or a call to a deduplicated per-type deep-clone helper when `policy` outlines the enum.
 fn clone_enum(
     table: &TypeTable,
     interns: &Interns,
@@ -1778,6 +2190,7 @@ fn clone_enum(
     variants: &[VariantDescriptor],
     value: Expr,
     nested_clone: crate::lower::NestedClone,
+    policy: ClonePolicy,
 ) -> Expr {
     let uniform_keys = uniform_int_tag_keys(table, interns, ty);
     if !enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
@@ -1788,8 +2201,8 @@ fn clone_enum(
         }
         return shallow_clone(value);
     }
-    if variants.len() > MAX_CLONED_VARIANTS {
-        let helper = large_enum_clone_helper_name(ty, nested_clone);
+    if enum_needs_clone_helper_with_policy(table, interns, ty, policy) {
+        let helper = clone_helper_name(ty, nested_clone, policy);
         return jsast::call(jsast::id(helper), vec![value]);
     }
     if let Some(union_keys) = uniform_keys {
@@ -1822,6 +2235,7 @@ fn clone_enum(
                     variant,
                     &union_keys,
                     nested_clone,
+                    policy,
                 );
                 (tag, rebuilt)
             };
@@ -1857,7 +2271,7 @@ fn clone_enum(
             let key = key_name(interns, field.key).unwrap_or_default();
             let read = jsast::member(value.clone(), key.clone());
             let read = if table.needs_clone(field.ty) {
-                clone_expr_with(table, interns, field.ty, read, nested_clone)
+                clone_expr_with_policy(table, interns, field.ty, read, nested_clone, policy)
             } else {
                 read
             };
@@ -1941,11 +2355,14 @@ pub fn fresh_container_for(
                 && desc.layout.is_sized()
                 && desc.js.unsized_tail.is_none()
                 && !fields.is_empty()
-                && fields.len() <= UNIFORM_INT_TAG_MAX_KEYS
             {
+                let omit_zst = can_omit_zst_struct_fields(table, interns, peeled);
                 let mut keys: Vec<String> = Vec::with_capacity(fields.len());
                 let mut valid = true;
                 for field in fields {
+                    if omit_zst && table.is_zst(field.ty) {
+                        continue;
+                    }
                     let Some(key) = key_name(interns, field.key) else {
                         valid = false;
                         break;
@@ -1955,8 +2372,12 @@ pub fn fresh_container_for(
                         break;
                     }
                     keys.push(key);
+                    if keys.len() > UNIFORM_INT_TAG_MAX_KEYS {
+                        valid = false;
+                        break;
+                    }
                 }
-                if valid {
+                if valid && !keys.is_empty() {
                     let entries = keys.into_iter().map(|k| (k, jsast::undefined())).collect();
                     return Some(jsast::object(entries));
                 }
@@ -2319,8 +2740,12 @@ fn zero_value_at(
             kind: AdtKind::Struct { fields, .. },
             ..
         } => {
+            let omit_zst = can_omit_zst_struct_fields(table, interns, ty);
             let mut entries = Vec::with_capacity(fields.len());
             for field in fields {
+                if omit_zst && table.is_zst(field.ty) {
+                    continue;
+                }
                 let key = key_name(interns, field.key)?;
                 entries.push((
                     key,
@@ -3105,6 +3530,7 @@ mod tests {
             &interns,
             e_large,
             crate::lower::NestedClone::default(),
+            ClonePolicy::Speed,
         )
         .expect("large enum helper");
         let helper_js = jsast::stmt_to_string(&helper.decl);
@@ -3336,5 +3762,368 @@ mod tests {
             deep_cloned.contains(".slice()"),
             "struct with nested needs_clone array field must still deep-clone: {deep_cloned}"
         );
+    }
+
+    #[test]
+    fn omits_zst_fields_on_internal_structs_and_preserves_host_or_exported_structs() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let zst_ty = TypeId(2);
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_zst(zst_ty));
+
+        // 1. Internal Rust struct with ZST `_marker` and `alloc` fields.
+        let s_internal = TypeId(50);
+        let ds_internal = mk_struct(
+            &mut interns,
+            s_internal,
+            50,
+            &[("ptr", u32_ty), ("_marker", zst_ty), ("alloc", zst_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_internal);
+        assert!(can_omit_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_internal
+        ));
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, s_internal, true).unwrap()
+            ),
+            "{ ptr: undefined }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                s_internal,
+                jsast::id("v")
+            )),
+            "{ ptr: v.ptr }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&zero_value(&interns.types, &interns, s_internal).unwrap()),
+            "{ ptr: 0 }"
+        );
+        let stripped = strip_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_internal,
+            jsast::object_of(vec![
+                ("ptr", jsast::id("p")),
+                ("_marker", jsast::undefined()),
+                ("alloc", jsast::undefined()),
+            ]),
+        );
+        assert_eq!(jsast::expr_to_string(&stripped), "{ ptr: p }");
+
+        // Side-effecting ZST field expression MUST NOT be dropped.
+        let impure = strip_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_internal,
+            jsast::object_of(vec![
+                ("ptr", jsast::id("p")),
+                ("_marker", jsast::call(jsast::id("side"), vec![])),
+                ("alloc", jsast::undefined()),
+            ]),
+        );
+        assert_eq!(
+            jsast::expr_to_string(&impure),
+            "{ ptr: p, _marker: side() }"
+        );
+
+        // 2. Host-boundary, repr(C), and ExportSchema structs MUST keep ZST fields intact.
+        let s_host = TypeId(51);
+        let mut ds_host = mk_struct(
+            &mut interns,
+            s_host,
+            51,
+            &[("ptr", u32_ty), ("_marker", zst_ty)],
+            RepresentationCandidate::None,
+        );
+        if let TypeKind::Adt { meta, .. } = &mut ds_host.kind {
+            meta.boundary = PinnedBoundary::Host;
+        }
+        interns.intern_type(ds_host);
+        assert!(!can_omit_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_host
+        ));
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr(
+                &interns.types,
+                &interns,
+                s_host,
+                jsast::id("v")
+            )),
+            "{ ptr: v.ptr, _marker: v._marker }"
+        );
+
+        let s_repr_c = TypeId(52);
+        let mut ds_repr_c = mk_struct(
+            &mut interns,
+            s_repr_c,
+            52,
+            &[("ptr", u32_ty), ("_marker", zst_ty)],
+            RepresentationCandidate::None,
+        );
+        if let TypeKind::Adt { meta, .. } = &mut ds_repr_c.kind {
+            meta.abi = NominalAbi::C;
+        }
+        interns.intern_type(ds_repr_c);
+        assert!(!can_omit_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_repr_c
+        ));
+
+        let s_exported = TypeId(53);
+        let ds_exported = mk_struct(
+            &mut interns,
+            s_exported,
+            53,
+            &[("ptr", u32_ty), ("_marker", zst_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_exported);
+        interns.export_schemas.insert(
+            s_exported,
+            rcgjs_object::jir::types::ExportSchema::default(),
+        );
+        assert!(!can_omit_zst_struct_fields(
+            &interns.types,
+            &interns,
+            s_exported
+        ));
+        assert_eq!(
+            jsast::expr_to_string(
+                &fresh_container_for(&interns.types, &interns, s_exported, true).unwrap()
+            ),
+            "{ ptr: undefined, _marker: undefined }"
+        );
+    }
+
+    #[test]
+    fn release_size_outlines_large_structs_and_medium_enums_while_speed_stays_inline() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(1);
+        let arr_ty = TypeId(2);
+        interns.intern_type(mk_u32(u32_ty));
+        interns.intern_type(mk_arr(arr_ty, u32_ty, 4));
+
+        // 1. Large struct with 4 deep-cloned array fields.
+        let s_big = TypeId(60);
+        let ds_big = mk_struct(
+            &mut interns,
+            s_big,
+            60,
+            &[("a", arr_ty), ("b", arr_ty), ("c", arr_ty), ("d", arr_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_big);
+
+        // 2. Outer struct containing two nested deep structs (2 cloned fields, nested deep).
+        let s_outer = TypeId(61);
+        let ds_outer = mk_struct(
+            &mut interns,
+            s_outer,
+            61,
+            &[("left", s_big), ("right", s_big), ("tag", u32_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_outer);
+
+        // 3. Small struct with only 1 cloned field: stays inline even in Size mode.
+        let s_small = TypeId(62);
+        let ds_small = mk_struct(
+            &mut interns,
+            s_small,
+            62,
+            &[("a", arr_ty), ("n", u32_ty)],
+            RepresentationCandidate::None,
+        );
+        interns.intern_type(ds_small);
+
+        // 4. Medium enum (4 variants, 3 payload-cloning variants): outlined in Size, inline in Speed.
+        let e_med = TypeId(63);
+        let de_med = mk_int_tag_enum(
+            &mut interns,
+            e_med,
+            63,
+            &[
+                ("V0", &[("a", arr_ty)]),
+                ("V1", &[("b", arr_ty)]),
+                ("V2", &[("c", arr_ty)]),
+                ("Unit", &[]),
+            ],
+        );
+        interns.intern_type(de_med);
+
+        let nc = crate::lower::NestedClone::default();
+
+        // Speed keeps large struct, outer struct, and medium enum inline.
+        assert!(!type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            s_big,
+            ClonePolicy::Speed
+        ));
+        assert!(!type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            e_med,
+            ClonePolicy::Speed
+        ));
+        let speed_big = jsast::expr_to_string(&clone_expr_with_policy(
+            &interns.types,
+            &interns,
+            s_big,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Speed,
+        ));
+        assert!(
+            speed_big.contains("v.a.slice()") && !speed_big.contains(LARGE_ENUM_CLONE_PREFIX),
+            "Speed mode must keep struct clone inline: {speed_big}"
+        );
+        let speed_med = jsast::expr_to_string(&clone_expr_with_policy(
+            &interns.types,
+            &interns,
+            e_med,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Speed,
+        ));
+        assert!(
+            speed_med.contains("v.TAG === 0") && !speed_med.contains(LARGE_ENUM_CLONE_PREFIX),
+            "Speed mode must keep <=8-variant enum clone inline: {speed_med}"
+        );
+
+        // Size outlines large struct, nested outer struct, and medium enum, while keeping small struct inline.
+        assert!(type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            s_big,
+            ClonePolicy::Size
+        ));
+        assert!(type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            s_outer,
+            ClonePolicy::Size
+        ));
+        assert!(!type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            s_small,
+            ClonePolicy::Size
+        ));
+        assert!(type_needs_clone_helper(
+            &interns.types,
+            &interns,
+            e_med,
+            ClonePolicy::Size
+        ));
+
+        let outer_helper = clone_helper_name(s_outer, nc, ClonePolicy::Size);
+        let big_helper = clone_helper_name(s_big, nc, ClonePolicy::Size);
+        let med_helper = clone_helper_name(e_med, nc, ClonePolicy::Size);
+
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_policy(
+                &interns.types,
+                &interns,
+                s_outer,
+                jsast::id("v"),
+                nc,
+                ClonePolicy::Size,
+            )),
+            format!("{outer_helper}(v)")
+        );
+        assert_eq!(
+            jsast::expr_to_string(&clone_expr_with_policy(
+                &interns.types,
+                &interns,
+                e_med,
+                jsast::id("v"),
+                nc,
+                ClonePolicy::Size,
+            )),
+            format!("{med_helper}(v)")
+        );
+        let small_size = jsast::expr_to_string(&clone_expr_with_policy(
+            &interns.types,
+            &interns,
+            s_small,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Size,
+        ));
+        assert_eq!(small_size, "{ a: v.a.slice(), n: v.n }");
+
+        // Synthesized helper for `s_outer` delegates nested fields to `big_helper`, and
+        // `build_clone_helper_lowering` produces valid non-recursive helpers for all three!
+        let outer_item = build_clone_helper_lowering(
+            &JsName::new(outer_helper),
+            &interns.types,
+            &interns,
+            s_outer,
+            nc,
+            ClonePolicy::Size,
+        )
+        .expect("outer struct clone helper");
+        let outer_js = jsast::stmt_to_string(&outer_item.decl);
+        assert!(
+            outer_js.contains(&format!("{big_helper}($v.left)"))
+                && outer_js.contains(&format!("{big_helper}($v.right)"))
+                && outer_item.refs.contains(&JsName::new(big_helper.clone())),
+            "outer struct helper must transitively call nested struct helper:\n{outer_js}"
+        );
+
+        let big_item = build_clone_helper_lowering(
+            &JsName::new(big_helper.clone()),
+            &interns.types,
+            &interns,
+            s_big,
+            nc,
+            ClonePolicy::Size,
+        )
+        .expect("big struct clone helper");
+        let big_js = jsast::stmt_to_string(&big_item.decl);
+        assert!(
+            big_js.contains("$v.a.slice()") && !big_item.refs.contains(&JsName::new(big_helper)),
+            "big struct helper must expand fields inline without self-recursion:\n{big_js}"
+        );
+
+        let med_item = build_clone_helper_lowering(
+            &JsName::new(med_helper),
+            &interns.types,
+            &interns,
+            e_med,
+            nc,
+            ClonePolicy::Size,
+        )
+        .expect("medium enum clone helper");
+        let med_js = jsast::stmt_to_string(&med_item.decl);
+        assert!(
+            med_js.contains("switch ($v.TAG)") && med_js.contains("$v.a.slice()"),
+            "medium enum helper must switch on TAG and clone deep variants:\n{med_js}"
+        );
+
+        // Name parsing round-trips both Speed and Size modes across masks 0..8.
+        for policy in [ClonePolicy::Speed, ClonePolicy::Size] {
+            for mask in 0..8u8 {
+                let nc_m = nested_clone_from_mask(mask).unwrap();
+                let name = clone_helper_name(s_big, nc_m, policy);
+                assert_eq!(
+                    parse_large_enum_clone_helper_name(&name),
+                    Some((s_big, nc_m, policy)),
+                    "round-trip failed for {name}"
+                );
+            }
+        }
     }
 }

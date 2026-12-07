@@ -505,8 +505,11 @@ test('_live_addrs uses WeakRef without 512-slot eviction and _addrGone reclaims 
     assert.equal(entry.buf, undefined)
   }
 
-  // 2. Synchronous loop of 100,000 non-heap allocations registers 100% in FinalizationRegistry
-  //    and reclaims every synthetic address cleanly with zero leak, even without setTimeout.
+  // 2. When `_need_live_addrs === false`, small (<=4KiB) non-heap mints skip
+  //    FinalizationRegistry below the 1 GiB high-water mark (0x40000000) while
+  //    >4KiB spans always register. Once `_addrNext > 0x40000000` (or when
+  //    `_need_live_addrs === true`), 100% of small non-heap mints register and
+  //    reclaim cleanly with zero leak, even without setTimeout.
   let frCallback = null
   const registeredHeld = []
   class MockFR {
@@ -518,17 +521,27 @@ test('_live_addrs uses WeakRef without 512-slot eviction and _addrGone reclaims 
   const mrt = ctx.__rt
   mrt._need_live_addrs = false
 
-  for (let i = 0; i < 100_000; i++) {
+  // Below 1 GiB high-water mark: 10,000 small non-heap mints skip FR, 50 large (>4KiB) register.
+  for (let i = 0; i < 10_000; i++) {
     mrt.addr({ $b: [i], $o: 0 }, 4)
   }
-  // Also mint >4KiB non-heap buffers in the same turn.
   for (let i = 0; i < 50; i++) {
     mrt.addr({ $b: new Uint8Array(8192), $o: 0 }, 1)
   }
-  assert.equal(registeredHeld.length, 100_050, 'all 100k small + 50 large non-heap mints must register')
+  assert.equal(registeredHeld.length, 50, 'below 1 GiB without resolve_addr, only >4KiB spans register')
+  while (registeredHeld.length > 0) {
+    frCallback(registeredHeld.pop())
+  }
+
+  // Above 1 GiB high-water mark: 100,000 small non-heap mints register 100% and reclaim cleanly.
+  mrt._addrNext = 0x40000000 + 4096
+  for (let i = 0; i < 100_000; i++) {
+    mrt.addr({ $b: [i], $o: 0 }, 4)
+  }
+  assert.equal(registeredHeld.length, 100_000, 'above 1 GiB high-water mark, all 100k small non-heap mints must register')
   const peakNext = mrt._addrNext
 
-  // Simulate GC finalizing all 100,050 buffers.
+  // Simulate GC finalizing all 100,000 buffers.
   while (registeredHeld.length > 0) {
     frCallback(registeredHeld.pop())
   }
@@ -542,4 +555,17 @@ test('_live_addrs uses WeakRef without 512-slot eviction and _addrGone reclaims 
   // Microtask turn reset works when setTimeout is unavailable.
   await Promise.resolve()
   assert.equal(mrt._addrNext, peakNext)
+
+  // When `_need_live_addrs === true` (resolve_addr active), small non-heap mints register immediately even below 1 GiB.
+  const ctx2 = vm.createContext({ FinalizationRegistry: MockFR, WeakRef })
+  const liveHeld = []
+  ctx2.FinalizationRegistry = class {
+    register(_target, held) { liveHeld.push(held) }
+  }
+  vm.runInContext(source, ctx2)
+  assert.equal(ctx2.__rt._need_live_addrs, true)
+  for (let i = 0; i < 20; i++) {
+    ctx2.__rt.addr({ $b: [i], $o: 0 }, 4)
+  }
+  assert.equal(liveHeld.length, 20, 'with resolve_addr active, small non-heap mints register immediately')
 })

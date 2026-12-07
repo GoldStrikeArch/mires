@@ -41,6 +41,48 @@ struct ReturnVecLenCx<'a> {
     doms: Dominators,
     defs: IndexVec<ValueId, Option<(RBlockId, usize)>>,
     param_idx: IndexVec<ValueId, Option<usize>>,
+    /// Maps each tracked SSA `Vec` value (or whole-value copy/move/borrow alias) to its root
+    /// defining `ValueId`.
+    val_root: BTreeMap<ValueId, ValueId>,
+    /// SSA `Vec` roots whose length may be mutated in place (e.g. `NativeVecPush`, `SetField`,
+    /// `StoreThrough`, `RawView`, non-len-preserving `Call`, escaping into a block param or
+    /// disqualified `Cell`). Creation-time lengths (`Const(0)`, `Param`, etc.) are unsound for any
+    /// root in this set.
+    mutated_vec_vals: BTreeSet<ValueId>,
+    /// Pairs `(vec_root, cell)` where a tracked SSA `Vec` value is stored into `cell`.
+    val_cell_stores: Vec<(ValueId, CellId)>,
+}
+
+fn is_immut_ref_ty(types: &TypeTable, ty: rcgjs_object::jir::semantic::TypeId) -> bool {
+    matches!(
+        types.get(types.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference { mutable: false, .. })
+    )
+}
+
+fn is_len_preserving_vec_call(semantic: &CallSemantic) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Standard(
+            StandardOperation::VecAsSlice
+                | StandardOperation::NativeVecAsSlice
+                | StandardOperation::VecAsMutSlice
+                | StandardOperation::NativeVecAsMutSlice
+                | StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+                | StandardOperation::VecIndex
+                | StandardOperation::VecIndexMut
+                | StandardOperation::VecIter
+                | StandardOperation::VecIterMut
+                | StandardOperation::VecDrop
+        )
+    )
+}
+
+struct SsaVecMutations {
+    val_root: BTreeMap<ValueId, ValueId>,
+    mutated: BTreeSet<ValueId>,
+    val_cell_stores: Vec<(ValueId, CellId)>,
 }
 
 impl<'a> ReturnVecLenCx<'a> {
@@ -59,12 +101,126 @@ impl<'a> ReturnVecLenCx<'a> {
         for (i, &p) in func.params().iter().enumerate() {
             param_idx[p] = Some(i);
         }
+        let SsaVecMutations {
+            val_root,
+            mutated: mutated_vec_vals,
+            val_cell_stores,
+        } = Self::scan_ssa_vec_mutations(func, types, &doms);
         Self {
             func,
             types,
             doms,
             defs,
             param_idx,
+            val_root,
+            mutated_vec_vals,
+            val_cell_stores,
+        }
+    }
+
+    /// Scans SSA `Vec` values (`NativeVec` objects or loaded `Vec` values) and collects every root
+    /// whose length may be mutated in place anywhere in `func`.
+    fn scan_ssa_vec_mutations(
+        func: &Func,
+        types: &TypeTable,
+        doms: &Dominators,
+    ) -> SsaVecMutations {
+        let mut val_root: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+        for &bid in &doms.rpo {
+            for op in func.blocks[bid].all_ops() {
+                let Some(res) = op.result else { continue };
+                match &op.kind {
+                    OpKind::Call { .. } | OpKind::CellLoad(_)
+                        if is_global_vec_ty(types, func.values[res].ty) =>
+                    {
+                        val_root.insert(res, res);
+                    }
+                    OpKind::Copy(s) | OpKind::Move(s) => {
+                        if let Some(&root) = val_root.get(s) {
+                            val_root.insert(res, root);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        path,
+                        ..
+                    } if matches!(path.as_slice(), [] | [Proj::Deref]) => {
+                        if let Some(&root) = val_root.get(s) {
+                            val_root.insert(res, root);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut mutated: BTreeSet<ValueId> = BTreeSet::new();
+        let mut val_cell_stores: Vec<(ValueId, CellId)> = Vec::new();
+        for b in &func.blocks {
+            for op in b.all_ops() {
+                match &op.kind {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Field { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(_),
+                        path,
+                        ..
+                    } if matches!(path.as_slice(), [] | [Proj::Deref]) => {}
+                    OpKind::CellStore { cell, v } => {
+                        if let Some(&root) = val_root.get(v) {
+                            val_cell_stores.push((root, *cell));
+                        }
+                    }
+                    OpKind::Call { semantic, args, .. } => {
+                        for &a in args {
+                            if let Some(&root) = val_root.get(&a) {
+                                if !is_len_preserving_vec_call(semantic)
+                                    && !is_immut_ref_ty(types, func.values[a].ty)
+                                {
+                                    mutated.insert(root);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        op.kind.for_each_use(|u| {
+                            if let Some(&root) = val_root.get(&u) {
+                                if !is_immut_ref_ty(types, func.values[u].ty)
+                                    || matches!(
+                                        op.kind,
+                                        OpKind::SetField { .. }
+                                            | OpKind::StoreThrough { .. }
+                                            | OpKind::RawView { .. }
+                                    )
+                                {
+                                    mutated.insert(root);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            // Any terminator use other than `Return` (e.g. passing to a block param where it may
+            // be mutated) conservatively disqualifies the SSA `Vec` root.
+            if !matches!(b.term, RTerm::Return(_)) {
+                b.term.for_each_use(|u| {
+                    if let Some(&root) = val_root.get(&u) {
+                        if !is_immut_ref_ty(types, func.values[u].ty) {
+                            mutated.insert(root);
+                        }
+                    }
+                });
+            }
+        }
+        SsaVecMutations {
+            val_root,
+            mutated,
+            val_cell_stores,
         }
     }
 
@@ -124,6 +280,13 @@ impl<'a> ReturnVecLenCx<'a> {
         cell_lens: &BTreeMap<CellId, ReturnVecLen>,
     ) -> Option<ReturnVecLen> {
         let p = peel_copy_move_local(self.func, self.defs.as_slice(), v);
+        if self
+            .val_root
+            .get(&p)
+            .is_some_and(|root| self.mutated_vec_vals.contains(root))
+        {
+            return None;
+        }
         let (db, di) = self.defs[p]?;
         match &self.func.blocks[db].op(di)?.kind {
             OpKind::CellLoad(c) => cell_lens.get(c).cloned(),
@@ -159,8 +322,9 @@ impl<'a> ReturnVecLenCx<'a> {
         }
     }
 
-    /// Tracks single-store local `Vec` cells whose length is never mutated after initialization.
-    fn collect_vec_cell_init_lens(&self) -> BTreeMap<CellId, ReturnVecLen> {
+    /// Tracks single-store local `Vec` cells whose length is never mutated after initialization,
+    /// and propagates disqualified cells back into `self.mutated_vec_vals`.
+    fn collect_vec_cell_init_lens(&mut self) -> BTreeMap<CellId, ReturnVecLen> {
         let mut cell_init_len: BTreeMap<CellId, ReturnVecLen> = BTreeMap::new();
         let mut cell_disqualified: BTreeSet<CellId> = BTreeSet::new();
         let mut cell_borrows: BTreeMap<ValueId, CellId> = BTreeMap::new();
@@ -231,6 +395,7 @@ impl<'a> ReturnVecLenCx<'a> {
                     }
                     OpKind::Copy(_)
                     | OpKind::Move(_)
+                    | OpKind::Field { .. }
                     | OpKind::Drop {
                         glue: DropGlue::None,
                         ..
@@ -251,6 +416,11 @@ impl<'a> ReturnVecLenCx<'a> {
             }
         }
         cell_init_len.retain(|c, _| !cell_disqualified.contains(c));
+        for &(root, cell) in &self.val_cell_stores {
+            if cell_disqualified.contains(&cell) {
+                self.mutated_vec_vals.insert(root);
+            }
+        }
         cell_init_len
     }
 
@@ -362,7 +532,7 @@ impl<'a> ReturnVecLenCx<'a> {
 }
 
 fn summarize_return_vec_len(func: &Func, types: &TypeTable) -> Option<ReturnVecLen> {
-    let cx = ReturnVecLenCx::new(func, types);
+    let mut cx = ReturnVecLenCx::new(func, types);
     let cell_init_len = cx.collect_vec_cell_init_lens();
     let returns = cx.collect_returns(&cell_init_len)?;
     if returns.iter().all(|(_, l)| l == &returns[0].1) {

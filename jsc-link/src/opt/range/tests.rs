@@ -2387,3 +2387,979 @@ fn witness_records_cond_operands_when_msg_payload_reloads_cell() {
     super::super::witness::check_all(&witnesses, &func, &tbl)
         .expect("witness must verify against cond's operands");
 }
+
+fn table_with_bool_and_signed() -> (Interns, TypeId, TypeId, TypeId) {
+    const BOOL_TY: TypeId = TypeId(10);
+    const I8_TY: TypeId = TypeId(11);
+    const I32_TY: TypeId = TypeId(12);
+    let mut interns = Interns::new();
+    for desc in table().descriptors() {
+        interns.intern_type(desc.clone());
+    }
+    let mk_js = |int: Option<IntFacts>, id: TypeId| JsFacts {
+        int,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.intern_type(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: mk_js(None, BOOL_TY),
+    });
+    for (id, width, bytes) in [
+        (I8_TY, rcgjs_object::jir::types::IntWidth::W8, 1u64),
+        (I32_TY, rcgjs_object::jir::types::IntWidth::W32, 4u64),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width,
+            },
+            layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
+            js: mk_js(
+                Some(IntFacts {
+                    signed: true,
+                    width,
+                }),
+                id,
+            ),
+        });
+    }
+    (interns, BOOL_TY, I8_TY, I32_TY)
+}
+
+#[test]
+fn masked_subrange_comparisons_and_switches_fold_with_valid_witnesses_and_interp() {
+    let (interns, bool_ty, _, _) = table_with_bool_and_signed();
+    let tbl = &interns.types;
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let b_param = b.param(U32, NO_ORIGIN);
+    let ok1 = b.block();
+    let ok2 = b.block();
+    let ok3 = b.block();
+    let panic1 = b.block();
+    let panic2 = b.block();
+    let panic3 = b.block();
+
+    // `d = b & 32767` -> Iv(0, 32767); `g = d + 8` -> Iv(8, 32775).
+    let mask_c = constant(&mut b, entry, 32767);
+    let d = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: b_param,
+            r: mask_c,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let eight = constant(&mut b, entry, 8);
+    let g = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: d,
+            r: eight,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    // 1. `g < d` is statically false (non-wrapping `d + 8 > d`).
+    let c1 = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: g,
+            r: d,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: c1,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, ok1)],
+            default: BlockTarget::bare(panic1),
+        },
+    );
+
+    // 2. `g <= 33026` is statically true (`hi(g) = 32775 <= 33026`).
+    let bound_c = constant(&mut b, ok1, 33026);
+    let c2 = b.op(
+        ok1,
+        OpKind::Binary {
+            op: BinaryOp::Le,
+            l: g,
+            r: bound_c,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        ok1,
+        RTerm::Switch {
+            scrut: c2,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, panic2)],
+            default: BlockTarget::bare(ok2),
+        },
+    );
+
+    // 3. `(g - d) == 8` is statically true (`peel` proves `g - d` has point interval `[8, 8]`).
+    let diff = b.op(
+        ok2,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: g,
+            r: d,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c3 = b.op(
+        ok2,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: diff,
+            r: eight,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        ok2,
+        RTerm::Switch {
+            scrut: c3,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, panic3)],
+            default: BlockTarget::bare(ok3),
+        },
+    );
+
+    b.terminate(ok3, RTerm::Return(Some(g)));
+    for (pblk, code) in [(panic1, 101), (panic2, 102), (panic3, 103)] {
+        let k = constant(&mut b, pblk, code);
+        b.terminate(pblk, RTerm::Return(Some(k)));
+    }
+
+    let before = finished(b);
+    before.verify(tbl).expect("pre verify");
+    let mut after = before.clone();
+    let mut witnesses = Vec::new();
+    let stats = run(&mut after, tbl, &mut witnesses);
+
+    assert_eq!(stats.asserts_removed, 0);
+    assert_eq!(stats.comparisons_folded, 3);
+    assert_eq!(
+        after.blocks[entry].term,
+        RTerm::Goto(BlockTarget::bare(ok1))
+    );
+    assert_eq!(after.blocks[ok1].term, RTerm::Goto(BlockTarget::bare(ok2)));
+    assert_eq!(after.blocks[ok2].term, RTerm::Goto(BlockTarget::bare(ok3)));
+    after.verify(tbl).expect("post verify");
+    super::super::witness::check_all(&witnesses, &after, tbl)
+        .expect("all ConstFold and BranchFold witnesses must check");
+
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = [0u32, 1, 32766, 32767, 32768, 65535, u32::MAX]
+        .into_iter()
+        .map(|v| -> rcgjs_interp::InputCase {
+            Box::new(move |_| {
+                vec![rcgjs_interp::Value::from_int(
+                    u128::from(v),
+                    rcgjs_interp::IntWidth::W32,
+                    false,
+                )]
+            })
+        })
+        .collect();
+    rcgjs_interp::compare_funcs(&before, &after, tbl, &interns, &hooks, &cases)
+        .expect("folded subrange checks must preserve exact semantics");
+}
+
+#[test]
+fn unsigned_wrapping_add_does_not_fold_overflow_comparison() {
+    let (interns, bool_ty, _, _) = table_with_bool_and_signed();
+    let tbl = &interns.types;
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let x = b.param(U32, NO_ORIGIN);
+    let ok = b.block();
+    let wrapped = b.block();
+    let eight = constant(&mut b, entry, 8);
+    let g = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: eight,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    // Unbounded `x`: when `x = u32::MAX`, `g = 7 < x`, so `g < x` MUST NOT fold!
+    let ovf = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: g,
+            r: x,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: ovf,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, ok)],
+            default: BlockTarget::bare(wrapped),
+        },
+    );
+    let z = constant(&mut b, ok, 0);
+    b.terminate(ok, RTerm::Return(Some(z)));
+    let one = constant(&mut b, wrapped, 1);
+    b.terminate(wrapped, RTerm::Return(Some(one)));
+
+    let mut after = finished(b);
+    let mut witnesses = Vec::new();
+    let stats = run(&mut after, tbl, &mut witnesses);
+    assert_eq!(stats, RangeStats::default());
+    assert!(matches!(after.blocks[entry].term, RTerm::Switch { .. }));
+    assert!(witnesses.is_empty());
+}
+
+#[test]
+fn interval_out_of_range_switch_folds_directly_to_default_with_witness() {
+    let (interns, _, _, _) = table_with_bool_and_signed();
+    let tbl = &interns.types;
+
+    // 1. Out-of-range cases `{0, 1, 7}` on `g in [8, 32775]` fold directly to `default`.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, NO_ORIGIN);
+        let a = b.block();
+        let c = b.block();
+        let def = b.block();
+        let m = constant(&mut b, entry, 32767);
+        let d = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: m,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let eight = constant(&mut b, entry, 8);
+        let g = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: d,
+                r: eight,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: g,
+                scrut_ty: U32,
+                cases: vec![
+                    SwitchCase::bare(0, a),
+                    SwitchCase::bare(1, c),
+                    SwitchCase::bare(7, a),
+                ],
+                default: BlockTarget::bare(def),
+            },
+        );
+        let ka = constant(&mut b, a, 10);
+        b.terminate(a, RTerm::Return(Some(ka)));
+        let kc = constant(&mut b, c, 20);
+        b.terminate(c, RTerm::Return(Some(kc)));
+        b.terminate(def, RTerm::Return(Some(g)));
+
+        let before = finished(b);
+        let mut after = before.clone();
+        let mut witnesses = Vec::new();
+        let stats = run(&mut after, tbl, &mut witnesses);
+        assert_eq!(stats.comparisons_folded, 1);
+        assert_eq!(
+            after.blocks[entry].term,
+            RTerm::Goto(BlockTarget::bare(def))
+        );
+        after.verify(tbl).expect("post verify");
+        super::super::witness::check_all(&witnesses, &after, tbl)
+            .expect("BranchFold witness checks");
+
+        let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+            Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = rcgjs_interp::Hooks::new(&hook);
+        let cases: Vec<rcgjs_interp::InputCase> = [0u32, 7, 8, 32767, u32::MAX]
+            .into_iter()
+            .map(|v| -> rcgjs_interp::InputCase {
+                Box::new(move |_| {
+                    vec![rcgjs_interp::Value::from_int(
+                        u128::from(v),
+                        rcgjs_interp::IntWidth::W32,
+                        false,
+                    )]
+                })
+            })
+            .collect();
+        rcgjs_interp::compare_funcs(&before, &after, tbl, &interns, &hooks, &cases)
+            .expect("out-of-range switch fold preserves semantics");
+    }
+
+    // 2. Boundary case `8` IS in `[8, 32775]`, so switch MUST NOT fold.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, NO_ORIGIN);
+        let hit = b.block();
+        let def = b.block();
+        let m = constant(&mut b, entry, 32767);
+        let d = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: m,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let eight = constant(&mut b, entry, 8);
+        let g = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: d,
+                r: eight,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: g,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(8, hit)],
+                default: BlockTarget::bare(def),
+            },
+        );
+        let kh = constant(&mut b, hit, 1);
+        b.terminate(hit, RTerm::Return(Some(kh)));
+        let kd = constant(&mut b, def, 2);
+        b.terminate(def, RTerm::Return(Some(kd)));
+
+        let mut func = finished(b);
+        let mut witnesses = Vec::new();
+        let stats = run(&mut func, tbl, &mut witnesses);
+        assert_eq!(stats, RangeStats::default());
+        assert!(matches!(func.blocks[entry].term, RTerm::Switch { .. }));
+    }
+}
+
+#[test]
+fn signed_interval_comparisons_and_wrap_boundaries_are_sound() {
+    let (interns, bool_ty, i8_ty, i32_ty) = table_with_bool_and_signed();
+    let tbl = &interns.types;
+
+    // 1. Positive signed folding: `d = x & 32767` (i32) -> SIv(0, 32767), `g = d + 8` -> SIv(8, 32775).
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 71,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![i32_ty],
+                result: i32_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(i32_ty, NO_ORIGIN);
+        let ok1 = b.block();
+        let ok2 = b.block();
+        let dead = b.block();
+
+        let mask_c = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 32767,
+                bytes: 4,
+            }),
+            i32_ty,
+            NO_ORIGIN,
+        );
+        let d = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: mask_c,
+                ty: i32_ty,
+            },
+            i32_ty,
+            NO_ORIGIN,
+        );
+        let eight = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+            i32_ty,
+            NO_ORIGIN,
+        );
+        let g = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: d,
+                r: eight,
+                ty: i32_ty,
+            },
+            i32_ty,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            i32_ty,
+            NO_ORIGIN,
+        );
+        let neg_check = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: g,
+                r: zero,
+                ty: i32_ty,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: neg_check,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase::bare(0, ok1)],
+                default: BlockTarget::bare(dead),
+            },
+        );
+
+        // Signed switch with negative/small cases `{-1, 0, 7}` -> all outside `[8, 32775]`.
+        b.terminate(
+            ok1,
+            RTerm::Switch {
+                scrut: g,
+                scrut_ty: i32_ty,
+                cases: vec![
+                    SwitchCase::bare((-1i32) as u32 as u128, dead),
+                    SwitchCase::bare(0, dead),
+                    SwitchCase::bare(7, dead),
+                ],
+                default: BlockTarget::bare(ok2),
+            },
+        );
+        b.terminate(ok2, RTerm::Return(Some(g)));
+        let err_v = b.op(
+            dead,
+            OpKind::Const(ConstTree::Scalar {
+                bits: (-1i32) as u32 as u128,
+                bytes: 4,
+            }),
+            i32_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(dead, RTerm::Return(Some(err_v)));
+
+        let before = finished(b);
+        let mut after = before.clone();
+        let mut witnesses = Vec::new();
+        let stats = run(&mut after, tbl, &mut witnesses);
+        assert_eq!(stats.comparisons_folded, 2);
+        assert_eq!(
+            after.blocks[entry].term,
+            RTerm::Goto(BlockTarget::bare(ok1))
+        );
+        assert_eq!(after.blocks[ok1].term, RTerm::Goto(BlockTarget::bare(ok2)));
+        after.verify(tbl).expect("post verify");
+        super::super::witness::check_all(&witnesses, &after, tbl).expect("signed witnesses check");
+
+        let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+            Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = rcgjs_interp::Hooks::new(&hook);
+        let cases: Vec<rcgjs_interp::InputCase> = [i32::MIN, -1, 0, 7, 32767, i32::MAX]
+            .into_iter()
+            .map(|v| -> rcgjs_interp::InputCase {
+                Box::new(move |_| {
+                    vec![rcgjs_interp::Value::from_int(
+                        (v as u32) as u128,
+                        rcgjs_interp::IntWidth::W32,
+                        true,
+                    )]
+                })
+            })
+            .collect();
+        rcgjs_interp::compare_funcs(&before, &after, tbl, &interns, &hooks, &cases)
+            .expect("signed interval folds preserve exact semantics");
+    }
+
+    // 2. Signed i8 wrap edge cases: `x + 1 > x` (wraps at 127 -> -128) and `(x & -1) >= 0` MUST NOT fold.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 72,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![i8_ty],
+                result: bool_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(i8_ty, NO_ORIGIN);
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+            i8_ty,
+            NO_ORIGIN,
+        );
+        let y = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: one,
+                ty: i8_ty,
+            },
+            i8_ty,
+            NO_ORIGIN,
+        );
+        let gt = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: y,
+                r: x,
+                ty: i8_ty,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        let neg_one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0xff,
+                bytes: 1,
+            }),
+            i8_ty,
+            NO_ORIGIN,
+        );
+        let masked_neg = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: x,
+                r: neg_one,
+                ty: i8_ty,
+            },
+            i8_ty,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+            i8_ty,
+            NO_ORIGIN,
+        );
+        let nonneg = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: masked_neg,
+                r: zero,
+                ty: i8_ty,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        let combined = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: gt,
+                r: nonneg,
+                ty: bool_ty,
+            },
+            bool_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(combined)));
+
+        let mut func = finished(b);
+        let mut witnesses = Vec::new();
+        let stats = run(&mut func, tbl, &mut witnesses);
+        assert_eq!(
+            stats,
+            RangeStats::default(),
+            "signed overflow and negative bitmask must stay unfolded"
+        );
+        assert!(witnesses.is_empty());
+    }
+}
+
+#[test]
+fn sibling_branch_narrowing_never_leaks_across_gvn_classes() {
+    let (interns, bool_ty, _, _) = table_with_bool_and_signed();
+    let tbl = &interns.types;
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 73,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature::default(),
+            arguments: vec![U32, bool_ty],
+            result: U32,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let x = b.param(U32, NO_ORIGIN);
+    let cond = b.param(bool_ty, NO_ORIGIN);
+    let bb_then = b.block();
+    let bb_narrow = b.block();
+    let bb_then_exit = b.block();
+    let bb_wide = b.block();
+    let bb_wide_yes = b.block();
+    let bb_wide_no = b.block();
+
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, bb_wide)],
+            default: BlockTarget::bare(bb_then),
+        },
+    );
+
+    // `bb_then` narrows `x < 10`, then `bb_narrow` computes `a = x + 1` (`Iv(1, 10)`) and `a < 100`.
+    let ten = constant(&mut b, bb_then, 10);
+    let guard = b.op(
+        bb_then,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: x,
+            r: ten,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb_then,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, bb_then_exit)],
+            default: BlockTarget::bare(bb_narrow),
+        },
+    );
+    let one_a = constant(&mut b, bb_narrow, 1);
+    let a = b.op(
+        bb_narrow,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: one_a,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let hundred_a = constant(&mut b, bb_narrow, 100);
+    let a_lt = b.op(
+        bb_narrow,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: a,
+            r: hundred_a,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    let ret_a = b.op(
+        bb_narrow,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: a_lt,
+            from: bool_ty,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(bb_narrow, RTerm::Return(Some(ret_a)));
+    let zero_exit = constant(&mut b, bb_then_exit, 0);
+    b.terminate(bb_then_exit, RTerm::Return(Some(zero_exit)));
+
+    // Sibling `bb_wide` has unbounded `x`, computes the congruent expression `b_sum = x + 1`,
+    // and branches on `b_sum < 100` — MUST NOT borrow `bb_narrow`'s narrowed interval!
+    let one_b = constant(&mut b, bb_wide, 1);
+    let b_sum = b.op(
+        bb_wide,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: x,
+            r: one_b,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let hundred_b = constant(&mut b, bb_wide, 100);
+    let b_lt = b.op(
+        bb_wide,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: b_sum,
+            r: hundred_b,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb_wide,
+        RTerm::Switch {
+            scrut: b_lt,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase::bare(0, bb_wide_no)],
+            default: BlockTarget::bare(bb_wide_yes),
+        },
+    );
+    let k_yes = constant(&mut b, bb_wide_yes, 11);
+    b.terminate(bb_wide_yes, RTerm::Return(Some(k_yes)));
+    let k_no = constant(&mut b, bb_wide_no, 22);
+    b.terminate(bb_wide_no, RTerm::Return(Some(k_no)));
+
+    let before = finished(b);
+    let mut after = before.clone();
+    let mut witnesses = Vec::new();
+    let stats = run(&mut after, tbl, &mut witnesses);
+
+    // Only `a_lt` in `bb_narrow` folds; `b_lt` and `bb_wide`'s switch MUST stay intact.
+    assert_eq!(stats.comparisons_folded, 1);
+    assert!(matches!(after.blocks[bb_wide].term, RTerm::Switch { .. }));
+    after.verify(tbl).expect("post verify");
+    super::super::witness::check_all(&witnesses, &after, tbl).expect("witnesses check");
+
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = vec![
+        Box::new(|_| {
+            vec![
+                rcgjs_interp::Value::from_int(5, rcgjs_interp::IntWidth::W32, false),
+                rcgjs_interp::Value::Bool(true),
+            ]
+        }),
+        Box::new(|_| {
+            vec![
+                rcgjs_interp::Value::from_int(500, rcgjs_interp::IntWidth::W32, false),
+                rcgjs_interp::Value::Bool(false),
+            ]
+        }),
+        Box::new(|_| {
+            vec![
+                rcgjs_interp::Value::from_int(5, rcgjs_interp::IntWidth::W32, false),
+                rcgjs_interp::Value::Bool(false),
+            ]
+        }),
+    ];
+    rcgjs_interp::compare_funcs(&before, &after, tbl, &interns, &hooks, &cases)
+        .expect("sibling branch narrowing must never miscompile");
+}
+
+#[test]
+fn mutated_ssa_native_vec_never_folds_bounds_check_to_false() {
+    use crate::jir::types::{AllocatorIdentity, RepresentationCandidate};
+
+    let mut tbl = table();
+    const VEC_U8: TypeId = TypeId(70);
+    tbl.insert(TypeDescriptor {
+        id: VEC_U8,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 201,
+            },
+            args: vec![U8],
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: VEC_U8,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let cap = b.param(U32, NO_ORIGIN);
+    let elem = b.param(U8, NO_ORIGIN);
+    let vec_v = b.op(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: rcgjs_object::jir::StrId(0),
+            },
+            args: vec![cap],
+            track_caller: rcgjs_object::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+        },
+        VEC_U8,
+        NO_ORIGIN,
+    );
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 2,
+                    },
+                    instantiation: 0,
+                },
+                link_name: rcgjs_object::jir::StrId(0),
+            },
+            args: vec![vec_v, elem],
+            track_caller: rcgjs_object::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+        },
+        NO_ORIGIN,
+    );
+    let sl = b.op(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 3,
+                    },
+                    instantiation: 0,
+                },
+                link_name: rcgjs_object::jir::StrId(0),
+            },
+            args: vec![vec_v],
+            track_caller: rcgjs_object::jir::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+        },
+        REF_SLICE,
+        NO_ORIGIN,
+    );
+    let len = b.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl,
+            ty: REF_SLICE,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let zero = constant(&mut b, entry, 0);
+    let in_bounds = compare(&mut b, entry, BinaryOp::Lt, zero, len);
+    b.terminate(entry, RTerm::Return(Some(in_bounds)));
+
+    let mut func = finished(b);
+    let mut witnesses = Vec::new();
+    let stats = run(&mut func, &tbl, &mut witnesses);
+    assert_eq!(
+        stats.comparisons_folded, 0,
+        "mutated SSA NativeVec length must not retain stale Const(0) and fold `0 < len` to false"
+    );
+    func.verify(&tbl).expect("post verify");
+}

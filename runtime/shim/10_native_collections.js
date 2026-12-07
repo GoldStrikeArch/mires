@@ -1,0 +1,597 @@
+// Phase 5 native `{ s, cap }` `String` helpers (`ReleaseSpeed` + `js-str=bytes`).
+globalThis.__rt.nstr_with_cap = (cap) => {
+  if (cap > 2147483647) globalThis.__rt.js_abort("capacity overflow");
+  return { s: "", cap: cap };
+};
+
+globalThis.__rt.nstr_reserve = (s, add) => {
+  const req = s.s.length + add;
+  if (req > 2147483647) globalThis.__rt.js_abort("capacity overflow");
+  if (req > s.cap) s.cap = req;
+};
+
+globalThis.__rt.nstr_into_vec = (s) => {
+  const str = s.s;
+  const len = str.length;
+  const cap = s.cap > len ? s.cap : len;
+  if (cap === 0) {
+    return {
+      buf: { inner: { ptr: 1, cap: 0, alloc: undefined }, _marker: undefined },
+      len: 0,
+    };
+  }
+  const buf = new Uint8Array(cap);
+  for (let i = 0; i < len; i++) buf[i] = str.charCodeAt(i);
+  if (globalThis.__rt._blocks !== null) {
+    globalThis.__rt._blocks.set(buf, {
+      bytes: cap,
+      es: 1,
+      fresh: false,
+      zeroed: false,
+      sk: "u8",
+      ind1: false,
+      cl: undefined,
+      typed: undefined,
+      raw: undefined,
+      split: undefined,
+      hdr: undefined,
+    });
+  }
+  return {
+    buf: {
+      inner: { ptr: { $b: buf, $o: 0 }, cap: cap, alloc: undefined },
+      _marker: undefined,
+    },
+    len: len,
+  };
+};
+
+globalThis.__rt.nstr_ascii_lower = (s) => {
+  const n = s.length;
+  let i = 0;
+  let or = 0;
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    or |= c;
+    if (c >= 65 && c <= 90) break;
+  }
+  if (i === n) return { s: s, cap: n };
+  if (or < 128) {
+    for (let k = i + 1; k < n; k++) or |= s.charCodeAt(k);
+    if (or < 128) return { s: s.toLowerCase(), cap: n };
+  }
+  if (_nstr_lo_buf === null) _nstr_lo_buf = new Uint16Array(1024);
+  const buf = _nstr_lo_buf;
+  if (n <= 1024) {
+    for (let k = 0; k < i; k++) buf[k] = s.charCodeAt(k);
+    for (let k = i; k < n; k++) {
+      const c = s.charCodeAt(k);
+      buf[k] = c >= 65 && c <= 90 ? c | 32 : c;
+    }
+    return { s: String.fromCharCode.apply(null, buf.subarray(0, n)), cap: n };
+  }
+  let out = i > 0 ? s.slice(0, i) : "";
+  for (let at = i; at < n; at += 1024) {
+    const end = at + 1024 < n ? at + 1024 : n;
+    const m = end - at;
+    for (let k = 0; k < m; k++) {
+      const c = s.charCodeAt(at + k);
+      buf[k] = c >= 65 && c <= 90 ? c | 32 : c;
+    }
+    out += String.fromCharCode.apply(null, buf.subarray(0, m));
+  }
+  return { s: out, cap: n };
+};
+let _nstr_lo_buf = null;
+
+globalThis.__rt.nstr_ascii_upper = (s) => {
+  const n = s.length;
+  let i = 0;
+  let or = 0;
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    or |= c;
+    if (c >= 97 && c <= 122) break;
+  }
+  if (i === n) return { s: s, cap: n };
+  if (or < 128) {
+    for (let k = i + 1; k < n; k++) or |= s.charCodeAt(k);
+    if (or < 128) return { s: s.toUpperCase(), cap: n };
+  }
+  if (_nstr_hi_buf === null) _nstr_hi_buf = new Uint16Array(1024);
+  const buf = _nstr_hi_buf;
+  if (n <= 1024) {
+    for (let k = 0; k < i; k++) buf[k] = s.charCodeAt(k);
+    for (let k = i; k < n; k++) {
+      const c = s.charCodeAt(k);
+      buf[k] = c >= 97 && c <= 122 ? c & ~32 : c;
+    }
+    return { s: String.fromCharCode.apply(null, buf.subarray(0, n)), cap: n };
+  }
+  let out = i > 0 ? s.slice(0, i) : "";
+  for (let at = i; at < n; at += 1024) {
+    const end = at + 1024 < n ? at + 1024 : n;
+    const m = end - at;
+    for (let k = 0; k < m; k++) {
+      const c = s.charCodeAt(at + k);
+      buf[k] = c >= 97 && c <= 122 ? c & ~32 : c;
+    }
+    out += String.fromCharCode.apply(null, buf.subarray(0, m));
+  }
+  return { s: out, cap: n };
+};
+let _nstr_hi_buf = null;
+
+globalThis.__rt.nstr_repeat = (s, n) => {
+  const len = s.length;
+  if (len > 0 && n > 0 && len * n > 2147483647) {
+    globalThis.__rt.js_abort("capacity overflow");
+  }
+  const r = s.repeat(n);
+  return { s: r, cap: r.length };
+};
+
+// Phase 5 fast core::str byte-string comparison & search helpers (js-str=bytes).
+// Every code unit is an unsigned UTF-8 byte (0..=255), so native JS lexicographic
+// comparison and String.prototype.{indexOf,lastIndexOf} are exact and zero-allocation.
+
+globalThis.__rt.bstr_find_char = (s, start, end, ch) => {
+  const p = ch < 128 ? String.fromCharCode(ch) : globalThis.__rt.bstr_char(ch);
+  const i = s.indexOf(p, start);
+  return i !== -1 && i + p.length <= end ? i : 4294967295;
+};
+
+globalThis.__rt.bstr_rfind_char = (s, start, end, ch) => {
+  const p = ch < 128 ? String.fromCharCode(ch) : globalThis.__rt.bstr_char(ch);
+  const lim = end - p.length;
+  if (lim < start) return 4294967295;
+  const i = s.lastIndexOf(p, lim);
+  return i >= start ? i : 4294967295;
+};
+
+globalThis.__rt.bstr_find_str = (s, start, end, p) => {
+  if (p.length === 0 || end - start < p.length) return 4294967295;
+  const i = s.indexOf(p, start);
+  return i !== -1 && i + p.length <= end ? i : 4294967295;
+};
+
+globalThis.__rt.bstr_rfind_str = (s, start, end, p) => {
+  const lim = end - p.length;
+  if (p.length === 0 || lim < start) return 4294967295;
+  const i = s.lastIndexOf(p, lim);
+  return i >= start ? i : 4294967295;
+};
+
+// Mires v4 Phase 3 universal flat `Vec<T, Global>` helpers (`ReleaseSpeed` + `Default` allocator
+// + `!byte_views` + `!non_rc_raw_alloc_reachable`).
+globalThis.__rt._nv_ctors = [
+  Uint8Array,
+  Int8Array,
+  Uint16Array,
+  Int16Array,
+  Uint32Array,
+  Int32Array,
+  Float32Array,
+  Float64Array,
+];
+globalThis.__rt._nv_et_bufs = [];
+globalThis.__rt._nv_et = (k) => {
+  let b = globalThis.__rt._nv_et_bufs[k];
+  if (b === undefined) {
+    const Ctor = globalThis.__rt._nv_ctors[k];
+    b = new Ctor(0);
+    globalThis.__rt._nv_et_bufs[k] = b;
+    globalThis.__rt._dangling_of.set(b, Ctor.BYTES_PER_ELEMENT);
+    _has_dangling = true;
+  }
+  return b;
+};
+globalThis.__rt._nv_ea = (align) => {
+  let buf = globalThis.__rt._dangling_bufs[align];
+  if (buf === undefined) {
+    buf = Object.freeze([]);
+    globalThis.__rt._dangling_bufs[align] = buf;
+    globalThis.__rt._dangling_of.set(buf, align);
+    _has_dangling = true;
+  }
+  return buf;
+};
+globalThis.__rt.arr_repeat = (n, v) => {
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(v);
+  return a;
+};
+globalThis.__rt.arr_repeat_fn = (n, f) => {
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(f());
+  return a;
+};
+globalThis.__rt._mk_arr = (n) => {
+  if (n > 4096) return new Array(n);
+  const a = [];
+  for (let i = 0; i < n; i++) a.push(undefined);
+  return a;
+};
+globalThis.__rt._grow_arr = (a, next) => {
+  if (next - a.length > 4096) {
+    a.length = next;
+    return;
+  }
+  for (let i = a.length; i < next; i++) a.push(undefined);
+};
+globalThis.__rt._bc_buf = new ArrayBuffer(8);
+globalThis.__rt._bc_f32 = new Float32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_u32 = new Uint32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_i32 = new Int32Array(globalThis.__rt._bc_buf);
+globalThis.__rt._bc_f64 = new Float64Array(globalThis.__rt._bc_buf);
+globalThis.__rt._pod_dv = new DataView(new ArrayBuffer(64));
+globalThis.__rt.nv_with_cap_arr = (cap, align, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: globalThis.__rt._mk_arr(cap), len: 0 };
+};
+globalThis.__rt.nv_zeroed_arr = (n, align, maxElems, val) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) b.push(val);
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_zeroed_arr_fn = (n, align, maxElems, mk) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) b.push(mk());
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_zeroed_arr_fn_tracked = (n, align, maxElems, mk) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) {
+    const e = mk();
+    b.push(e);
+    if (e !== null && typeof e === "object" && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(e, { $b: b, $o: i });
+  }
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_zeroed_arr_p = (n, maxElems, val) => {
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) b.push(val);
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_zeroed_arr_fn_p = (n, maxElems, mk) => {
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) b.push(mk());
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_zeroed_arr_fn_tracked_p = (n, maxElems, mk) => {
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const b = [];
+  for (let i = 0; i < n; i++) {
+    const e = mk();
+    b.push(e);
+    if (e !== null && typeof e === "object" && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(e, { $b: b, $o: i });
+  }
+  return { buf: b, len: n };
+};
+globalThis.__rt.nv_box_track_arr = (b) => {
+  if (globalThis.__rt._boxes !== null) {
+    for (let i = 0; i < b.length; i++) {
+      const x = b[i];
+      if (x !== null && typeof x === "object") globalThis.__rt._boxes.set(x, { $b: b, $o: i });
+    }
+  }
+  return b;
+};
+globalThis.__rt.nv_box_track_slot = (b, i, x) => {
+  b[i] = x;
+  if (x !== null && typeof x === "object" && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(x, { $b: b, $o: i });
+};
+globalThis.__rt.nv_from_raw_ta = (ptr, len, cap, k) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(k), len: 0 };
+  const Ctor = globalThis.__rt._nv_ctors[k];
+  if (
+    ptr &&
+    typeof ptr === "object" &&
+    ptr.$o === 0 &&
+    ptr.$b instanceof Ctor &&
+    ptr.$b.length === cap
+  ) {
+    return { buf: ptr.$b, len: len };
+  }
+  const nb = new Ctor(cap);
+  if (len > 0) {
+    const src = ptr.$b;
+    const off = ptr.$o | 0;
+    for (let i = 0; i < len; i++) nb[i] = src[off + i];
+  }
+  return { buf: nb, len: len };
+};
+globalThis.__rt.nv_from_raw_arr = (ptr, len, cap, align) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
+  if (
+    ptr &&
+    typeof ptr === "object" &&
+    ptr.$o === 0 &&
+    Array.isArray(ptr.$b) &&
+    ptr.$b.length === cap
+  ) {
+    return { buf: ptr.$b, len: len };
+  }
+  const nb = globalThis.__rt._mk_arr(cap);
+  if (len > 0) {
+    const src = ptr.$b;
+    const off = ptr.$o | 0;
+    for (let i = 0; i < len; i++) nb[i] = src[off + i];
+  }
+  return { buf: nb, len: len };
+};
+globalThis.__rt._nv_next_cap = (old, req, minCap, exact, maxElems) => {
+  if (exact) return req;
+  let next = old * 2;
+  if (req > next) next = req;
+  if (minCap > next) next = minCap;
+  return next > maxElems ? maxElems : next;
+};
+globalThis.__rt.nv_grow_one_arr = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const next = globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems);
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
+};
+globalThis.__rt.nv_reserve_arr = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const next = globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems);
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
+};
+globalThis.__rt.nv_try_reserve_ta = (v, used, add, minCap, exact, k, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return true;
+  if (req > maxElems) return false;
+  const Ctor = globalThis.__rt._nv_ctors[k];
+  const nb = new Ctor(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+  return true;
+};
+globalThis.__rt.nv_try_reserve_arr = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return true;
+  if (req > maxElems) return false;
+  const next = globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems);
+  if (old === 0) v.buf = globalThis.__rt._mk_arr(next);
+  else globalThis.__rt._grow_arr(v.buf, next);
+  return true;
+};
+globalThis.__rt.nv_shrink_ta = (v, target, k) => {
+  if (target >= v.buf.length) return;
+  v.buf = target === 0 ? globalThis.__rt._nv_et(k) : v.buf.slice(0, target);
+};
+globalThis.__rt.nv_shrink_arr = (v, target, align) => {
+  if (target >= v.buf.length) return;
+  if (target === 0) v.buf = globalThis.__rt._nv_ea(align);
+  else v.buf.length = target;
+};
+globalThis.__rt.nstr_into_nvec = (s) => {
+  const str = s.s;
+  const len = str.length;
+  const cap = s.cap > len ? s.cap : len;
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
+  const buf = new Uint8Array(cap);
+  for (let i = 0; i < len; i++) buf[i] = str.charCodeAt(i);
+  return { buf: buf, len: len };
+};
+
+// Mires v5 Phase 1B monomorphic per-TypedArray-kind constructors & grow/reserve helpers
+// (each is a top-level `__rt.<name>` assignment so `minimal-shim.mjs` tree-shakes unused kinds).
+globalThis.__rt.nv_with_cap_u8 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint8Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_i8 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(1), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int8Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_u16 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(2), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint16Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_i16 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(3), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int16Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_u32 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(4), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint32Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_i32 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(5), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int32Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_f32 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(6), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Float32Array(cap), len: 0 };
+};
+globalThis.__rt.nv_with_cap_f64 = (cap, maxElems) => {
+  if (cap === 0) return { buf: globalThis.__rt._nv_et(7), len: 0 };
+  if (cap > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Float64Array(cap), len: 0 };
+};
+
+globalThis.__rt.nv_zeroed_u8 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(0), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint8Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_i8 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(1), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int8Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_u16 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(2), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint16Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_i16 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(3), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int16Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_u32 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(4), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Uint32Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_i32 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(5), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Int32Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_f32 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(6), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Float32Array(n), len: n };
+};
+globalThis.__rt.nv_zeroed_f64 = (n, maxElems) => {
+  if (n === 0) return { buf: globalThis.__rt._nv_et(7), len: 0 };
+  if (n > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  return { buf: new Float64Array(n), len: n };
+};
+
+globalThis.__rt.nv_grow_u8 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint8Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_i8 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int8Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_u16 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint16Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_i16 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int16Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_u32 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint32Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_i32 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int32Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_f32 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Float32Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_grow_f64 = (v, minCap, maxElems) => {
+  const old = v.buf.length, req = old + 1;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Float64Array(globalThis.__rt._nv_next_cap(old, req, minCap, false, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+
+globalThis.__rt.nv_reserve_u8 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint8Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_i8 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int8Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_u16 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint16Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_i16 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int16Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_u32 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Uint32Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_i32 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Int32Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_f32 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Float32Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+globalThis.__rt.nv_reserve_f64 = (v, used, add, minCap, exact, maxElems) => {
+  const old = v.buf.length, req = used + add;
+  if (req <= old) return;
+  if (req > maxElems) globalThis.__rt.js_abort("capacity overflow");
+  const nb = new Float64Array(globalThis.__rt._nv_next_cap(old, req, minCap, exact, maxElems));
+  if (old > 0) nb.set(v.buf);
+  v.buf = nb;
+};
+

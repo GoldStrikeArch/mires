@@ -4262,6 +4262,82 @@ mod unit {
             .count();
         assert_eq!(byte_stores, 8, "expected 8 LE u8 byte stores for [u32; 2]");
         assert_eq!(arr_stores, 0, "array StoreThrough must be decomposed");
+
+        // Adversarial: when the cast `*mut u32` pointer has another surviving use (e.g. returned
+        // or transmuted into `Box<u32>`), we must NOT decompose `*raw = v` into byte stores on `bp`
+        // because doing so introduces raw byte aliasing against the live typed pointer.
+        const RAW_MUT_U32: TypeId = TypeId(46);
+        tbl.insert(descriptor(
+            RAW_MUT_U32,
+            TypeKind::RawPointer {
+                pointee: U32,
+                mutable: true,
+            },
+            js(RAW_MUT_U32, Vec::new(), false),
+        ));
+        let mut b2 = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 73,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![RAW_MUT_U8, U32],
+                result: RAW_MUT_U32,
+            },
+        );
+        let bp2 = b2.param(RAW_MUT_U8, NO_ORIGIN);
+        let val2 = b2.param(U32, NO_ORIGIN);
+        let raw2 = b2.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bp2,
+                from: RAW_MUT_U8,
+                to: RAW_MUT_U32,
+            },
+            RAW_MUT_U32,
+            NO_ORIGIN,
+        );
+        b2.effect(
+            entry,
+            OpKind::StoreThrough { ptr: raw2, v: val2 },
+            NO_ORIGIN,
+        );
+        b2.terminate(entry, RTerm::Return(Some(raw2)));
+
+        let mut func2 = b2.finish();
+        func2.verify(&tbl).expect("pre verify 2");
+        run(&mut func2, &tbl);
+        func2.verify(&tbl).expect("post verify 2");
+
+        let byte_stores2 = func2.blocks[entry]
+            .plain_ops
+            .iter()
+            .filter(
+                |op| matches!(op.kind, OpKind::StoreThrough { v, .. } if func2.values[v].ty == U8),
+            )
+            .count();
+        let u32_stores2 = func2.blocks[entry]
+            .plain_ops
+            .iter()
+            .filter(
+                |op| matches!(op.kind, OpKind::StoreThrough { v, .. } if func2.values[v].ty == U32),
+            )
+            .count();
+        assert_eq!(
+            byte_stores2, 0,
+            "live typed cast pointer must not be decomposed into aliasing byte stores"
+        );
+        assert_eq!(u32_stores2, 1, "typed u32 StoreThrough must stay intact");
     }
 
     #[test]

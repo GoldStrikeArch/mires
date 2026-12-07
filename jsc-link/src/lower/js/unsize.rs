@@ -138,9 +138,13 @@ impl JsCx<'_> {
                         "`dyn` upcast struct field count mismatch",
                     ));
                 }
+                let omit_zst = value::can_omit_zst_struct_fields(table, self.interns, to);
                 let mut key_names = Vec::with_capacity(fa.len());
-                for field in fa {
-                    if let Some(name) = value::key_name(self.interns, field.key) {
+                for (fa, fb) in fa.iter().zip(fb) {
+                    if omit_zst && table.is_zst(fb.ty) {
+                        continue;
+                    }
+                    if let Some(name) = value::key_name(self.interns, fa.key) {
                         key_names.push(name);
                     }
                 }
@@ -148,6 +152,9 @@ impl JsCx<'_> {
                 let (setup, src) = self.reread(value, &read_refs);
                 let mut entries = Vec::with_capacity(fa.len());
                 for (fa, fb) in fa.iter().zip(fb) {
+                    if omit_zst && table.is_zst(fb.ty) {
+                        continue;
+                    }
                     let Some(key) = value::key_name(self.interns, fa.key) else {
                         continue;
                     };
@@ -243,6 +250,17 @@ impl JsCx<'_> {
         {
             return self.pair_of(operand);
         }
+        if self.is_null_niche_i64_value(operand) && super::i64_pair::is_i64(table, to_ty) {
+            return self.null_niche_pair_of(operand);
+        }
+        if super::i64_pair::null_niche_i64_info(table, from_ty).is_some()
+            && super::i64_pair::is_i64(table, to_ty)
+        {
+            let src = self.expr_of(operand)?;
+            return Ok(super::i64_pair::unpack_null_niche_i64_stmts(
+                self, stmts, src,
+            ));
+        }
         if byte_array_len(table, from_ty) == Some(8) {
             if self.is_inline(operand) {
                 if let Some(op) = self.def_of(operand) {
@@ -306,6 +324,17 @@ impl JsCx<'_> {
         operand: ValueId,
     ) -> Res<Expr> {
         let table = self.table;
+        if let Some(info) = super::i64_pair::null_niche_i64_info(table, to_ty) {
+            if super::i64_pair::is_i64(table, from_ty) {
+                let pair = self.pair_of(operand)?;
+                return Ok(super::i64_pair::pack_null_niche_i64_stmts(
+                    self,
+                    stmts,
+                    info.signed,
+                    pair,
+                ));
+            }
+        }
         if byte_array_len(table, to_ty) == Some(8) {
             let pair = self.pair_of(operand)?;
             return Ok(super::i64_pair::i64_pair_to_bytes_expr(self, stmts, pair));
@@ -764,20 +793,33 @@ impl JsCx<'_> {
             converted.push((tf.key, next));
         }
 
+        let omit_zst_to = value::can_omit_zst_struct_fields(table, self.interns, to_p);
+
         // If container shapes and keys match identically and every field transmute is identity,
         // the aggregate value itself is unchanged (zero runtime cost).
         if all_identity {
             let same_container = match (&from_shape, &to_shape) {
                 (AggShape::Struct { .. }, AggShape::Struct { .. }) => {
-                    from_fields.len() == to_fields.len()
-                        && live_from
-                            .iter()
-                            .zip(&live_to)
-                            .all(|(ff, tf)| ff.key == tf.key)
-                        && from_fields
-                            .iter()
-                            .filter(|f| table.is_zst(f.ty))
-                            .all(|f| to_fields.iter().any(|t| t.key == f.key))
+                    let omit_zst_from =
+                        value::can_omit_zst_struct_fields(table, self.interns, from_p);
+                    let live_keys_match = live_from
+                        .iter()
+                        .zip(&live_to)
+                        .all(|(ff, tf)| ff.key == tf.key);
+                    if omit_zst_from && omit_zst_to {
+                        live_keys_match
+                    } else if !omit_zst_from && !omit_zst_to {
+                        from_fields.len() == to_fields.len()
+                            && live_keys_match
+                            && from_fields
+                                .iter()
+                                .filter(|f| table.is_zst(f.ty))
+                                .all(|f| to_fields.iter().any(|t| t.key == f.key))
+                    } else {
+                        live_keys_match
+                            && from_fields.len() == live_from.len()
+                            && to_fields.len() == live_to.len()
+                    }
                 }
                 (AggShape::Tuple { arity: fa, .. }, AggShape::Tuple { arity: ta, .. }) => {
                     fa == ta
@@ -820,14 +862,16 @@ impl JsCx<'_> {
                         entries.push((name, expr));
                     }
                 }
-                for f in fields.iter().filter(|f| table.is_zst(f.ty)) {
-                    let Some(name) = value::key_name(self.interns, f.key) else {
-                        continue;
-                    };
-                    if name == "__proto__" {
-                        proto_val = Some(jsast::undefined());
-                    } else {
-                        entries.push((name, jsast::undefined()));
+                if !omit_zst_to {
+                    for f in fields.iter().filter(|f| table.is_zst(f.ty)) {
+                        let Some(name) = value::key_name(self.interns, f.key) else {
+                            continue;
+                        };
+                        if name == "__proto__" {
+                            proto_val = Some(jsast::undefined());
+                        } else {
+                            entries.push((name, jsast::undefined()));
+                        }
                     }
                 }
                 let obj = jsast::object(entries);
@@ -970,7 +1014,8 @@ impl JsCx<'_> {
         };
         let f0 = convert_word_from_ptr(table, raw_data, elem_size, pair.f0_ty);
         let f1 = convert_word_from_meta(table, raw_meta, pair.f1_ty);
-        let Some(built) = build_pair_word_aggregate(self.interns, table, &pair, f0, f1) else {
+        let Some(built) = build_pair_word_aggregate(self.interns, table, agg_ty, &pair, f0, f1)
+        else {
             return Ok(None);
         };
         Ok(Some(jsast::call(
@@ -1498,7 +1543,8 @@ fn normalize_word_to_meta(
 
 fn build_pair_word_aggregate(
     interns: &rcgjs_object::jir::interns::Interns,
-    _table: &rcgjs_object::jir::types::TypeTable,
+    table: &rcgjs_object::jir::types::TypeTable,
+    agg_ty: TypeId,
     pair: &PairWordAggregate,
     f0: Expr,
     f1: Expr,
@@ -1521,12 +1567,14 @@ fn build_pair_word_aggregate(
                 return None;
             }
             let mut entries = vec![(k0, f0), (k1, f1)];
-            for &zk in &pair.zst_keys {
-                let name = value::key_name(interns, zk)?;
-                if name == "__proto__" {
-                    return None;
+            if !value::can_omit_zst_struct_fields(table, interns, agg_ty) {
+                for &zk in &pair.zst_keys {
+                    let name = value::key_name(interns, zk)?;
+                    if name == "__proto__" {
+                        return None;
+                    }
+                    entries.push((name, jsast::undefined()));
                 }
-                entries.push((name, jsast::undefined()));
             }
             Some(jsast::object(entries))
         }

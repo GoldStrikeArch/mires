@@ -12,8 +12,8 @@ use crate::jsast::{
     BinOp, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::super::super::js::ast_util::ident_member;
-use super::unwrap_rt_unary;
+use super::super::super::js::ast_util::{expr_has_side_effect, ident_member, is_zero_num};
+use super::{rt_shim_call, unwrap_rt_unary};
 
 #[derive(Default)]
 struct Usage {
@@ -25,24 +25,121 @@ struct Usage {
     buf_bad: bool,
 }
 
-/// Matches `v.$b[idx]`, simplifying `v.$o` -> `None` (offset 0) and `v.$o + e` / `e + v.$o` -> `Some(e)`.
-fn match_slice_buf_read(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
-    let Expr::Index(obj, idx) = expr else {
-        return None;
-    };
-    let name = ident_member(obj, ptr::BUF)?;
+/// Simplifies an index expression relative to `name.$o`:
+/// `name.$o` -> `None` (offset 0), `name.$o + e` / `e + name.$o` -> `Some(e)`, else `Some(idx)`.
+fn strip_slice_off<'a>(idx: &'a Expr, name: &str) -> Option<&'a Expr> {
     if ident_member(idx, ptr::OFF) == Some(name) {
-        return Some((name, None));
+        return None;
     }
-    if let Expr::Binary(BinOp::Add, l, r) = idx.as_ref() {
+    if let Expr::Binary(BinOp::Add, l, r) = idx {
         if ident_member(l, ptr::OFF) == Some(name) {
-            return Some((name, Some(r.as_ref())));
+            return Some(r.as_ref());
         }
         if ident_member(r, ptr::OFF) == Some(name) {
-            return Some((name, Some(l.as_ref())));
+            return Some(l.as_ref());
         }
     }
-    Some((name, Some(idx.as_ref())))
+    Some(idx)
+}
+
+/// Matches `{ $b: v.$b, $o: off[, $s: v.$s] }`, returning `(v, simplified_idx)`.
+fn match_slice_offset_obj(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if !(2..=3).contains(&entries.len()) || entries[0].0 != ptr::BUF || entries[1].0 != ptr::OFF {
+        return None;
+    }
+    let name = ident_member(&entries[0].1, ptr::BUF)?;
+    if entries.len() == 3
+        && (entries[2].0 != ptr::SCALE
+            || (ident_member(&entries[2].1, ptr::SCALE) != Some(name)
+                && !matches!(entries[2].1, Expr::Undefined)))
+    {
+        return None;
+    }
+    Some((name, strip_slice_off(&entries[1].1, name)))
+}
+
+/// Matches a byte pointer derived from slice `v`:
+/// - `v` (offset 0);
+/// - `{ $b: v.$b, $o: v.$o + idx[, $s: v.$s] }`;
+/// - `idx === 0 ? v : { $b: v.$b, $o: v.$o + idx[, $s: v.$s] }` (with side-effect-free `idx`).
+fn match_slice_offset_ptr(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
+    if let Expr::Ident(name) = expr {
+        return Some((name.as_str(), None));
+    }
+    if let Expr::Cond(cond, then_e, else_e) = expr {
+        let Expr::Ident(name) = then_e.as_ref() else {
+            return None;
+        };
+        let Expr::Binary(BinOp::StrictEq, l, r) = cond.as_ref() else {
+            return None;
+        };
+        let cond_idx = if is_zero_num(r) {
+            l.as_ref()
+        } else if is_zero_num(l) {
+            r.as_ref()
+        } else {
+            return None;
+        };
+        if expr_has_side_effect(cond_idx) {
+            return None;
+        }
+        let (obj_name, obj_idx) = match_slice_offset_obj(else_e)?;
+        if obj_name == name && obj_idx == Some(cond_idx) {
+            return Some((name.as_str(), Some(cond_idx)));
+        }
+        return None;
+    }
+    match_slice_offset_obj(expr)
+}
+
+/// Matches a read-only byte load from slice `v`:
+/// - `v.$b[idx]` (with `v.$o` / `v.$o + e` simplification);
+/// - `__rt.read_byte(ptr[, signed])` where `ptr` is `v`, `{ $b: v.$b, $o: ..., $s: v.$s }`,
+///   or `idx === 0 ? v : { $b: v.$b, $o: v.$o + idx, $s: v.$s }`;
+/// - `__rt.read_byte_at(v.$b, idx[, signed])`.
+fn match_slice_buf_read(expr: &Expr) -> Option<(&str, Option<&Expr>)> {
+    if let Expr::Index(obj, idx) = expr {
+        let name = ident_member(obj, ptr::BUF)?;
+        return Some((name, strip_slice_off(idx, name)));
+    }
+    match rt_shim_call(expr)? {
+        (
+            ShimHelper::ReadByte,
+            [jsast::ArgOrElem::Value(ptr_expr)]
+            | [jsast::ArgOrElem::Value(ptr_expr), jsast::ArgOrElem::Value(Expr::Bool(_))],
+        ) => match_slice_offset_ptr(ptr_expr),
+        (
+            ShimHelper::ReadByteAt,
+            [jsast::ArgOrElem::Value(buf), jsast::ArgOrElem::Value(idx)]
+            | [jsast::ArgOrElem::Value(buf), jsast::ArgOrElem::Value(idx), jsast::ArgOrElem::Value(Expr::Bool(_))],
+        ) => {
+            let name = ident_member(buf, ptr::BUF)?;
+            Some((name, strip_slice_off(idx, name)))
+        }
+        _ => None,
+    }
+}
+
+/// Matches a read-only byte load from a local buffer alias `b`:
+/// `b[idx]` or `__rt.read_byte_at(b, idx[, signed])`.
+fn match_buf_read(expr: &Expr) -> Option<(&str, &Expr)> {
+    if let Expr::Index(obj, idx) = expr {
+        if let Expr::Ident(name) = obj.as_ref() {
+            return Some((name.as_str(), idx.as_ref()));
+        }
+    }
+    if let Some((
+        ShimHelper::ReadByteAt,
+        [jsast::ArgOrElem::Value(Expr::Ident(name)), jsast::ArgOrElem::Value(idx)]
+        | [jsast::ArgOrElem::Value(Expr::Ident(name)), jsast::ArgOrElem::Value(idx), jsast::ArgOrElem::Value(Expr::Bool(_))],
+    )) = rt_shim_call(expr)
+    {
+        return Some((name.as_str(), idx));
+    }
+    None
 }
 
 struct BytesScan<'a> {
@@ -204,13 +301,11 @@ impl Visit for BytesScan<'_> {
                     return;
                 }
             }
-            if let Expr::Index(obj, idx) = expr {
-                if let Expr::Ident(name) = obj.as_ref() {
-                    if self.locals.contains(name) {
-                        self.usage.entry(name.clone()).or_default().slice_bad = true;
-                        self.visit_expr(idx);
-                        return;
-                    }
+            if let Some((name, idx)) = match_buf_read(expr) {
+                if self.locals.contains(name) {
+                    self.usage.entry(name.to_owned()).or_default().slice_bad = true;
+                    self.visit_expr(idx);
+                    return;
                 }
             }
         }
@@ -371,15 +466,13 @@ impl VisitMut for BytesRewriter<'_> {
                 return;
             }
         }
-        if let Expr::Index(obj, idx) = expr {
-            if let Expr::Ident(name) = obj.as_ref() {
-                if self.bufs.contains(name) {
-                    let name = name.clone();
-                    let mut idx_expr = (**idx).clone();
-                    self.visit_expr_mut(&mut idx_expr);
-                    *expr = jsast::method_call(jsast::id(name), "charCodeAt", vec![idx_expr]);
-                    return;
-                }
+        if let Some((name, idx)) = match_buf_read(expr) {
+            if self.bufs.contains(name) {
+                let name = name.to_owned();
+                let mut idx_expr = idx.clone();
+                self.visit_expr_mut(&mut idx_expr);
+                *expr = jsast::method_call(jsast::id(name), "charCodeAt", vec![idx_expr]);
+                return;
             }
         }
         match expr {
@@ -427,4 +520,112 @@ pub(in crate::lower::bstr) fn elide_readonly_bstr_bytes(body: &mut [Stmt]) {
     let mut locals = BTreeSet::new();
     super::collect_fn_locals(body, &mut locals);
     elide_readonly_bstr_bytes_in(body, &locals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::bstr::opt::rt_member_expr;
+
+    fn call_rt(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+        jsast::call(rt_member_expr(helper), args)
+    }
+
+    #[test]
+    fn elides_bstr_bytes_under_raw_byte_derefs_read_byte_and_read_byte_at() {
+        let off_ptr = |var: &str, idx: Expr| {
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, idx.clone(), jsast::num(0.0)),
+                jsast::id(var),
+                jsast::object_of(vec![
+                    (ptr::BUF, jsast::member(jsast::id(var), ptr::BUF)),
+                    (
+                        ptr::OFF,
+                        jsast::binary(BinOp::Add, jsast::member(jsast::id(var), ptr::OFF), idx),
+                    ),
+                    (ptr::SCALE, jsast::member(jsast::id(var), ptr::SCALE)),
+                ]),
+            )
+        };
+        let mut body = vec![
+            Stmt::Let(
+                "v".to_owned(),
+                Some(call_rt(ShimHelper::BstrBytes, vec![jsast::id("s")])),
+            ),
+            Stmt::Let(
+                "b".to_owned(),
+                Some(jsast::member(jsast::id("v"), ptr::BUF)),
+            ),
+            Stmt::Let(
+                "a".to_owned(),
+                Some(call_rt(
+                    ShimHelper::ReadByte,
+                    vec![off_ptr("v", jsast::id("i"))],
+                )),
+            ),
+            Stmt::Let(
+                "c".to_owned(),
+                Some(call_rt(
+                    ShimHelper::ReadByte,
+                    vec![jsast::id("v"), Expr::Bool(true)],
+                )),
+            ),
+            Stmt::Let(
+                "d".to_owned(),
+                Some(call_rt(
+                    ShimHelper::ReadByteAt,
+                    vec![jsast::id("b"), jsast::id("j")],
+                )),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("c")),
+                jsast::id("d"),
+            ))),
+        ];
+        elide_readonly_bstr_bytes(&mut body);
+        let printed = jsast::program_to_string(&body);
+        assert!(
+            !printed.contains("bstr_bytes")
+                && !printed.contains("read_byte")
+                && printed.contains("v.charCodeAt(i)")
+                && printed.contains("v.charCodeAt(0)")
+                && printed.contains("b.charCodeAt(j)"),
+            "expected RawByteDerefs read_byte/read_byte_at to fold to charCodeAt:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn keeps_bstr_bytes_when_read_byte_ternary_index_has_side_effect() {
+        let side_idx = jsast::call(jsast::id("next_idx"), Vec::new());
+        let ptr_expr = jsast::cond(
+            jsast::binary(BinOp::StrictEq, side_idx.clone(), jsast::num(0.0)),
+            jsast::id("v"),
+            jsast::object_of(vec![
+                (ptr::BUF, jsast::member(jsast::id("v"), ptr::BUF)),
+                (
+                    ptr::OFF,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::member(jsast::id("v"), ptr::OFF),
+                        side_idx,
+                    ),
+                ),
+                (ptr::SCALE, jsast::member(jsast::id("v"), ptr::SCALE)),
+            ]),
+        );
+        let mut body = vec![
+            Stmt::Let(
+                "v".to_owned(),
+                Some(call_rt(ShimHelper::BstrBytes, vec![jsast::id("s")])),
+            ),
+            Stmt::Return(Some(call_rt(ShimHelper::ReadByte, vec![ptr_expr]))),
+        ];
+        elide_readonly_bstr_bytes(&mut body);
+        let printed = jsast::program_to_string(&body);
+        assert!(
+            printed.contains("bstr_bytes") && printed.contains("read_byte"),
+            "side-effecting ternary index must not be elided:\n{printed}"
+        );
+    }
 }

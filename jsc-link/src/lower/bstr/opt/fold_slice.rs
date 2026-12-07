@@ -59,9 +59,92 @@ pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
     }
 }
 
+struct BstrSfpParts<'a> {
+    ptr: &'a Expr,
+    len: &'a Expr,
+    /// When a side-effecting `len` RHS was bound to a temp ahead of `ptr`, preserve
+    /// `(temp_name, rhs)` before evaluating `ptr`.
+    pre_len_bind: Option<(&'a str, &'a Expr)>,
+}
+
+/// Unwraps a slice-from-parts expression feeding `__rt.bstr_of`:
+/// - `__rt.{sfp,slice_from_parts}(ptr, len)`
+/// - `__rt.slice_from_parts(ptr, len, 1)`
+/// - `__rt.slice_from_parts(__rt.pod_field_byte(ptr, len), len, 1)`
+/// - `($tL = len_rhs, __rt.slice_from_parts(__rt.pod_field_byte(ptr, $tL), $tL, 1))`
+fn match_bstr_sfp_parts(expr: &Expr) -> Option<BstrSfpParts<'_>> {
+    if let Some((len_temp, len_rhs, call_expr)) = match_temp_seq(expr) {
+        if let Some((
+            ShimHelper::SliceFromParts,
+            [jsast::ArgOrElem::Value(ptr_arg), jsast::ArgOrElem::Value(len_arg), jsast::ArgOrElem::Value(Expr::Num(tag))],
+        )) = rt_shim_call(call_expr)
+        {
+            if *tag == 1.0 && matches!(len_arg, Expr::Ident(id) if id == len_temp) {
+                if let Some((
+                    ShimHelper::PodFieldByte,
+                    [jsast::ArgOrElem::Value(inner_ptr), jsast::ArgOrElem::Value(Expr::Ident(pod_id))],
+                )) = rt_shim_call(ptr_arg)
+                {
+                    if pod_id == len_temp {
+                        return if !expr_has_side_effect(len_rhs) {
+                            Some(BstrSfpParts {
+                                ptr: inner_ptr,
+                                len: len_rhs,
+                                pre_len_bind: None,
+                            })
+                        } else {
+                            Some(BstrSfpParts {
+                                ptr: inner_ptr,
+                                len: len_arg,
+                                pre_len_bind: Some((len_temp, len_rhs)),
+                            })
+                        };
+                    }
+                }
+            }
+        }
+    }
+    match rt_shim_call(expr)? {
+        (
+            ShimHelper::Sfp | ShimHelper::SliceFromParts,
+            [jsast::ArgOrElem::Value(sfp_ptr), jsast::ArgOrElem::Value(len_expr)],
+        ) => Some(BstrSfpParts {
+            ptr: sfp_ptr,
+            len: len_expr,
+            pre_len_bind: None,
+        }),
+        (
+            ShimHelper::SliceFromParts,
+            [jsast::ArgOrElem::Value(ptr_arg), jsast::ArgOrElem::Value(len_expr), jsast::ArgOrElem::Value(Expr::Num(tag))],
+        ) if *tag == 1.0 => {
+            if let Some((
+                ShimHelper::PodFieldByte,
+                [jsast::ArgOrElem::Value(inner_ptr), jsast::ArgOrElem::Value(pod_len)],
+            )) = rt_shim_call(ptr_arg)
+            {
+                if pod_len == len_expr && !expr_has_side_effect(pod_len) {
+                    return Some(BstrSfpParts {
+                        ptr: inner_ptr,
+                        len: len_expr,
+                        pre_len_bind: None,
+                    });
+                }
+                return None;
+            }
+            Some(BstrSfpParts {
+                ptr: ptr_arg,
+                len: len_expr,
+                pre_len_bind: None,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Folds `(h = __rt.{sfp,slice_from_parts}(offset(bstr_bytes(S), D), L), __rt.bstr_of(h.$b, h.$o, h.$l))`
-/// (produced by `core::str::traits::SliceIndex::get_unchecked`, `str::split`, `str::lines`, etc.)
-/// directly into `S.slice(D, E)` / `S.slice(D, D + L)` with zero byte-array allocation.
+/// (and its `RawByteDerefs` 3-arg `PodFieldByte` twin produced by `core::str::traits::SliceIndex::get_unchecked`,
+/// `str::split`, `str::lines`, etc.) directly into `S.slice(D, E)` / `S.slice(D, D + L)` with zero
+/// byte-array allocation.
 pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
     let (h_name, sfp_rhs, bstr_of_expr) = match_temp_seq(expr)?;
     let (
@@ -77,16 +160,20 @@ pub(super) fn try_fold_bstr_slice_roundtrip(expr: &Expr) -> Option<Expr> {
     {
         return None;
     }
-    let (
-        ShimHelper::Sfp | ShimHelper::SliceFromParts,
-        [jsast::ArgOrElem::Value(sfp_ptr), jsast::ArgOrElem::Value(len_expr)],
-    ) = rt_shim_call(sfp_rhs)?
-    else {
-        return None;
-    };
+    let BstrSfpParts {
+        ptr: sfp_ptr,
+        len: len_expr,
+        pre_len_bind,
+    } = match_bstr_sfp_parts(sfp_rhs)?;
     let (s_expr, j_temp, start_expr) = match_bstr_bytes_ptr(sfp_ptr)?;
 
     let mut seq = Vec::new();
+    if let Some((len_temp, len_rhs)) = pre_len_bind {
+        seq.push(jsast::assign(
+            jsast::AssignTarget::ident(len_temp),
+            len_rhs.clone(),
+        ));
+    }
     let recv = if is_simple_atom(s_expr) {
         s_expr.clone()
     } else {
@@ -223,4 +310,106 @@ fn match_end_minus_start<'a>(len_expr: &'a Expr, start: &Expr) -> Option<&'a Exp
         return None;
     };
     (sub_rhs.as_ref() == start).then_some(end.as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::bstr::opt::rt_member_expr;
+
+    fn call_rt(helper: ShimHelper, args: Vec<Expr>) -> Expr {
+        jsast::call(rt_member_expr(helper), args)
+    }
+
+    fn offset_bstr_bytes(s: Expr, start: Expr) -> Expr {
+        Expr::Seq(vec![
+            jsast::assign(
+                jsast::AssignTarget::ident("$t2"),
+                call_rt(ShimHelper::BstrBytes, vec![s]),
+            ),
+            jsast::cond(
+                jsast::binary(BinOp::StrictEq, start.clone(), jsast::num(0.0)),
+                jsast::id("$t2"),
+                jsast::object_of(vec![
+                    (ptr::BUF, jsast::member(jsast::id("$t2"), ptr::BUF)),
+                    (
+                        ptr::OFF,
+                        jsast::binary(BinOp::Add, jsast::member(jsast::id("$t2"), ptr::OFF), start),
+                    ),
+                    (ptr::SCALE, jsast::member(jsast::id("$t2"), ptr::SCALE)),
+                ]),
+            ),
+        ])
+    }
+
+    fn wrap_bstr_of(sfp_rhs: Expr) -> Expr {
+        Expr::Seq(vec![
+            jsast::assign(jsast::AssignTarget::ident("$t0"), sfp_rhs),
+            call_rt(
+                ShimHelper::BstrOf,
+                vec![
+                    jsast::member(jsast::id("$t0"), ptr::BUF),
+                    jsast::member(jsast::id("$t0"), ptr::OFF),
+                    jsast::member(jsast::id("$t0"), ptr::LEN),
+                ],
+            ),
+        ])
+    }
+
+    #[test]
+    fn folds_raw_byte_derefs_pod_field_byte_slice_roundtrip() {
+        let ptr_expr = offset_bstr_bytes(jsast::id("s"), jsast::id("d"));
+        let sfp_direct = call_rt(
+            ShimHelper::SliceFromParts,
+            vec![
+                call_rt(
+                    ShimHelper::PodFieldByte,
+                    vec![ptr_expr.clone(), jsast::id("n")],
+                ),
+                jsast::id("n"),
+                jsast::num(1.0),
+            ],
+        );
+        let folded = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_direct))
+            .expect("3-arg PodFieldByte roundtrip must fold");
+        assert_eq!(jsast::expr_to_string(&folded), "s.slice(d, d + n)");
+
+        // Hoisted len temp `($t1 = (e - d) >>> 0, slice_from_parts(pod_field_byte(ptr, $t1), $t1, 1))`.
+        let len_rhs = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Sub, jsast::id("e"), jsast::id("d")),
+            jsast::num(0.0),
+        );
+        let sfp_hoisted = Expr::Seq(vec![
+            jsast::assign(jsast::AssignTarget::ident("$t1"), len_rhs),
+            call_rt(
+                ShimHelper::SliceFromParts,
+                vec![
+                    call_rt(
+                        ShimHelper::PodFieldByte,
+                        vec![ptr_expr.clone(), jsast::id("$t1")],
+                    ),
+                    jsast::id("$t1"),
+                    jsast::num(1.0),
+                ],
+            ),
+        ]);
+        let folded_hoisted = try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_hoisted))
+            .expect("hoisted-len PodFieldByte roundtrip must fold");
+        assert_eq!(jsast::expr_to_string(&folded_hoisted), "s.slice(d, e)");
+
+        // Negative: signed byte tag (-1) must not fold.
+        let sfp_signed = call_rt(
+            ShimHelper::SliceFromParts,
+            vec![
+                call_rt(ShimHelper::PodFieldByte, vec![ptr_expr, jsast::id("n")]),
+                jsast::id("n"),
+                jsast::num(-1.0),
+            ],
+        );
+        assert!(
+            try_fold_bstr_slice_roundtrip(&wrap_bstr_of(sfp_signed)).is_none(),
+            "signed byte tag -1 must not fold to str.slice"
+        );
+    }
 }

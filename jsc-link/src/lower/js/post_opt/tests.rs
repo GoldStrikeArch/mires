@@ -9,7 +9,7 @@ use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::coalesce::{
     body_calls_self, coalesce_disjoint_locals_decl, coalesce_disjoint_locals_with_threshold,
-    recursive_function_names,
+    recursive_function_names, CoalescePolicy,
 };
 use super::*;
 
@@ -1051,7 +1051,12 @@ fn coalesces_disjoint_switch_locals_while_preserving_overlapping_try_and_entry_l
         }
     };
     let mut non_rec = make_giant_mutual();
-    coalesce_disjoint_locals_decl(&mut non_rec, false);
+    coalesce_disjoint_locals_decl(
+        &mut non_rec,
+        CoalescePolicy::Speed {
+            is_recursive: false,
+        },
+    );
     let non_rec_count = match &non_rec {
         Stmt::FunctionDecl { body, .. } => match &body[0] {
             Stmt::Lets(decls) => decls.len(),
@@ -1062,7 +1067,7 @@ fn coalesces_disjoint_switch_locals_while_preserving_overlapping_try_and_entry_l
     assert_eq!(non_rec_count, 230);
 
     let mut mutual = make_giant_mutual();
-    coalesce_disjoint_locals_decl(&mut mutual, true);
+    coalesce_disjoint_locals_decl(&mut mutual, CoalescePolicy::Speed { is_recursive: true });
     let mutual_count = match &mutual {
         Stmt::FunctionDecl { body, .. } => match &body[0] {
             Stmt::Lets(decls) => decls.len(),
@@ -1726,6 +1731,44 @@ fn elides_full_length_raw_array_subarray_in_size_and_speed_but_not_probe() {
         speed_js.contains("c.$o === 0 && c.$b.length === 33026 ? c.$b : c.$b.subarray("),
         "SpeedFirst must add zero-alloc full-buffer guard:\n{speed_js}"
     );
+
+    // Pure nested member chain (`e.b.dict.$b` / `e.b.dict.$o`) must also get the zero-alloc guard.
+    let nested_slot = || jsast::member(jsast::member(jsast::id("e"), "b"), "dict");
+    let nested_b = || jsast::member(nested_slot(), mires_jsast::ptr::BUF);
+    let nested_o = || jsast::member(nested_slot(), mires_jsast::ptr::OFF);
+    let nested_cond = jsast::binary(
+        BinOp::StrictNe,
+        jsast::member(nested_slot(), mires_jsast::ptr::WINDOW),
+        jsast::undefined(),
+    );
+    let nested_arr = jsast::cond(
+        nested_cond,
+        jsast::method_call(
+            nested_b(),
+            "subarray",
+            vec![
+                nested_o(),
+                jsast::binary(BinOp::Add, nested_o(), jsast::num(33026.0)),
+            ],
+        ),
+        super::super::ast_util::call_rt(
+            jsc_runtime::rt_helper::ShimHelper::ArrayRef,
+            vec![nested_slot(), jsast::num(33026.0), jsast::num(1.0)],
+        ),
+    );
+    let mut nested_decl = Stmt::FunctionDecl {
+        name: "nested_dict_ref".to_owned(),
+        params: vec!["e".to_owned()],
+        body: vec![Stmt::Return(Some(nested_arr))],
+    };
+    run_speed_post_opts_with_mode(&mut nested_decl, PostOptMode::SpeedFirst, &HashSet::new());
+    let nested_js = jsast::stmt_to_string(&nested_decl);
+    assert!(
+        nested_js.contains(
+            "e.b.dict.$o === 0 && e.b.dict.$b.length === 33026 ? e.b.dict.$b : e.b.dict.$b.subarray("
+        ),
+        "SpeedFirst must add zero-alloc full-buffer guard on pure member chains:\n{nested_js}"
+    );
 }
 
 #[test]
@@ -1833,4 +1876,409 @@ fn inline_unwindow_fast_path_rewrites_non_hoisted_ident_expr_and_split_pairs() {
         printed.contains("t3 = __rt.unwindow(p), t3.$b"),
         "escaping temp t3 (>2 reads) must NOT be rewritten:\n{printed}"
     );
+}
+
+#[test]
+fn coalesce_policy_size_merges_cross_bucket_small_fns_and_prunes_single_dead_let() {
+    use super::super::verify_ast::{verify_decl, VerifyConfig};
+
+    // 1. Small function (< 221 locals) with disjoint Bool, Number, String, and Object locals
+    //    plus an unused uninitialized `let` and a live `$__mires_i64_hi` scratch read.
+    let mk_small = || Stmt::FunctionDecl {
+        name: "small_mixed".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("flag".to_owned(), None),
+                ("num".to_owned(), None),
+                ("tag".to_owned(), None),
+                ("obj".to_owned(), None),
+                ("dead_tmp".to_owned(), None),
+                ("lo".to_owned(), None),
+                ("hi".to_owned(), None),
+            ]),
+            // Phase 1: Bool local
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("flag"),
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), Expr::Num(0.0)),
+            ),
+            Stmt::If(
+                jsast::id("flag"),
+                vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                None,
+            ),
+            // Phase 2: Number local (disjoint from `flag`)
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("num"),
+                jsast::binary(BinOp::Sub, jsast::id("a"), jsast::id("b")),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("num")])),
+            // Phase 3: String local (disjoint from `flag`, `num`)
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("tag"),
+                Expr::Str("done".to_owned()),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("tag")])),
+            // Phase 4: Object local (disjoint from all prior)
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("obj"),
+                jsast::object(vec![("v".to_owned(), jsast::id("b"))]),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("sink"), vec![jsast::id("obj")])),
+            // Phase 5: Overlapping pair capturing i64 helper + scratch global
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("lo"),
+                jsast::call(
+                    jsast::id(super::super::i64_pair::HELPER_UDIV),
+                    vec![
+                        jsast::id("a"),
+                        Expr::Num(0.0),
+                        jsast::id("b"),
+                        Expr::Num(0.0),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("hi"),
+                jsast::id(super::super::i64_pair::HELPER_HI),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::BitXor,
+                jsast::id("lo"),
+                jsast::id("hi"),
+            ))),
+        ],
+    };
+
+    let count_leading_lets = |decl: &Stmt| -> usize {
+        let Stmt::FunctionDecl { body, .. } = decl else {
+            panic!("expected FunctionDecl");
+        };
+        match body.first() {
+            Some(Stmt::Lets(decls)) => decls.len(),
+            Some(Stmt::Let(_, None)) => 1,
+            _ => 0,
+        }
+    };
+
+    // Speed mode must NOT touch small non-recursive functions.
+    let mut speed_decl = mk_small();
+    assert!(
+        !coalesce_disjoint_locals_decl(
+            &mut speed_decl,
+            CoalescePolicy::Speed {
+                is_recursive: false
+            }
+        ),
+        "Speed policy must skip small functions (< 400 locals)"
+    );
+    assert_eq!(count_leading_lets(&speed_decl), 7);
+
+    // Size mode coalesces across Bool/Number/String/Object buckets into 2 slots (`lo` & `hi`
+    // overlap; the 4 disjoint phases share those 2 slots) and strips `dead_tmp`.
+    let mut size_decl = mk_small();
+    assert!(
+        coalesce_disjoint_locals_decl(&mut size_decl, CoalescePolicy::Size),
+        "Size policy must coalesce small functions"
+    );
+    let size_lets = count_leading_lets(&size_decl);
+    let size_js = jsast::stmt_to_string(&size_decl);
+    assert_eq!(
+        size_lets, 2,
+        "expected 7 locals (4 disjoint cross-bucket + 2 overlapping + 1 dead) to coalesce to 2 slots (got {size_lets}):\n{size_js}"
+    );
+    assert!(
+        !size_js.contains("dead_tmp"),
+        "Size policy must prune dead uninitialized `let`: {size_js}"
+    );
+    verify_decl(&size_decl, &VerifyConfig::default())
+        .expect("Size-coalesced function must satisfy verify_ast invariants");
+
+    // 2. Speed mode on a large (>= 221) recursive function still preserves ValueBucket separation,
+    //    while Size mode merges across ValueBuckets into a single slot.
+    let mk_two_bucket_rec = || {
+        let mut decls = Vec::new();
+        let mut stmts = Vec::new();
+        for i in 0..115 {
+            let b_name = format!("b{i}");
+            let n_name = format!("n{i}");
+            decls.push((b_name.clone(), None));
+            decls.push((n_name.clone(), None));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(b_name.as_str()),
+                jsast::binary(BinOp::StrictEq, jsast::id("p"), jsast::num(i as f64)),
+            ));
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id("use_b"),
+                vec![jsast::id(b_name.as_str())],
+            )));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(n_name.as_str()),
+                jsast::binary(BinOp::Sub, jsast::id("p"), jsast::num(i as f64)),
+            ));
+            stmts.push(jsast::expr_stmt(jsast::call(
+                jsast::id("use_n"),
+                vec![jsast::id(n_name.as_str())],
+            )));
+        }
+        let mut body = vec![Stmt::Lets(decls)];
+        body.extend(stmts);
+        Stmt::FunctionDecl {
+            name: "two_buckets".to_owned(),
+            params: vec!["p".to_owned()],
+            body,
+        }
+    };
+    let mut speed_buckets = mk_two_bucket_rec();
+    assert!(coalesce_disjoint_locals_decl(
+        &mut speed_buckets,
+        CoalescePolicy::Speed { is_recursive: true }
+    ));
+    assert_eq!(
+        count_leading_lets(&speed_buckets),
+        2,
+        "Speed policy must keep Bool and Number ValueBuckets separate (2 slots)"
+    );
+    let mut size_buckets = mk_two_bucket_rec();
+    assert!(coalesce_disjoint_locals_decl(
+        &mut size_buckets,
+        CoalescePolicy::Size
+    ));
+    assert_eq!(
+        count_leading_lets(&size_buckets),
+        1,
+        "Size policy must coalesce disjoint Bool and Number locals into 1 slot"
+    );
+
+    // 3. Single dead uninitialized `let` (1 local total) is pruned under Size, untouched under Speed.
+    let mk_single_dead = || Stmt::FunctionDecl {
+        name: "single_dead".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![
+            Stmt::Let("unused_slot".to_owned(), None),
+            Stmt::Return(Some(jsast::id("x"))),
+        ],
+    };
+    let mut speed_single = mk_single_dead();
+    assert!(!coalesce_disjoint_locals_decl(
+        &mut speed_single,
+        CoalescePolicy::Speed {
+            is_recursive: false
+        }
+    ));
+    assert_eq!(count_leading_lets(&speed_single), 1);
+
+    let mut size_single = mk_single_dead();
+    assert!(coalesce_disjoint_locals_decl(
+        &mut size_single,
+        CoalescePolicy::Size
+    ));
+    assert_eq!(
+        count_leading_lets(&size_single),
+        0,
+        "Size policy must prune even a single dead uninitialized `let`"
+    );
+    verify_decl(&size_single, &VerifyConfig::default())
+        .expect("pruned single-dead function must satisfy verify_ast invariants");
+}
+
+#[test]
+fn strips_redundant_else_after_terminating_then_and_guards_scope_and_labels() {
+    use super::super::verify_ast::{verify_decl, VerifyConfig};
+
+    // 1. Positive: `if (c) { return 1; } else { x = 2; }`, nested `else if` chains,
+    //    `throw`/`break`/`continue`, and exhaustive terminating `switch` inside `then`.
+    let mut pos = Stmt::FunctionDecl {
+        name: "flatten_dead_branches".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned(), "k".to_owned()],
+        body: vec![
+            jsast::lets(vec![("x".to_owned(), Some(Expr::Num(0.0)))]),
+            // Nested else-if chain where each arm returns or throws.
+            Stmt::If(
+                jsast::id("a"),
+                vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                Some(vec![Stmt::If(
+                    jsast::id("b"),
+                    vec![Stmt::Throw(Expr::Str("bad".to_owned()))],
+                    Some(vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident("x"),
+                        Expr::Num(2.0),
+                    )]),
+                )]),
+            ),
+            // Loop with terminating `break` and `continue` followed by `else`.
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("x"), Expr::Num(10.0)),
+                vec![Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Num(5.0)),
+                    vec![Stmt::Break(None)],
+                    Some(vec![Stmt::If(
+                        jsast::binary(BinOp::StrictEq, jsast::id("x"), Expr::Num(3.0)),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("x"),
+                                jsast::binary(BinOp::Add, jsast::id("x"), Expr::Num(2.0)),
+                            ),
+                            Stmt::Continue(None),
+                        ],
+                        Some(vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident("x"),
+                            jsast::binary(BinOp::Add, jsast::id("x"), Expr::Num(1.0)),
+                        )]),
+                    )]),
+                )],
+            ),
+            // Exhaustive terminating `switch` inside `then` (no unlabeled `break;`, has `default:`).
+            Stmt::If(
+                jsast::binary(BinOp::Gt, jsast::id("k"), Expr::Num(0.0)),
+                vec![Stmt::Switch(
+                    jsast::id("k"),
+                    vec![
+                        jsast::SwitchCase::single(
+                            Expr::Num(1.0),
+                            vec![Stmt::Return(Some(Expr::Num(10.0)))],
+                        ),
+                        jsast::SwitchCase::default(vec![Stmt::Return(Some(Expr::Num(20.0)))]),
+                    ],
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("x"),
+                    jsast::binary(BinOp::Add, jsast::id("x"), Expr::Num(100.0)),
+                )]),
+            ),
+            Stmt::Return(Some(jsast::id("x"))),
+        ],
+    };
+    run_speed_post_opts(&mut pos);
+    let pos_js = jsast::stmt_to_string(&pos);
+    assert!(
+        !pos_js.contains("else"),
+        "expected every redundant else after terminating then to be stripped:\n{pos_js}"
+    );
+    assert!(
+        pos_js.contains("x = 2;")
+            && pos_js.contains("x = x + 1;")
+            && pos_js.contains("x = x + 100;"),
+        "expected unwrapped else bodies preserved in order:\n{pos_js}"
+    );
+    verify_decl(&pos, &VerifyConfig::default())
+        .expect("unwrapped else AST must satisfy verify_ast invariants");
+
+    // 2. Negative A: `else` containing top-level `let`/`const`/`function` MUST NOT unwrap
+    //    (would collide with enclosing scope / widen TDZ!).
+    let mut lex_guard = Stmt::FunctionDecl {
+        name: "lex_scope".to_owned(),
+        params: vec!["c".to_owned(), "d".to_owned()],
+        body: vec![
+            Stmt::Let("v".to_owned(), Some(Expr::Num(0.0))),
+            Stmt::If(
+                jsast::id("c"),
+                vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                Some(vec![
+                    Stmt::Let("v".to_owned(), Some(Expr::Num(2.0))),
+                    Stmt::Return(Some(jsast::id("v"))),
+                ]),
+            ),
+            Stmt::If(
+                jsast::id("d"),
+                vec![Stmt::Return(Some(Expr::Num(3.0)))],
+                Some(vec![
+                    Stmt::Const("k".to_owned(), Expr::Num(4.0)),
+                    Stmt::Return(Some(jsast::id("k"))),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("v"))),
+        ],
+    };
+    run_speed_post_opts(&mut lex_guard);
+    let lex_js = jsast::stmt_to_string(&lex_guard);
+    assert_eq!(
+        lex_js.matches("else").count(),
+        2,
+        "else blocks declaring let/const must NOT be unwrapped into parent scope:\n{lex_js}"
+    );
+    verify_decl(&lex_guard, &VerifyConfig::default())
+        .expect("guarded lexical scope AST must satisfy verify_ast invariants");
+
+    // 3. Negative B: `L: if (c) { break L; } else { x = 2; }` MUST NOT unwrap the labeled `If`
+    //    itself, AND `then` with `L: { if (a) break L; return 1; }` or non-exhaustive `switch`
+    //    MUST NOT be treated as unconditionally terminating!
+    let mut label_and_switch_guard = Stmt::FunctionDecl {
+        name: "guards".to_owned(),
+        params: vec!["c".to_owned(), "a".to_owned(), "k".to_owned()],
+        body: vec![
+            jsast::lets(vec![("x".to_owned(), Some(Expr::Num(0.0)))]),
+            // Labeled `If` directly under `Stmt::Labeled`: must keep `else`.
+            Stmt::Labeled(
+                "L0".to_owned(),
+                Box::new(Stmt::If(
+                    jsast::id("c"),
+                    vec![Stmt::Break(Some("L0".to_owned()))],
+                    Some(vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident("x"),
+                        Expr::Num(1.0),
+                    )]),
+                )),
+            ),
+            // `then` has `L1: { if (a) break L1; return 2; }` -> CAN fall through via `break L1;`!
+            Stmt::If(
+                jsast::id("c"),
+                vec![Stmt::Labeled(
+                    "L1".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        Stmt::If(
+                            jsast::id("a"),
+                            vec![Stmt::Break(Some("L1".to_owned()))],
+                            None,
+                        ),
+                        Stmt::Return(Some(Expr::Num(2.0))),
+                    ])),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("x"),
+                    Expr::Num(3.0),
+                )]),
+            ),
+            // `then` has `switch` with an unlabeled `break;` -> CAN fall through!
+            Stmt::If(
+                jsast::id("a"),
+                vec![Stmt::Switch(
+                    jsast::id("k"),
+                    vec![
+                        jsast::SwitchCase::single(Expr::Num(1.0), vec![Stmt::Break(None)]),
+                        jsast::SwitchCase::default(vec![Stmt::Return(Some(Expr::Num(4.0)))]),
+                    ],
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("x"),
+                    Expr::Num(5.0),
+                )]),
+            ),
+            // `then` has `switch` without `default:` -> CAN fall through!
+            Stmt::If(
+                jsast::id("a"),
+                vec![Stmt::Switch(
+                    jsast::id("k"),
+                    vec![jsast::SwitchCase::single(
+                        Expr::Num(1.0),
+                        vec![Stmt::Return(Some(Expr::Num(6.0)))],
+                    )],
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("x"),
+                    Expr::Num(7.0),
+                )]),
+            ),
+            Stmt::Return(Some(jsast::id("x"))),
+        ],
+    };
+    run_speed_post_opts(&mut label_and_switch_guard);
+    let guard_js = jsast::stmt_to_string(&label_and_switch_guard);
+    assert_eq!(
+        guard_js.matches("else").count(),
+        4,
+        "labeled-if, break-out labeled block, breaking switch, and non-exhaustive switch must keep else:\n{guard_js}"
+    );
+    verify_decl(&label_and_switch_guard, &VerifyConfig::default())
+        .expect("guarded label/switch AST must satisfy verify_ast invariants");
 }

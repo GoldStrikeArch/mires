@@ -1,0 +1,1081 @@
+//! General JIR op, call, effect, and assertion/panic lowering.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{CellId, Op, OpKind, RAssertMessage, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use rcgjs_object::item::JsName;
+use rcgjs_object::jir::decline::OpClass;
+use rcgjs_object::jir::origin::CallerLocation;
+use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
+use rcgjs_object::jir::types::{AdtKind, EnumRepr, IntRepr, TypeKind};
+
+use super::super::call::Lowered;
+use super::super::place::JsPlace;
+use super::super::value;
+use super::super::{decline, shim_call, JsCx, Res, CALLER_LOCATION_PARAM};
+use super::spill_name_of;
+
+impl<'a> JsCx<'a> {
+    /// The statements one op becomes: nothing for an inlined value (its expression is cached), an
+    /// assignment for a named one, the effect's statements otherwise.
+    pub fn op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+        if let Some(stmts) = self.try_sentinel_or_virtual_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.try_pair_array_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.try_i64_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.try_physical_lane_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        if let Some(stmts) = self.try_ptr_to_int_op_stmts(op)? {
+            return Ok(stmts);
+        }
+        // A call, an intrinsic, a host operation and a drop are lowered as statements plus a
+        // value (`call.rs`): whatever the lowering has to run before the result is bound.
+        if matches!(
+            op.kind,
+            OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+        ) && !self.is_byte_view_intrinsic(op)
+        {
+            return self.emit_call_like_op_stmts(op);
+        }
+        match op.result {
+            Some(result) => self.emit_value_op_stmts(op, result),
+            None => self.effect_stmts(op),
+        }
+    }
+
+    fn emit_call_like_op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+        if let Some(result) = op.result.filter(|result| self.is_inline(*result)) {
+            // Spelled at its one use site (`JsCx::expr_of`) — but the statements its lowering
+            // needs have no position there, so they are emitted here, at the definition, and
+            // the value is cached for the use to read back. The plan promises the use is in
+            // the same block after the definition with only commuting ops in between, so
+            // that is evaluating in order.
+            let (prelude, value, virtual_tagged) = match self.lower_call_like(op)? {
+                Lowered::Value(prelude, value) => (prelude, value, false),
+                Lowered::Virtual(prelude, value) => (prelude, value, true),
+                Lowered::Pair(prelude, pair) => {
+                    if self.is_bigint_native(result) {
+                        let signed =
+                            super::super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
+                                .unwrap_or(false);
+                        let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                        self.cache_expr(result, packed);
+                        return Ok(prelude);
+                    }
+                    return self.bind_i64_pair_result(result, prelude, pair);
+                }
+                Lowered::Done(_) => {
+                    return Err(decline(
+                        OpClass::Call,
+                        "an inlined call whose lowering produces no value",
+                    ));
+                }
+            };
+            if self.is_i64_pair_value(result) {
+                let mut out = prelude;
+                let value = super::super::i64_pair::materialize(self, &mut out, value);
+                let pair = super::super::i64_pair::unpack_bigint_exprs(value);
+                return self.bind_i64_pair_result(result, out, pair);
+            }
+            if virtual_tagged {
+                self.bind_tagged_expr(result, value);
+                return Ok(prelude);
+            }
+            let repeated = self.reads_pointer_twice(result)?;
+            if prelude.is_empty() && !repeated {
+                return Ok(Vec::new());
+            }
+            let mut out = prelude;
+            let value = if repeated {
+                let (bind, name) = self.temp(value);
+                out.push(bind);
+                name
+            } else {
+                value
+            };
+            self.cache_expr(result, value);
+            return Ok(out);
+        }
+        self.call_stmts(op)
+    }
+
+    fn emit_value_op_stmts(&mut self, op: &Op, result: ValueId) -> Res<Vec<Stmt>> {
+        let result_ty = self.ty_of(result)?;
+        if self.is_i64_pair_value(result) {
+            return self.emit_i64_value_op_stmts(op, result, result_ty);
+        }
+        // An inline value is spelled at its use site (`JsCx::expr_of`).
+        if self.is_inline(result) {
+            return Ok(Vec::new());
+        }
+        if let Some(stmts) = self.try_scalarize_soa_view(op, result)? {
+            return Ok(stmts);
+        }
+        let expr = self.op_expr(op, result)?;
+        self.record_allocation_origin(result, &expr);
+        // A zero-sized value reads as `undefined` everywhere (`expr_of`), so its assignment has
+        // nothing to say; a call's effects still run.
+        if self.table.is_zst(self.ty_of(result)?)
+            && !matches!(
+                op.kind,
+                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+            )
+        {
+            return Ok(Vec::new());
+        }
+        let Some(name) = self.name_of(result) else {
+            // A value nobody reads and the plan did not name: evaluated for its effects, which for
+            // the ops of this module there are none of, but a call has.
+            return Ok(match &op.kind {
+                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
+                    vec![jsast::expr_stmt(expr)]
+                }
+                _ => Vec::new(),
+            });
+        };
+        Ok(vec![jsast::assign_stmt(
+            jsast::AssignTarget::ident(name),
+            expr,
+        )])
+    }
+
+    pub(super) fn bind_scalar_result(
+        &mut self,
+        result: ValueId,
+        mut stmts: Vec<Stmt>,
+        expr: Expr,
+        has_effect: bool,
+    ) -> Res<Vec<Stmt>> {
+        if self.is_inline(result) {
+            self.cache_expr(result, expr);
+            return Ok(stmts);
+        }
+        if let Some(name) = self.name_of(result) {
+            stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), expr));
+        } else if has_effect || !super::super::i64_pair::is_trivial(&expr) {
+            stmts.push(jsast::expr_stmt(expr));
+        }
+        Ok(stmts)
+    }
+
+    /// The expression of a value-producing op (v1 `codegen_rvalue`/`codegen_operand`).
+    pub(in crate::lower::js) fn op_expr(&mut self, op: &Op, result: ValueId) -> Res<Expr> {
+        let table = self.table;
+        let result_ty = self.ty_of(result)?;
+        // Every zero-sized value is `undefined` (`rvalue.rs:35-37`), whatever op produced it —
+        // except a call, whose effects run either way, and a view, which describes a place even
+        // when the SSA builder uses its zero-sized pointee type as a placeholder.
+        let zst = table.is_zst(result_ty)
+            && !matches!(
+                op.kind,
+                OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+            );
+        if zst {
+            // The operands are values, so reading them has no effect to preserve.
+            return Ok(jsast::undefined());
+        }
+        if let Some(expr) = self.byte_view_op_expr(op, result)? {
+            return Ok(expr);
+        }
+        match &op.kind {
+            OpKind::Const(tree) => {
+                if let Some(expr) = self.soa_const_expr(tree, result_ty)? {
+                    return Ok(expr);
+                }
+                let expr = self.const_expr(tree, result_ty)?;
+                let expr =
+                    value::strip_zst_struct_fields(self.table, self.interns, result_ty, expr);
+                Ok(self.normalize_uniform_enum_expr(result_ty, expr))
+            }
+            OpKind::Copy(v) => self.emit_copy_op(*v, result),
+            OpKind::Move(v) => self.expr_of(*v),
+            OpKind::Aggregate {
+                ty,
+                variant,
+                active_field,
+                fields,
+            } => self.emit_aggregate_op(*ty, *variant, *active_field, fields),
+            OpKind::Repeat { v, count } => {
+                let element_ty = self.ty_of(*v)?;
+                let is_constant = self.is_inline(*v)
+                    && self
+                        .def_of(*v)
+                        .is_some_and(|def| matches!(def.kind, OpKind::Const(_)));
+                let elem_expr = self.expr_of(*v)?;
+                Ok(self.repeat(element_ty, elem_expr, *count, is_constant))
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => self.emit_field_op(*base, *variant, *field, result, result_ty),
+            OpKind::Discriminant(base) => self.emit_discriminant_op(*base, result, result_ty),
+            OpKind::CellLoad(cell) => self.cell_expr(*cell),
+            OpKind::BorrowView {
+                root,
+                path,
+                mutable,
+            } => {
+                if !*mutable {
+                    if let (Root::Value(src), [mires_jir_ssa::repr::Proj::Deref]) =
+                        (root, path.as_slice())
+                    {
+                        if let Some(folded) =
+                            self.try_fold_const_encoded_str_materialization(*src, result_ty)
+                        {
+                            return Ok(folded);
+                        }
+                    }
+                }
+                self.borrow_view(root, path, *mutable)
+            }
+            OpKind::RawView {
+                root,
+                path,
+                mutable,
+            } => {
+                if self.is_direct_ref_copy_cast(result) || self.is_direct_swap_bare_arg(result) {
+                    match (root, path.as_slice()) {
+                        (Root::Value(v), [mires_jir_ssa::repr::Proj::Deref]) => {
+                            return self.expr_of(*v);
+                        }
+                        (Root::Value(v), []) if self.is_direct_swap_bare_arg(result) => {
+                            return self.expr_of(*v);
+                        }
+                        (Root::Cell(cell), []) if self.is_direct_swap_bare_arg(result) => {
+                            return self.cell_expr(*cell);
+                        }
+                        _ => {}
+                    }
+                }
+                self.raw_view(root, path, *mutable)
+            }
+            OpKind::SliceView { ptr: pointer, len } => {
+                self.emit_slice_view_op(*pointer, *len, result, result_ty)
+            }
+            OpKind::Deref(pointer) => self.emit_deref_op(*pointer, result),
+            OpKind::Binary { op: bin, l, r, ty } => {
+                self.emit_binary_op(*bin, *l, *r, *ty, result, result_ty)
+            }
+            // `js-str=bytes`: closed byte-string views are handled by `byte_view_op_expr` above.
+            OpKind::Unary { op: un, v, ty } => {
+                let operand = self.expr_of(*v)?;
+                let int32_only = self.is_int32_only(result);
+                self.unary(*un, *ty, operand, int32_only)
+            }
+            OpKind::Cast { kind, v, from, to } => {
+                if let Some(super::super::ptr::PtrToIntRootPlan::AlignMask {
+                    source, mask, ..
+                }) = self.ptr_to_int().roots.get(&result).copied()
+                {
+                    self.emit_ptr_align_mask_expr(source, mask)
+                } else if self.is_direct_ref_copy_cast(result)
+                    || self.is_direct_swap_bare_arg(result)
+                {
+                    self.expr_of(*v)
+                } else if matches!(
+                    kind,
+                    rcgjs_object::jir::semantic::CastKind::Transmute
+                        | rcgjs_object::jir::semantic::CastKind::PointerCoercion
+                        | rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                        | rcgjs_object::jir::semantic::CastKind::Subtype
+                ) && !crate::lower::bstr::is_str_pointer(table, *from)
+                    && crate::lower::bstr::is_str_pointer(table, *to)
+                {
+                    if let Some(folded) =
+                        self.try_fold_const_encoded_str_materialization(*v, result_ty)
+                    {
+                        Ok(folded)
+                    } else {
+                        let operand = self.expr_of(*v)?;
+                        let int32_only = self.is_int32_only(result);
+                        let smi_i31 = self.is_smi_i31_u32(result);
+                        self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                    }
+                } else {
+                    let operand = self.expr_of(*v)?;
+                    let int32_only = self.is_int32_only(result);
+                    let smi_i31 = self.is_smi_i31_u32(result);
+                    self.cast_with_flags(*kind, *from, *to, operand, int32_only, smi_i31)
+                }
+            }
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
+                self.call_expr(op)
+            }
+            // A spill register: a module-scope `let` the flat direct-call ABI writes on the way
+            // out of a callee and the caller reads back (`jsc_link::plan::abi_flat`).
+            OpKind::SpillRead(index) => Ok(jsast::id(spill_name_of(self.spills(), index.get()))),
+            OpKind::SetField { .. }
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::Zombie(_)
+            | OpKind::SpillWrite { .. } => {
+                Err(decline(OpClass::Statement, "an effect op carries a result"))
+            }
+        }
+    }
+
+    fn emit_copy_op(&mut self, v: ValueId, result: ValueId) -> Res<Expr> {
+        let value = self.expr_of(v)?;
+        // A carried overflow pair is a scalar (`rvalue::carried_overflow_pairs`), and nothing
+        // mutates one: its copy is the same value.
+        if self.carried_pairs.contains_key(&result) {
+            return Ok(value);
+        }
+        let ty = self.ty_of(v)?;
+        // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
+        // structure the value no longer has (Phase 4).
+        match self.func.values[v].carrier {
+            mires_jir_ssa::repr::Carrier::HostString | mires_jir_ssa::repr::Carrier::NativeMap => {
+                Ok(value)
+            }
+            _ => Ok(if self.table.needs_clone(ty) {
+                let policy =
+                    if self.opts.link.profile == Some(rcgjs_object::opts::Profile::ReleaseSize) {
+                        value::ClonePolicy::Size
+                    } else {
+                        value::ClonePolicy::Speed
+                    };
+                value::clone_expr_with_policy(
+                    self.table,
+                    self.interns,
+                    ty,
+                    value,
+                    self.nested_clone,
+                    policy,
+                )
+            } else {
+                value
+            }),
+        }
+    }
+
+    fn emit_aggregate_op(
+        &mut self,
+        ty: TypeId,
+        variant: u32,
+        active_field: Option<u32>,
+        fields: &[ValueId],
+    ) -> Res<Expr> {
+        let data_ty = fields.first().map(|field| self.ty_of(*field)).transpose()?;
+        let values = fields
+            .iter()
+            .enumerate()
+            .map(|(fi, field)| {
+                let expr = self.expr_of(*field)?;
+                if variant == 0
+                    && active_field.is_none()
+                    && self.is_smi_u32_field(ty, fi as u32)
+                    && !self.is_strict_i32_u32(*field)
+                {
+                    Ok(JsCx::smi_i32_store(expr))
+                } else {
+                    Ok(expr)
+                }
+            })
+            .collect::<Res<Vec<_>>>()?;
+        let expr = self.aggregate(ty, variant, active_field, values, data_ty)?;
+        let expr = value::strip_zst_struct_fields(self.table, self.interns, ty, expr);
+        Ok(self.normalize_uniform_enum_expr(ty, expr))
+    }
+
+    /// Normalizes an internal `EnumRepr::IntTag { fieldless: false }` variant object literal
+    /// (`variants.len() >= 2`, `1..=12` plain non-ZST payload keys) to a single uniform V8 Hidden
+    /// Class (padding absent payload keys with `undefined`) and hoists fieldless variants of deeply
+    /// immutable (`!needs_clone`) enums into shared module-level singletons (`$es_h<hash>`).
+    fn normalize_uniform_enum_expr(&mut self, ty: TypeId, expr: Expr) -> Expr {
+        if !self.opts.is_optimized() {
+            return expr;
+        }
+        let Expr::Object(entries) = expr else {
+            return expr;
+        };
+        let peeled = self.table.peeled(ty);
+        let Some(desc) = self.table.get(peeled) else {
+            return Expr::Object(entries);
+        };
+        if !matches!(
+            self.table.enum_repr(peeled),
+            Some(EnumRepr::IntTag { fieldless: false })
+        ) || desc.tag_key().is_some()
+        {
+            return Expr::Object(entries);
+        }
+        let is_multi_variant = matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } if variants.len() >= 2
+        );
+        if !is_multi_variant {
+            return Expr::Object(entries);
+        }
+        let Some((tag_key, tag_val)) = entries.first() else {
+            return Expr::Object(entries);
+        };
+        if tag_key != "TAG" || !matches!(tag_val, Expr::Num(_)) {
+            return Expr::Object(entries);
+        }
+
+        let normalized = value::pad_uniform_int_tag_expr(
+            self.table,
+            self.interns,
+            peeled,
+            Expr::Object(entries),
+        );
+
+        // Shared fieldless singleton hoisting when `plan::enum_repr` proved deep immutability
+        // (`!needs_clone`) and we are lowering inside a linked module (`!self.items.is_empty()`).
+        if !self.table.needs_clone(peeled) && !self.items.is_empty() {
+            if let Expr::Object(ref final_entries) = normalized {
+                let is_fieldless_const = final_entries
+                    .first()
+                    .is_some_and(|(k, v)| k == "TAG" && matches!(v, Expr::Num(_)))
+                    && final_entries[1..]
+                        .iter()
+                        .all(|(_, v)| matches!(v, Expr::Undefined));
+                if is_fieldless_const {
+                    let key = jsast::expr_to_string(&normalized);
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                    for b in key.as_bytes() {
+                        h ^= u64::from(*b);
+                        h = h.wrapping_mul(0x0100_0000_01b3);
+                    }
+                    let name = format!("$es_h{h:016x}");
+                    self.state
+                        .hoisted_consts
+                        .entry(rcgjs_object::item::JsName::new(name.clone()))
+                        .or_insert(normalized);
+                    return jsast::id(name);
+                }
+            }
+        }
+
+        normalized
+    }
+
+    fn emit_discriminant_op(
+        &mut self,
+        base: ValueId,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
+        let table = self.table;
+        match self.special_value(base).cloned() {
+            Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                let resolved = self.resolve_virtual_sentinel(base);
+                let super::super::VirtualSentinelRep::Slot { val_var, .. } =
+                    self.virtual_sentinel(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual sentinel discriminant read has no backing slot",
+                    ));
+                };
+                if self.plan.tag_values.contains(&result) {
+                    return Ok(jsast::id(val_var));
+                }
+                let Some(se) = self.sentinel_err_expr() else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual sentinel discriminant missing sentinel binding",
+                    ));
+                };
+                let discr_repr = table.int_repr(result_ty);
+                return Ok(jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
+                    value::discriminant_literal(
+                        table,
+                        vs.shape.ty,
+                        vs.shape.err_variant,
+                        discr_repr,
+                    ),
+                    value::discriminant_literal(
+                        table,
+                        vs.shape.ty,
+                        vs.shape.ok_variant,
+                        discr_repr,
+                    ),
+                ));
+            }
+            Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                let resolved = self.resolve_virtual_niche_product(base);
+                let super::super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual niche product discriminant read has no backing slot",
+                    ));
+                };
+                if self.plan.tag_values.contains(&result) {
+                    return Ok(jsast::id(lane_vars[0].clone()));
+                }
+                let Some(se) = self.sentinel_err_expr() else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual niche product discriminant missing sentinel binding",
+                    ));
+                };
+                let discr_repr = table.int_repr(result_ty);
+                return Ok(jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(lane_vars[0].clone()), se),
+                    value::discriminant_literal(
+                        table,
+                        vnp.shape.ty,
+                        vnp.shape.none_variant,
+                        discr_repr,
+                    ),
+                    value::discriminant_literal(
+                        table,
+                        vnp.shape.ty,
+                        vnp.shape.some_variant,
+                        discr_repr,
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(info) = self.null_niche_i64_info(base) {
+            let (lo, hi) = self.null_niche_pair_of(base)?;
+            let or_expr = super::super::i64_pair::null_niche_or_expr(lo, hi);
+            if self.plan.tag_values.contains(&result) {
+                return Ok(or_expr);
+            }
+            let discr_repr = table.int_repr(result_ty);
+            let none_lit =
+                value::discriminant_literal(table, info.enum_ty, info.none_variant, discr_repr);
+            let some_lit =
+                value::discriminant_literal(table, info.enum_ty, info.some_variant, discr_repr);
+            if let Some(v) = super::super::i64_pair::const_i32(&or_expr) {
+                return Ok(if v == 0 { none_lit } else { some_lit });
+            }
+            return Ok(jsast::cond(
+                jsast::binary(BinOp::StrictEq, or_expr, jsast::num(0.0)),
+                none_lit,
+                some_lit,
+            ));
+        }
+        let base_ty = self.ty_of(base)?;
+        let as_tag = self.plan.tag_values.contains(&result);
+        let base_expr = self.expr_of(base)?;
+        self.discriminant(base_ty, base_expr, result_ty, as_tag)
+    }
+
+    fn emit_binary_op(
+        &mut self,
+        bin: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
+        if let Some(&pair) = self.carried_pairs.get(&result) {
+            let (lhs, rhs) = (self.expr_of(l)?, self.expr_of(r)?);
+            return self.carried_pair_value(pair.carrier, bin, ty, lhs, rhs);
+        }
+        if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
+            return self.emit_addr_diff_expr(info);
+        }
+        if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
+            return self.emit_addr_zero_eq_expr(info);
+        }
+        if matches!(bin, BinaryOp::BitAnd | BinaryOp::Rem)
+            && self.table.int_repr(result_ty) == IntRepr::Number
+        {
+            if let Some((res_signed, res_bits)) = self.table.int_info(result_ty) {
+                if res_bits <= 32 {
+                    let const_u32 = |v: ValueId| -> Option<u32> {
+                        let raw = self.const_scalar_i32(v)? as u32;
+                        Some(if res_bits < 32 {
+                            raw & ((1u32 << res_bits) - 1)
+                        } else {
+                            raw
+                        })
+                    };
+                    match bin {
+                        BinaryOp::BitAnd => {
+                            if let (Some(&m_val), Some(m_use)) =
+                                (self.ptr_to_int().align_masked_values.get(&l), const_u32(r))
+                            {
+                                if (m_val & !m_use) == 0 {
+                                    return self.expr_of(l);
+                                }
+                            }
+                            if let (Some(&m_val), Some(m_use)) =
+                                (self.ptr_to_int().align_masked_values.get(&r), const_u32(l))
+                            {
+                                if (m_val & !m_use) == 0 {
+                                    return self.expr_of(r);
+                                }
+                            }
+                        }
+                        BinaryOp::Rem if !res_signed => {
+                            if let (Some(&m_val), Some(c)) =
+                                (self.ptr_to_int().align_masked_values.get(&l), const_u32(r))
+                            {
+                                if matches!(c, 2 | 4 | 8 | 16) && (m_val & !(c - 1)) == 0 {
+                                    return self.expr_of(l);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let rhs_ty = self.ty_of(r)?;
+        let (lhs, rhs) = if matches!(bin, BinaryOp::Eq | BinaryOp::Ne)
+            && self.table.int_repr(ty) == rcgjs_object::jir::types::IntRepr::Number
+            && self.table.int_info(ty) == Some((false, 32))
+        {
+            let l_strict = self.is_strict_i32_u32(l);
+            let r_strict = self.is_strict_i32_u32(r);
+            let lhs = if r_strict && !l_strict {
+                if let Some(bits) = self.const_u32_bits(l) {
+                    jsast::num(f64::from((bits as u32) as i32))
+                } else {
+                    self.expr_of(l)?
+                }
+            } else {
+                self.expr_of(l)?
+            };
+            let rhs = if l_strict && !r_strict {
+                if let Some(bits) = self.const_u32_bits(r) {
+                    jsast::num(f64::from((bits as u32) as i32))
+                } else {
+                    self.expr_of(r)?
+                }
+            } else {
+                self.expr_of(r)?
+            };
+            (lhs, rhs)
+        } else {
+            (self.expr_of(l)?, self.expr_of(r)?)
+        };
+        self.binary(super::super::rvalue::BinaryArgs {
+            op: bin,
+            ty,
+            rhs_ty,
+            result_ty,
+            lhs,
+            rhs,
+            norm: self.u32_norm(result),
+        })
+    }
+
+    /// A `CellAlloc` that creates its cell's container
+    /// ([`crate::lower::plan::Plan::fresh_allocs`]): the cell
+    /// holds an aggregate that MIR assembles field by field, so its storage is a new empty array or
+    /// object (v1 `assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
+    /// pre-populate canonical keys with `undefined` for monomorphic V8 Hidden Classes.
+    pub(super) fn fresh_container(&self, cell: CellId) -> Res<Vec<Stmt>> {
+        if let Some(info) = self
+            .pair_arrays()
+            .get(super::super::i64_pair::PairArrayRoot::Cell(cell))
+        {
+            return Ok(match &info.storage {
+                super::super::i64_pair::PairArrayStorage::ScalarSlots { .. } => Vec::new(),
+                super::super::i64_pair::PairArrayStorage::TypedArrays { lo_arr, hi_arr } => {
+                    let alloc =
+                        || jsast::new(jsast::id("Int32Array"), vec![jsast::num(info.len as f64)]);
+                    vec![
+                        jsast::assign_stmt(jsast::AssignTarget::ident(lo_arr), alloc()),
+                        jsast::assign_stmt(jsast::AssignTarget::ident(hi_arr), alloc()),
+                    ]
+                }
+            });
+        }
+        let Some(container) = value::fresh_container_for(
+            self.table,
+            self.interns,
+            self.cell_ty(cell)?,
+            self.opts.is_optimized(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![jsast::assign_stmt(self.cell_target(cell)?, container)])
+    }
+
+    /// The statements of an op with no result.
+    fn effect_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+        match &op.kind {
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                v,
+            } => self.emit_set_field_stmts(*base, *variant, *field, *v),
+            OpKind::SetDiscriminant { base, variant } => {
+                let base_ty = self.ty_of(*base)?;
+                let target = self.expr_of(*base)?;
+                self.set_discriminant(JsPlace::Var(target), base_ty, *variant)
+            }
+            // The prelude declares the cell (`let x = []` when boxed); bringing it into existence
+            // is nothing at the alloc site, exactly as v1 declared every local once. The allocs
+            // that make an aggregate's container are `payload`'s (`fresh_container`).
+            OpKind::CellAlloc(_) => Ok(Vec::new()),
+            OpKind::CellStore { cell, v } => {
+                if self.is_dead_encode_utf8_scratch_cell(*cell) {
+                    return Ok(Vec::new());
+                }
+                let value = self.expr_of(*v)?;
+                // A boxed parameter cell: v1 builds the box in the prelude, `x = [x];`, so the
+                // parameter's own binding becomes the box — only when the parameter's canonical
+                // name is actually a formal parameter in the JS signature (not expanded into lanes).
+                if self.plan.param_cells.get(cell).is_some_and(|p| p == v) {
+                    let cell_name = self.cell_name(*cell)?;
+                    if self.is_formal_param_name(cell_name) {
+                        if !self.cell_boxed(*cell) {
+                            return Ok(Vec::new());
+                        }
+                        return Ok(vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(cell_name),
+                            jsast::array(vec![value]),
+                        )]);
+                    }
+                }
+                let cell_target = self.cell_target(*cell)?;
+                let cell_ty = self.cell_ty(*cell)?;
+                if !self.cell_boxed(*cell) && self.cell_preserves_identity(*cell, cell_ty) {
+                    let cell_expr = cell_target.to_expr();
+                    let overwrite =
+                        self.overwrite_indirect(cell_ty, cell_expr.clone(), value.clone())?;
+                    return Ok(vec![jsast::if_else(
+                        jsast::binary(BinOp::StrictNe, cell_expr, jsast::undefined()),
+                        overwrite,
+                        vec![jsast::assign_stmt(cell_target, value)],
+                    )]);
+                }
+                Ok(vec![jsast::assign_stmt(cell_target, value)])
+            }
+            OpKind::StoreThrough { ptr: pointer, v } => self.emit_store_through_stmts(*pointer, *v),
+            OpKind::Assert {
+                cond,
+                expected,
+                msg,
+                track_caller,
+            } => self.assert_stmts(*cond, *expected, msg, *track_caller),
+            OpKind::Zombie(message) => {
+                let message = self.interns.str(*message).unwrap_or("").to_owned();
+                Ok(vec![jsast::expr_stmt(self.zombie(message))])
+            }
+            OpKind::SpillWrite { index, v } => Ok(vec![jsast::assign_stmt(
+                jsast::AssignTarget::ident(spill_name_of(self.spills(), index.get())),
+                self.expr_of(*v)?,
+            )]),
+            // A call, an intrinsic, a host operation and a drop never reach here: `op_stmts`
+            // routes them through `call.rs` before it looks at the result.
+            _ => Err(decline(OpClass::Statement, "a value op carries no result")),
+        }
+    }
+
+    /// The expression of a call-shaped op at a use site the plan inlined it into.
+    ///
+    /// An inlined value has no statement position, so a lowering that needs one is folded into a
+    /// comma expression where every statement is an assignment, and declined otherwise.
+    fn call_expr(&mut self, op: &Op) -> Res<Expr> {
+        let lowered = self.lower_call_like(op)?;
+        lowered.into_expr().ok_or_else(|| {
+            decline(
+                OpClass::Call,
+                "an inlined call whose lowering needs a statement position",
+            )
+        })
+    }
+
+    /// The statements of a call-shaped op: what its lowering has to run, then the binding of its
+    /// result (`base.rs`'s `write_place` after a call).
+    fn call_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
+        let (mut out, value) = match self.lower_call_like(op)? {
+            Lowered::Done(stmts) => return Ok(stmts),
+            Lowered::Value(prelude, value) => (prelude, value),
+            Lowered::Pair(prelude, pair) => {
+                let Some(result) = op.result else {
+                    let mut out = prelude;
+                    if !super::super::i64_pair::is_trivial(&pair.0) {
+                        out.push(jsast::expr_stmt(pair.0));
+                    }
+                    return Ok(out);
+                };
+                if self.is_bigint_native(result) {
+                    let signed =
+                        super::super::i64_pair::i64_signedness(self.table, self.ty_of(result)?)
+                            .unwrap_or(false);
+                    let packed = super::super::i64_pair::pack_bigint(signed, pair.0, pair.1);
+                    (prelude, packed)
+                } else {
+                    return self.bind_i64_pair_result(result, prelude, pair);
+                }
+            }
+            Lowered::Virtual(prelude, value) => {
+                let Some(result) = op.result else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "a virtual tagged call result has no JIR value",
+                    ));
+                };
+                self.bind_tagged_expr(result, value);
+                return Ok(prelude);
+            }
+        };
+        if let Some(result) = op.result {
+            if self.is_i64_pair_value(result) {
+                let value = super::super::i64_pair::materialize(self, &mut out, value);
+                let pair = super::super::i64_pair::unpack_bigint_exprs(value);
+                return self.bind_i64_pair_result(result, out, pair);
+            }
+        }
+        // A `Callee::Nop` call is nothing at all, and a zero-sized result is `undefined`
+        // everywhere (`expr_of`), so neither is worth a statement of its own.
+        if matches!(value, Expr::Undefined) {
+            return Ok(out);
+        }
+        let mut named = None;
+        if let Some(result) = op.result {
+            if !self.table.is_zst(self.ty_of(result)?) {
+                named = self.name_of(result);
+            }
+        }
+        match named {
+            Some(name) => out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), value)),
+            // Evaluated for its effects, which a call has and nothing else reaching here does.
+            None => out.push(jsast::expr_stmt(value)),
+        }
+        Ok(out)
+    }
+
+    /// An `Assert` (`base.rs:707-723`, `857-901`): `if (!cond) { <panic> }`.
+    /// Optional overflow checks from crates compiled with `-Coverflow-checks=off` are already
+    /// dropped at JIR encode time (`backend/src/jir/encode/mir.rs`), so every `Assert` reaching
+    /// `jsc-link` is active and emitted faithfully.
+    fn assert_stmts(
+        &mut self,
+        cond: ValueId,
+        expected: bool,
+        msg: &RAssertMessage,
+        track_caller: CallerLocation,
+    ) -> Res<Vec<Stmt>> {
+        let condition = self.expr_of(cond)?;
+        let failed = if expected {
+            jsast::not(condition)
+        } else {
+            condition
+        };
+        Ok(vec![jsast::if_(
+            failed,
+            self.assert_failure(msg, track_caller)?,
+        )])
+    }
+
+    /// The body of the `if` an `Assert` guards (`base.rs::codegen_assert_failure`).
+    fn assert_failure(
+        &mut self,
+        msg: &RAssertMessage,
+        track_caller: CallerLocation,
+    ) -> Res<Vec<Stmt>> {
+        let (lang_fn, args): (&str, Vec<ValueId>) = match msg {
+            RAssertMessage::BoundsCheck { length, index } => {
+                ("panic_bounds_check", vec![*index, *length])
+            }
+            RAssertMessage::MisalignedPointer { required, found } => (
+                "panic_misaligned_pointer_dereference",
+                vec![*required, *found],
+            ),
+            RAssertMessage::InvalidEnum(source) => {
+                ("panic_invalid_enum_construction", vec![*source])
+            }
+            other => (panic_function(other), Vec::new()),
+        };
+        // The panic lang item is a `Direct` call the encoder did not record: it is found among
+        // the item's baseline references by its path's last segment.
+        let candidates: Vec<&JsName> = self
+            .summary
+            .deps
+            .iter()
+            .filter(|dep| names_lang_fn(dep.as_str(), lang_fn))
+            .collect();
+        match candidates.as_slice() {
+            [name] => {
+                let mut arguments = args
+                    .iter()
+                    .map(|arg| self.expr_of(*arg))
+                    .collect::<Res<Vec<_>>>()?;
+                // The panic lang items are `#[track_caller]`: prefer the MIR-resolved
+                // `track_caller` fact (which handles MIR-inlined `#[track_caller]` frames as
+                // well as non-`#[track_caller]` helpers inlined into a `#[track_caller]` body),
+                // then `$loc` inside a `#[track_caller]` body, and finally the assert's origin.
+                match track_caller {
+                    CallerLocation::Site(fact_id) => {
+                        let Some(fact) = self.interns.source_fact(fact_id) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "an assert whose track_caller source fact is missing",
+                            ));
+                        };
+                        arguments.push(self.caller_location_value(fact)?);
+                    }
+                    CallerLocation::Forward => {
+                        if !self.func.sig.abi.caller_location {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "an assert forwarding caller location outside a `#[track_caller]` body",
+                            ));
+                        }
+                        arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                    }
+                    CallerLocation::None | CallerLocation::NotTracked => {
+                        if self.func.sig.abi.caller_location {
+                            arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                        } else {
+                            let Some(fact) = self.current_fact() else {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "an assert whose panic takes a caller location has no source fact",
+                                ));
+                            };
+                            arguments.push(self.caller_location_value(fact)?);
+                        }
+                    }
+                }
+                let call = jsast::call(jsast::id(name.as_str()), arguments);
+                let stmt = if self.opts.is_optimized() {
+                    jsast::throw(call)
+                } else {
+                    jsast::expr_stmt(call)
+                };
+                Ok(vec![stmt])
+            }
+            [] => {
+                let call = shim_call(
+                    ShimHelper::JsAbort,
+                    vec![jsast::string(assert_message(msg))],
+                );
+                let stmt = if self.opts.is_optimized() {
+                    jsast::throw(call)
+                } else {
+                    jsast::expr_stmt(call)
+                };
+                Ok(vec![stmt])
+            }
+            _ => Err(decline(
+                OpClass::Terminator,
+                format!("the `{lang_fn}` panic function is ambiguous among the item's references"),
+            )),
+        }
+    }
+}
+
+/// Whether an emitted item name is `<path>$<lang_fn>$h<hash>`.
+pub(crate) fn names_lang_fn(name: &str, lang_fn: &str) -> bool {
+    let Some((stem, hash)) = name.rsplit_once("$h") else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    stem == lang_fn || stem.ends_with(&format!("${lang_fn}"))
+}
+
+/// The lang item function name of an `AssertKind` (`AssertKind::panic_function`).
+pub(crate) fn panic_function(msg: &RAssertMessage) -> &'static str {
+    match msg {
+        RAssertMessage::Overflow { op, .. } => match op {
+            BinaryOp::Add => "panic_const_add_overflow",
+            BinaryOp::Sub => "panic_const_sub_overflow",
+            BinaryOp::Mul => "panic_const_mul_overflow",
+            BinaryOp::Div => "panic_const_div_overflow",
+            BinaryOp::Rem => "panic_const_rem_overflow",
+            BinaryOp::Shr => "panic_const_shr_overflow",
+            BinaryOp::Shl => "panic_const_shl_overflow",
+            _ => "panic_const_generic_overflow",
+        },
+        RAssertMessage::OverflowNeg(_) => "panic_const_neg_overflow",
+        RAssertMessage::DivisionByZero(_) => "panic_const_div_by_zero",
+        RAssertMessage::RemainderByZero(_) => "panic_const_rem_by_zero",
+        RAssertMessage::ResumedAfterReturn(kind) => match kind {
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Async,
+                ..
+            } => "panic_const_async_fn_resumed",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::AsyncGen,
+                ..
+            } => "panic_const_async_gen_fn_resumed",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Gen,
+                ..
+            } => "panic_const_gen_fn_none",
+            CoroutineKind::Coroutine { .. } => "panic_const_coroutine_resumed",
+        },
+        RAssertMessage::ResumedAfterPanic(kind) => match kind {
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Async,
+                ..
+            } => "panic_const_async_fn_resumed_panic",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::AsyncGen,
+                ..
+            } => "panic_const_async_gen_fn_resumed_panic",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Gen,
+                ..
+            } => "panic_const_gen_fn_none_panic",
+            CoroutineKind::Coroutine { .. } => "panic_const_coroutine_resumed_panic",
+        },
+        RAssertMessage::ResumedAfterDrop(kind) => match kind {
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Async,
+                ..
+            } => "panic_const_async_fn_resumed_drop",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::AsyncGen,
+                ..
+            } => "panic_const_async_gen_fn_resumed_drop",
+            CoroutineKind::Desugared {
+                kind: CoroutineDesugaring::Gen,
+                ..
+            } => "panic_const_gen_fn_none_drop",
+            CoroutineKind::Coroutine { .. } => "panic_const_coroutine_resumed_drop",
+        },
+        RAssertMessage::NullPointer => "panic_null_pointer_dereference",
+        RAssertMessage::NullReference => "panic_null_reference_construction",
+        RAssertMessage::BoundsCheck { .. } => "panic_bounds_check",
+        RAssertMessage::MisalignedPointer { .. } => "panic_misaligned_pointer_dereference",
+        RAssertMessage::InvalidEnum(_) => "panic_invalid_enum_construction",
+    }
+}
+
+/// What a failed assertion says when the program defines no panic lang item (`base.rs:1022`).
+fn assert_message(msg: &RAssertMessage) -> &'static str {
+    match msg {
+        RAssertMessage::BoundsCheck { .. } => "index out of bounds",
+        RAssertMessage::DivisionByZero(..) => "attempt to divide by zero",
+        RAssertMessage::RemainderByZero(..) => {
+            "attempt to calculate the remainder with a divisor of zero"
+        }
+        RAssertMessage::OverflowNeg(..) => "attempt to negate with overflow",
+        RAssertMessage::Overflow { .. } => "attempt to compute with overflow",
+        _ => "assertion failed",
+    }
+}

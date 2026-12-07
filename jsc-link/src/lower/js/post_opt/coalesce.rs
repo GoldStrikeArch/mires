@@ -93,7 +93,8 @@ struct CandidateSet {
 fn collect_candidates(
     params: &[String],
     body: &[Stmt],
-    min_candidates: usize,
+    min_prefix_uninit: usize,
+    min_coalesce: usize,
 ) -> Option<CandidateSet> {
     // 1. Collect leading top-level uninitialized `let` declarations.
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
@@ -131,7 +132,7 @@ fn collect_candidates(
             _ => break,
         }
     }
-    if candidate_order.len() < min_candidates {
+    if candidate_order.len() < min_prefix_uninit {
         return None;
     }
 
@@ -181,7 +182,7 @@ fn collect_candidates(
         cand_idx.insert(name.clone(), idx);
         candidates.push(name);
     }
-    if unused_decls.is_empty() && (candidates.len() < min_candidates || candidates.len() > 8192) {
+    if unused_decls.is_empty() && (candidates.len() < min_coalesce || candidates.len() > 8192) {
         return None;
     }
     Some(CandidateSet {
@@ -710,14 +711,19 @@ fn classify_buckets(
 struct Coalescer<'a> {
     candidates: &'a [String],
     graph: &'a InterferenceGraph,
-    buckets: &'a [ValueBucket],
+    buckets: Option<&'a [ValueBucket]>,
     live_at_entry: &'a LocalBitSet,
 }
 
 impl Coalescer<'_> {
-    /// Greedy Welsh-Powell graph coloring strictly within each `ValueBucket`, over non-entry-live
-    /// candidates. Any variable live at function entry may read its initial `undefined` value, so
-    /// keep it pinned in its own dedicated slot.
+    /// Greedy Welsh-Powell graph coloring over non-entry-live candidates.
+    ///
+    /// When `buckets` is `Some`, coloring stays strictly within each `ValueBucket` so V8
+    /// Smi/Double/Object representations remain monomorphic (`CoalescePolicy::Speed`). When
+    /// `buckets` is `None`, disjoint lifetimes coalesce across buckets to minimize local count
+    /// and multi-character identifier entropy (`CoalescePolicy::Size`). Any variable live at
+    /// function entry may read its initial `undefined` value, so keep it pinned in its own
+    /// dedicated slot.
     fn compute_rename_map(&self) -> HashMap<String, String> {
         let n = self.candidates.len();
         let mut order: Vec<usize> = (0..n)
@@ -735,7 +741,7 @@ impl Coalescer<'_> {
         let mut color_bucket: Vec<ValueBucket> = Vec::new();
         let mut used_colors: Vec<usize> = Vec::new();
         for v in order {
-            let vb = self.buckets[v];
+            let vb = self.buckets.map(|b| b[v]);
             used_colors.clear();
             for u in self.graph.neighbors(v) {
                 if let Some(c) = color_of[u] {
@@ -743,11 +749,11 @@ impl Coalescer<'_> {
                 }
             }
             let chosen = (0..color_name.len())
-                .find(|&c| color_bucket[c] == vb && !used_colors.contains(&c))
+                .find(|&c| vb.is_none_or(|b| color_bucket[c] == b) && !used_colors.contains(&c))
                 .unwrap_or_else(|| {
                     let c = color_name.len();
                     color_name.push(self.candidates[v].clone());
-                    color_bucket.push(vb);
+                    color_bucket.push(vb.unwrap_or(ValueBucket::Other));
                     c
                 });
             color_of[v] = Some(chosen);
@@ -841,27 +847,85 @@ pub(crate) fn recursive_function_names<'a>(
         .collect()
 }
 
+/// Policy governing liveness-based local slot coalescing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CoalescePolicy {
+    /// Speed-first (`release-speed` / default optimized): coalesce only large (`>= 400`) or
+    /// recursive (`>= 221`) frames and keep `ValueBucket`s separated to preserve V8
+    /// Smi/Double/Object monomorphism.
+    Speed { is_recursive: bool },
+    /// Size-first (`release-size`): prune dead uninitialized `let`s (`>= 1`) and coalesce
+    /// disjoint lifetimes (`>= 2`) across `ValueBucket`s to minimize local count and
+    /// multi-character identifier entropy.
+    Size,
+}
+
+impl CoalescePolicy {
+    /// Minimum number of leading uninitialized `let` declarations required before running
+    /// candidate collection / dead-decl pruning.
+    pub(crate) const fn min_prefix_uninit(self) -> usize {
+        match self {
+            Self::Speed { is_recursive: true } => 221,
+            Self::Speed {
+                is_recursive: false,
+            } => 400,
+            Self::Size => 1,
+        }
+    }
+
+    const fn min_coalesce_candidates(self, self_recursive: bool) -> usize {
+        match self {
+            Self::Speed { is_recursive } => {
+                if is_recursive || self_recursive {
+                    221
+                } else {
+                    400
+                }
+            }
+            Self::Size => 2,
+        }
+    }
+
+    const fn respect_value_buckets(self) -> bool {
+        match self {
+            Self::Speed { .. } => true,
+            Self::Size => false,
+        }
+    }
+}
+
 /// Liveness-based local slot coalescing over a finalized `Stmt::FunctionDecl`.
 ///
 /// Must run AFTER `hoist_consts::run` and `bstr::rewrite` so single-assignment AST analyses
 /// (`elide_ascii_only_bstr_in`, `elide_known_ascii_bstr_out`, `elide_proven_bstr_sub`,
 /// `find_read_only_const_slice_init`, `split_bigint_props`) see pristine SSA-style locals first.
-pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, is_recursive: bool) {
-    if let Stmt::FunctionDecl {
+///
+/// Returns `true` iff any local was coalesced or any dead uninitialized `let` was pruned.
+pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, policy: CoalescePolicy) -> bool {
+    let Stmt::FunctionDecl {
         name, params, body, ..
     } = decl
-    {
-        // Coalesce recursive functions with large frames (>220 uninit temps) so deep recursion
-        // stays within V8's stack budget, AND coalesce giant non-recursive functions
-        // (>=400 uninit temps) so V8 Ignition stays out of Wide/ExtraWide 16-bit register operand
-        // bloat and TurboFan optimizes cleanly, without touching normal-sized functions.
-        let min_candidates = if is_recursive || body_calls_self(name, body) {
-            221
-        } else {
-            400
-        };
-        coalesce_disjoint_locals_with_threshold(params, body, min_candidates);
-    }
+    else {
+        return false;
+    };
+    let self_recursive = matches!(
+        policy,
+        CoalescePolicy::Speed {
+            is_recursive: false
+        }
+    ) && body_calls_self(name, body);
+    let min_coalesce = policy.min_coalesce_candidates(self_recursive);
+    let min_prefix_uninit = match policy {
+        CoalescePolicy::Speed { .. } => min_coalesce,
+        CoalescePolicy::Size => 1,
+    };
+    coalesce_disjoint_locals_inner(
+        params,
+        body,
+        min_prefix_uninit,
+        min_coalesce,
+        policy.respect_value_buckets(),
+    )
 }
 
 pub(super) fn body_calls_self(self_name: &str, stmts: &[Stmt]) -> bool {
@@ -873,24 +937,36 @@ pub(super) fn body_calls_self(self_name: &str, stmts: &[Stmt]) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn coalesce_disjoint_locals_with_threshold(
     params: &[String],
     body: &mut Vec<Stmt>,
     min_candidates: usize,
 ) {
-    let Some(cands) = collect_candidates(params, body, min_candidates) else {
-        return;
+    coalesce_disjoint_locals_inner(params, body, min_candidates, min_candidates, true);
+}
+
+fn coalesce_disjoint_locals_inner(
+    params: &[String],
+    body: &mut Vec<Stmt>,
+    min_prefix_uninit: usize,
+    min_coalesce: usize,
+    respect_buckets: bool,
+) -> bool {
+    let Some(cands) = collect_candidates(params, body, min_prefix_uninit, min_coalesce) else {
+        return false;
     };
     let n = cands.candidates.len();
-    let rename = if n >= min_candidates && n <= 8192 {
+    let rename = if n >= min_coalesce && n <= 8192 {
         if let Some((live_at_entry, graph)) =
             LivenessScan::analyze(&cands.cand_idx, n, &body[cands.prefix_end..])
         {
-            let buckets = classify_buckets(&cands.cand_idx, n, &body[cands.prefix_end..]);
+            let buckets = respect_buckets
+                .then(|| classify_buckets(&cands.cand_idx, n, &body[cands.prefix_end..]));
             Coalescer {
                 candidates: &cands.candidates,
                 graph: &graph,
-                buckets: &buckets,
+                buckets: buckets.as_deref(),
                 live_at_entry: &live_at_entry,
             }
             .compute_rename_map()
@@ -902,5 +978,8 @@ pub(super) fn coalesce_disjoint_locals_with_threshold(
     };
     if !rename.is_empty() || !cands.unused_decls.is_empty() {
         apply_renames_and_prune(body, cands.prefix_end, &rename, &cands.unused_decls);
+        true
+    } else {
+        false
     }
 }

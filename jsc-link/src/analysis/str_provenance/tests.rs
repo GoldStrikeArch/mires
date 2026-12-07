@@ -1,0 +1,2892 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use mires_jir_ssa::repr::{
+    BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RCallee, RTerm, ValueDef, ValueId,
+};
+use rcgjs_object::index_vec::IndexVec;
+use rcgjs_object::item::{
+    AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
+};
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+use rcgjs_object::jir::semantic::{
+    AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId,
+    FnBody, GlobalReference, ItemId, Signature, StaticBody, StaticRef, VtableBody, VtableMethod,
+};
+use rcgjs_object::jir::types::{
+    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId,
+    TypeKind, TypeTable,
+};
+
+use crate::item::{JsName, LinkItem};
+
+use super::region::ty_may_carry_str;
+use super::{
+    analyze_plan_with_mode, analyze_reachable_with_mode, compute_fat_region_with_mode,
+    FatStrRegion, StrProvenanceMode, StrProvenancePlan,
+};
+
+struct FixtureBuilder {
+    interns: Interns,
+    u8_ty: TypeId,
+    usize_ty: TypeId,
+    bool_ty: TypeId,
+    unit_ty: TypeId,
+    ref_str_ty: TypeId,
+    ref_slice_u8_ty: TypeId,
+    ptr_u8_ty: TypeId,
+    ptr_str_ty: TypeId,
+    user_struct_ty: TypeId,
+    std_iter_ty: TypeId,
+}
+
+fn make_desc(
+    id: u128,
+    kind: TypeKind,
+    size: Option<u64>,
+    int: Option<(bool, u32)>,
+    pointer_form: Option<PointerForm>,
+    is_indirect: bool,
+) -> TypeDescriptor {
+    let id = TypeId(id);
+    let align = std::num::NonZeroU64::new(size.unwrap_or(1).max(1)).unwrap();
+    let layout = match size {
+        Some(sz) => LayoutFacts::sized(sz, align),
+        None => LayoutFacts::unsized_layout(0, align),
+    };
+    TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout,
+        js: JsFacts {
+            int: int.map(|(signed, bits)| IntFacts {
+                signed,
+                width: rcgjs_object::jir::types::IntWidth::from_bits(bits).unwrap(),
+            }),
+            is_indirect,
+            needs_clone: false,
+            peeled: id,
+            transparent: None,
+            crosses_transparent_union: false,
+            enum_repr: None,
+            unsized_tail: None,
+            byte_element: matches!(int, Some((false, 8))),
+            pointer_form,
+            fields: Vec::new(),
+        },
+    }
+}
+
+impl FixtureBuilder {
+    fn new() -> Self {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(0);
+        let usize_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let unit_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let slice_u8_ty = TypeId(6);
+        let ref_slice_u8_ty = TypeId(7);
+        let ptr_u8_ty = TypeId(8);
+        let ptr_str_ty = TypeId(9);
+        let user_struct_ty = TypeId(10);
+        let std_iter_ty = TypeId(11);
+
+        let mut types = TypeTable::new();
+        types.insert(make_desc(
+            0,
+            TypeKind::Integer {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W8,
+            },
+            Some(1),
+            Some((false, 8)),
+            None,
+            false,
+        ));
+        types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W32,
+            },
+            Some(4),
+            Some((false, 32)),
+            None,
+            false,
+        ));
+        types.insert(make_desc(2, TypeKind::Bool, Some(1), None, None, false));
+        types.insert(make_desc(
+            3,
+            TypeKind::Tuple(Vec::new()),
+            Some(0),
+            None,
+            None,
+            false,
+        ));
+        types.insert(make_desc(4, TypeKind::Str, None, None, None, false));
+        types.insert(make_desc(
+            5,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            Some(8),
+            None,
+            Some(PointerForm::Str),
+            false,
+        ));
+        types.insert(make_desc(
+            6,
+            TypeKind::Slice(u8_ty),
+            None,
+            None,
+            None,
+            false,
+        ));
+        types.insert(make_desc(
+            7,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: false,
+            },
+            Some(8),
+            None,
+            Some(PointerForm::FatSlice),
+            false,
+        ));
+        types.insert(make_desc(
+            8,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: false,
+            },
+            Some(4),
+            None,
+            Some(PointerForm::Slot),
+            false,
+        ));
+        types.insert(make_desc(
+            9,
+            TypeKind::RawPointer {
+                pointee: str_ty,
+                mutable: false,
+            },
+            Some(8),
+            None,
+            Some(PointerForm::FatSlice),
+            false,
+        ));
+        types.insert(make_desc(
+            10,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            Some(8),
+            None,
+            None,
+            true,
+        ));
+        types.insert(make_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            Some(8),
+            None,
+            None,
+            true,
+        ));
+        interns.types = types;
+        Self {
+            interns,
+            u8_ty,
+            usize_ty,
+            bool_ty,
+            unit_ty,
+            ref_str_ty,
+            ref_slice_u8_ty,
+            ptr_u8_ty,
+            ptr_str_ty,
+            user_struct_ty,
+            std_iter_ty,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture builder specifies explicit LinkItem metadata fields"
+    )]
+    fn make_item(
+        &self,
+        name: &str,
+        crate_name: &str,
+        crate_id: u64,
+        local_hash: u64,
+        linkage: Linkage,
+        refs: &[&str],
+        func: Func,
+    ) -> (JsName, LinkItem, Func) {
+        let js_name = JsName::new(name.to_owned());
+        let mut ref_set = BTreeSet::new();
+        for r in refs {
+            ref_set.insert(JsName::new((*r).to_owned()));
+        }
+        let body = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id,
+                    local_hash,
+                },
+                instantiation: 1,
+            },
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = crate::jir::summary::ItemSummary::synthetic_available(
+            js_name.clone(),
+            Some(body.item()),
+        )
+        .with_linkage(linkage.clone());
+        let jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+            std::sync::Arc::new(self.interns.clone()),
+            crate::opts::StrRepr::Bytes,
+        );
+        let item = LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: ref_set,
+            zombies: Vec::new(),
+            linkage,
+            debug_path: name.to_owned(),
+            crate_name: crate_name.to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir,
+        };
+        (js_name, item, func)
+    }
+}
+
+fn val_def(ty: TypeId) -> ValueDef {
+    ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    }
+}
+
+fn make_func(
+    crate_id: u64,
+    local_hash: u64,
+    param_tys: Vec<TypeId>,
+    result_ty: TypeId,
+    extra_tys: Vec<TypeId>,
+    ops: Vec<Op>,
+    term: RTerm,
+) -> Func {
+    let mut values = Vec::new();
+    let mut params = Vec::new();
+    for ty in &param_tys {
+        let id = ValueId(values.len() as u32);
+        params.push(id);
+        values.push(val_def(*ty));
+    }
+    for ty in extra_tys {
+        values.push(val_def(ty));
+    }
+    Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id,
+                local_hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            abi: AbiSignature::default(),
+            arguments: param_tys,
+            result: result_ty,
+        },
+        values: IndexVec::from(values),
+        cells: IndexVec::new(),
+        blocks: IndexVec::from(vec![RBlock {
+            params,
+            plain_ops: ops,
+            term,
+        }]),
+    }
+}
+
+fn op(result: Option<u32>, kind: OpKind) -> Op {
+    Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    }
+}
+
+fn run_program(items: Vec<(JsName, LinkItem, Func)>, mode: StrProvenanceMode) -> bool {
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, item, func) in items {
+        table.insert(name.clone(), item);
+        funcs.insert(name, Ok(func));
+    }
+    analyze_reachable_with_mode(&table, &funcs, &BTreeMap::new(), &[], mode)
+}
+
+#[test]
+fn direct_str_as_ptr_sub_triggers_fat_str() {
+    let fb = FixtureBuilder::new();
+    let func = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.usize_ty,
+        vec![
+            fb.ptr_u8_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(2),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(3),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(4),
+                    r: ValueId(5),
+                    ty: fb.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(6))),
+    );
+    let item = fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        func,
+    );
+    assert!(run_program(vec![item.clone()], StrProvenanceMode::Auto));
+    assert!(!run_program(vec![item], StrProvenanceMode::Off));
+}
+
+#[test]
+fn pest_ptr_eq_on_str_triggers_fat_str() {
+    let fb = FixtureBuilder::new();
+    let func = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.bool_ty,
+        vec![fb.ptr_str_ty, fb.ptr_str_ty, fb.bool_ty],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_str_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_str_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ValueId(2),
+                    r: ValueId(3),
+                    ty: fb.ptr_str_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(4))),
+    );
+    let item = fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        func,
+    );
+    assert!(run_program(vec![item], StrProvenanceMode::Auto));
+}
+
+#[test]
+fn winnow_two_as_bytes_offset_from_triggers_fat_str() {
+    let mut fb = FixtureBuilder::new();
+    let offset_sym = fb.interns.intern_str("winnow_offset_from");
+    let offset_fn = make_func(
+        99,
+        2,
+        vec![fb.ref_slice_u8_ty, fb.ref_slice_u8_ty],
+        fb.usize_ty,
+        vec![
+            fb.ptr_u8_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(2),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(3),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(4),
+                    r: ValueId(5),
+                    ty: fb.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(6))),
+    );
+    let main_fn = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.usize_ty,
+        vec![fb.ref_slice_u8_ty, fb.ref_slice_u8_ty, fb.usize_ty],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 2,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: offset_sym,
+                    },
+                    args: vec![ValueId(2), ValueId(3)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(4))),
+    );
+    let items = vec![
+        fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["winnow_offset_from"],
+            main_fn,
+        ),
+        fb.make_item(
+            "winnow_offset_from",
+            "user",
+            99,
+            2,
+            Linkage::internal(),
+            &[],
+            offset_fn,
+        ),
+    ];
+    assert!(run_program(items, StrProvenanceMode::Auto));
+}
+
+#[test]
+fn single_as_bytes_slice_iter_does_not_trigger() {
+    let mut fb = FixtureBuilder::new();
+    let off_name = fb.interns.intern_str("ptr_offset_from_unsigned");
+    let func = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.usize_ty,
+        vec![
+            fb.ref_slice_u8_ty, // 2: b = s.as_bytes()
+            fb.ptr_u8_ty,       // 3: ptr = b.as_ptr()
+            fb.ptr_u8_ty,       // 4: end = ptr.offset(len)
+            fb.std_iter_ty,     // 5: Iter { ptr, end }
+            fb.ptr_u8_ty,       // 6: iter.ptr
+            fb.ptr_u8_ty,       // 7: iter.end
+            fb.bool_ty,         // 8: iter.ptr == iter.end
+            fb.usize_ty,        // 9: ptr as usize
+            fb.usize_ty,        // 10: const 7
+            fb.usize_ty,        // 11: addr & 7
+            fb.usize_ty,        // 12: offset_from_unsigned(end, ptr)
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(2),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ValueId(3),
+                    r: ValueId(1),
+                    ty: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Aggregate {
+                    ty: fb.std_iter_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(3), ValueId(4)],
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Field {
+                    base: ValueId(5),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            op(
+                Some(7),
+                OpKind::Field {
+                    base: ValueId(5),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+            op(
+                Some(8),
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ValueId(6),
+                    r: ValueId(7),
+                    ty: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(9),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(6),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(10),
+                OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 4 }),
+            ),
+            op(
+                Some(11),
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l: ValueId(9),
+                    r: ValueId(10),
+                    ty: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(12),
+                OpKind::Intrinsic {
+                    name: off_name,
+                    types: vec![fb.u8_ty],
+                    fallback: None,
+                    args: vec![ValueId(7), ValueId(6)],
+                    track_caller: CallerLocation::None,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(12))),
+    );
+    let core_dummy = make_func(
+        1,
+        0,
+        vec![],
+        fb.unit_ty,
+        vec![],
+        vec![],
+        RTerm::Return(None),
+    );
+    let items = vec![
+        fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &[],
+            func,
+        ),
+        fb.make_item(
+            "core_dummy",
+            "core",
+            1,
+            0,
+            Linkage::internal(),
+            &[],
+            core_dummy,
+        ),
+    ];
+    assert!(!run_program(items.clone(), StrProvenanceMode::Auto));
+    assert!(run_program(items, StrProvenanceMode::Fat));
+}
+
+#[test]
+fn memchr_single_slice_distance_and_align_does_not_trigger() {
+    let mut fb = FixtureBuilder::new();
+    let memchr_sym = fb.interns.intern_str("memchr_scan");
+    let as_usize_sym = fb.interns.intern_str("ptr_as_usize");
+    let off_name = fb.interns.intern_str("ptr_offset_from");
+
+    let as_usize_fn = make_func(
+        99,
+        3,
+        vec![fb.ptr_u8_ty],
+        fb.usize_ty,
+        vec![fb.usize_ty],
+        vec![op(
+            Some(1),
+            OpKind::Cast {
+                kind: CastKind::PointerExposeProvenance,
+                v: ValueId(0),
+                from: fb.ptr_u8_ty,
+                to: fb.usize_ty,
+            },
+        )],
+        RTerm::Return(Some(ValueId(1))),
+    );
+
+    let memchr_fn = make_func(
+        99,
+        2,
+        vec![fb.ref_slice_u8_ty, fb.usize_ty],
+        fb.usize_ty,
+        vec![
+            fb.ptr_u8_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ValueId(2),
+                    r: ValueId(1),
+                    ty: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 3,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: as_usize_sym,
+                    },
+                    args: vec![ValueId(2)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+            ),
+            op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::BitAnd,
+                    l: ValueId(4),
+                    r: ValueId(5),
+                    ty: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(7),
+                OpKind::Intrinsic {
+                    name: off_name,
+                    types: vec![fb.u8_ty],
+                    fallback: None,
+                    args: vec![ValueId(3), ValueId(2)],
+                    track_caller: CallerLocation::None,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(7))),
+    );
+
+    let main_fn = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.usize_ty],
+        fb.usize_ty,
+        vec![fb.ref_slice_u8_ty, fb.usize_ty],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 2,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: memchr_sym,
+                    },
+                    args: vec![ValueId(2), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(3))),
+    );
+
+    let items = vec![
+        fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["memchr_scan"],
+            main_fn,
+        ),
+        fb.make_item(
+            "memchr_scan",
+            "user",
+            99,
+            2,
+            Linkage::internal(),
+            &["ptr_as_usize"],
+            memchr_fn,
+        ),
+        fb.make_item(
+            "ptr_as_usize",
+            "user",
+            99,
+            3,
+            Linkage::internal(),
+            &[],
+            as_usize_fn,
+        ),
+    ];
+    assert!(!run_program(items, StrProvenanceMode::Auto));
+}
+
+#[test]
+fn serde_json_slice_read_struct_does_not_trigger() {
+    let fb = FixtureBuilder::new();
+    let func = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ptr_u8_ty],
+        fb.bool_ty,
+        vec![
+            fb.ref_slice_u8_ty,
+            fb.user_struct_ty,
+            fb.ref_slice_u8_ty,
+            fb.ptr_u8_ty,
+            fb.bool_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Aggregate {
+                    ty: fb.user_struct_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(2)],
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(3),
+                    variant: None,
+                    field: 0,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(4),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ValueId(5),
+                    r: ValueId(1),
+                    ty: fb.ptr_u8_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(6))),
+    );
+    let item = fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        func,
+    );
+    assert!(!run_program(vec![item], StrProvenanceMode::Auto));
+}
+
+#[test]
+fn core_internal_provenance_does_not_trigger_normal_programs() {
+    let mut fb = FixtureBuilder::new();
+    let core_fn_sym = fb.interns.intern_str("core_str_internal");
+    let core_fn = make_func(
+        1,
+        10,
+        vec![fb.ref_str_ty],
+        fb.usize_ty,
+        vec![fb.ptr_u8_ty, fb.usize_ty],
+        vec![
+            op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(1),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(2))),
+    );
+    let main_fn = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty],
+        fb.usize_ty,
+        vec![fb.usize_ty],
+        vec![op(
+            Some(1),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 10,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: core_fn_sym,
+                },
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        )],
+        RTerm::Return(Some(ValueId(1))),
+    );
+    let items = vec![
+        fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["core_str_internal"],
+            main_fn,
+        ),
+        fb.make_item(
+            "core_str_internal",
+            "core",
+            1,
+            10,
+            Linkage::internal(),
+            &[],
+            core_fn,
+        ),
+    ];
+    assert!(!run_program(items, StrProvenanceMode::Auto));
+}
+
+fn build_fmt_arguments_test(args_crate_id: u64, taint_args_field: bool) -> bool {
+    let mut fb = FixtureBuilder::new();
+    let template_key = fb.interns.intern_str("template");
+    let args_key = fb.interns.intern_str("args");
+    let variant_name = fb.interns.intern_str("Arguments");
+    let mut args_desc = make_desc(
+        20,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: args_crate_id,
+                local_hash: 42,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: variant_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(template_key),
+                        ty: fb.ptr_u8_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(args_key),
+                        ty: fb.ptr_u8_ty,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        Some(8),
+        None,
+        None,
+        true,
+    );
+    args_desc.name = Some(fb.interns.intern_str("core::fmt::Arguments"));
+    let args_ty = TypeId(20);
+    fb.interns.types.insert(args_desc);
+
+    // Register crate_id = 1 as stdlib (`core`) via a reachable dummy core item.
+    let core_noop_sym = fb.interns.intern_str("core_noop");
+    let core_noop = make_func(
+        1,
+        10,
+        vec![],
+        fb.unit_ty,
+        vec![],
+        vec![],
+        RTerm::Return(None),
+    );
+
+    let (template_field, args_field) = if taint_args_field {
+        (ValueId(1), ValueId(2))
+    } else {
+        (ValueId(2), ValueId(1))
+    };
+    let main_fn = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ptr_u8_ty],
+        fb.unit_ty,
+        vec![fb.ptr_u8_ty, args_ty, fb.unit_ty, fb.unit_ty],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Aggregate {
+                    ty: args_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![template_field, args_field],
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 10,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: core_noop_sym,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 3,
+                        receiver: fb.ptr_u8_ty,
+                    },
+                    args: vec![ValueId(1), ValueId(3)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        RTerm::Return(None),
+    );
+    let items = vec![
+        fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["core_noop"],
+            main_fn,
+        ),
+        fb.make_item(
+            "core_noop",
+            "core",
+            1,
+            10,
+            Linkage::internal(),
+            &[],
+            core_noop,
+        ),
+    ];
+    run_program(items, StrProvenanceMode::Auto)
+}
+
+#[test]
+fn fmt_arguments_from_str_to_dyn_write_does_not_trigger() {
+    assert!(
+        !build_fmt_arguments_test(1, false),
+        "core::fmt::Arguments::from_str template pointer passed to dyn fmt::Write must not force fat_str"
+    );
+}
+
+#[test]
+fn fmt_arguments_with_str_raw_in_args_field_still_triggers() {
+    assert!(
+        build_fmt_arguments_test(1, true),
+        "StrRaw passed via core::fmt::Arguments.args (e.g. write!(w, \"{{:p}}\", s.as_ptr())) must fail closed"
+    );
+}
+
+#[test]
+fn user_struct_named_arguments_still_triggers() {
+    assert!(
+        build_fmt_arguments_test(99, false),
+        "non-stdlib struct with template/args fields must still fail closed"
+    );
+}
+
+fn run_plan(items: Vec<(JsName, LinkItem, Func)>) -> StrProvenancePlan {
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, item, func) in items {
+        table.insert(name.clone(), item);
+        funcs.insert(name, Ok(func));
+    }
+    analyze_plan_with_mode(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &[],
+        StrProvenanceMode::Auto,
+    )
+}
+
+fn run_region(items: Vec<(JsName, LinkItem, Func)>) -> FatStrRegion {
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, item, func) in items {
+        table.insert(name.clone(), item);
+        funcs.insert(name, Ok(func));
+    }
+    compute_fat_region_with_mode(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &crate::lower::js::unsize::VtableIndex::new(),
+        &[],
+        true,
+        true,
+        StrProvenanceMode::Auto,
+    )
+}
+
+#[test]
+fn decoupled_str_prov_winnow_subslice_offset_does_not_observe_string() {
+    let fb = FixtureBuilder::new();
+    // Relative offset between two `&[u8]` slices derived from `&str` parameters (winnow pattern):
+    // triggers `fat_str = true`, but does NOT observe owned `String` provenance.
+    let func = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.usize_ty,
+        vec![
+            fb.ref_slice_u8_ty,
+            fb.ref_slice_u8_ty,
+            fb.ptr_u8_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(2),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(3),
+                    from: fb.ref_slice_u8_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(4),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(7),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(5),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(8),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(7),
+                    r: ValueId(6),
+                    ty: fb.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(8))),
+    );
+    let plan = run_plan(vec![fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        func,
+    )]);
+    assert!(
+        plan.is_fat(),
+        "winnow-style relative subslice offset must enable fat_str"
+    );
+    assert!(
+        !plan.string_provenance_observed(),
+        "pure &str relative offset without String must keep string_provenance_observed = false"
+    );
+}
+
+#[test]
+fn decoupled_str_prov_string_as_ptr_and_ptr_eq_fail_closed() {
+    // Case 1: `ptr::eq(s1.as_ptr(), s2.as_ptr())` on `&str` -> `string_provenance_observed = true`.
+    let fb = FixtureBuilder::new();
+    let ptr_eq_fn = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.bool_ty,
+        vec![fb.ptr_u8_ty, fb.ptr_u8_ty, fb.bool_ty],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Eq,
+                    l: ValueId(2),
+                    r: ValueId(3),
+                    ty: fb.ptr_u8_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(4))),
+    );
+    let plan_eq = run_plan(vec![fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        ptr_eq_fn,
+    )]);
+    assert!(plan_eq.is_fat() && plan_eq.string_provenance_observed());
+
+    // Case 2: `String` feeding relative `offset_from` -> `string_provenance_observed = true`.
+    let mut fb2 = FixtureBuilder::new();
+    let string_ty = TypeId(40);
+    let ref_string_ty = TypeId(41);
+    let mut s_desc = make_desc(
+        40,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 40,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: rcgjs_object::jir::StrId(0),
+                fields: Vec::new(),
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        Some(12),
+        None,
+        None,
+        true,
+    );
+    s_desc.adt_meta_mut().unwrap().candidate =
+        rcgjs_object::jir::types::RepresentationCandidate::String;
+    fb2.interns.types.insert(s_desc);
+    fb2.interns.types.insert(make_desc(
+        41,
+        TypeKind::Reference {
+            pointee: string_ty,
+            mutable: false,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+    let str_from_string = make_func(
+        99,
+        2,
+        vec![ref_string_ty, fb2.ref_str_ty],
+        fb2.usize_ty,
+        vec![
+            fb2.ref_slice_u8_ty,
+            fb2.ref_slice_u8_ty,
+            fb2.ptr_u8_ty,
+            fb2.ptr_u8_ty,
+            fb2.usize_ty,
+            fb2.usize_ty,
+            fb2.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: ref_string_ty,
+                    to: fb2.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(1),
+                    from: fb2.ref_str_ty,
+                    to: fb2.ref_slice_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(2),
+                    from: fb2.ref_slice_u8_ty,
+                    to: fb2.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(3),
+                    from: fb2.ref_slice_u8_ty,
+                    to: fb2.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(4),
+                    from: fb2.ptr_u8_ty,
+                    to: fb2.usize_ty,
+                },
+            ),
+            op(
+                Some(7),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(5),
+                    from: fb2.ptr_u8_ty,
+                    to: fb2.usize_ty,
+                },
+            ),
+            op(
+                Some(8),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(7),
+                    r: ValueId(6),
+                    ty: fb2.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(8))),
+    );
+    let plan_str = run_plan(vec![fb2.make_item(
+        "main",
+        "user",
+        99,
+        2,
+        Linkage::exported("main".into()),
+        &[],
+        str_from_string,
+    )]);
+    assert!(
+        plan_str.is_fat() && plan_str.string_provenance_observed(),
+        "String-derived bytes reaching offset_from must fail closed"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "builds 4-function region graph fixture inline for both small clone and large exit cases"
+)]
+fn fat_region_isolates_single_str_entry_shared_clones_and_large_exit_adapters() {
+    let build_graph = |shared_blocks: usize| -> FatStrRegion {
+        let mut fb = FixtureBuilder::new();
+        let parse_sym = fb.interns.intern_str("parse_entry");
+        let trigger_sym = fb.interns.intern_str("winnow_trigger");
+        let shared_sym = fb.interns.intern_str("shared_helper");
+
+        // `main(s: &str) -> usize` (exported, stays in !R): calls `parse_entry(s)` and `shared_helper(s)`.
+        let main_fn = make_func(
+            99,
+            1,
+            vec![fb.ref_str_ty],
+            fb.usize_ty,
+            vec![fb.usize_ty, fb.usize_ty, fb.usize_ty],
+            vec![
+                op(
+                    Some(1),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 2,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: parse_sym,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+                op(
+                    Some(2),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 4,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: shared_sym,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: ValueId(1),
+                        r: ValueId(2),
+                        ty: fb.usize_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+
+        // `parse_entry(s: &str) -> usize` (single-&str entry boundary for R).
+        let parse_fn = make_func(
+            99,
+            2,
+            vec![fb.ref_str_ty],
+            fb.usize_ty,
+            vec![fb.usize_ty, fb.usize_ty, fb.usize_ty],
+            vec![
+                op(
+                    Some(1),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 3,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: trigger_sym,
+                        },
+                        args: vec![ValueId(0), ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+                op(
+                    Some(2),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 4,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: shared_sym,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: ValueId(1),
+                        r: ValueId(2),
+                        ty: fb.usize_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+
+        // `winnow_trigger(a: &str, b: &str) -> usize` (relative subslice offset).
+        let trigger_fn = make_func(
+            99,
+            3,
+            vec![fb.ref_str_ty, fb.ref_str_ty],
+            fb.usize_ty,
+            vec![
+                fb.ref_slice_u8_ty,
+                fb.ref_slice_u8_ty,
+                fb.ptr_u8_ty,
+                fb.ptr_u8_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+                fb.usize_ty,
+            ],
+            vec![
+                op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(0),
+                        from: fb.ref_str_ty,
+                        to: fb.ref_slice_u8_ty,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(1),
+                        from: fb.ref_str_ty,
+                        to: fb.ref_slice_u8_ty,
+                    },
+                ),
+                op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(2),
+                        from: fb.ref_slice_u8_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: fb.ref_slice_u8_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(6),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(4),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(7),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(5),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(8),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(7),
+                        r: ValueId(6),
+                        ty: fb.usize_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(8))),
+        );
+
+        // `shared_helper(s: &str) -> usize` with `shared_blocks` chained blocks.
+        let mut blocks = IndexVec::new();
+        for bi in 0..shared_blocks {
+            let term = if bi + 1 < shared_blocks {
+                RTerm::Goto(BlockTarget::bare(RBlockId((bi + 1) as u32)))
+            } else {
+                RTerm::Return(Some(ValueId(1)))
+            };
+            let plain_ops = if bi == 0 {
+                vec![op(
+                    Some(1),
+                    OpKind::Unary {
+                        op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                        v: ValueId(0),
+                        ty: fb.ref_str_ty,
+                    },
+                )]
+            } else {
+                Vec::new()
+            };
+            blocks.push(RBlock {
+                params: if bi == 0 {
+                    vec![ValueId(0)]
+                } else {
+                    Vec::new()
+                },
+                plain_ops,
+                term,
+            });
+        }
+        let shared_fn = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 99,
+                    local_hash: 4,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![fb.ref_str_ty],
+                result: fb.usize_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: fb.ref_str_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: fb.usize_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            blocks,
+        };
+
+        run_region(vec![
+            fb.make_item(
+                "main",
+                "user",
+                99,
+                1,
+                Linkage::exported("main".into()),
+                &["parse_entry", "shared_helper"],
+                main_fn,
+            ),
+            fb.make_item(
+                "parse_entry",
+                "user",
+                99,
+                2,
+                Linkage::internal(),
+                &["winnow_trigger", "shared_helper"],
+                parse_fn,
+            ),
+            fb.make_item(
+                "winnow_trigger",
+                "user",
+                99,
+                3,
+                Linkage::internal(),
+                &[],
+                trigger_fn,
+            ),
+            fb.make_item(
+                "shared_helper",
+                "user",
+                99,
+                4,
+                Linkage::internal(),
+                &[],
+                shared_fn,
+            ),
+        ])
+    };
+
+    // Small shared downward helper (< 24 blocks) -> cloned into `shared_clones`.
+    let small = build_graph(2);
+    let small = small.active().expect("region partitioning must succeed");
+    assert!(small.fat_only.contains(&JsName::new("parse_entry".into())));
+    assert!(small
+        .fat_only
+        .contains(&JsName::new("winnow_trigger".into())));
+    assert!(!small.fat_only.contains(&JsName::new("main".into())));
+    assert_eq!(
+        small
+            .entry_str_params
+            .get(&JsName::new("parse_entry".into())),
+        Some(&0)
+    );
+    assert!(small
+        .shared_clones
+        .contains(&JsName::new("shared_helper".into())));
+    assert!(small.exit_str_params.is_empty());
+
+    // Large shared downward helper (>= 24 blocks) -> routed through `$f2b` exit adapter.
+    let large = build_graph(26);
+    let large = large
+        .active()
+        .expect("region partitioning with exit adapter must succeed");
+    assert!(
+        large.shared_clones.is_empty(),
+        "large shared single-&str callee must use exit adapter rather than cloning"
+    );
+    assert_eq!(
+        large
+            .exit_str_params
+            .get(&JsName::new("shared_helper".into())),
+        Some(&0)
+    );
+}
+
+#[test]
+fn fat_region_ty_may_carry_str_excludes_owned_arc_str_and_fails_closed_on_exported_trigger() {
+    let mut fb = FixtureBuilder::new();
+    let str_ty = TypeId(4);
+    let box_str_ty = TypeId(45);
+    let arc_name = fb.interns.intern_str("Arc");
+    fb.interns.types.insert(make_desc(
+        45,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 45,
+            },
+            args: vec![str_ty],
+            kind: rcgjs_object::jir::types::AdtKind::Struct {
+                name: arc_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: fb.ptr_str_ty,
+                    offset: 0,
+                }],
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        Some(8),
+        None,
+        None,
+        true,
+    ));
+    assert!(
+        !ty_may_carry_str(&fb.interns.types, box_str_ty),
+        "Arc<str>/Box<str> (raw *const str, not &str) must not poison region boundary checks"
+    );
+    assert!(ty_may_carry_str(&fb.interns.types, fb.ref_str_ty));
+
+    // Exporting the trigger function directly leaves zero functions in !R -> must fail closed.
+    let exported_trigger = make_func(
+        99,
+        1,
+        vec![fb.ref_str_ty, fb.ref_str_ty],
+        fb.usize_ty,
+        vec![
+            fb.ptr_u8_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+        ],
+        vec![
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(2),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(3),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(5),
+                    r: ValueId(4),
+                    ty: fb.usize_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(6))),
+    );
+    let region = run_region(vec![fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &[],
+        exported_trigger,
+    )]);
+    assert!(!region.is_enabled(), "exported trigger must fail closed");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fixture constructing functions, types, and vtable for inlined-unsize region test"
+)]
+fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method() {
+    let mut fb = FixtureBuilder::new();
+    let trait_def = DefinitionId {
+        crate_id: 1,
+        local_hash: 700,
+    };
+    let dyn_write_ty = TypeId(70);
+    let ref_mut_buf_ty = TypeId(71);
+    let ref_mut_dyn_ty = TypeId(72);
+    fb.interns.types.insert(make_desc(
+        70,
+        TypeKind::Dynamic {
+            principal: Some(trait_def),
+            auto: Vec::new(),
+        },
+        None,
+        None,
+        None,
+        true,
+    ));
+    fb.interns.types.insert(make_desc(
+        71,
+        TypeKind::Reference {
+            pointee: fb.user_struct_ty,
+            mutable: true,
+        },
+        Some(4),
+        None,
+        Some(PointerForm::Thin),
+        false,
+    ));
+    fb.interns.types.insert(make_desc(
+        72,
+        TypeKind::Reference {
+            pointee: dyn_write_ty,
+            mutable: true,
+        },
+        Some(8),
+        None,
+        Some(PointerForm::FatDyn),
+        false,
+    ));
+
+    let entry_sym = fb.interns.intern_str("fat_entry");
+    let write_str_sym = fb.interns.intern_str("buf_write_str");
+    let push_str_sym = fb.interns.intern_str("buf_push_str");
+    let lit_sym = fb.interns.intern_str("hello");
+    let vtable_name = JsName::new("vtable$user$Buf$Write$h1".to_owned());
+
+    // Exported `main(buf: &mut Buf) -> usize` (stays in !R) calls `fat_entry(buf)`.
+    let main_fn = make_func(
+        99,
+        1,
+        vec![ref_mut_buf_ty],
+        fb.usize_ty,
+        vec![fb.usize_ty],
+        vec![op(
+            Some(1),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 99,
+                            local_hash: 2,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: entry_sym,
+                },
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        )],
+        RTerm::Return(Some(ValueId(1))),
+    );
+
+    // `fat_entry(buf: &mut Buf) -> usize`:
+    // 1) triggers `fat_str` via an internal `&str` literal's ptr address sub, AND
+    // 2) contains an inlined `CastKind::PointerCoercion` (&mut Buf -> &mut dyn Write),
+    //    with EMPTY pre-inline `item.refs` (simulating Phase O inlining `Write::write_fmt`).
+    let fat_entry_fn = make_func(
+        99,
+        2,
+        vec![ref_mut_buf_ty],
+        fb.usize_ty,
+        vec![
+            fb.ref_str_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            ref_mut_dyn_ty,
+        ],
+        vec![
+            op(Some(1), OpKind::Const(ConstTree::Str(lit_sym))),
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(1),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(2),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(3),
+                    r: ValueId(3),
+                    ty: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(5),
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: ValueId(0),
+                    from: ref_mut_buf_ty,
+                    to: ref_mut_dyn_ty,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(4))),
+    );
+
+    // Vtable method `buf_write_str(&mut Buf, &str)` calls `buf_push_str(&mut Buf, &str)`.
+    let write_str_fn = make_func(
+        99,
+        3,
+        vec![ref_mut_buf_ty, fb.ref_str_ty],
+        fb.unit_ty,
+        vec![fb.unit_ty],
+        vec![op(
+            Some(2),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 99,
+                            local_hash: 4,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: push_str_sym,
+                },
+                args: vec![ValueId(0), ValueId(1)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        )],
+        RTerm::Return(None),
+    );
+    let push_str_fn = make_func(
+        99,
+        4,
+        vec![ref_mut_buf_ty, fb.ref_str_ty],
+        fb.unit_ty,
+        vec![],
+        vec![],
+        RTerm::Return(None),
+    );
+
+    // Vtable item referencing `buf_write_str`.
+    let mut vt_refs = BTreeSet::new();
+    vt_refs.insert(JsName::new("buf_write_str".to_owned()));
+    let vt_body = Body::Vtable(VtableBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 5,
+            },
+            instantiation: 1,
+        },
+        concrete: fb.user_struct_ty,
+        trait_ref: Some(trait_def),
+        drop_in_place: None,
+        size: 8,
+        align: std::num::NonZeroU64::new(8).unwrap(),
+        methods: vec![VtableMethod::Method(
+            rcgjs_object::jir::semantic::DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 99,
+                        local_hash: 3,
+                    },
+                    instantiation: 1,
+                },
+                link_name: write_str_sym,
+            },
+        )],
+    });
+    let vt_jir = LinkJir::from_decoded(
+        crate::jir::summary::ItemSummary::synthetic_available(
+            vtable_name.clone(),
+            Some(vt_body.item()),
+        )
+        .with_kind(ItemKind::Vtable),
+        vt_body,
+        crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+        std::sync::Arc::new(fb.interns.clone()),
+        crate::opts::StrRepr::Bytes,
+    );
+    let vt_item = LinkItem {
+        name: vtable_name.clone(),
+        kind: ItemKind::Vtable,
+        js: String::new(),
+        refs: vt_refs,
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: vtable_name.as_str().to_owned(),
+        crate_name: "user".to_owned(),
+        order: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: OptimizationInfo::default(),
+        allocator_provider: AllocatorProvider::Default,
+        jir: vt_jir,
+    };
+
+    let mut vtables = crate::lower::js::unsize::VtableIndex::new();
+    vtables.insert(
+        (fb.user_struct_ty, Some(trait_def)),
+        vtable_name.as_str().to_owned(),
+    );
+
+    let (main_k, main_item, main_f) = fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &["fat_entry"],
+        main_fn,
+    );
+    // Deliberately pass `&[]` for `fat_entry`'s pre-inline `item.refs` so the vtable is
+    // ONLY discoverable through `OpKind::Cast { PointerCoercion }`.
+    let (entry_k, entry_item, entry_f) = fb.make_item(
+        "fat_entry",
+        "user",
+        99,
+        2,
+        Linkage::internal(),
+        &[],
+        fat_entry_fn,
+    );
+    let (write_k, write_item, write_f) = fb.make_item(
+        "buf_write_str",
+        "user",
+        99,
+        3,
+        Linkage::internal(),
+        &["buf_push_str"],
+        write_str_fn,
+    );
+    let (push_k, push_item, push_f) = fb.make_item(
+        "buf_push_str",
+        "user",
+        99,
+        4,
+        Linkage::internal(),
+        &[],
+        push_str_fn,
+    );
+
+    let mut table = BTreeMap::new();
+    table.insert(main_k.clone(), main_item);
+    table.insert(entry_k.clone(), entry_item);
+    table.insert(write_k.clone(), write_item);
+    table.insert(push_k.clone(), push_item);
+    table.insert(vtable_name.clone(), vt_item);
+
+    let mut funcs = BTreeMap::new();
+    funcs.insert(main_k, Ok(main_f));
+    funcs.insert(entry_k, Ok(entry_f));
+    funcs.insert(write_k.clone(), Ok(write_f));
+    funcs.insert(push_k.clone(), Ok(push_f));
+
+    let region = compute_fat_region_with_mode(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &vtables,
+        &[],
+        false,
+        true,
+        StrProvenanceMode::Auto,
+    );
+    let region = region
+        .active()
+        .expect("region should activate around fat_entry");
+    assert!(
+        region.fat_only_vtables.contains(&vtable_name),
+        "inlined unsize vtable must enter fat_only_vtables"
+    );
+    assert!(
+        region.fat_only.contains(&write_k),
+        "vtable write_str method must enter fat_only"
+    );
+    assert!(
+        region.fat_only.contains(&push_k),
+        "transitive callee buf_push_str must enter fat_only instead of staying in !R"
+    );
+
+    // If the `&str`-carrying vtable method is missing from `funcs` (e.g. declined),
+    // region partitioning must fail closed instead of leaving a fat->bstr vtable mismatch.
+    funcs.remove(&write_k);
+    let declined_region = compute_fat_region_with_mode(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &vtables,
+        &[],
+        false,
+        true,
+        StrProvenanceMode::Auto,
+    );
+    assert!(
+        !declined_region.is_enabled(),
+        "vtable with unmanaged &str method must fail closed"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fixture constructing functions and nested statics for transitive !R static closure test"
+)]
+fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static() {
+    // `!R` (`main`) references `OUTER_STATIC` whose initializer points to `INNER_STR_STATIC`
+    // (carrying `&str`). `R` (`fat_entry`) directly references `INNER_STR_STATIC`. Transitive
+    // `!R` static closure must detect that `INNER_STR_STATIC` is shared between `R` and `!R`
+    // and fail closed instead of emitting `INNER_STR_STATIC` as a fat-slice object for `!R`.
+    let run_case = |outer_refs_inner: bool| -> FatStrRegion {
+        let mut fb = FixtureBuilder::new();
+        let ref_inner_ty = TypeId(401);
+        fb.interns.types.insert(make_desc(
+            401,
+            TypeKind::Reference {
+                pointee: fb.ref_str_ty,
+                mutable: false,
+            },
+            Some(4),
+            None,
+            Some(PointerForm::Thin),
+            false,
+        ));
+
+        let inner_name = JsName::new("INNER_STR_STATIC".to_owned());
+        let outer_name = JsName::new("OUTER_STATIC".to_owned());
+        let inner_sym = fb.interns.intern_str(inner_name.as_str());
+        let outer_sym = fb.interns.intern_str(outer_name.as_str());
+        let entry_sym = fb.interns.intern_str("fat_entry");
+        let shared_sym = fb.interns.intern_str("shared");
+        let inner_def = DefinitionId {
+            crate_id: 99,
+            local_hash: 10,
+        };
+        let outer_def = DefinitionId {
+            crate_id: 99,
+            local_hash: 11,
+        };
+
+        // `fat_entry() -> usize`: observes `&str` pointer provenance via sub AND reads
+        // `INNER_STR_STATIC`.
+        let fat_entry_fn = make_func(
+            99,
+            2,
+            vec![],
+            fb.usize_ty,
+            vec![fb.ref_str_ty, fb.ptr_u8_ty, fb.usize_ty, fb.usize_ty],
+            vec![
+                op(
+                    Some(0),
+                    OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Static(StaticRef {
+                            definition: inner_def,
+                            link_name: inner_sym,
+                        }),
+                        offset: 0,
+                    }),
+                ),
+                op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: fb.ref_str_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: fb.ptr_u8_ty,
+                        to: fb.usize_ty,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Binary {
+                        op: BinaryOp::Sub,
+                        l: ValueId(2),
+                        r: ValueId(2),
+                        ty: fb.usize_ty,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(3))),
+        );
+
+        // Exported `main() -> usize` (stays in !R): reads `OUTER_STATIC` and calls `fat_entry`.
+        let main_fn = make_func(
+            99,
+            1,
+            vec![],
+            fb.usize_ty,
+            vec![ref_inner_ty, fb.usize_ty],
+            vec![
+                op(
+                    Some(0),
+                    OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Static(StaticRef {
+                            definition: outer_def,
+                            link_name: outer_sym,
+                        }),
+                        offset: 0,
+                    }),
+                ),
+                op(
+                    Some(1),
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 99,
+                                    local_hash: 2,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: entry_sym,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ),
+            ],
+            RTerm::Return(Some(ValueId(1))),
+        );
+
+        let make_static_item = |name: &JsName,
+                                def: DefinitionId,
+                                ty: TypeId,
+                                init: ConstTree,
+                                refs: &[&str],
+                                interns: &Interns|
+         -> LinkItem {
+            let body = Body::Static(StaticBody {
+                item: ItemId {
+                    definition: def,
+                    instantiation: 1,
+                },
+                ty,
+                mutable: false,
+                init,
+            });
+            let jir = LinkJir::from_decoded(
+                crate::jir::summary::ItemSummary::synthetic_available(
+                    name.clone(),
+                    Some(body.item()),
+                )
+                .with_kind(ItemKind::Static),
+                body,
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+                crate::opts::StrRepr::Bytes,
+            );
+            LinkItem {
+                name: name.clone(),
+                kind: ItemKind::Static,
+                js: String::new(),
+                refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.as_str().to_owned(),
+                crate_name: "user".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: OptimizationInfo::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir,
+            }
+        };
+
+        let inner_item = make_static_item(
+            &inner_name,
+            inner_def,
+            fb.ref_str_ty,
+            ConstTree::Str(shared_sym),
+            &[],
+            &fb.interns,
+        );
+        let outer_item = if outer_refs_inner {
+            make_static_item(
+                &outer_name,
+                outer_def,
+                ref_inner_ty,
+                ConstTree::Global {
+                    target: GlobalReference::Static(StaticRef {
+                        definition: inner_def,
+                        link_name: inner_sym,
+                    }),
+                    offset: 0,
+                },
+                &["INNER_STR_STATIC"],
+                &fb.interns,
+            )
+        } else {
+            make_static_item(
+                &outer_name,
+                outer_def,
+                fb.unit_ty,
+                ConstTree::Unit,
+                &[],
+                &fb.interns,
+            )
+        };
+
+        let (main_k, main_item, main_f) = fb.make_item(
+            "main",
+            "user",
+            99,
+            1,
+            Linkage::exported("main".into()),
+            &["fat_entry", "OUTER_STATIC"],
+            main_fn,
+        );
+        let (entry_k, entry_item, entry_f) = fb.make_item(
+            "fat_entry",
+            "user",
+            99,
+            2,
+            Linkage::internal(),
+            &["INNER_STR_STATIC"],
+            fat_entry_fn,
+        );
+
+        let mut table = BTreeMap::new();
+        table.insert(main_k.clone(), main_item);
+        table.insert(entry_k.clone(), entry_item);
+        table.insert(inner_name, inner_item);
+        table.insert(outer_name, outer_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(main_k, Ok(main_f));
+        funcs.insert(entry_k, Ok(entry_f));
+
+        compute_fat_region_with_mode(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &crate::lower::js::unsize::VtableIndex::new(),
+            &[],
+            false,
+            true,
+            StrProvenanceMode::Auto,
+        )
+    };
+
+    assert!(
+        run_case(false).is_enabled(),
+        "control case: disjoint statics should keep fat region enabled"
+    );
+    assert!(
+        !run_case(true).is_enabled(),
+        "shared `&str` static reached transitively through `!R` outer static must fail closed"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fixture constructing functions for transitive shared_clones region test"
+)]
+fn shared_clone_callee_propagates_transitively_into_shared_clones() {
+    // Regression test for the `DebugTuple` region-leak bug (`coretests::result::test_fmt_default`):
+    // When `!R` (`main`) calls `shared_mid` (which is also called from `R_up` `fat_entry`, so
+    // `shared_mid` enters `shared_clones` with its original copy remaining in `!R`), any
+    // `R \ R_up` callee `shared_leaf` reachable only from `shared_mid` is transitively
+    // reachable from `!R` and MUST also be classified into `shared_clones` rather than
+    // `fat_only`.
+    let mut fb = FixtureBuilder::new();
+    let entry_sym = fb.interns.intern_str("fat_entry");
+    let mid_sym = fb.interns.intern_str("shared_mid");
+    let leaf_sym = fb.interns.intern_str("shared_leaf");
+    let lit_sym = fb.interns.intern_str("hello");
+
+    // Exported `main()` (!R) calls both `fat_entry()` and `shared_mid("hello")`.
+    let main_fn = make_func(
+        99,
+        1,
+        vec![],
+        fb.usize_ty,
+        vec![fb.usize_ty, fb.ref_str_ty, fb.unit_ty],
+        vec![
+            op(
+                Some(0),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 2,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: entry_sym,
+                    },
+                    args: vec![],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+            op(Some(1), OpKind::Const(ConstTree::Str(lit_sym))),
+            op(
+                Some(2),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 3,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: mid_sym,
+                    },
+                    args: vec![ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(0))),
+    );
+
+    // `fat_entry()` is in `R_up` (triggers fat_str via ptr sub) and calls `shared_mid("hello")`.
+    let fat_entry_fn = make_func(
+        99,
+        2,
+        vec![],
+        fb.usize_ty,
+        vec![
+            fb.ref_str_ty,
+            fb.ptr_u8_ty,
+            fb.usize_ty,
+            fb.usize_ty,
+            fb.unit_ty,
+        ],
+        vec![
+            op(Some(0), OpKind::Const(ConstTree::Str(lit_sym))),
+            op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(0),
+                    from: fb.ref_str_ty,
+                    to: fb.ptr_u8_ty,
+                },
+            ),
+            op(
+                Some(2),
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: ValueId(1),
+                    from: fb.ptr_u8_ty,
+                    to: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(3),
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: ValueId(2),
+                    r: ValueId(2),
+                    ty: fb.usize_ty,
+                },
+            ),
+            op(
+                Some(4),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 3,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: mid_sym,
+                    },
+                    args: vec![ValueId(0)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        ],
+        RTerm::Return(Some(ValueId(3))),
+    );
+
+    // `shared_mid(&str)` is called from both `main` (!R) and `fat_entry` (R_up), and calls
+    // `shared_leaf(&str)` (which has NO direct caller in pure !R).
+    let shared_mid_fn = make_func(
+        99,
+        3,
+        vec![fb.ref_str_ty],
+        fb.unit_ty,
+        vec![fb.unit_ty],
+        vec![op(
+            Some(1),
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 99,
+                            local_hash: 4,
+                        },
+                        instantiation: 1,
+                    },
+                    link_name: leaf_sym,
+                },
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        )],
+        RTerm::Return(None),
+    );
+
+    let shared_leaf_fn = make_func(
+        99,
+        4,
+        vec![fb.ref_str_ty],
+        fb.unit_ty,
+        vec![],
+        vec![],
+        RTerm::Return(None),
+    );
+
+    let (main_k, main_item, main_f) = fb.make_item(
+        "main",
+        "user",
+        99,
+        1,
+        Linkage::exported("main".into()),
+        &["fat_entry", "shared_mid"],
+        main_fn,
+    );
+    let (entry_k, entry_item, entry_f) = fb.make_item(
+        "fat_entry",
+        "user",
+        99,
+        2,
+        Linkage::internal(),
+        &["shared_mid"],
+        fat_entry_fn,
+    );
+    let (mid_k, mid_item, mid_f) = fb.make_item(
+        "shared_mid",
+        "user",
+        99,
+        3,
+        Linkage::internal(),
+        &["shared_leaf"],
+        shared_mid_fn,
+    );
+    let (leaf_k, leaf_item, leaf_f) = fb.make_item(
+        "shared_leaf",
+        "user",
+        99,
+        4,
+        Linkage::internal(),
+        &[],
+        shared_leaf_fn,
+    );
+
+    let mut table = BTreeMap::new();
+    table.insert(main_k.clone(), main_item);
+    table.insert(entry_k.clone(), entry_item);
+    table.insert(mid_k.clone(), mid_item);
+    table.insert(leaf_k.clone(), leaf_item);
+
+    let mut funcs = BTreeMap::new();
+    funcs.insert(main_k, Ok(main_f));
+    funcs.insert(entry_k.clone(), Ok(entry_f));
+    funcs.insert(mid_k.clone(), Ok(mid_f));
+    funcs.insert(leaf_k.clone(), Ok(leaf_f));
+
+    let region = compute_fat_region_with_mode(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &crate::lower::js::unsize::VtableIndex::new(),
+        &[],
+        false,
+        true,
+        StrProvenanceMode::Auto,
+    );
+    let region = region
+        .active()
+        .expect("region should activate around fat_entry");
+    assert!(region.fat_only.contains(&entry_k));
+    assert!(
+        region.shared_clones.contains(&mid_k),
+        "shared_mid must be in shared_clones"
+    );
+    assert!(
+        region.shared_clones.contains(&leaf_k),
+        "shared_leaf (called only by shared_mid) must transitively enter shared_clones"
+    );
+    assert!(
+        !region.fat_only.contains(&leaf_k),
+        "shared_leaf must NOT be misclassified as fat_only"
+    );
+}

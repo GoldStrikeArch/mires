@@ -844,9 +844,38 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     );
     b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
 
+    // 4. Adversarial: direct SSA `NativeVecWithCapacity` mutated in place via `NativeVecPush`
+    //    (without a Cell) and returned directly -> must NOT summarize as `Const(0)`!
+    let bad_ssa_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 99,
+            local_hash: 23,
+        },
+        instantiation: 0,
+    };
+    let mut b4 = FuncBuilder::new(bad_ssa_id, pow2_sig.clone());
+    let cap4 = b4.param(U32, NO_ORIGIN);
+    let v4 = std_call_op(
+        &mut b4,
+        FuncBuilder::ENTRY,
+        StandardOperation::NativeVecWithCapacity,
+        vec![cap4],
+        Some(VEC_U32),
+    )
+    .expect("v4");
+    std_call_op(
+        &mut b4,
+        FuncBuilder::ENTRY,
+        StandardOperation::NativeVecPush,
+        vec![v4, cap4],
+        None,
+    );
+    b4.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v4)));
+
     let n1 = JsName::new("make_pow2".to_owned());
     let n2 = JsName::new("h_map_like".to_owned());
     let n3 = JsName::new("make_pow2_mutated".to_owned());
+    let n4 = JsName::new("make_ssa_vec_pushed".to_owned());
     let mut table = BTreeMap::new();
     table.insert(
         n1.clone(),
@@ -864,13 +893,24 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     );
     table.insert(
         n3.clone(),
-        make_link_item("make_pow2_mutated", bad_id, true, interns, pow2_sig),
+        make_link_item(
+            "make_pow2_mutated",
+            bad_id,
+            true,
+            interns.clone(),
+            pow2_sig.clone(),
+        ),
+    );
+    table.insert(
+        n4.clone(),
+        make_link_item("make_ssa_vec_pushed", bad_ssa_id, true, interns, pow2_sig),
     );
     let mut funcs = BTreeMap::new();
     funcs.insert(n1.clone(), Ok(b1.finish()));
     funcs.insert(n2.clone(), Ok(b2.finish()));
     funcs.insert(n3.clone(), Ok(b3.finish()));
-    let live: BTreeSet<JsName> = [n1, n2, n3].into_iter().collect();
+    funcs.insert(n4.clone(), Ok(b4.finish()));
+    let live: BTreeSet<JsName> = [n1, n2, n3, n4].into_iter().collect();
 
     let facts = analyze(
         &table,
@@ -901,5 +941,9 @@ fn return_vec_len_proves_one_shl_and_cond_bool_and_rejects_mutated_vec() {
     assert!(
         !facts.return_vec_len.contains_key(&bad_id),
         "mutated Vec with extra push must NOT be summarized with initial alloc length"
+    );
+    assert!(
+        !facts.return_vec_len.contains_key(&bad_ssa_id),
+        "mutated SSA NativeVec with in-place push must NOT be summarized as Const(0)"
     );
 }

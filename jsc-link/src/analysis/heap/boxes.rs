@@ -1,18 +1,23 @@
 //! Per-type `_boxes` WeakMap tracking, `raw_field_projected_defs`, `plain_box_only`,
 //! direct ref-copy elision, and ZST/field-slot address-observation analysis.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mires_jir_ssa::repr::{Carrier, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, StandardOperation,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
+    StandardOperation,
 };
 use rcgjs_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
+use rcgjs_object::object::ItemKind;
 
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::type_escape::TrackedSet;
+use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 
 use super::{debug_enabled, non_adt_box_key, NonAdtBoxKey, RawAllocReach, ZstKey};
@@ -845,15 +850,14 @@ fn ref_val_may_be_field_slot(
     true
 }
 
-/// Records indirect aggregate containers along a `BorrowView`/`RawView` path that projects a
+/// Computes the `(field_slot_key, containers)` along a `BorrowView`/`RawView` path that projects a
 /// non-transparent field into a direct non-ZST slot pointee `F` (`{ $b: container, $o: "f" }`).
-fn record_field_slot_containers(
+fn field_slot_containers_of(
     func: &Func,
     table: &TypeTable,
     root: &Root,
     path: &[Proj],
-    out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
-) -> Option<FieldSlotKey> {
+) -> Option<(FieldSlotKey, Vec<TypeId>)> {
     let mut ty = match root {
         Root::Cell(c) => func.cells.get(*c)?.ty,
         Root::Value(v) => func.ty(*v)?,
@@ -902,14 +906,436 @@ fn record_field_slot_containers(
     }
 
     if !containers.is_empty() && is_direct_slot_pointee(table, ty) {
-        let key = field_slot_key_of(table, ty);
-        let entry = out.entry(key).or_default();
-        for c in containers {
-            entry.record(table, c);
-        }
-        return Some(key);
+        Some((field_slot_key_of(table, ty), containers))
+    } else {
+        None
     }
-    None
+}
+
+fn insert_field_slot_containers(
+    table: &TypeTable,
+    key: FieldSlotKey,
+    containers: Vec<TypeId>,
+    out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
+) {
+    let entry = out.entry(key).or_default();
+    for c in containers {
+        entry.record(table, c);
+    }
+}
+
+/// Records indirect aggregate containers along a `RawView` path that projects a non-transparent
+/// field into a direct non-ZST slot pointee `F` (`{ $b: container, $o: "f" }`).
+fn record_field_slot_containers(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+    out: &mut BTreeMap<FieldSlotKey, BoxedSet>,
+) -> Option<FieldSlotKey> {
+    let (key, containers) = field_slot_containers_of(func, table, root, path)?;
+    insert_field_slot_containers(table, key, containers, out);
+    Some(key)
+}
+
+/// Inter-procedural greatest-fixpoint summary of function parameters (`&F` / `&mut F` for a direct
+/// non-ZST slot pointee `F`) proven never to be cast to a raw pointer, have pointer identity or
+/// ordering observed, or escape to an aggregate/heap/cell/unknown callee.
+///
+/// Mirrors `array_identity.rs`:
+/// - `no_raw_no_ret` bit `i` = `1`: param `i` never reaches a raw cast/escape AND never flows to
+///   the function's return value.
+/// - `no_raw_may_ret` bit `i` = `1`: param `i` never reaches a raw cast/escape internally, though
+///   it may be returned directly (so callers must continue tracing the call result).
+#[derive(Default)]
+pub(super) struct SafeFieldRefParams {
+    no_raw_no_ret: BTreeMap<JsName, u64>,
+    no_raw_may_ret: BTreeMap<JsName, u64>,
+}
+
+#[derive(Clone, Copy)]
+enum FieldRefUse<'a> {
+    Op(&'a Op),
+    EdgeArg(ValueId),
+    Return,
+    Escape,
+}
+
+struct FnRefUses<'a> {
+    val_uses: Vec<Vec<FieldRefUse<'a>>>,
+    /// `Some(loads)` for cells that are never address-taken (`BorrowView`/`RawView`) and have no
+    /// non-None `Drop`; `None` for any address-taken or dropping cell (fail-closed).
+    cell_safe_loads: Vec<Option<Vec<ValueId>>>,
+}
+
+impl<'a> FnRefUses<'a> {
+    fn build(func: &'a Func) -> Self {
+        let mut val_uses: Vec<Vec<FieldRefUse<'a>>> = vec![Vec::new(); func.values.len()];
+        let mut cell_safe_loads: Vec<Option<Vec<ValueId>>> =
+            vec![Some(Vec::new()); func.cells.len()];
+        let push_edge =
+            |val_uses: &mut [Vec<FieldRefUse<'a>>], target_id: RBlockId, args: &[ValueId]| {
+                let target = &func.blocks[target_id];
+                for (idx, arg) in args.iter().enumerate() {
+                    if let Some(&param) = target.params.get(idx) {
+                        val_uses[arg.0 as usize].push(FieldRefUse::EdgeArg(param));
+                    } else {
+                        val_uses[arg.0 as usize].push(FieldRefUse::Escape);
+                    }
+                }
+            };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                op.kind.for_each_use(|v| {
+                    val_uses[v.0 as usize].push(FieldRefUse::Op(op));
+                });
+                match &op.kind {
+                    OpKind::CellLoad(c) => {
+                        if let Some(loads) = cell_safe_loads[c.0 as usize].as_mut() {
+                            if let Some(r) = op.result {
+                                loads.push(r);
+                            }
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        cell_safe_loads[c.0 as usize] = None;
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue,
+                        ..
+                    } if !matches!(glue, DropGlue::None) => {
+                        cell_safe_loads[c.0 as usize] = None;
+                    }
+                    _ => {}
+                }
+            }
+            match &block.term {
+                RTerm::Goto(target) => push_edge(&mut val_uses, target.block, &target.args),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    val_uses[scrut.0 as usize].push(FieldRefUse::Escape);
+                    for case in cases {
+                        push_edge(&mut val_uses, case.target.block, &case.target.args);
+                    }
+                    push_edge(&mut val_uses, default.block, &default.args);
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    // `op` is already visited via `block.all_ops()` above.
+                    push_edge(&mut val_uses, normal.block, &normal.args);
+                    push_edge(&mut val_uses, unwind.block, &unwind.args);
+                }
+                RTerm::Return(Some(v)) => {
+                    val_uses[v.0 as usize].push(FieldRefUse::Return);
+                }
+                RTerm::Throw(Some(v)) => {
+                    val_uses[v.0 as usize].push(FieldRefUse::Escape);
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+            }
+        }
+        Self {
+            val_uses,
+            cell_safe_loads,
+        }
+    }
+}
+
+fn is_direct_field_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Reference { pointee, .. }) if is_direct_slot_pointee(table, *pointee)
+    )
+}
+
+fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
+    path.iter()
+        .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
+}
+
+/// Returns `true` iff `seed` (a reference to a direct non-ZST field slot `{ $b: c, $o: "f" }`) is
+/// proven NEVER to reach a ref-to-raw cast, pointer-identity/ordering check, escape into an
+/// aggregate/heap/address-taken cell, or an unsafe/unknown/indirect/virtual/foreign/host callee.
+///
+/// Fails closed on every unrecognized operation, non-`Ordinary` call semantic, or unanalyzed callee.
+fn field_ref_stays_safe(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+    safe_params: Option<&SafeFieldRefParams>,
+    allow_return: bool,
+) -> bool {
+    let mut seen_vals: HashSet<ValueId> = HashSet::new();
+    let mut seen_cells: HashSet<CellId> = HashSet::new();
+    let mut queue = vec![seed];
+    while let Some(v) = queue.pop() {
+        if !seen_vals.insert(v) {
+            continue;
+        }
+        let Some(v_uses) = uses.val_uses.get(v.0 as usize) else {
+            return false;
+        };
+        for &use_site in v_uses {
+            match use_site {
+                FieldRefUse::EdgeArg(param) => queue.push(param),
+                FieldRefUse::Return => {
+                    if !allow_return {
+                        return false;
+                    }
+                }
+                FieldRefUse::Escape => return false,
+                FieldRefUse::Op(op) => match &op.kind {
+                    OpKind::Copy(u) | OpKind::Move(u) if *u == v => {
+                        if let Some(r) = op.result {
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Deref(ptr) if *ptr == v => {
+                        // Reading the direct field value `v.$b[v.$o]` never touches `_boxes` or
+                        // retains the field-slot object `{ $b: c, $o: "f" }`.
+                    }
+                    OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {
+                        // Storing a direct value into `v.$b[v.$o]` never touches `_boxes`.
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::CellStore { cell, v: val } if *val == v => {
+                        let Some(Some(loads)) = uses.cell_safe_loads.get(cell.0 as usize) else {
+                            return false;
+                        };
+                        if seen_cells.insert(*cell) {
+                            queue.extend(loads.iter().copied());
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(rv),
+                        path,
+                        ..
+                    } if *rv == v
+                        && path.first() == Some(&Proj::Deref)
+                        && !path_uses_value(path, v) =>
+                    {
+                        if path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                            // First `Deref` loads the inner pointer stored in the field; the
+                            // subsequent `Deref` borrows the inner target, not this field slot.
+                        } else if let Some(r) = op.result {
+                            // Reborrow (`&*r`, `&mut *r`, or transparent projection `&(*r).0`).
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: u,
+                        ..
+                    } if *u == v => {
+                        if let Some(r) = op.result {
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: u,
+                        from,
+                        to,
+                    } if *u == v
+                        && !value::is_raw(table, *to)
+                        && !target_is_dynamic(table, *to)
+                        && matches!(
+                            (
+                                value::pointee_of(table, *from),
+                                value::pointee_of(table, *to),
+                            ),
+                            (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
+                        ) =>
+                    {
+                        // Safe `&mut F -> &F` mutability coercion preserving the same pointee.
+                        if let Some(r) = op.result {
+                            queue.push(r);
+                        }
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Ordinary,
+                        args,
+                        ..
+                    } => {
+                        let Some(params) = safe_params else {
+                            return false;
+                        };
+                        let Some(callee_str) = interns.str(*link_name) else {
+                            return false;
+                        };
+                        let no_ret_mask =
+                            params.no_raw_no_ret.get(callee_str).copied().unwrap_or(0);
+                        let may_ret_mask =
+                            params.no_raw_may_ret.get(callee_str).copied().unwrap_or(0);
+                        let mut flows_to_ret = false;
+                        for (arg_idx, arg) in args.iter().enumerate() {
+                            if *arg != v {
+                                continue;
+                            }
+                            if arg_idx >= 64 {
+                                return false;
+                            }
+                            let bit = 1u64 << arg_idx;
+                            if (no_ret_mask & bit) != 0 {
+                                // Callee neither casts to raw nor escapes nor returns the param.
+                            } else if (may_ret_mask & bit) != 0 {
+                                flows_to_ret = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        if flows_to_ret {
+                            if let Some(r) = op.result {
+                                queue.push(r);
+                            }
+                        }
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    }
+    true
+}
+
+/// Computes the whole-program inter-procedural [`SafeFieldRefParams`] summary across all reachable
+/// JIR functions via a monotone greatest fixpoint (analogous to
+/// `array_identity::compute_identity_free_array_params`).
+pub(super) fn compute_safe_field_ref_params(
+    jir_items: &[(&JsName, &LinkItem, &Func, &Interns)],
+) -> SafeFieldRefParams {
+    let candidates: Vec<(&JsName, &Func, &Interns, u64)> = jir_items
+        .iter()
+        .filter_map(|&(name, item, func, interns)| {
+            if item.kind != ItemKind::Fn {
+                return None;
+            }
+            // Conservatively exclude body-tagged StandardOperation hooks whose runtime lowering
+            // may intercept the call site instead of executing the JIR body.
+            if matches!(
+                item.jir.body().and_then(|b| b.semantic()),
+                Some(BodySemantic::Standard(_))
+            ) {
+                return None;
+            }
+            let table = &interns.types;
+            let mut init_mask = 0u64;
+            for (i, &param) in func.params().iter().take(64).enumerate() {
+                if func
+                    .ty(param)
+                    .is_some_and(|ty| is_direct_field_ref_ty(table, ty))
+                {
+                    init_mask |= 1u64 << i;
+                }
+            }
+            (init_mask != 0).then_some((name, func, interns, init_mask))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return SafeFieldRefParams::default();
+    }
+
+    let built: Vec<(&JsName, &Func, &Interns, u64, FnRefUses<'_>)> =
+        crate::par::map(&candidates, |&(name, func, interns, init_mask)| {
+            (name, func, interns, init_mask, FnRefUses::build(func))
+        });
+
+    let mut summary = SafeFieldRefParams::default();
+    let mut fns: Vec<(&JsName, &Func, &Interns, FnRefUses<'_>)> = Vec::with_capacity(built.len());
+    for (name, func, interns, init_mask, uses) in built {
+        summary.no_raw_no_ret.insert(name.clone(), init_mask);
+        summary.no_raw_may_ret.insert(name.clone(), init_mask);
+        fns.push((name, func, interns, uses));
+    }
+
+    loop {
+        let updates: Vec<(usize, u64, u64)> = {
+            let summary_ref = &summary;
+            let n_chunks = (crate::par::num_threads() * 4).clamp(1, fns.len().max(1));
+            let chunk_size = fns.len().div_ceil(n_chunks);
+            let chunks: Vec<std::ops::Range<usize>> = (0..fns.len())
+                .step_by(chunk_size)
+                .map(|start| start..(start + chunk_size).min(fns.len()))
+                .collect();
+            let fns_ref = &fns;
+            crate::par::map(&chunks, |range| {
+                let mut local = Vec::new();
+                for idx in range.clone() {
+                    let (name, func, interns, uses) = &fns_ref[idx];
+                    let cur_no_ret = summary_ref.no_raw_no_ret.get(*name).copied().unwrap_or(0);
+                    let cur_may_ret = summary_ref.no_raw_may_ret.get(*name).copied().unwrap_or(0);
+                    if cur_no_ret == 0 && cur_may_ret == 0 {
+                        continue;
+                    }
+                    let mut next_no_ret = cur_no_ret;
+                    let mut next_may_ret = cur_may_ret;
+                    let n_params = func.params().len().min(64);
+                    for i in 0..n_params {
+                        let bit = 1u64 << i;
+                        if (cur_may_ret & bit) != 0
+                            && !field_ref_stays_safe(
+                                uses,
+                                &interns.types,
+                                interns,
+                                func.params()[i],
+                                Some(summary_ref),
+                                true,
+                            )
+                        {
+                            next_may_ret &= !bit;
+                            next_no_ret &= !bit;
+                        } else if (cur_no_ret & bit) != 0
+                            && !field_ref_stays_safe(
+                                uses,
+                                &interns.types,
+                                interns,
+                                func.params()[i],
+                                Some(summary_ref),
+                                false,
+                            )
+                        {
+                            next_no_ret &= !bit;
+                        }
+                    }
+                    if next_no_ret != cur_no_ret || next_may_ret != cur_may_ret {
+                        local.push((idx, next_no_ret, next_may_ret));
+                    }
+                }
+                local
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        if updates.is_empty() {
+            break;
+        }
+        for (idx, next_no_ret, next_may_ret) in updates {
+            let name = fns[idx].0;
+            summary.no_raw_no_ret.insert(name.clone(), next_no_ret);
+            summary.no_raw_may_ret.insert(name.clone(), next_may_ret);
+        }
+    }
+
+    summary.no_raw_no_ret.retain(|_, mask| *mask != 0);
+    summary.no_raw_may_ret.retain(|_, mask| *mask != 0);
+    summary
 }
 
 #[derive(Default)]
@@ -1427,7 +1853,7 @@ pub(super) fn scan_func_for_boxes(
     is_drop_glue: bool,
     acc: &mut BoxScanAcc,
 ) {
-    scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, acc);
+    scan_func_for_boxes_with_tails(func, table, interns, is_drop_glue, None, None, acc);
 }
 
 #[allow(
@@ -1440,10 +1866,12 @@ pub(super) fn scan_func_for_boxes_with_tails(
     interns: &Interns,
     is_drop_glue: bool,
     tail_ptrs: Option<&HashMap<TypeId, TypeId>>,
+    safe_field_ref_params: Option<&SafeFieldRefParams>,
     acc: &mut BoxScanAcc,
 ) {
     let direct_copy_casts = direct_ref_copy_one_casts(func, table, interns);
     let zst_erasure = direct_ref_zst_erasure_casts(func, table);
+    let mut ref_uses: Option<FnRefUses<'_>> = None;
     let mut val_defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
     for block in &func.blocks {
         for op in block.all_ops() {
@@ -1715,6 +2143,9 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                             let tk = field_slot_key_of(table, tp);
                                             if fk != tk {
                                                 acc.slot_ptr_edges.insert((fk, tk));
+                                                if *kind == CastKind::Transmute && from_is_ref {
+                                                    acc.ref_to_raw_slot_ptrs.insert(fk);
+                                                }
                                             }
                                         } else if *kind == CastKind::Transmute {
                                             acc.observed_slot_ptrs.insert(fk);
@@ -1834,13 +2265,28 @@ pub(super) fn scan_func_for_boxes_with_tails(
                                 .or_default()
                                 .record(table, parent_ty);
                         }
-                        let _ = record_field_slot_containers(
-                            func,
-                            table,
-                            root,
-                            path,
-                            &mut acc.field_slot_containers,
-                        );
+                        if let Some(res) = op.result {
+                            if let Some((fkey, containers)) =
+                                field_slot_containers_of(func, table, root, path)
+                            {
+                                let uses = ref_uses.get_or_insert_with(|| FnRefUses::build(func));
+                                if !field_ref_stays_safe(
+                                    uses,
+                                    table,
+                                    interns,
+                                    res,
+                                    safe_field_ref_params,
+                                    false,
+                                ) {
+                                    insert_field_slot_containers(
+                                        table,
+                                        fkey,
+                                        containers,
+                                        &mut acc.field_slot_containers,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 OpKind::RawView { root, path, .. } => {

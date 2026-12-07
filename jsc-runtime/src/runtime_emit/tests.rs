@@ -1,0 +1,1882 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mires_jsast::artifact::{
+    Artifact, ArtifactKind, ArtifactManifest, Entry, EntryRole, RuntimeRequirement,
+    VerifiedManifest, ARTIFACT_SCHEMA,
+};
+use rcgjs_object::item::FORMAT_VERSION;
+use rcgjs_object::jir::JIR_SCHEMA;
+use rcgjs_object::jslex::TokenKind;
+
+use crate::runtime_shim;
+
+use super::bundle::{
+    collect_reassigned_rt_bindings, emit_full_shim_from, emit_minimal_shim_from, rewrite_rt_refs,
+    try_arrow_to_function,
+};
+use super::elide::{
+    find_put_boxes_block, prune_elided_branches, strip_put_boxes_block, ELIDED_SPECIALIZATIONS,
+};
+use super::mangle::{
+    collect_mangle_tokens, mangle_shim_function_locals, mangle_shim_top_level, MangleScope,
+};
+use super::*;
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "jsc-link-runtime-emit-{tag}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn script_mode_emits_transitive_closure_in_declaration_order() {
+    let out = emit_minimal_shim(
+        &set(&["js_catch_unwind", "js_panic_error"]),
+        RuntimeFormat::Script,
+    )
+    .expect("emit script");
+    assert!(out.starts_with(
+        "// The subset of runtime/shim.js this program reaches. Generated; do not edit.\n\
+         globalThis.__rt = globalThis.__rt || {};\n"
+    ));
+    assert!(out.ends_with('\n'));
+    // js_catch_unwind transitively pulls is_abort -> _abort_errors; js_panic_error does not
+    // pull abort_error (so panics are caught while compiler aborts propagate).
+    let pos_abort_errors = out
+        .find("globalThis.__rt._abort_errors =")
+        .expect("_abort_errors");
+    let pos_is_abort = out.find("globalThis.__rt.is_abort =").expect("is_abort");
+    let pos_panic = out
+        .find("globalThis.__rt.js_panic_error =")
+        .expect("js_panic_error");
+    let pos_catch = out
+        .find("globalThis.__rt.js_catch_unwind =")
+        .expect("js_catch_unwind");
+    assert!(pos_abort_errors < pos_is_abort);
+    assert!(pos_is_abort < pos_panic);
+    assert!(pos_panic < pos_catch);
+    assert!(!out.contains("globalThis.__rt.abort_error ="));
+    assert!(!out.contains("globalThis.__rt.js_abort ="));
+}
+
+#[test]
+fn esm_module_mode_applies_lexical_transform_and_elisions() {
+    let out = emit_minimal_shim(
+        &set(&["_put", "tail_slice", "slice_from_parts"]),
+        RuntimeFormat::EsmModule,
+    )
+    .expect("emit esm");
+    // No global mutation of __rt.
+    assert!(!out.contains("globalThis.__rt."));
+    // Dead-feature elisions kick in when triggers (box/retype_rc/_bv_enable/_element_view/_register) are absent.
+    assert!(out.contains("const $rt__boxes = null;"), "{out}");
+    assert!(out.contains("const $rt__bv = null;"), "{out}");
+    assert!(out.contains("const $rt__element_view_of = null;"), "{out}");
+    assert!(!out.contains("$rt__flatten_view"), "{out}");
+    assert!(out.contains("const $rt__blocks = null;"), "{out}");
+    assert!(
+        out.contains("function $rt__blk_get() { return undefined; }"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "function $rt_tail_slice(record, key, len) { return { $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len }; }"
+        ),
+        "{out}"
+    );
+    // `_put`'s `_boxes.set` branch was stripped.
+    assert!(!out.contains("$rt__boxes.set("), "{out}");
+    // Repeated `new Error("rustc_codegen_js: ...)` sites factored into `$rt_err`.
+    assert!(
+        out.contains("function $rt_err(m) { return new Error(\"rustc_codegen_js: \" + m); }"),
+        "{out}"
+    );
+    assert!(out.contains("$rt_err("), "{out}");
+    assert!(out.contains("export {\n"), "{out}");
+    assert!(out.contains("  $rt_tail_slice as tail_slice,\n"), "{out}");
+    assert!(
+        out.contains("  $rt_slice_from_parts as slice_from_parts,\n"),
+        "{out}"
+    );
+
+    // Empty ESM module emits `export {};`.
+    let empty = emit_minimal_shim(&BTreeSet::new(), RuntimeFormat::EsmModule).expect("empty esm");
+    assert!(empty.ends_with("export {};\n"), "{empty}");
+}
+
+#[test]
+fn esm_module_mode_keeps_features_when_triggers_are_reachable() {
+    let out = emit_minimal_shim(
+        &set(&[
+            "box",
+            "_bv_enable",
+            "_element_view",
+            "_register",
+            "retype_rc",
+            "_put",
+        ]),
+        RuntimeFormat::EsmModule,
+    )
+    .expect("emit full-featured esm");
+    assert!(!out.contains("const $rt__boxes = null;"));
+    assert!(!out.contains("const $rt__bv = null;"));
+    assert!(!out.contains("const $rt__element_view_of = null;"));
+    assert!(!out.contains("const $rt__blocks = null;"));
+    assert!(!out.contains("function $rt__blk_get() { return undefined; }"));
+    assert!(out.contains("$rt__boxes.set("));
+}
+
+#[test]
+fn inline_prelude_binds_only_direct_members_and_empty_is_empty() {
+    let empty =
+        emit_minimal_shim(&BTreeSet::new(), RuntimeFormat::InlinePrelude).expect("empty inline");
+    assert!(empty.is_empty());
+
+    let out = emit_minimal_shim(
+        &set(&["js_catch_unwind", "js_now_ms"]),
+        RuntimeFormat::InlinePrelude,
+    )
+    .expect("inline prelude");
+    assert!(out.ends_with('\n'));
+    assert!(!out.contains("export "));
+    assert!(!out.contains("globalThis.__rt."));
+    // Transitive dependencies exist lexically as `$rt_*`...
+    assert!(out.contains("function $rt__abort_errors()"), "{out}");
+    assert!(out.contains("function $rt_is_abort(error)"), "{out}");
+    assert!(out.contains("$rt_is_abort(e)"), "{out}");
+    // ...while `const __rt` binds ONLY the directly requested members.
+    let last_line = out.lines().last().expect("const __rt line");
+    assert_eq!(
+        last_line,
+        "const __rt = { js_now_ms: $rt_js_now_ms, js_catch_unwind: $rt_js_catch_unwind };"
+    );
+}
+
+#[test]
+fn rewrite_rt_refs_skips_strings_comments_and_non_boundaries() {
+    let input = r#"
+const a = "__rt.in_double";
+const b = 'globalThis.__rt.in_single';
+const c = "escaped \" __rt.still_double \" end";
+const d = 'escaped \' globalThis.__rt.still_single \' end';
+// __rt.in_line_comment globalThis.__rt.also_line
+/* __rt.in_block_comment
+   globalThis.__rt.also_block */
+const tpl = `__rt.in_tpl ${__rt.in_tpl_expr} globalThis.__rt.also_tpl`;
+const re = /__rt.in_regex/;
+const e = foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3 + obj?.__rt.nope4;
+const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3), [...__rt.yes4]);
+"#;
+    let rewritten = rewrite_rt_refs(input);
+    assert!(rewritten.contains("\"__rt.in_double\""));
+    assert!(rewritten.contains("'globalThis.__rt.in_single'"));
+    assert!(rewritten.contains("\"escaped \\\" __rt.still_double \\\" end\""));
+    assert!(rewritten.contains("'escaped \\' globalThis.__rt.still_single \\' end'"));
+    assert!(rewritten.contains("// __rt.in_line_comment globalThis.__rt.also_line"));
+    assert!(rewritten.contains("/* __rt.in_block_comment\n   globalThis.__rt.also_block */"));
+    assert!(
+        rewritten.contains("`__rt.in_tpl ${$rt_in_tpl_expr} globalThis.__rt.also_tpl`"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("const re = /__rt.in_regex/;"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains(
+            "foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3 + obj?.__rt.nope4"
+        ),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("const f = $rt_yes1($rt_yes2, ($rt_yes3), [...$rt_yes4]);"),
+        "{rewritten}"
+    );
+}
+
+#[test]
+fn missing_member_reports_clear_error() {
+    let err = emit_minimal_shim(
+        &set(&["no_such_helper", "js_log_i32"]),
+        RuntimeFormat::EsmModule,
+    )
+    .expect_err("must fail");
+    assert!(err.contains("no_such_helper"), "{err}");
+}
+
+#[test]
+fn emit_full_shim_includes_new_std_helpers() {
+    let script = emit_full_shim(false);
+    let esm = emit_full_shim(true);
+    for helper in [
+        "js_eprint_str",
+        "js_panic_error",
+        "js_throw_error",
+        "js_now_ms",
+        "js_epoch_ms",
+        "js_catch_unwind",
+    ] {
+        assert!(
+            script.contains(&format!("globalThis.__rt.{helper} =")),
+            "missing {helper} in script full shim"
+        );
+        assert!(
+            esm.contains(&format!("  $rt_{helper} as {helper},")),
+            "missing {helper} export in ESM full shim"
+        );
+    }
+}
+
+#[test]
+fn emit_runtime_from_manifest_round_trips_and_verifies() {
+    for (module, full) in [(true, false), (false, false), (true, true)] {
+        let dir = temp_dir(if module { "esm" } else { "script" });
+        let program_name = "prog.js";
+        let program_js = if module {
+            "import * as __rt from \"./shim.js\";\nexport function main() { __rt.js_catch_unwind(() => __rt.js_panic_error(\"boom\"), 0); }\n"
+        } else {
+            "function main() { __rt.js_catch_unwind(() => __rt.js_panic_error(\"boom\"), 0); }\n"
+        };
+        fs::write(dir.join(program_name), program_js.as_bytes()).expect("write program");
+
+        let direct = set(&["js_catch_unwind", "js_panic_error"]);
+        let closure = runtime_shim::helper_closure(&direct);
+        let mut program_artifact = Artifact::new(ArtifactKind::Program, program_js.as_bytes());
+        program_artifact.items.insert("export:main".to_owned());
+        program_artifact.exports.insert("main".to_owned());
+        if module {
+            program_artifact
+                .imports
+                .insert("./shim.js".to_owned(), None);
+        }
+        program_artifact.runtime = Some(RuntimeRequirement {
+            module: module.then(|| "./shim.js".to_owned()),
+            source_sha256: runtime_shim::runtime_source_sha256(),
+            direct,
+            closure,
+            external: BTreeSet::new(),
+            artifact: None,
+        });
+
+        let manifest = ArtifactManifest {
+            schema: ARTIFACT_SCHEMA,
+            object_format: FORMAT_VERSION,
+            jir_schema: JIR_SCHEMA,
+            semantic_policy: "faithful".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::from([(
+                "program".to_owned(),
+                Entry {
+                    role: EntryRole::Main,
+                    program: program_name.to_owned(),
+                    roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
+                },
+            )]),
+            artifacts: BTreeMap::from([(program_name.to_owned(), program_artifact)]),
+        };
+        let manifest_path = dir.join("prog.js.artifacts.json");
+        manifest.write(&manifest_path).expect("write manifest");
+
+        let out_path = dir.join("shim.js");
+        emit_runtime_from_manifest(&manifest_path, &out_path, module, full)
+            .expect("emit_runtime_from_manifest");
+
+        let reloaded = VerifiedManifest::read_and_verify(&manifest_path, &dir)
+            .expect("read and verify updated manifest");
+
+        let prog = &reloaded.manifest().artifacts[program_name];
+        let rt = prog.runtime.as_ref().expect("program runtime requirement");
+        assert_eq!(rt.artifact.as_deref(), Some("shim.js"));
+        if module {
+            assert_eq!(
+                prog.imports.get("./shim.js").and_then(Option::as_deref),
+                Some("shim.js")
+            );
+        }
+        let rt_artifact = &reloaded.manifest().artifacts["shim.js"];
+        assert_eq!(rt_artifact.kind, ArtifactKind::Runtime);
+        if module {
+            assert!(rt_artifact.exports.contains("js_catch_unwind"));
+            assert!(rt_artifact.exports.contains("js_panic_error"));
+            assert!(rt_artifact.exports.contains("is_abort"));
+            assert!(rt_artifact.exports.contains("_abort_errors"));
+            if full {
+                assert!(rt_artifact.exports.contains("js_now_ms"));
+            } else {
+                assert!(!rt_artifact.exports.contains("js_now_ms"));
+            }
+        } else {
+            assert!(rt_artifact.exports.is_empty());
+        }
+
+        // Mismatched module mode must fail cleanly.
+        let mismatch = emit_runtime_from_manifest(&manifest_path, &out_path, !module, false);
+        assert!(mismatch.is_err(), "module mode mismatch must fail");
+
+        // Output colliding with the program artifact or escaping the package must fail cleanly.
+        let collision =
+            emit_runtime_from_manifest(&manifest_path, &dir.join(program_name), module, false);
+        assert!(collision
+            .expect_err("collision must fail")
+            .contains("collides with a compiler artifact"));
+        let outside = emit_runtime_from_manifest(
+            &manifest_path,
+            &dir.parent().expect("temp parent").join("outside-shim.js"),
+            module,
+            false,
+        );
+        assert!(outside
+            .expect_err("escape must fail")
+            .contains("inside the artifact package"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn minify_shim_js_preserves_strings_templates_regexes_and_asi() {
+    let src = r#"
+// Header comment that should vanish.
+const re = /^[1-9]\d*$/;
+/* multi-line
+   block comment */
+function demo(x, y) {
+  const s = "a // not a comment /* nope */";
+  const t = `nested ${`inner ${x + +y}`} end`;
+  return re.test(s) ? x - -y : t.replace(/\//g, "_");
+}
+const a = 1
+const b = 2
+export { demo as demo, a as a, b as b, };
+"#;
+    let min = minify_shim_js(src);
+    assert!(!min.contains("Header comment"), "{min}");
+    assert!(!min.contains("block comment"), "{min}");
+    assert!(min.contains("\"a // not a comment /* nope */\""), "{min}");
+    assert!(min.contains("`nested ${`inner ${x+ +y}`} end`"), "{min}");
+    assert!(min.contains("/^[1-9]\\d*$/"), "{min}");
+    assert!(min.contains(".replace(/\\//g,\"_\")"), "{min}");
+    assert!(min.contains("x- -y"), "{min}");
+    assert!(min.contains("const a=1\nconst b=2"), "{min}");
+    assert!(
+        min.contains("export{demo as demo,a as a,b as b,};"),
+        "{min}"
+    );
+}
+
+#[test]
+fn minified_full_shim_parses_and_exports_match_unminified_in_node() {
+    let dir = temp_dir("minified-full");
+    let full_esm = emit_full_shim_from(runtime_shim::shim(), true, false);
+    let min_esm = emit_full_shim_from(runtime_shim::shim(), true, true);
+    let min_script = emit_full_shim_from(runtime_shim::shim(), false, true);
+
+    assert!(
+        min_esm.source.len() * 100 < full_esm.source.len() * 62,
+        "expected minified+mangled ESM shim to shrink by >38%: raw={} min={}",
+        full_esm.source.len(),
+        min_esm.source.len()
+    );
+    assert!(
+        !min_esm.source.contains("$rt__element_view_of"),
+        "internal $rt_* identifiers should be mangled in release ESM shim"
+    );
+    assert!(
+        !min_esm.source.contains("_bstr_sub_propagate"),
+        "internal _* top-level helper names should be mangled in release ESM shim"
+    );
+    assert_eq!(min_esm.names, full_esm.names);
+
+    let full_path = dir.join("full.mjs");
+    let min_path = dir.join("min.mjs");
+    let script_path = dir.join("min.js");
+    fs::write(&full_path, &full_esm.source).expect("write full.mjs");
+    fs::write(&min_path, &min_esm.source).expect("write min.mjs");
+    fs::write(&script_path, &min_script.source).expect("write min.js");
+
+    let check = format!(
+        "import * as full from {full:?};\n\
+         import * as min from {min:?};\n\
+         const fk = Object.keys(full).sort();\n\
+         const mk = Object.keys(min).sort();\n\
+         if (JSON.stringify(fk) !== JSON.stringify(mk)) throw new Error('export mismatch');\n\
+         let caught = null;\n\
+         try {{ min.js_panic_error('boom'); }} catch (e) {{ caught = e; }}\n\
+         if (!caught || !String(caught.message).includes('boom')) throw new Error('panic helper failed');\n",
+        full = format!("file://{}", full_path.display()),
+        min = format!("file://{}", min_path.display()),
+    );
+    let check_path = dir.join("check.mjs");
+    fs::write(&check_path, check).expect("write check.mjs");
+
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node for ESM shim check");
+    assert!(
+        status.success(),
+        "minified ESM shim failed node import check"
+    );
+
+    let script_status = std::process::Command::new("node")
+        .arg("--check")
+        .arg(&script_path)
+        .status()
+        .expect("spawn node --check for script shim");
+    assert!(
+        script_status.success(),
+        "minified script shim failed node --check"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emit_runtime_from_manifest_minified_round_trips_and_verifies() {
+    let dir = temp_dir("manifest-min");
+    let program_name = "prog.mjs";
+    let program_js = "import * as __rt from \"./shim.mjs\";\nexport function main() { return __rt.bstr_bytes(\"hi\"); }\n";
+    fs::write(dir.join(program_name), program_js.as_bytes()).expect("write prog.mjs");
+
+    let direct = set(&["bstr_bytes"]);
+    let closure = runtime_shim::helper_closure(&direct);
+    let mut program_artifact = Artifact::new(ArtifactKind::Program, program_js.as_bytes());
+    program_artifact.items.insert("export:main".to_owned());
+    program_artifact.exports.insert("main".to_owned());
+    program_artifact
+        .imports
+        .insert("./shim.mjs".to_owned(), None);
+    program_artifact.runtime = Some(RuntimeRequirement {
+        module: Some("./shim.mjs".to_owned()),
+        source_sha256: runtime_shim::runtime_source_sha256(),
+        direct,
+        closure,
+        external: BTreeSet::new(),
+        artifact: None,
+    });
+    let manifest = ArtifactManifest {
+        schema: ARTIFACT_SCHEMA,
+        object_format: FORMAT_VERSION,
+        jir_schema: JIR_SCHEMA,
+        semantic_policy: "faithful".to_owned(),
+        syntax_ceiling: "latest".to_owned(),
+        entries: BTreeMap::from([(
+            "program".to_owned(),
+            Entry {
+                role: EntryRole::Main,
+                program: program_name.to_owned(),
+                roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
+            },
+        )]),
+        artifacts: BTreeMap::from([(program_name.to_owned(), program_artifact)]),
+    };
+    let manifest_path = dir.join("prog.mjs.artifacts.json");
+    manifest.write(&manifest_path).expect("write manifest");
+
+    let out_path = dir.join("shim.mjs");
+    emit_runtime_from_manifest_with_options(
+        &manifest_path,
+        &out_path,
+        EmitRuntimeOptions {
+            module: true,
+            full: false,
+            minify: true,
+        },
+    )
+    .expect("emit minified runtime from manifest");
+
+    let minified_text = fs::read_to_string(&out_path).expect("read shim.mjs");
+    let unminified_text =
+        emit_minimal_shim(&set(&["bstr_bytes"]), RuntimeFormat::EsmModule).unwrap();
+    assert!(
+        minified_text.len() < unminified_text.len(),
+        "expected minified manifest shim to be smaller than unminified"
+    );
+    assert!(!minified_text.contains("// The subset of runtime/shim.js"));
+
+    VerifiedManifest::read_and_verify(&manifest_path, &dir)
+        .expect("verify manifest with minified shim");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mangled_inline_prelude_and_esm_helpers_execute_in_node() {
+    let dir = temp_dir("mangled-exec");
+    let direct = set(&[
+        "alloc",
+        "dealloc",
+        "bstr_in",
+        "bstr_out",
+        "bstr_bytes",
+        "box",
+    ]);
+    let inline = emit_minimal_shim_with_minify(&direct, RuntimeFormat::InlinePrelude, true)
+        .expect("emit minified inline prelude");
+    assert!(
+        !inline.contains("$rt_alloc"),
+        "expected InlinePrelude internal $rt_* bindings to be mangled: {inline}"
+    );
+    assert!(
+        inline.contains("const __rt={"),
+        "expected InlinePrelude __rt binding object: {inline}"
+    );
+
+    let check_inline = format!(
+        "{inline}\n\
+         const bs = __rt.bstr_in('héllo mires 🌍');\n\
+         const roundtrip = __rt.bstr_out(bs);\n\
+         if (roundtrip !== 'héllo mires 🌍') throw new Error('bstr roundtrip failed: ' + roundtrip);\n\
+         const bytes = __rt.bstr_bytes(bs);\n\
+         if (bytes.$l !== 17) throw new Error('bstr_bytes len failed: ' + bytes.$l);\n\
+         const ptr = __rt.alloc(16, 4);\n\
+         __rt.dealloc(ptr, 16, 4);\n\
+         const obj = {{ x: 42 }};\n\
+         const b = __rt.box(obj);\n\
+         if (b.$b[b.$o] !== obj) throw new Error('box failed');\n"
+    );
+    let inline_path = dir.join("inline.mjs");
+    fs::write(&inline_path, check_inline).expect("write inline.mjs");
+
+    let status = std::process::Command::new("node")
+        .arg(&inline_path)
+        .status()
+        .expect("spawn node for inline prelude check");
+    assert!(status.success(), "mangled inline prelude failed in node");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nv_box_track_slot_without_box_keeps_boxes_sound_in_node() {
+    let dir = temp_dir("nv-boxes-sound");
+    let direct = set(&["nv_box_track_slot", "_put_tracked"]);
+    for minify in [false, true] {
+        let shim = emit_minimal_shim_with_minify(&direct, RuntimeFormat::EsmModule, minify)
+            .expect("emit nv_box_track_slot shim");
+        assert!(
+            !shim.contains("const $rt__boxes = null;"),
+            "nv_box_track_slot must not elide _boxes to null (minify={minify})"
+        );
+        let shim_path = dir.join(format!("shim_{minify}.mjs"));
+        fs::write(&shim_path, &shim).expect("write shim");
+        let check_path = dir.join(format!("check_{minify}.mjs"));
+        fs::write(
+            &check_path,
+            format!(
+                "import * as __rt from {url:?};\n\
+                 const buf = [null];\n\
+                 const obj = {{ v: 7 }};\n\
+                 __rt.nv_box_track_slot(buf, 0, obj);\n\
+                 if (buf[0] !== obj) throw new Error('slot write failed');\n\
+                 __rt._put_tracked(buf, 0, {{ v: 9 }});\n\
+                 if (buf[0].v !== 9) throw new Error('_put_tracked failed');\n",
+                url = format!("file://{}", shim_path.display()),
+            ),
+        )
+        .expect("write check");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(
+            status.success(),
+            "nv_box_track_slot failed in node (minify={minify})"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn minified_minimal_shim_prunes_dead_feature_branches_and_unreachable_tables() {
+    let dir = temp_dir("prune-dead-features");
+    let direct = set(&["ptr_eq", "copy", "unwindow"]);
+    let unmin = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &direct,
+        RuntimeFormat::EsmModule,
+        false,
+    )
+    .expect("emit unminified shim");
+    let emitted = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &direct,
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit pruned minimal shim");
+
+    // Dead feature tables whose writers are absent must be pruned from exports.
+    for dead in [
+        "_chunk_view_of",
+        "_field_view_of",
+        "_fm_of",
+        "_live_addrs",
+        "_offset0_of",
+        "_pod_elem_view_of",
+        "_pod_unbyte_of",
+        "_pod_unelem_of",
+        "_pod_view_of",
+        "_sign_view_of",
+        "_split_of",
+        "_split_init",
+        "_unbyte_elem_of",
+        "_unelem_elem_of",
+        "_blocks",
+    ] {
+        assert!(
+            !emitted.names.iter().any(|n| n == dead),
+            "expected dead feature helper `{dead}` to be pruned from minified shim exports: {:?}",
+            emitted.names
+        );
+    }
+    assert!(
+        emitted.source.len() < unmin.source.len() / 2,
+        "expected pruned+minified shim to shrink by >50%: unmin={} min={}",
+        unmin.source.len(),
+        emitted.source.len()
+    );
+
+    // Verify the pruned shim parses and executes ptr_eq / copy / unwindow cleanly in Node.
+    let shim_path = dir.join("pruned.mjs");
+    fs::write(&shim_path, &emitted.source).expect("write pruned.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as __rt from {url:?};\n\
+             const arr = [1, 2, 3, 4];\n\
+             const p0 = {{ $b: arr, $o: 0 }};\n\
+             const p2 = {{ $b: arr, $o: 2 }};\n\
+             if (!__rt.ptr_eq(p0, {{ $b: arr, $o: 0 }})) throw new Error('ptr_eq eq failed');\n\
+             if (__rt.ptr_eq(p0, p2)) throw new Error('ptr_eq neq failed');\n\
+             __rt.copy(p2, p0, 2);\n\
+             if (arr[2] !== 1 || arr[3] !== 2) throw new Error('copy failed: ' + arr);\n",
+            url = format!("file://{}", shim_path.display()),
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "pruned minimal shim failed in node");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_str_memo() {
+    let dir = temp_dir("pruned_lexical_owner");
+    let direct = set(&["str_bytes", "bytes_str", "ptr_eq"]);
+    let emitted = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &direct,
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit pruned inline prelude");
+    assert!(
+        emitted.names.iter().any(|n| n == "_str_memo_clear"),
+        "pruning must retain `_str_memo_clear` (owner of `_arm_str_memo`): {:?}",
+        emitted.names
+    );
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "{}\n\
+             const rec = __rt.str_bytes('hello world');\n\
+             if (rec.$l !== 11) throw new Error('bad len: ' + rec.$l);\n\
+             const back = __rt.bytes_str(rec.$b, 0, rec.$l);\n\
+             if (back !== 'hello world') throw new Error('bad roundtrip: ' + back);\n",
+            emitted.source,
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "pruned inline prelude failed in node");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v6_track_1a_addr_diff_bstr_bytes_const_and_bsub_prop_pruning() {
+    let dir = temp_dir("v6_track_1a");
+    // 1. Minified `bstr_sub` without `bstr_bytes` must prune `_bsub_prop`.
+    let sub_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["bstr_sub", "bstr_sub_from"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit minified bstr_sub shim");
+    assert!(
+        !sub_only.names.iter().any(|n| n == "_bsub_prop"),
+        "expected `_bsub_prop` to be pruned when `bstr_bytes` is absent: {:?}",
+        sub_only.names
+    );
+
+    // 2. `addr_diff` and `bstr_bytes_const` minify and execute cleanly in Node.
+    let emitted = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["addr_diff", "bstr_bytes_const", "detach_str_memo"]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit minified v6 helpers");
+    assert!(
+        !emitted.names.iter().any(|n| n == "_bstr_memo"),
+        "`bstr_bytes_const` must not pull `_bstr_memo`: {:?}",
+        emitted.names
+    );
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "{}\n\
+             const buf = new Uint8Array(16);\n\
+             if (__rt.addr_diff({{ $b: buf, $o: 12 }}, {{ $b: buf, $o: 3 }}) !== 9) throw new Error('addr_diff failed');\n\
+             const arr = [{{}}, {{}}, {{}}, {{}}, {{}}];\n\
+             if (__rt.addr_diff({{ $b: arr, $o: 4 }}, {{ $b: arr, $o: 1 }}, 12) !== 36) throw new Error('addr_diff es failed');\n\
+             const c = __rt.bstr_bytes_const('hello');\n\
+             if (c.$l !== 5 || c.$b[0] !== 104) throw new Error('bstr_bytes_const failed');\n\
+             const det = __rt.detach_str_memo(c);\n\
+             if (det.$b === c.$b) throw new Error('detach_str_memo failed');\n",
+            emitted.source,
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(
+        status.success(),
+        "v6 track 1a inline prelude failed in node"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v6_track_2c_tail_ref_elision_and_typed_blk_helpers_execute_in_node() {
+    let dir = temp_dir("v6_track_2c");
+
+    // 1. `tail_ref` without any `_boxes` readers elides `_boxes.set` and `_boxes`.
+    let tail_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["tail_ref", "tail_slice"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit tail_ref without _boxes readers");
+    assert!(
+        !tail_only.names.iter().any(|n| n == "_boxes"),
+        "expected `_boxes` to be pruned for tail_ref without readers: {:?}",
+        tail_only.names
+    );
+    assert!(
+        !tail_only.source.contains(".set("),
+        "expected specialized tail_ref to omit WeakMap.set:\n{}",
+        tail_only.source
+    );
+
+    // 2. `tail_ref` WITH a `_boxes` reader (`ptr_eq` or `retype_rc`) keeps `_boxes` alive.
+    let tail_with_rc = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["retype_rc", "tail_ref", "tail_slice"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit tail_ref with retype_rc");
+    assert!(
+        tail_with_rc.names.iter().any(|n| n == "_boxes"),
+        "expected `_boxes` to stay live when retype_rc is present"
+    );
+    assert!(
+        !tail_with_rc.source.contains("const $rt__boxes = null;"),
+        "expected `_boxes` not to be nulled when retype_rc is present"
+    );
+
+    // 3. `t_box_new_blk` / `t_alloc_ta_blk` / `t_alloc_arr_blk` keep `_blocks` alive
+    //    while allowing `_boxes` to elide, and `dealloc` prunes unused `_scalar_view_of`.
+    let blk_untracked = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&[
+            "t_box_new_blk",
+            "t_alloc_ta_blk",
+            "t_alloc_arr_blk",
+            "t_realloc_ta_checked",
+            "t_dealloc_maybe",
+            "dealloc",
+        ]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit untracked t_*_blk helpers");
+    assert!(
+        blk_untracked.names.iter().any(|n| n == "_blocks"),
+        "t_*_blk helpers must keep `_blocks` alive"
+    );
+    assert!(
+        !blk_untracked.source.contains("const $rt__blocks = null;"),
+        "t_*_blk helpers must not null `_blocks`"
+    );
+    assert!(
+        !blk_untracked.names.iter().any(|n| n == "_boxes"),
+        "untracked t_*_blk helpers must not retain `_boxes`: {:?}",
+        blk_untracked.names
+    );
+    assert!(
+        !blk_untracked.names.iter().any(|n| n == "_scalar_view_of"),
+        "dealloc/t_dealloc_maybe without `_scalar_view` must prune `_scalar_view_of`: {:?}",
+        blk_untracked.names
+    );
+
+    // 4. `t_box_new_blk_tracked` keeps BOTH `_blocks` and `_boxes` alive and runs in Node.
+    let blk_tracked = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&[
+            "t_box_new_blk",
+            "t_box_new_blk_tracked",
+            "t_alloc_ta_blk",
+            "t_alloc_arr_blk",
+            "t_realloc_ta_checked",
+            "t_dealloc_maybe",
+            "dealloc",
+            "ptr_eq",
+        ]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit tracked t_*_blk helpers");
+    assert!(
+        blk_tracked.names.iter().any(|n| n == "_boxes"),
+        "t_box_new_blk_tracked must retain `_boxes`"
+    );
+    assert!(
+        !blk_tracked.source.contains("const $rt__boxes = null;"),
+        "t_box_new_blk_tracked must not null `_boxes`"
+    );
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "{}\n\
+             const b1 = __rt.t_box_new_blk(42, 4, 'u32');\n\
+             if (b1.$b[0] !== 42) throw new Error('t_box_new_blk value');\n\
+             __rt.t_dealloc_maybe(b1);\n\
+             const obj = {{ a: 7 }};\n\
+             const b2 = __rt.t_box_new_blk_tracked(obj, 8);\n\
+             if (!__rt.ptr_eq(b2, obj)) throw new Error('t_box_new_blk_tracked ptr_eq');\n\
+             __rt.dealloc(b2, 8, 8);\n\
+             const ta = __rt.t_alloc_ta_blk(4, 4, 'u32');\n\
+             ta.$b[0] = 99;\n\
+             const grown = __rt.t_realloc_ta_checked(ta, 4, 8, 4);\n\
+             if (grown.$b[0] !== 99 || grown.$b.length !== 8) throw new Error('t_realloc_ta_checked');\n\
+             __rt.dealloc(grown, 32, 4);\n\
+             const arr = __rt.t_alloc_arr_blk(2, 1, 1, undefined, true);\n\
+             __rt.t_dealloc_maybe(arr);\n",
+            blk_tracked.source,
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(
+        status.success(),
+        "v6 track 2c inline prelude failed in node"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn render_shim_emits_function_var_const_without_let_rt_bindings() {
+    // Reassigned bindings (`_bv`, `_addrNext`, `_live_addrs`, `_bsub_prop`) become `var`,
+    // constant tables/values (`_boxes`, `_typed_array`) become `const`, and non-reassigned
+    // arrows (`bstr_bytes_const`, `sfp`, `is_abort`, `_put`) become hoisted `function`s.
+    let out = emit_minimal_shim(
+        &set(&[
+            "box",
+            "_bv_enable",
+            "resolve_addr",
+            "bstr_bytes",
+            "bstr_bytes_const",
+            "sfp",
+            "is_abort",
+            "_put",
+            "host_future_async",
+            "_typed_array",
+        ]),
+        RuntimeFormat::EsmModule,
+    )
+    .expect("emit esm");
+
+    assert!(
+        !out.contains("let $rt_"),
+        "no emitted `$rt_*` member should remain a TDZ `let` binding:\n{out}"
+    );
+    assert!(out.contains("var $rt__bv = null;"), "{out}");
+    assert!(out.contains("var $rt__addrNext = 4096;"), "{out}");
+    assert!(out.contains("var $rt__live_addrs = null;"), "{out}");
+    assert!(out.contains("var $rt__bsub_prop = null;"), "{out}");
+    assert!(out.contains("const $rt__boxes = (() => {"), "{out}");
+    assert!(out.contains("const $rt__typed_array ="), "{out}");
+    assert!(out.contains("const $rt_host_future_async = async"), "{out}");
+    assert!(out.contains("function $rt_bstr_bytes_const(s) {"), "{out}");
+    assert!(
+        out.contains("function $rt_sfp(p, len) { return p &&"),
+        "{out}"
+    );
+    assert!(
+        out.contains("function $rt_is_abort(error) { return $rt__abort_errors().has(error); }"),
+        "{out}"
+    );
+    assert!(
+        out.contains("function $rt__put(buf, off, value, heap) {"),
+        "{out}"
+    );
+}
+
+#[test]
+fn try_arrow_to_function_and_reassignment_edge_cases() {
+    // Single-ident param (block + expr), default/nested-arrow params, destructuring, multiline
+    // expression body (no `return\n` ASI bug), and trailing statements.
+    assert_eq!(
+        try_arrow_to_function("id", " x => x + 1;").as_deref(),
+        Some("function $rt_id(x) { return x + 1; }")
+    );
+    assert_eq!(
+        try_arrow_to_function("blk", " x => { return x * 2; };\nconst _h = 1;").as_deref(),
+        Some("function $rt_blk(x) { return x * 2; }\nconst _h = 1;")
+    );
+    assert_eq!(
+        try_arrow_to_function("nest", " (a = (b) => b + 1, { c }) =>\n  (d) => a(c) + d;")
+            .as_deref(),
+        Some("function $rt_nest(a = (b) => b + 1, { c }) { return (d) => a(c) + d; }")
+    );
+    assert_eq!(
+        try_arrow_to_function("cmt", " (/* => */ x) => /* } */ ({ a: x });").as_deref(),
+        Some("function $rt_cmt(/* => */ x) { return ({ a: x }); }")
+    );
+    // Reject IIFE, async arrow, and lexical `this`/`arguments`/`super`/`new.target`.
+    assert!(try_arrow_to_function("iife", " ((x) => x)(1);").is_none());
+    assert!(try_arrow_to_function("asfn", " async (x) => x;").is_none());
+    assert!(try_arrow_to_function("uses_this", " (x) => this.y + x;").is_none());
+    assert!(try_arrow_to_function("uses_args", " () => arguments.length;").is_none());
+    assert!(try_arrow_to_function("uses_super", " () => super.foo();").is_none());
+    assert!(try_arrow_to_function("uses_nt", " () => new.target;").is_none());
+    // `this` in string/comment/property access is safe.
+    assert!(try_arrow_to_function("str_this", " (o) => o.this + \"arguments\";").is_some());
+
+    // Reassignment detection distinguishes assignments/updates from comparisons/properties.
+    let mut reassigned = HashSet::new();
+    collect_reassigned_rt_bindings(
+        r#"
+        const $rt_init = 0;
+        if ($rt_eq == 1 || $rt_eq === 2 || $rt_neq != 3 || $rt_neq !== 4) {}
+        const f = ($rt_arrow) => $rt_arrow;
+        $rt_prop.x = 1;
+        obj.$rt_not_me = 2;
+        $rt_a = 1;
+        $rt_b += 2;
+        $rt_c++;
+        --$rt_d;
+        $rt_e ??= 3;
+        "#,
+        &mut reassigned,
+    );
+    for hit in ["a", "b", "c", "d", "e"] {
+        assert!(reassigned.contains(hit), "expected `{hit}` reassigned");
+    }
+    for miss in ["init", "eq", "neq", "arrow", "prop", "not_me"] {
+        assert!(!reassigned.contains(miss), "unexpected `{miss}` reassigned");
+    }
+}
+
+#[test]
+fn emit_inline_direct_prelude_omits_rt_object_avoids_forbidden_and_runs_in_node() {
+    let dir = temp_dir("inline-direct");
+    let direct = set(&[
+        "bstr_bytes_const",
+        "bstr_in",
+        "bstr_out",
+        "alloc",
+        "dealloc",
+    ]);
+    let forbidden: HashSet<String> = ["$_a", "$_b", "$_c", "_bconst_empty"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let prelude =
+        emit_inline_direct_prelude(&direct, &forbidden).expect("emit direct inline prelude");
+
+    assert!(
+        !prelude.source.contains("const __rt="),
+        "direct prelude must omit `const __rt = {{ ... }}`:\n{}",
+        prelude.source
+    );
+    assert!(
+        !prelude.source.contains("let $rt_"),
+        "direct prelude must not leave unmangled `let $rt_`:\n{}",
+        prelude.source
+    );
+    assert_eq!(prelude.member_idents.len(), direct.len());
+    for (member, ident) in &prelude.member_idents {
+        assert!(
+            !forbidden.contains(ident),
+            "direct ident for `{member}` collided with forbidden set: `{ident}`"
+        );
+        assert!(
+            ident.starts_with("$_"),
+            "expected mangled `$_*` ident for `{member}`, got `{ident}`"
+        );
+    }
+    assert!(
+        !prelude.source.contains("_bconst_empty"),
+        "forbidden helper name `_bconst_empty` must be mangled away:\n{}",
+        prelude.source
+    );
+
+    let bstr_in = &prelude.member_idents["bstr_in"];
+    let bstr_out = &prelude.member_idents["bstr_out"];
+    let bstr_bytes_const = &prelude.member_idents["bstr_bytes_const"];
+    let alloc = &prelude.member_idents["alloc"];
+    let dealloc = &prelude.member_idents["dealloc"];
+    let check_path = dir.join("check_direct.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "{}\n\
+             const $_a = 'user_a', $_b = 'user_b', $_c = 'user_c', _bconst_empty = 99;\n\
+             const bs = {bstr_in}('hello direct 🚀');\n\
+             if ({bstr_out}(bs) !== 'hello direct 🚀') throw new Error('roundtrip');\n\
+             const c = {bstr_bytes_const}('abc');\n\
+             if (c.$l !== 3 || c.$b[0] !== 97) throw new Error('bstr_bytes_const');\n\
+             const p = {alloc}(16, 4);\n\
+             {dealloc}(p, 16, 4);\n\
+             if ($_a !== 'user_a' || _bconst_empty !== 99) throw new Error('collision');\n",
+            prelude.source,
+        ),
+    )
+    .expect("write check_direct.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "direct inline prelude failed in node");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn count_top_level_lets(source: &str) -> usize {
+    let tokens = collect_mangle_tokens(source);
+    tokens
+        .iter()
+        .filter(|tok| {
+            tok.brace_depth == 0
+                && tok.enclosing_delim.is_none()
+                && tok.token.kind == TokenKind::Ident
+                && tok.token.text(source) == "let"
+        })
+        .count()
+}
+
+#[test]
+fn top_level_let_elimination_and_dead_capability_flag_folding() {
+    let dir = temp_dir("zero-let-dead-flags");
+
+    // 1. Zero top-level `let` declarations across full ESM, minimal ESM, InlinePrelude, and
+    //    DirectInlinePrelude (both unminified and minified).
+    let full_esm = emit_full_shim(true);
+    let full_esm_min = emit_full_shim_from(runtime_shim::shim(), true, true).source;
+    assert_eq!(
+        count_top_level_lets(&full_esm),
+        0,
+        "unminified full ESM shim must have zero top-level `let` declarations"
+    );
+    assert_eq!(
+        count_top_level_lets(&full_esm_min),
+        0,
+        "minified full ESM shim must have zero top-level `let` declarations"
+    );
+    let inline_min = emit_minimal_shim_with_minify(
+        &set(&[
+            "alloc",
+            "dealloc",
+            "bstr_bytes",
+            "bstr_bytes_const",
+            "nstr_ascii_lower",
+        ]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit minified inline prelude");
+    assert_eq!(
+        count_top_level_lets(&inline_min),
+        0,
+        "minified InlinePrelude must have zero top-level `let` declarations"
+    );
+    let direct_prelude = emit_inline_direct_prelude(
+        &set(&[
+            "alloc",
+            "dealloc",
+            "bstr_bytes",
+            "bstr_bytes_const",
+            "nstr_ascii_lower",
+        ]),
+        &HashSet::new(),
+    )
+    .expect("emit direct prelude");
+    assert_eq!(
+        count_top_level_lets(&direct_prelude.source),
+        0,
+        "DirectInlinePrelude must have zero top-level `let` declarations"
+    );
+
+    // 2. Dead `_has_boxed` without `box`: folded to `const` in unminified ESM and pruned along
+    //    with `_boxed` in minified ESM.
+    let copy_unmin =
+        emit_minimal_shim(&set(&["copy"]), RuntimeFormat::EsmModule).expect("copy unmin");
+    assert_eq!(count_top_level_lets(&copy_unmin), 0);
+    assert!(
+        copy_unmin.contains("const _has_boxed = false;"),
+        "dead `_has_boxed` should become `const _has_boxed = false;`:\n{copy_unmin}"
+    );
+    assert!(
+        !copy_unmin.contains("_has_boxed &&"),
+        "dead `_has_boxed && _boxed.has(...)` guard should be folded away:\n{copy_unmin}"
+    );
+
+    let copy_min = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["copy"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("copy min");
+    assert!(
+        !copy_min.names.iter().any(|n| n == "_boxed"),
+        "minified `copy` without `box` should prune `_boxed`: {:?}",
+        copy_min.names
+    );
+
+    // 3. Dead `_has_minted_addrs` without `_addr_mint`: `alloc`/`dealloc`/`realloc` prune
+    //    `_addr_release`, `_addrHeap`, and `_addrGone` completely.
+    let heap_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "realloc"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("heap only min");
+    for dead in ["_addr_release", "_addrHeap", "_addrGone"] {
+        assert!(
+            !heap_only.names.iter().any(|n| n == dead),
+            "minified alloc/dealloc/realloc without `_addr_mint` should prune `{dead}`: {:?}",
+            heap_only.names
+        );
+    }
+
+    // 4. Live `_has_minted_addrs` WITH `addr` stays sound and executes in Node.
+    let heap_with_addr = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "addr"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("heap with addr min");
+    assert!(
+        heap_with_addr.names.iter().any(|n| n == "_addr_release"),
+        "live `_addr_mint` must keep `_addr_release`"
+    );
+    let shim_path = dir.join("heap_addr.mjs");
+    fs::write(&shim_path, &heap_with_addr.source).expect("write heap_addr.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as __rt from {url:?};\n\
+             const p = __rt.alloc(16, 4);\n\
+             const a = __rt.addr(p, 1);\n\
+             if (a < 4096) throw new Error('expected minted addr >= 4096: ' + a);\n\
+             __rt.dealloc(p, 16, 4);\n",
+            url = format!("file://{}", shim_path.display()),
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "live `_addr_mint` shim failed in node");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mangle_shim_function_locals_edge_cases_and_soundness() {
+    let dir = temp_dir("local-mangle-edges");
+    let src = r#"
+const outerVal = 100;
+function $rt_demo(target, offset, count) {
+  let total = 0;
+  for (let idx = 0; idx < count; idx++) total += target[offset + idx];
+  try {
+if (total < 0) throw new Error("neg");
+  } catch (err) {
+total = err.message.length;
+  }
+  const obj = {
+offset: offset,
+target,
+get(innerTarget, propName) {
+  return innerTarget[propName];
+},
+get prop() {
+  return total;
+},
+  };
+  return `${obj.get(obj, "offset")}:${obj.target.length}:${obj.prop}:target`;
+}
+function $rt_shadow_outer(arg = outerVal) {
+  const outerVal = 5;
+  return arg + outerVal;
+}
+function $rt_block_outer() {
+  const before = outerVal;
+  {
+const outerVal = 7;
+if (outerVal !== 7) return -1;
+  }
+  return before;
+}
+function $rt_labeled(limit) {
+  let acc = 0;
+  outerLoop: for (let step = 0; step < limit; step++) {
+if (step === 2) break outerLoop;
+acc += step;
+  }
+  return acc;
+}
+function $rt_destruct(rec) {
+  const { alpha, beta: renamedBeta } = rec;
+  let gamma = 0;
+  ({ gamma = 3 } = rec);
+  return alpha + renamedBeta + gamma;
+}
+function $rt_uses_args(firstParam) {
+  return firstParam + arguments.length;
+}
+"#;
+    let mangled = mangle_shim_function_locals(src);
+    // Shorthand `target` is preserved, non-shorthand `offset`/`count`/`total`/`idx`/`err` are mangled.
+    assert!(mangled.contains("function $rt_demo(target,"), "{mangled}");
+    assert!(mangled.contains("target,"), "{mangled}");
+    assert!(mangled.contains("offset:"), "{mangled}");
+    assert!(mangled.contains("get("), "{mangled}");
+    assert!(mangled.contains("get prop()"), "{mangled}");
+    assert!(mangled.contains(":target`"), "{mangled}");
+    assert!(!mangled.contains("innerTarget"), "{mangled}");
+    assert!(!mangled.contains("propName"), "{mangled}");
+    // Outer captures, labels, destructuring, and `arguments` functions stay sound.
+    assert!(
+        mangled.contains("arg = outerVal") || mangled.contains("a = outerVal"),
+        "{mangled}"
+    );
+    assert!(mangled.contains("const outerVal = 5"), "{mangled}");
+    assert!(mangled.contains("const outerVal = 7"), "{mangled}");
+    assert!(mangled.contains("outerLoop:"), "{mangled}");
+    assert!(mangled.contains("break outerLoop"), "{mangled}");
+    assert!(
+        mangled.contains("{ alpha, beta: renamedBeta }"),
+        "{mangled}"
+    );
+    assert!(mangled.contains("({ gamma = 3 } = "), "{mangled}");
+    assert!(
+        mangled.contains("function $rt_uses_args(firstParam)"),
+        "{mangled}"
+    );
+
+    // Execute both original and mangled versions in Node and verify identical outputs.
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "function runOrig() {{\n{src}\nreturn [\n\
+             $rt_demo([10, 20, 30], 1, 2),\n\
+             $rt_shadow_outer(),\n\
+             $rt_block_outer(),\n\
+             $rt_labeled(5),\n\
+             $rt_destruct({{ alpha: 1, beta: 2 }}),\n\
+             $rt_uses_args(10, 99),\n\
+             ]; }}\n\
+             function runMangled() {{\n{mangled}\nreturn [\n\
+             $rt_demo([10, 20, 30], 1, 2),\n\
+             $rt_shadow_outer(),\n\
+             $rt_block_outer(),\n\
+             $rt_labeled(5),\n\
+             $rt_destruct({{ alpha: 1, beta: 2 }}),\n\
+             $rt_uses_args(10, 99),\n\
+             ]; }}\n\
+             const a = JSON.stringify(runOrig());\n\
+             const b = JSON.stringify(runMangled());\n\
+             if (a !== b) throw new Error('mismatch: ' + a + ' vs ' + b);\n",
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "local mangler edge cases failed in node");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mangle_shim_function_locals_shrinks_full_shim_and_executes_in_node() {
+    let dir = temp_dir("local-mangle-full");
+    let full_esm = emit_full_shim_from(runtime_shim::shim(), true, false);
+    let top_only = minify_shim_js(
+        &mangle_shim_top_level(&full_esm.source, MangleScope::Module, None, None).source,
+    );
+    let full_min = emit_full_shim_from(runtime_shim::shim(), true, true);
+    assert!(
+        full_min.source.len() * 100 < top_only.len() * 86,
+        "expected local mangling to shrink minified top-mangled ESM shim by >14%: top_only={} with_locals={}",
+        top_only.len(),
+        full_min.source.len()
+    );
+    let min_path = dir.join("full_min.mjs");
+    fs::write(&min_path, &full_min.source).expect("write full_min.mjs");
+    let check_path = dir.join("check.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "import * as rt from {url:?};\n\
+             const p = rt.alloc(16, 4);\n\
+             const r = rt.retype(p, 4, 4, 'u32');\n\
+             r.$b[0] = 42; r.$b[1] = 7;\n\
+             rt.dealloc(r, 16, 4);\n\
+             const s = rt.bstr_in('Hello 🌍');\n\
+             if (rt.bstr_out(s) !== 'Hello 🌍') throw new Error('bstr');\n\
+             const lo = rt.nstr_ascii_lower('HeLLo\\xC3\\x80');\n\
+             if (lo.s !== 'hello\\xC3\\x80') throw new Error('nstr_ascii_lower');\n\
+             const hi = rt.nstr_ascii_upper('heLLo\\xC3\\xA0');\n\
+             if (hi.s !== 'HELLO\\xC3\\xA0') throw new Error('nstr_ascii_upper');\n\
+             const vals = new Int32Array([5, 1, 4, 2, 3]);\n\
+             rt.slice_sort_val(vals, 0, 5, null, (_il, a, b) => a.$b[a.$o] < b.$b[b.$o]);\n\
+             if (vals.join(',') !== '1,2,3,4,5') throw new Error('slice_sort_val');\n\
+             const inds = [{{ k: 3, i: 0 }}, {{ k: 1, i: 1 }}, {{ k: 3, i: 2 }}];\n\
+             rt.slice_sort_ind(inds, 0, 3, null, (_il, a, b) => a.k < b.k);\n\
+             if (inds[0].k !== 1 || inds[1].i !== 0 || inds[2].i !== 2) throw new Error('slice_sort_ind');\n\
+             const ss = ['delta', 'alpha', 'charlie', 'bravo'];\n\
+             rt.slice_sort_str(ss, 0, 4, false);\n\
+             if (ss.join(',') !== 'alpha,bravo,charlie,delta') throw new Error('slice_sort_str');\n\
+             const ns = [{{ s: 'b', cap: 1 }}, {{ s: 'a', cap: 2 }}, {{ s: 'b', cap: 3 }}];\n\
+             rt.slice_sort_str(ns, 0, 3, true);\n\
+             if (ns[0].s !== 'a' || ns[1].cap !== 1 || ns[2].cap !== 3) throw new Error('slice_sort_str nstr');\n",
+            url = format!("file://{}", min_path.display()),
+        ),
+    )
+    .expect("write check.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(
+        status.success(),
+        "full minified+locally-mangled ESM shim failed runtime checks in node"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn prune_elided_branches_chained_else_if_and_non_boolean_and() {
+    let mut flags = BTreeSet::new();
+    flags.insert("_has_a".to_owned());
+    flags.insert("_has_b".to_owned());
+    let elided = BTreeSet::new();
+
+    // Consecutive dead `else if` links must not leave a dangling `else`.
+    let chained = "function f(x) { if (x) { return 1; } else if (_has_a) { return 2; } else if (_has_b) { return 3; } return 4; }";
+    let pruned = prune_elided_branches(chained, &elided, &flags);
+    assert!(
+        !pruned.contains("else"),
+        "dangling else left behind: {pruned}"
+    );
+    assert!(
+        !pruned.contains("_has_a") && !pruned.contains("_has_b"),
+        "{pruned}"
+    );
+
+    // Value-position `x && _has_a` must NOT fold to `false` when `x` may be non-boolean falsy,
+    // while `_has_a && x` and `x !== null && _has_a` DO fold safely.
+    let val_pos = "function g(x) { const a = (x && _has_a) ?? 42; const b = (_has_a && x) || 7; const c = (x !== null && _has_a) || 9; if (x && _has_b) { return 99; } return x && _has_a; }";
+    let pruned_val = prune_elided_branches(val_pos, &elided, &flags);
+    assert!(
+        pruned_val.contains("(x && _has_a) ?? 42"),
+        "unsound fold in ??: {pruned_val}"
+    );
+    assert!(
+        pruned_val.contains("return x && _has_a;"),
+        "unsound fold in return: {pruned_val}"
+    );
+    assert!(
+        pruned_val.contains("const b = false || 7;"),
+        "missed boolean fold: {pruned_val}"
+    );
+    assert!(
+        pruned_val.contains("const c = false || 9;"),
+        "missed cmp&&flag fold: {pruned_val}"
+    );
+    assert!(
+        !pruned_val.contains("_has_b"),
+        "if-condition should still prune: {pruned_val}"
+    );
+
+    // `foo(x)\n{ ... }` call before standalone block & nested destructuring defaults.
+    let tricky = "\
+function $rt_tricky(helperFn, items) {\n\
+  let acc = 0;\n\
+  helperFn(1)\n\
+  { acc += 2; }\n\
+  const [{ alpha = 10 }] = items;\n\
+  for (const { beta = 20 } of items) { acc += beta; }\n\
+  return acc + alpha;\n\
+}\n";
+    let mangled = mangle_shim_function_locals(tricky);
+    assert!(
+        mangled.contains("alpha = 10"),
+        "mangled destructuring default: {mangled}"
+    );
+    assert!(
+        mangled.contains("beta = 20"),
+        "mangled for-of destructuring default: {mangled}"
+    );
+    // `helperFn` must be mangled consistently at both param and call site.
+    assert!(
+        !mangled.contains("helperFn"),
+        "call before block left helperFn unmangled: {mangled}"
+    );
+}
+
+#[test]
+fn elidable_tables_and_specializations_match_runtime_shim() {
+    let shim = runtime_shim::shim();
+    let mut seen_tables = BTreeSet::new();
+
+    for table in ELIDABLE_TABLES {
+        assert!(
+            seen_tables.insert(table.table_member),
+            "duplicate table_member `{}` in ELIDABLE_TABLES",
+            table.table_member
+        );
+        let stmt = shim.members.get(table.table_member).unwrap_or_else(|| {
+            panic!(
+                "ELIDABLE_TABLES table_member `{}` is missing from runtime/shim.js",
+                table.table_member
+            )
+        });
+        assert!(
+            !table.kept_by.is_empty(),
+            "ELIDABLE_TABLES `{}` must list at least one kept_by trigger",
+            table.table_member
+        );
+        for &trigger in table.kept_by {
+            assert!(
+                shim.members.contains_key(trigger),
+                "ELIDABLE_TABLES `{}` kept_by trigger `{trigger}` is missing from runtime/shim.js",
+                table.table_member
+            );
+        }
+        if !table.replace_with_null {
+            let expected_null_decl = format!("globalThis.__rt.{} = null;", table.table_member);
+            assert_eq!(
+                stmt.trim(),
+                expected_null_decl,
+                "ELIDABLE_TABLES `{}` has replace_with_null=false, so runtime/shim.js must initialize it to `null`",
+                table.table_member
+            );
+        }
+    }
+
+    // `_blocks` must precede any `BlocksAndAnyPresent` rule (such as `_split_of`).
+    let blocks_pos = ELIDABLE_TABLES
+        .iter()
+        .position(|t| t.table_member == "_blocks")
+        .expect("_blocks in ELIDABLE_TABLES");
+    for (idx, table) in ELIDABLE_TABLES.iter().enumerate() {
+        if table.rule == TableKeepRule::BlocksAndAnyPresent {
+            assert!(
+                idx > blocks_pos,
+                "`{}` uses BlocksAndAnyPresent and must appear after `_blocks` in ELIDABLE_TABLES",
+                table.table_member
+            );
+        }
+    }
+
+    for &reader in TAIL_REF_BOXES_READERS {
+        assert!(
+            shim.members.contains_key(reader),
+            "TAIL_REF_BOXES_READERS member `{reader}` is missing from runtime/shim.js"
+        );
+    }
+
+    for spec in ELIDED_SPECIALIZATIONS {
+        assert!(
+            shim.members.contains_key(spec.member),
+            "ELIDED_SPECIALIZATIONS member `{}` is missing from runtime/shim.js",
+            spec.member
+        );
+    }
+}
+
+#[test]
+fn strip_put_boxes_block_matches_real_put_in_runtime_shim() {
+    let put_stmt = runtime_shim::shim()
+        .members
+        .get("_put")
+        .expect("_put must exist in runtime/shim.js");
+    let span = find_put_boxes_block(put_stmt)
+        .expect("strip_put_boxes_block must match the _boxes block in runtime/shim.js::_put");
+    assert!(span.1 > span.0);
+    let stripped = strip_put_boxes_block(put_stmt);
+    assert!(
+        stripped.len() < put_stmt.len(),
+        "strip_put_boxes_block must strictly shrink `_put`"
+    );
+    assert!(
+        !stripped.contains("_boxes.set(") && !stripped.contains("_boxes.has("),
+        "stripped `_put` must not retain `_boxes` registration:\n{stripped}"
+    );
+    assert!(
+        stripped.contains("globalThis.__rt._put ="),
+        "stripped `_put` must preserve its declaration header:\n{stripped}"
+    );
+}
+
+#[test]
+fn runtime_emit_error_and_shim_mode_conversions() {
+    assert_eq!(ShimMode::from(RuntimeFormat::Script), ShimMode::Script);
+    assert_eq!(
+        ShimMode::from(RuntimeFormat::EsmModule),
+        ShimMode::Lexical(LexicalFormat::EsmModule)
+    );
+    assert_eq!(
+        ShimMode::from(RuntimeFormat::InlinePrelude),
+        ShimMode::Lexical(LexicalFormat::InlineNamespace)
+    );
+
+    let err = try_emit_minimal_shim(
+        &set(&["no_such_helper", "js_log_i32"]),
+        RuntimeFormat::EsmModule,
+        false,
+    )
+    .expect_err("must fail with typed MissingMembers error");
+    match &err {
+        RuntimeEmitError::MissingMembers(missing) => {
+            assert_eq!(missing, &vec!["no_such_helper".to_owned()]);
+        }
+        other => panic!("expected MissingMembers, got {other:?}"),
+    }
+    assert!(err.to_string().contains("no_such_helper"));
+}
+
+#[test]
+fn phase_1a_read_byte_and_live_addrs_and_nstr_into_vec_elisions_execute_in_node() {
+    let dir = temp_dir("phase1a-elisions");
+
+    // 1. Task 3: `read_byte`/`write_byte`/`read_byte_at`/`write_byte_at` do NOT pull `_bv_enable`
+    //    or `_bv`, and still read/write retyped wider scalar blocks soundly in Node.
+    let byte_rw_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&[
+            "alloc",
+            "dealloc",
+            "read_byte",
+            "write_byte",
+            "read_byte_at",
+            "write_byte_at",
+        ]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit byte_rw_only esm");
+    for dead in ["_bv_enable", "_bv", "_byte_view", "_pod_byte_view"] {
+        assert!(
+            !byte_rw_only.names.iter().any(|n| n == dead),
+            "read_byte/write_byte without retype must prune `{dead}`: {:?}",
+            byte_rw_only.names
+        );
+    }
+
+    let byte_rw = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&[
+            "alloc",
+            "dealloc",
+            "unscale_scalar",
+            "read_byte",
+            "write_byte",
+            "read_byte_at",
+            "write_byte_at",
+        ]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit byte_rw inline prelude");
+    for dead in ["_bv_enable", "_byte_view", "_pod_byte_view"] {
+        assert!(
+            !byte_rw.names.iter().any(|n| n == dead),
+            "read_byte/write_byte must prune `{dead}`: {:?}",
+            byte_rw.names
+        );
+    }
+
+    // `scale_scalar` without `pod_byte_view` keeps `_bv_enable` while pruning `_pod_byte_views`
+    // and `_pod_byte_view`.
+    let scalar_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["alloc", "scale_scalar"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit scale_scalar esm");
+    assert!(scalar_only.names.iter().any(|n| n == "_bv_enable"));
+    for dead in ["_pod_byte_views", "_pod_byte_view"] {
+        assert!(
+            !scalar_only.names.iter().any(|n| n == dead),
+            "scale_scalar without pod_byte_view must prune `{dead}`: {:?}",
+            scalar_only.names
+        );
+    }
+
+    // 2. Task 4: `addr` + memory/pointer ops WITHOUT direct `resolve_addr` prune `_live_addrs`,
+    //    `_need_live_addrs`, and `resolve_addr` completely.
+    let no_resolve = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&[
+            "alloc",
+            "dealloc",
+            "addr",
+            "copy",
+            "copy_nonoverlapping",
+            "write_bytes",
+            "compare_bytes",
+            "ptr_eq",
+            "ptr_cmp",
+            "slice_from_parts",
+            "offset",
+        ]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit no_resolve inline prelude");
+    for dead in ["_live_addrs", "_need_live_addrs", "resolve_addr"] {
+        assert!(
+            !no_resolve.names.iter().any(|n| n == dead),
+            "without direct `resolve_addr`, `{dead}` must be pruned: {:?}",
+            no_resolve.names
+        );
+    }
+    // Task 5: InlinePrelude aliases repeated `undefined` literals to `const $_...=void 0;`.
+    assert!(
+        no_resolve.source.contains("=void 0;"),
+        "expected InlinePrelude `undefined` alias `=void 0;`:\n{}",
+        &no_resolve.source[..no_resolve.source.len().min(200)]
+    );
+
+    // With direct `resolve_addr`, `_live_addrs` and `resolve_addr` stay live and work in Node.
+    let with_resolve = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["alloc", "dealloc", "addr", "resolve_addr", "copy"]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit with_resolve inline prelude");
+    assert!(with_resolve.names.iter().any(|n| n == "_live_addrs"));
+    assert!(with_resolve.names.iter().any(|n| n == "resolve_addr"));
+
+    // 3. Task 6: `nstr_into_vec` alone (typed_heap = true) prunes `_blocks`; with `alloc`/`realloc`/`dealloc`
+    //    it keeps `_blocks` and registers its Uint8Array cleanly.
+    let nstr_only = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["nstr_into_vec"]),
+        RuntimeFormat::EsmModule,
+        true,
+    )
+    .expect("emit nstr_into_vec only");
+    assert!(
+        !nstr_only.names.iter().any(|n| n == "_blocks"),
+        "nstr_into_vec without alloc/_register must prune `_blocks`: {:?}",
+        nstr_only.names
+    );
+    let nstr_heap = emit_minimal_shim_from(
+        runtime_shim::shim(),
+        &set(&["nstr_into_vec", "alloc", "realloc", "dealloc", "_blk_get"]),
+        RuntimeFormat::InlinePrelude,
+        true,
+    )
+    .expect("emit nstr_into_vec with heap");
+    assert!(nstr_heap.names.iter().any(|n| n == "_blocks"));
+
+    // Execute all generated preludes in Node.
+    let check1 = dir.join("check_byte_rw.mjs");
+    fs::write(
+        &check1,
+        format!(
+            "{}\n\
+             const raw = __rt.alloc(16, 4);\n\
+             const typed = __rt.unscale_scalar(raw, 4, () => 0, 'u32');\n\
+             typed.$b[0] = 0x11223344;\n\
+             if (__rt.read_byte({{ $b: raw.$b, $o: 0 }}) !== 0x44) throw new Error('b0');\n\
+             if (__rt.read_byte_at(raw.$b, 3) !== 0x11) throw new Error('b3');\n\
+             __rt.write_byte({{ $b: raw.$b, $o: 1 }}, 0xaa);\n\
+             if (typed.$b[0] !== 0x1122aa44) throw new Error('w1');\n\
+             __rt.write_byte_at(raw.$b, 2, 0xbb);\n\
+             if (typed.$b[0] !== 0x11bbaa44) throw new Error('w2');\n\
+             __rt.dealloc(typed, 16, 4);\n",
+            byte_rw.source,
+        ),
+    )
+    .expect("write check_byte_rw.mjs");
+
+    let check2 = dir.join("check_resolve.mjs");
+    fs::write(
+        &check2,
+        format!(
+            "{}\n\
+             const p = __rt.alloc(16, 4);\n\
+             p.$b[0] = 42;\n\
+             const a = __rt.addr(p, 1);\n\
+             const back = __rt.resolve_addr(a, 1);\n\
+             if (back.$b !== p.$b || back.$b[0] !== 42) throw new Error('resolve_addr failed');\n\
+             __rt.dealloc(p, 16, 4);\n\
+             if (__rt.resolve_addr(a, 1) !== a) throw new Error('freed resolve_addr');\n",
+            with_resolve.source,
+        ),
+    )
+    .expect("write check_resolve.mjs");
+
+    let check3 = dir.join("check_nstr.mjs");
+    fs::write(
+        &check3,
+        format!(
+            "{}\n\
+             const v = __rt.nstr_into_vec({{ s: 'rust', cap: 8 }});\n\
+             const ptr = v.buf.inner.ptr;\n\
+             if (!__rt._blk_get(ptr.$b)) throw new Error('missing block');\n\
+             const grown = __rt.realloc(ptr, 8, 1, 16);\n\
+             if (grown.$b[0] !== 114 || grown.$b[3] !== 116) throw new Error('realloc bytes');\n\
+             __rt.dealloc(grown, 16, 1);\n",
+            nstr_heap.source,
+        ),
+    )
+    .expect("write check_nstr.mjs");
+
+    for path in [&check1, &check2, &check3] {
+        let status = std::process::Command::new("node")
+            .arg(path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "node check failed for {}", path.display());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mangle_shim_function_locals_handles_iifes_async_and_single_param_arrows() {
+    let dir = temp_dir("local-mangle-iife");
+    let src = r#"
+const outerScale = 10;
+const $_iife = (() => {
+  const secretMultiplier = 3;
+  const helperTable = {
+compute(firstInput, secondInput) {
+  let runningTotal = firstInput * secretMultiplier;
+  runningTotal += secondInput + outerScale;
+  return runningTotal;
+},
+alias: (rawValue) => {
+  const doubledValue = rawValue * 2;
+  return doubledValue + secretMultiplier;
+},
+  };
+  return helperTable;
+})();
+const $_asyncFn = async (initialCount, incrementStep) => {
+  let currentTotal = initialCount;
+  currentTotal += incrementStep;
+  return currentTotal;
+};
+const $_single = inputItem => {
+  const localCopy = inputItem + outerScale;
+  return localCopy * 2;
+};
+const $_cb = [1, 2, 3].map((elementVal) => {
+  const adjustedVal = elementVal + 5;
+  return adjustedVal;
+});
+"#;
+    let mangled = mangle_shim_function_locals(src);
+    for orig in [
+        "secretMultiplier",
+        "helperTable",
+        "firstInput",
+        "secondInput",
+        "runningTotal",
+        "rawValue",
+        "doubledValue",
+        "initialCount",
+        "incrementStep",
+        "currentTotal",
+        "inputItem",
+        "localCopy",
+        "elementVal",
+        "adjustedVal",
+    ] {
+        assert!(
+            !mangled.contains(orig),
+            "expected `{orig}` to be locally mangled:\n{mangled}"
+        );
+    }
+    // Property names and outer captures must be preserved intact.
+    assert!(mangled.contains("compute("), "{mangled}");
+    assert!(mangled.contains("alias:"), "{mangled}");
+    assert!(mangled.contains("outerScale"), "{mangled}");
+
+    let check_path = dir.join("check_iife.mjs");
+    fs::write(
+        &check_path,
+        format!(
+            "async function runOrig() {{\n{src}\nreturn [$_iife.compute(4, 5), $_iife.alias(7), await $_asyncFn(8, 9), $_single(6), $_cb]; }}\n\
+             async function runMangled() {{\n{mangled}\nreturn [$_iife.compute(4, 5), $_iife.alias(7), await $_asyncFn(8, 9), $_single(6), $_cb]; }}\n\
+             const a = JSON.stringify(await runOrig());\n\
+             const b = JSON.stringify(await runMangled());\n\
+             if (a !== b) throw new Error('mismatch: ' + a + ' vs ' + b);\n",
+        ),
+    )
+    .expect("write check_iife.mjs");
+    let status = std::process::Command::new("node")
+        .arg(&check_path)
+        .status()
+        .expect("spawn node");
+    assert!(status.success(), "IIFE/arrow local mangler failed in node");
+    let _ = fs::remove_dir_all(&dir);
+}

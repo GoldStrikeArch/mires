@@ -148,9 +148,13 @@ pub enum JsPlace {
     },
     /// A `bool` field stored as `0`/`1` inside an SoA `Uint8Array` column.
     SoaBool { buf: Expr, col: String, off: Expr },
-    /// The `N` elements a pointer to `[E; N]` names, reached through `__rt.read_array` and
-    /// `__rt.write_array`. The expression is the pointer.
-    Array(Expr, u64),
+    /// The `N` elements a pointer to `[E; N]` names, reached through `__rt.read_array` (or
+    /// inlined by [`JsCx::try_inline_read_array`]) and `__rt.write_array`.
+    Array {
+        pointer: Expr,
+        element: TypeId,
+        length: u64,
+    },
     /// A place with no storage (`place.rs::JsPlace::Unit`): a zero-sized element of an array or
     /// slice, or anything projected out of a zero-sized array. Reading it is `undefined` and a
     /// write to it stores nothing. The expression is the pointer every reference or raw pointer to
@@ -579,8 +583,12 @@ impl<'a> JsCx<'a> {
                 };
                 JsPlace::Deref(jsast::member(value, PTR))
             }
-            Some(TypeKind::Array { length, .. }) if is_slot(table, state.ty) => {
-                JsPlace::Array(value, *length)
+            Some(TypeKind::Array { element, length }) if is_slot(table, state.ty) => {
+                JsPlace::Array {
+                    pointer: value,
+                    element: *element,
+                    length: *length,
+                }
             }
             // Dereferencing a pointer to a zero-sized pointee (e.g. `*const ()`,
             // `&mut MaybeUninit<()>`, `Box<MaybeUninit<()>>`) has no storage; its address is
@@ -722,7 +730,7 @@ impl<'a> JsCx<'a> {
             let parent_slot = if parent_size > 0 {
                 match &state.current {
                     JsPlace::Slot { pointer, .. } => Some(pointer.clone()),
-                    JsPlace::Array(pointer, _) if preserve_zst_addr => Some(pointer.clone()),
+                    JsPlace::Array { pointer, .. } if preserve_zst_addr => Some(pointer.clone()),
                     JsPlace::SoaElem { buf, off, .. } if preserve_zst_addr => {
                         Some(ptr::slot(buf.clone(), off.clone()))
                     }
@@ -980,7 +988,9 @@ impl<'a> JsCx<'a> {
             let index = self.expr_of(index)?;
             let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
             state.current = match current {
-                JsPlace::Array(pointer, _) => JsPlace::Var(self.unwindow_element(pointer, index)),
+                JsPlace::Array { pointer, .. } => {
+                    JsPlace::Var(self.unwindow_element(pointer, index))
+                }
                 other => {
                     let base = self.read_place(&other);
                     if let DerefCarry::RawByteSlice { signed } = carried {
@@ -1029,7 +1039,9 @@ impl<'a> JsCx<'a> {
         } else {
             let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
             state.current = match current {
-                JsPlace::Array(pointer, length) => {
+                JsPlace::Array {
+                    pointer, length, ..
+                } => {
                     let index = if from_end {
                         length.saturating_sub(idx_offset)
                     } else {
@@ -1105,14 +1117,20 @@ impl<'a> JsCx<'a> {
         }
         let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
         let array_source = match current {
-            JsPlace::Array(pointer, length) => Ok((pointer, length)),
+            JsPlace::Array {
+                pointer,
+                element,
+                length,
+            } => Ok((pointer, element, length)),
             other => match value::kind(self.table, state.ty) {
-                Some(TypeKind::Array { length, .. }) => Ok((self.read_place(&other), *length)),
+                Some(TypeKind::Array { element, length }) => {
+                    Ok((self.read_place(&other), *element, *length))
+                }
                 _ => Err(other),
             },
         };
         match array_source {
-            Ok((source, length)) => {
+            Ok((source, element, length)) => {
                 let end = if from_end {
                     length.saturating_sub(to)
                 } else {
@@ -1126,7 +1144,11 @@ impl<'a> JsCx<'a> {
                     offset(ptr::slot_off(slot), jsast::num(from as f64)),
                     sub_len,
                 );
-                state.current = JsPlace::Array(super::ptr::sequenced(setup, window), sub_len);
+                state.current = JsPlace::Array {
+                    pointer: super::ptr::sequenced(setup, window),
+                    element,
+                    length: sub_len,
+                };
                 state.variant = None;
             }
             Err(other) => {
@@ -1676,10 +1698,20 @@ impl<'a> JsCx<'a> {
                 jsast::member(buf.clone(), col.clone()),
                 off.clone(),
             )),
-            JsPlace::Array(pointer, width) => shim_call(
-                ShimHelper::ReadArray,
-                vec![pointer.clone(), jsast::num(*width as f64)],
-            ),
+            JsPlace::Array {
+                pointer,
+                element,
+                length,
+            } => {
+                if let Some(inlined) = self.try_inline_read_array(*element, *length, pointer) {
+                    inlined
+                } else {
+                    shim_call(
+                        ShimHelper::ReadArray,
+                        vec![pointer.clone(), jsast::num(*length as f64)],
+                    )
+                }
+            }
             JsPlace::Unit(_) => jsast::undefined(),
         }
     }
@@ -1788,7 +1820,7 @@ impl<'a> JsCx<'a> {
                 jsast::AssignTarget::index(jsast::member(buf, col), off),
                 super::soa::encode_bool(value),
             )]),
-            JsPlace::Array(pointer, _) => {
+            JsPlace::Array { pointer, .. } => {
                 let mut args = vec![pointer, value];
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, ty) {
                     if self.table.is_indirect(*element) {
@@ -1899,7 +1931,12 @@ impl<'a> JsCx<'a> {
             }
             return Ok(identity);
         }
-        if let JsPlace::Array(pointer, width) = &walk.place {
+        if let JsPlace::Array {
+            pointer,
+            length: width,
+            ..
+        } = &walk.place
+        {
             if self.table.is_indirect(walk.ty) {
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, walk.ty) {
                     return Ok(self.raw_array_to_ref(walk.ty, *element, *width, pointer.clone()));
@@ -2211,7 +2248,10 @@ impl<'a> JsCx<'a> {
                 "escaping raw pointer to SoA bool field",
             ));
         }
-        if let JsPlace::Array(pointer, 0) = walk.place {
+        if let JsPlace::Array {
+            pointer, length: 0, ..
+        } = walk.place
+        {
             let mut args = vec![pointer, jsast::num(0)];
             if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, walk.ty) {
                 if let Some(elem_size) = self
@@ -2289,7 +2329,7 @@ impl<'a> JsCx<'a> {
             }
             JsPlace::Var(Expr::Index(base, key)) => Ok(ptr::slot(*base, *key)),
             JsPlace::Var(Expr::Member(base, name)) => Ok(ptr::slot(*base, jsast::string(name))),
-            JsPlace::Slot { pointer, .. } | JsPlace::Array(pointer, _) => Ok(pointer),
+            JsPlace::Slot { pointer, .. } | JsPlace::Array { pointer, .. } => Ok(pointer),
             JsPlace::ByteAt { buf, off, .. } => Ok(ptr::slot(buf, off)),
             JsPlace::SoaElem {
                 buf, off, sub_path, ..

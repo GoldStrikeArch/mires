@@ -15,7 +15,7 @@ use structurizer::Region;
 use crate::opts::OptimizerPass;
 
 use super::super::plan::{BlockPayload, Plan, RScrut};
-use super::super::{ActiveAbi, LowerInput, LoweredItem, LoweringPhase};
+use super::super::{ActiveAbi, LowerInput, LowerPassPlans, LoweredItem, LoweringPhase};
 use super::{decline, emit, fn_opt, value, JsCx, PassGroup, ProgramPlans};
 
 pub(crate) use super::fn_opt::fold_bstr_in_bytes_decl;
@@ -74,6 +74,27 @@ pub fn lower_with_plans(
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
 ) -> Result<LoweredItem, Decline> {
+    lower_with_pass_plans(
+        input,
+        func,
+        plan,
+        region,
+        LowerPassPlans {
+            ascii,
+            soa,
+            ..LowerPassPlans::default()
+        },
+    )
+}
+
+/// [`lower`] carrying the full set of Phase C whole-program lowering plans.
+pub fn lower_with_pass_plans(
+    input: &LowerInput<'_>,
+    func: &Func,
+    plan: &Plan,
+    region: Region<BlockPayload, RScrut>,
+    pass_plans: LowerPassPlans<'_>,
+) -> Result<LoweredItem, Decline> {
     let active_abi = input
         .phase
         .abi()
@@ -101,7 +122,7 @@ pub fn lower_with_plans(
         }
     }
     let mut cx = crate::profile::time("js_emit.build_cx", || {
-        build_js_cx(input, func, plan, active_abi, ascii, soa)
+        build_js_cx(input, func, plan, active_abi, pass_plans)
     });
     let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
     let mut lowered_body = crate::profile::time("js_emit.emit_body", || {
@@ -116,7 +137,15 @@ pub fn lower_with_plans(
     })?;
     apply_local_post_passes(&cx, input, &mut lowered_body);
     crate::profile::time("js_emit.build_decl", || {
-        build_function_decl(&mut cx, input, func, plan, lowered_params, lowered_body)
+        build_function_decl(
+            &mut cx,
+            input,
+            func,
+            plan,
+            lowered_params,
+            lowered_body,
+            pass_plans.readonly_callees,
+        )
     })
 }
 
@@ -181,6 +210,7 @@ fn lower_boundary_helper(
         input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
+        None,
     )
 }
 
@@ -285,6 +315,7 @@ fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lowered
         input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
+        None,
     )
 }
 
@@ -293,8 +324,7 @@ fn build_js_cx<'a>(
     func: &'a Func,
     plan: &'a Plan,
     active_abi: Option<ActiveAbi<'a>>,
-    ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
-    soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pass_plans: LowerPassPlans<'a>,
 ) -> JsCx<'a> {
     JsCx::with_plans(
         func,
@@ -313,9 +343,11 @@ fn build_js_cx<'a>(
             hoists_bigints: input.phase.bigints().is_some(),
             byte_views: input.byte_views,
             heap: input.heap,
-            soa,
+            windowed_chunk_slice_params: pass_plans.windowed_chunk_slice_params,
+            has_int_to_ptr: pass_plans.has_int_to_ptr,
+            soa: pass_plans.soa,
             nested_clone: input.nested_clone,
-            ascii,
+            ascii: pass_plans.ascii,
             str_repr: input.str_repr,
             track_alloc_origins: input.phase.is_final() && input.opts.needs_lane_telemetry(),
             track_panic_unwind: input.track_panic_unwind,
@@ -704,6 +736,7 @@ fn build_function_decl(
     plan: &Plan,
     lowered_params: LoweredParams,
     lowered_body: LoweredBody,
+    readonly_callees: Option<&std::sync::Arc<BTreeSet<JsName>>>,
 ) -> Result<LoweredItem, Decline> {
     let LoweredParams {
         params,
@@ -764,6 +797,7 @@ fn build_function_decl(
         input.phase.bigints(),
         &immutable_slices,
         cx.take_hoisted_consts(),
+        readonly_callees,
     )
 }
 
@@ -819,6 +853,7 @@ fn try_lower_slice_sort(
             input.phase.bigints(),
             &HashSet::new(),
             std::collections::BTreeMap::new(),
+            None,
         )
         .map(Some);
     }
@@ -946,6 +981,7 @@ fn try_lower_slice_sort(
         input.phase.bigints(),
         &HashSet::new(),
         std::collections::BTreeMap::new(),
+        None,
     )
     .map(Some)
 }
@@ -1485,6 +1521,7 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
         None,
         &HashSet::new(),
         cx.take_hoisted_consts(),
+        None,
     )
 }
 
@@ -1518,6 +1555,7 @@ pub fn lower_vtable(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
         None,
         &HashSet::new(),
         std::collections::BTreeMap::new(),
+        None,
     )
 }
 
@@ -1555,6 +1593,7 @@ fn finish(
     bigints: Option<&crate::lower::bigint::BigIntNames>,
     immutable_slices: &HashSet<String>,
     mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
+    readonly_callees: Option<&std::sync::Arc<BTreeSet<JsName>>>,
 ) -> Result<LoweredItem, Decline> {
     // A baseline item passes through the shared finished-JavaScript SROA and DCE pipeline in
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
@@ -1615,6 +1654,7 @@ fn finish(
                     } else {
                         super::post_opt::PostOptMode::SpeedFirst
                     };
+                    let _ro_guard = super::ReadonlyCalleesGuard::enter(readonly_callees.cloned());
                     super::post_opt::run_speed_post_opts_with_mode(
                         &mut decl,
                         mode,

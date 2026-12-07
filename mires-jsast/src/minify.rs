@@ -683,6 +683,72 @@ impl<'a> Collect<'a> {
     }
 }
 
+/// Rank of an ASCII identifier byte in [`REST`]'s canonical allocator order (`a..z`, `A..Z`,
+/// `0..9`, `_`, `$`), with a deterministic fallback for any other byte.
+fn ident_char_rank(b: u8) -> u16 {
+    match b {
+        b'a'..=b'z' => u16::from(b - b'a'),
+        b'A'..=b'Z' => 26 + u16::from(b - b'A'),
+        b'0'..=b'9' => 52 + u16::from(b - b'0'),
+        b'_' => 62,
+        b'$' => 63,
+        _ => 64 + u16::from(b),
+    }
+}
+
+/// Orders identifiers in the exact canonical order handed out by [`nth_name_into`]
+/// (`a, b, ..., z, A, ..., Z, _, aa, ab, ...`) so uninitialized `let` runs share identical
+/// prefixes across functions for downstream compression.
+fn cmp_canonical_ident(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        a.bytes()
+            .map(ident_char_rank)
+            .cmp(b.bytes().map(ident_char_rank))
+    })
+}
+
+/// Sorts every maximal contiguous run of uninitialized bindings (`init.is_none()`) inside a
+/// `Stmt::Lets` binding list in canonical short-name order, leaving every initialized binding
+/// and its relative evaluation order unchanged.
+fn sort_uninit_lets(decls: &mut [(String, Option<Expr>)]) {
+    let mut i = 0;
+    while i < decls.len() {
+        if decls[i].1.is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < decls.len() && decls[i].1.is_none() {
+            i += 1;
+        }
+        if i - start > 1 {
+            decls[start..i].sort_by(|a, b| cmp_canonical_ident(&a.0, &b.0));
+        }
+    }
+}
+
+/// Sorts every maximal contiguous run of uninitialized `Stmt::Let(_, None)` statements in a
+/// statement slice in canonical short-name order, leaving all other statements untouched.
+fn sort_adjacent_uninit_let_stmts(stmts: &mut [Stmt]) {
+    let mut i = 0;
+    while i < stmts.len() {
+        if !matches!(stmts[i], Stmt::Let(_, None)) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < stmts.len() && matches!(stmts[i], Stmt::Let(_, None)) {
+            i += 1;
+        }
+        if i - start > 1 {
+            stmts[start..i].sort_by(|a, b| match (a, b) {
+                (Stmt::Let(na, None), Stmt::Let(nb, None)) => cmp_canonical_ident(na, nb),
+                _ => std::cmp::Ordering::Equal,
+            });
+        }
+    }
+}
+
 struct Apply<'a> {
     vars: &'a BTreeMap<String, String>,
     labels: &'a BTreeMap<String, String>,
@@ -697,6 +763,13 @@ impl Apply<'_> {
 }
 
 impl jsast::VisitMut for Apply<'_> {
+    fn visit_stmts_mut(&mut self, stmts: &mut [Stmt]) {
+        for stmt in stmts.iter_mut() {
+            self.visit_stmt_mut(stmt);
+        }
+        sort_adjacent_uninit_let_stmts(stmts);
+    }
+
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         match stmt {
             Stmt::Let(name, init) => {
@@ -706,12 +779,13 @@ impl jsast::VisitMut for Apply<'_> {
                 }
             }
             Stmt::Lets(decls) => {
-                for (name, init) in decls {
+                for (name, init) in decls.iter_mut() {
                     Self::rename(self.vars, name);
                     if let Some(init) = init {
                         self.visit_expr_mut(init);
                     }
                 }
+                sort_uninit_lets(decls);
             }
             Stmt::Const(name, init) => {
                 Self::rename(self.vars, name);
@@ -1596,5 +1670,105 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         )
         .len() as isize;
         assert_eq!(raw + delta, exact);
+    }
+
+    #[test]
+    fn uninitialized_lets_sort_canonically_while_preserving_init_order() {
+        // Verify `cmp_canonical_ident` matches `nth_name_into` strictly across 1- and 2-char names.
+        let generated = names(400);
+        for window in generated.windows(2) {
+            assert_eq!(
+                cmp_canonical_ident(&window[0], &window[1]),
+                std::cmp::Ordering::Less,
+                "canonical order mismatch between `{}` and `{}`",
+                window[0],
+                window[1]
+            );
+        }
+
+        // Mix uninitialized runs with side-effecting initializers inside `Stmt::Lets` and
+        // adjacent uninitialized `Stmt::Let` statements.
+        // Frequencies (descending): `hot` (5) -> `b`, `warm` (4) -> `c`, `mid` (3) -> `d`,
+        // `cool` (2) -> `e`, `first_init` (2) -> `f`, `second_init` (2) -> `g`, `cold` (1) -> `h`,
+        // `tail_b` (1) -> `i`, `tail_a` (1) -> `j` (param `p` -> `a`).
+        let mut decl = jsast::function(
+            "sort_lets$h0",
+            vec!["p".into()],
+            vec![
+                jsast::lets(vec![
+                    ("cold".into(), None),
+                    ("hot".into(), None),
+                    ("cool".into(), None),
+                    (
+                        "first_init".into(),
+                        Some(jsast::call(jsast::id("side1"), vec![jsast::id("p")])),
+                    ),
+                    (
+                        "second_init".into(),
+                        Some(jsast::call(
+                            jsast::id("side2"),
+                            vec![jsast::id("first_init")],
+                        )),
+                    ),
+                    ("mid".into(), None),
+                    ("warm".into(), None),
+                ]),
+                Stmt::Let("tail_b".into(), None),
+                Stmt::Let("tail_a".into(), None),
+                jsast::ret(jsast::binary(
+                    jsast::BinOp::Add,
+                    jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::binary(jsast::BinOp::Add, jsast::id("hot"), jsast::id("hot")),
+                        jsast::binary(jsast::BinOp::Add, jsast::id("hot"), jsast::id("hot")),
+                    ),
+                    jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::binary(jsast::BinOp::Add, jsast::id("warm"), jsast::id("warm")),
+                        jsast::binary(
+                            jsast::BinOp::Add,
+                            jsast::id("warm"),
+                            jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::binary(
+                                    jsast::BinOp::Add,
+                                    jsast::id("mid"),
+                                    jsast::id("mid"),
+                                ),
+                                jsast::binary(
+                                    jsast::BinOp::Add,
+                                    jsast::id("cool"),
+                                    jsast::id("second_init"),
+                                ),
+                            ),
+                        ),
+                    ),
+                )),
+            ],
+        );
+        let raw_len = jsast::program_to_string_with_str_repr(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Latest,
+            rcgjs_object::opts::StrRepr::Bytes,
+        )
+        .len() as isize;
+        let delta = shorten_locals_len_delta(&decl, EcmaTarget::Latest).expect("delta");
+
+        shorten_locals_in(&mut decl);
+        let compact = jsast::program_to_string_with_str_repr(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Latest,
+            rcgjs_object::opts::StrRepr::Bytes,
+        );
+        // Contiguous uninitialized runs before and after the initializers are sorted (`b,f,h` and
+        // `c,d`), while `side1(a)` strictly precedes `side2(...)` in evaluation order, and adjacent
+        // uninitialized `Stmt::Let` statements are sorted (`i;let j` -> `let i;let j`).
+        assert!(
+            compact.contains("let b,e,h,f=side1(a),g=side2(f),c,d;let i;let j;"),
+            "unexpected canonical let ordering:\n{compact}"
+        );
+        assert_eq!(raw_len + delta, compact.len() as isize);
     }
 }

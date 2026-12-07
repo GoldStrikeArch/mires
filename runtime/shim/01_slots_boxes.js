@@ -1,0 +1,348 @@
+// ---------------------------------------------------------------------------
+// Pointer model (stage 1.5). Append below, do not reorder.
+//
+// A pointer is a slot: `{ buf, off }`, a container plus a key, with `off`
+// counted in units of the pointee type. Reading through one is `p.buf[p.off]`
+// and writing is an assignment to it, both emitted inline by the backend. What
+// needs a helper here is everything that has to look at a pointer's identity,
+// at its address, or at a run of elements at once. CONTRACT.md, section
+// "Pointers", is the specification.
+//
+// A helper that throws is refusing, not unfinished: every refusal names the
+// operation and what about the pointers it was handed has no meaning here.
+// ---------------------------------------------------------------------------
+
+// The slot a raw pointer to a bare aggregate points into. A reference to an
+// aggregate is the object itself, so a raw pointer taken from one has no slot
+// to name until this makes it one. The map keeps a single slot per object, so
+// two raw pointers taken from the same object are the same record and
+// `ptr::eq` on them is true; `buf[0]` is the object itself, so a write through
+// the pointer reaches every other alias.
+//
+// Symbol-backed with lazy WeakMap fallback for non-extensible/frozen keys:
+// non-enumerable Symbol property avoids WeakMap/EphemeronHashTable overhead on
+// hot lookups while staying invisible to `Object.keys`, `for..in`, `JSON.stringify`,
+// `{ ...obj }`, `Object.assign`, and `assert.deepStrictEqual`. Checking
+// `v.$b[v.$o] === k` on reads avoids `hasOwnProperty` on the hot path while
+// keeping prototype children and stale slots distinct.
+globalThis.__rt._boxes = (() => {
+  const _sym = Symbol("mires.box");
+  const _has = Object.prototype.hasOwnProperty;
+  const _desc = { value: undefined, writable: true, configurable: true };
+  let _fb = null;
+  return {
+    get: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+      if (_fb !== null) {
+        const fv = _fb.get(k);
+        if (fv !== undefined) return fv;
+      }
+      const v = k[_sym];
+      if (v !== undefined && v.$b !== undefined && v.$b[v.$o] === k) return v;
+      return undefined;
+    },
+    has: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+      if (_fb !== null && _fb.has(k)) return true;
+      const v = k[_sym];
+      return v !== undefined && v.$b !== undefined && v.$b[v.$o] === k;
+    },
+    set(k, v) {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return this;
+      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+        try {
+          k[_sym] = v;
+          if (_fb !== null) _fb.delete(k);
+          return this;
+        } catch (_) {}
+      } else {
+        try {
+          _desc.value = v;
+          Object.defineProperty(k, _sym, _desc);
+          _desc.value = undefined;
+          return this;
+        } catch (_) {
+          _desc.value = undefined;
+        }
+      }
+      if (_fb === null) _fb = new WeakMap();
+      _fb.set(k, v);
+      return this;
+    },
+    delete: (k) => {
+      if (k === null || (typeof k !== "object" && typeof k !== "function")) return false;
+      let removed = _fb !== null && _fb.delete(k);
+      if (k[_sym] !== undefined && _has.call(k, _sym)) {
+        try {
+          k[_sym] = undefined;
+          return true;
+        } catch (_) {}
+      }
+      return removed;
+    },
+  };
+})();
+// The buffers this made, so that `_put` can tell the one place that stands for a
+// local from an element of a real buffer. See `_put`. Every `slot.$b` is a fresh
+// extensible 1-element JS array created in `box`, so a direct Symbol tag needs no WeakSet.
+globalThis.__rt._boxed = (() => {
+  const _sym = Symbol("mires.boxed");
+  return {
+    add: (b) => { b[_sym] = true; },
+    has: (b) => b != null && b[_sym] === true,
+  };
+})();
+let _has_boxed = false;
+globalThis.__rt.box = (value) => {
+  let slot = globalThis.__rt._boxes.get(value);
+  if (slot === undefined || slot.$b[slot.$o] !== value) {
+    const arr = [value];
+    globalThis.__rt._boxed.add(arr);
+    slot = { $b: arr, $o: 0 };
+    globalThis.__rt._boxes.set(value, slot);
+    _has_boxed = true;
+  }
+  return slot;
+};
+
+// A pointer projected into a non-zero-sized field at layout offset zero. The
+// slot keeps the original containing pointer and its element size because the
+// two pointers have the same address even though their JavaScript places and
+// pointee sizes differ.
+globalThis.__rt.prefix = (p, key, size) => {
+  if (p === null || typeof p !== "object" || !("$b" in p)) {
+    throw __rt.abort_error(new Error(
+      "rustc_codegen_js: a zero-offset aggregate field was projected from a pointer without a slot",
+    ));
+  }
+  return { $b: p.$b[p.$o], $o: key, $pr: p, $ps: size };
+};
+
+// The inverse of `prefix`. Checking the retained field key keeps a standalone
+// value from being treated as a larger containing aggregate.
+globalThis.__rt.unproject = (p, key) => {
+  if (
+    p === null || typeof p !== "object" || p.$s !== undefined || p.$w !== undefined ||
+    p.$o !== key || p.$pr === undefined
+  ) {
+    throw __rt.abort_error(new Error(
+      "rustc_codegen_js: this pointer does not name the required zero-offset aggregate field",
+    ));
+  }
+  return p.$pr;
+};
+
+// A record with a `buf` key whose value is undefined: what the *strict* offset
+// builds when it is handed an address rather than a slot, which is Rust's
+// undefined behaviour (`ptr::add` requires a pointer into an allocation) and
+// this model's one silent-wrongness risk. The three operations that would
+// otherwise answer about `undefined` and `NaN` -- an address, an equality, an
+// ordering -- say so instead. The wrapping offset (`__rt.offset`) is the form
+// Rust does allow on an address, and it never builds one of these.
+//
+// The test is the *key*, not the value: a slot always has a buffer, so a `buf`
+// property that is there and undefined can only have come from `p.buf` on
+// something that had none.
+globalThis.__rt._named = (p, op) => {
+  if (p !== null && typeof p === "object" && p.$b === undefined && "$b" in p) {
+    throw __rt.abort_error(new Error(
+      "rustc_codegen_js: `" + op + "` on a pointer that was offset from an address with no " +
+        "provenance",
+    ));
+  }
+};
+
+// ---------------------------------------------------------------------------
+// The dangling pointer
+// ---------------------------------------------------------------------------
+//
+// `NonNull::dangling()` is an alignment held as a bare number, which is what
+// `addr` reserves every address below 4096 for. That worked for as long as such
+// a pointer was only ever compared against null -- and it is not. A collection
+// that has never allocated holds one as its data pointer, so `Vec::new()`
+// followed by `for x in &v` builds a fat pointer out of it (`{ buf: p.buf,
+// off: p.off, len: 0 }` over a number) and gets `{ buf: undefined, off:
+// undefined }`. `slice::Iter` then offsets that by the length, producing the
+// poisoned `{ buf: undefined, off: NaN }` record `_named` refuses -- so
+// iterating an empty `Vec` threw, on a program that is perfectly sound Rust.
+//
+// The fix is to give the dangling pointer a buffer of its own the moment it is
+// cast to elements, rather than to teach every consumer about numbers. It is a
+// FROZEN EMPTY ARRAY, one per alignment, so:
+//
+//   * two dangling pointers of the same alignment compare EQUAL (same buffer,
+//     same offset), which is what makes `iter.ptr === iter.end` terminate the
+//     loop on the first test;
+//   * the strict offset builds `{ buf: <that array>, off: 0 + n }` rather than
+//     a poisoned record, so nothing downstream has to know;
+//   * `_named` keeps its job. The poisoned shape can still be built -- by
+//     offsetting a real `without_provenance` address, which is the case Rust
+//     genuinely forbids -- and that is now the ONLY way to build one, which is
+//     what makes the refusal mean something.
+//
+// A dangling pointer is not dereferenceable, and the empty array is why: there
+// is no element at any index. A program that reads one is already undefined
+// behaviour in Rust, and reads `undefined` here rather than throwing. That is
+// the one thing this trades away, and it is traded for `for x in v` over a
+// `Vec` that has never allocated, which is ordinary code.
+//
+// `0` is not converted: that is `null()`, and `is_null()` is `addr(p) === 0`.
+globalThis.__rt._dangling_bufs = [];
+// buffer -> the alignment it is the dangling pointer for, so `addr` can answer
+// with the alignment the model promises rather than a synthetic base.
+globalThis.__rt._dangling_of = new WeakMap();
+let _has_dangling = false;
+
+globalThis.__rt._dangling = (align) => {
+  let buf = globalThis.__rt._dangling_bufs[align];
+  if (buf === undefined) {
+    buf = Object.freeze([]);
+    globalThis.__rt._dangling_bufs[align] = buf;
+    globalThis.__rt._dangling_of.set(buf, align);
+    _has_dangling = true;
+  }
+  return { $b: buf, $o: 0 };
+};
+
+// Per-view non-enumerable symbol tag placed ONLY on runtime-owned exotic view
+// objects (never on user structs, plain arrays, or plain heap blocks), allowing
+// hot memory/pointer paths to stay fast for plain buffers even when views exist.
+globalThis.__rt._view_sym = Symbol("mires.view");
+let _has_views = false;
+function _tag_view(v) {
+  _has_views = true;
+  Object.defineProperty(v, globalThis.__rt._view_sym, { value: 1 });
+  return v;
+}
+
+// Optional lazy byte-view dispatch table installed by `_bv_enable` when a
+// program may observe wider storage as bytes. Stays `null` (and is constant-
+// folded away in lexical ESM mode) for programs that never form wide byte views.
+globalThis.__rt._bv = null;
+
+// Raw slice metadata can describe an allocator's uninitialized byte block, or a
+// byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
+globalThis.__rt.slice_from_parts = (p, len, byte) => {
+  if (p !== null && typeof p === "object") {
+    const b = p.$b;
+    if (b !== null && typeof b === "object") {
+      if (p.$s !== undefined) {
+        if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+        return { $b: b, $o: p.$o, $l: 0, $s: p.$s };
+      }
+      if (globalThis.__rt._unscale_refuse_of !== null) {
+        const ur = globalThis.__rt._unscale_refuse_of.get(b);
+        if (ur !== undefined) {
+          if (len > 0) {
+            throw __rt.abort_error(new Error(
+              ur.origScale !== undefined
+                ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+                    "-byte elements, not of " + ur.size + "-byte ones"
+                : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+                    "-byte elements, so it cannot be cast back to one",
+            ));
+          }
+          return { $b: b, $o: p.$o, $l: 0 };
+        }
+      }
+      if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || (_has_views && b[globalThis.__rt._view_sym] !== undefined))) {
+        return globalThis.__rt._bv.slice(p, len, byte);
+      }
+      if (typeof p.$o === "string") {
+        return { $b: globalThis.__rt._field_view(b, p.$o), $o: 0, $l: len };
+      }
+      return { $b: b, $o: p.$o, $l: len };
+    }
+  } else if (p === undefined && len === 0) {
+    return { $b: Object.freeze([]), $o: 0, $l: 0 };
+  }
+  if (typeof p === "number") {
+    if (p > 0 && p < 4096) {
+      if (byte === undefined || globalThis.__rt._bv === null) {
+        let buf = globalThis.__rt._dangling_bufs[p];
+        if (buf === undefined) {
+          buf = Object.freeze([]);
+          globalThis.__rt._dangling_bufs[p] = buf;
+          globalThis.__rt._dangling_of.set(buf, p);
+          _has_dangling = true;
+        }
+        return { $b: buf, $o: 0, $l: len };
+      }
+      p = globalThis.__rt._dangling(p);
+    } else if (len > 0 && globalThis.__rt._live_addrs !== null && p >= 4096) {
+      const resolved = globalThis.__rt.resolve_addr(p, byte !== undefined ? 1 : undefined);
+      if (typeof resolved === "object" && resolved !== null) p = resolved;
+      else return { $b: p, $o: 0, $l: len };
+    } else return { $b: p, $o: 0, $l: len };
+  } else if (p !== null && typeof p === "object" && typeof p.$b === "number" && p.$pr === undefined) {
+    const a = (p.$b + (typeof p.$o === "number" ? p.$o * (p.$s !== undefined ? 1 : p.$es || 1) : 0)) >>> 0;
+    if (a > 0 && a < 4096) p = globalThis.__rt._dangling(a);
+    else if (len > 0 && globalThis.__rt._live_addrs !== null && a >= 4096) {
+      const resolved = globalThis.__rt.resolve_addr(a, byte !== undefined ? 1 : undefined);
+      if (typeof resolved === "object" && resolved !== null) p = resolved;
+      else return { $b: a, $o: 0, $l: len };
+    } else return { $b: a, $o: 0, $l: len };
+  }
+  if (p.$s !== undefined) {
+    if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+    return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
+  }
+  if (globalThis.__rt._unscale_refuse_of !== null && p.$b !== null && typeof p.$b === "object") {
+    const ur = globalThis.__rt._unscale_refuse_of.get(p.$b);
+    if (ur !== undefined) {
+      if (len > 0) {
+        throw __rt.abort_error(new Error(
+          ur.origScale !== undefined
+            ? "rustc_codegen_js: this pointer is a byte view of " + ur.origScale +
+                "-byte elements, not of " + ur.size + "-byte ones"
+            : "rustc_codegen_js: this pointer is not a byte view of " + ur.size +
+                "-byte elements, so it cannot be cast back to one",
+        ));
+      }
+      return { $b: p.$b, $o: p.$o, $l: 0 };
+    }
+  }
+  if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || (_has_views && typeof p.$b === "object" && p.$b !== null && p.$b[globalThis.__rt._view_sym] !== undefined))) {
+    return globalThis.__rt._bv.slice(p, len, byte);
+  }
+  if (typeof p.$o === "string" && p.$b !== null && typeof p.$b === "object") {
+    return { $b: globalThis.__rt._field_view(p.$b, p.$o), $o: 0, $l: len };
+  }
+  return { $b: p.$b, $o: p.$o, $l: len };
+};
+
+// Tiny V8-inlinable fast path for `slice_from_parts` when wide byte views and scaled pointers are
+// statically absent: TurboFan inlines this and can escape-analyze the returned slice record.
+globalThis.__rt.sfp = (p, len) =>
+  p && typeof p.$b === "object" && p.$b !== null && typeof p.$o === "number"
+    && (len === 0 || globalThis.__rt._unscale_refuse_of === null || !globalThis.__rt._unscale_refuse_of.has(p.$b))
+    ? { $b: p.$b, $o: p.$o, $l: len }
+    : globalThis.__rt.slice_from_parts(p, len);
+
+// A u8/i8 slice reference establishes initialized byte storage. Word reads must
+// alias these bytes. Raw slices and MaybeUninit slices do not establish this fact.
+globalThis.__rt.byte_slice_ref = (p, signed) => {
+  const b = p.$b;
+  if (globalThis.__rt._bv === null) {
+    if (b !== null && typeof b === "object") {
+      const block = globalThis.__rt._blk_get(b);
+      if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
+    }
+    return p;
+  }
+  if (
+    p.$s === undefined &&
+    typeof b === "object" && b !== null &&
+    (!_has_views || b[globalThis.__rt._view_sym] === undefined) &&
+    b[globalThis.__rt._freed] !== true
+  ) {
+    const block = globalThis.__rt._blk_get(b);
+    if (block === undefined) return p;
+    if (block.typed === undefined || block.typed === b) {
+      if (block.es === 1 && block.fresh) block.fresh = false;
+      return p;
+    }
+  }
+  return globalThis.__rt._bv.byte_slice_ref(p, !!signed);
+};
+

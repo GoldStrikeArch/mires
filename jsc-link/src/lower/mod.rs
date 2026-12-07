@@ -418,12 +418,53 @@ pub fn lower_func_with_ascii<S>(
     lower_func_with_plans(input, func, ascii, None)
 }
 
+/// Optional whole-program inter-procedural analysis plans threaded into Phase C lowering without
+/// widening [`LowerInput`].
+#[derive(Clone, Copy)]
+pub struct LowerPassPlans<'a> {
+    pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
+    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
+    pub has_int_to_ptr: bool,
+    pub readonly_callees: Option<&'a std::sync::Arc<BTreeSet<JsName>>>,
+}
+
+impl Default for LowerPassPlans<'_> {
+    fn default() -> Self {
+        Self {
+            ascii: None,
+            soa: None,
+            windowed_chunk_slice_params: None,
+            has_int_to_ptr: true,
+            readonly_callees: None,
+        }
+    }
+}
+
 /// [`lower_func`] carrying whole-program ASCII facts and an optional SoA `Vec` plan.
 pub fn lower_func_with_plans<S>(
     input: &LowerInput<'_>,
     func: &VerifiedFunc<S>,
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'_>>,
     soa: Option<&crate::plan::soa_vec::SoaPlan>,
+) -> Result<LoweredItem, Decline> {
+    lower_func_with_pass_plans(
+        input,
+        func,
+        LowerPassPlans {
+            ascii,
+            soa,
+            ..LowerPassPlans::default()
+        },
+    )
+}
+
+/// [`lower_func`] carrying the full set of Phase C whole-program lowering plans (ASCII, SoA,
+/// inter-procedural windowed chunk slices, `has_int_to_ptr`, and read-only callees).
+pub fn lower_func_with_pass_plans<S>(
+    input: &LowerInput<'_>,
+    func: &VerifiedFunc<S>,
+    pass_plans: LowerPassPlans<'_>,
 ) -> Result<LoweredItem, Decline> {
     if let Some(crate::jir::semantic::BodySemantic::Standard(
         op @ (crate::jir::semantic::StandardOperation::F64FromStr
@@ -448,7 +489,7 @@ pub fn lower_func_with_plans<S>(
         structure::structure(func, &plan, input.table, force_dispatch)
     })?;
     crate::profile::time("lower.js_emit", || {
-        js::function::lower_with_plans(input, func, &plan, structured.region, ascii, soa)
+        js::function::lower_with_pass_plans(input, func, &plan, structured.region, pass_plans)
     })
 }
 

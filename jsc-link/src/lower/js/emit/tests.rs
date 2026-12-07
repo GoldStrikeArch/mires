@@ -1,0 +1,2036 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "unit tests build multi-block sentinel lowering fixtures inline"
+)]
+
+use mires_jir_ssa::repr::{
+    BlockTarget, Func, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase, ThrowingOpKind,
+};
+use mires_jsast::jsast;
+use rcgjs_object::item::JsName;
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+use rcgjs_object::jir::semantic::{
+    AbiSignature, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+};
+use rcgjs_object::jir::summary::ItemSummary;
+use rcgjs_object::jir::types::{
+    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, PinnedBoundary, PointerForm,
+    TypeDescriptor, TypeKind, VariantDescriptor,
+};
+use rcgjs_object::opts::{LinkOpts, OptimizerConfig, Opts, Profile};
+
+use crate::lower::fuse;
+use crate::lower::js::JsCx;
+use crate::plan::abi_flat::{AbiPlan, FlatResult, FlatSig, SentinelResultShape};
+
+fn render_func(
+    name: &str,
+    func: &Func,
+    interns: &Interns,
+    abi: Option<&AbiPlan>,
+    target_abi: Option<&FlatSig>,
+) -> String {
+    let opts = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..LinkOpts::default()
+    });
+    let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+    let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
+    let mut cx = JsCx::with_plans(
+        func,
+        &plan,
+        &interns.types,
+        interns,
+        &opts,
+        &summary,
+        crate::lower::js::ProgramPlans {
+            active_abi,
+            ..crate::lower::js::ProgramPlans::for_opts(&opts)
+        },
+    );
+    let structured =
+        crate::lower::structure::structure(func, &plan, &interns.types, false).expect("structure");
+    let (body, _tmps) = super::emit(&mut cx, structured.region).expect("emit");
+    let params = func
+        .params()
+        .iter()
+        .map(|v| plan.names.get(v).cloned().unwrap_or_default())
+        .collect();
+    let decl = jsast::function(name.to_owned(), params, body);
+    jsast::stmt_to_string(&decl)
+}
+
+fn base_facts(id: TypeId) -> JsFacts {
+    JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    }
+}
+
+#[test]
+fn sentinel_niche_lowers_switch_const_and_aggregate_without_tag_objects() {
+    let mut interns = Interns::new();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+
+    let t_u32 = TypeId(1);
+    let t_js = TypeId(2);
+    let t_opt_js = TypeId(3);
+
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_js,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Opaque,
+            meta: rcgjs_object::jir::types::AdtMeta {
+                boundary: PinnedBoundary::Host,
+                ..Default::default()
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_js),
+    });
+    let mut opt_js = TypeDescriptor {
+        id: t_opt_js,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            args: vec![t_js],
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_js,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_js),
+    };
+    opt_js.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_js);
+    interns.types.set_specialized_enum_repr(
+        t_opt_js,
+        rcgjs_object::jir::types::SpecializedEnumRepr::SentinelNiche {
+            none_variant: 0,
+            some_variant: 1,
+            some_field: 0,
+        },
+    );
+    interns.types.set_sentinel_none(Some("$sn".to_owned()));
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_opt_js],
+            result: t_opt_js,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let p = b.param(t_opt_js, OriginId(0));
+    let b_none = b.block();
+    let b_some = b.block();
+    let discr = b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(p),
+        t_u32,
+        OriginId(0),
+    );
+    b.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_none)],
+            default: BlockTarget::bare(b_some),
+        },
+    );
+    let none_v = b.op(
+        b_none,
+        OpKind::Const(ConstTree::Variant {
+            variant: 0,
+            fields: Vec::new(),
+        }),
+        t_opt_js,
+        OriginId(0),
+    );
+    b.terminate(b_none, RTerm::Return(Some(none_v)));
+    let inner = b.op(
+        b_some,
+        OpKind::Field {
+            base: p,
+            variant: Some(1),
+            field: 0,
+        },
+        t_js,
+        OriginId(0),
+    );
+    let some_v = b.op(
+        b_some,
+        OpKind::Aggregate {
+            ty: t_opt_js,
+            variant: 1,
+            active_field: None,
+            fields: vec![inner],
+        },
+        t_opt_js,
+        OriginId(0),
+    );
+    b.terminate(b_some, RTerm::Return(Some(some_v)));
+    let func = b.finish();
+
+    let js = render_func("id_opt_js", &func, &interns, None, None);
+    assert!(js.contains("=== $sn"), "expected `=== $sn` in:\n{js}");
+    assert!(
+        js.contains("return $sn;"),
+        "expected `return $sn;` in:\n{js}"
+    );
+    assert!(
+        !js.contains("TAG"),
+        "SentinelNiche must not emit TAG objects:\n{js}"
+    );
+}
+
+#[test]
+fn sentinel_result_lowers_recursive_invoke_zero_alloc_and_materializes_escaping_caller() {
+    let mut interns = Interns::new();
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let s_eval = interns.intern_str("eval");
+
+    let t_u32 = TypeId(1);
+    let t_res = TypeId(2);
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    let mut res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 20,
+            },
+            args: vec![t_u32, t_u32],
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(rcgjs_object::jir::types::DropKind::Structural),
+        js: base_facts(t_res),
+    };
+    res_d.js.is_indirect = true;
+    res_d.js.needs_clone = true;
+    res_d.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res_d);
+    interns.types.set_specialized_enum_repr(
+        t_res,
+        rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+
+    let eval_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 30,
+        },
+        instantiation: 0,
+    };
+    let shape = SentinelResultShape {
+        ty: t_res,
+        ok_variant: 0,
+        ok_field: Some((0, t_u32)),
+        err_variant: 1,
+        err_field: Some((0, t_u32)),
+    };
+    let eval_sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::sentinel_result(t_res, shape)),
+        spill: 1,
+        returns_out_field: false,
+    };
+    let abi = AbiPlan::for_target_test(eval_id, JsName::new("eval".to_owned()), eval_sig.clone())
+        .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+    // Recursive `eval` with `RTerm::Invoke`, `?`, and block-param join before return.
+    let mut eb = FuncBuilder::new(
+        eval_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let x = eb.param(t_u32, OriginId(0));
+    let b_rec = eb.block();
+    let b_norm = eb.block();
+    let b_unwind = eb.block();
+    let b_ok = eb.block();
+    let b_err = eb.block();
+    let b_ret = eb.block();
+    let p_ret = eb.block_param(b_ret, t_res, OriginId(0));
+    eb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: x,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_rec)],
+            default: BlockTarget::bare(b_ret),
+        },
+    );
+    // Fix up default arm cleanly via a separate base block.
+    let b_base = eb.block();
+    let base_ok = eb.op(
+        b_base,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![x],
+        },
+        t_res,
+        OriginId(0),
+    );
+    eb.terminate(b_base, RTerm::Goto(BlockTarget::new(b_ret, vec![base_ok])));
+    eb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: x,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_base)],
+            default: BlockTarget::bare(b_rec),
+        },
+    );
+
+    let sub = eb.invoke_op(
+        b_rec,
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
+                item: eval_id,
+                link_name: s_eval,
+            },
+            args: vec![x],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unwind),
+    );
+    eb.terminate(b_unwind, RTerm::Throw(None));
+    let discr = eb.op(b_norm, OpKind::Discriminant(sub), t_u32, OriginId(0));
+    eb.terminate(
+        b_norm,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_ok)],
+            default: BlockTarget::bare(b_err),
+        },
+    );
+    let ok_v = eb.op(
+        b_ok,
+        OpKind::Field {
+            base: sub,
+            variant: Some(0),
+            field: 0,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    let ret_ok = eb.op(
+        b_ok,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![ok_v],
+        },
+        t_res,
+        OriginId(0),
+    );
+    eb.terminate(b_ok, RTerm::Goto(BlockTarget::new(b_ret, vec![ret_ok])));
+    let err_v = eb.op(
+        b_err,
+        OpKind::Field {
+            base: sub,
+            variant: Some(1),
+            field: 0,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    let ret_err = eb.op(
+        b_err,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 1,
+            active_field: None,
+            fields: vec![err_v],
+        },
+        t_res,
+        OriginId(0),
+    );
+    eb.terminate(b_err, RTerm::Goto(BlockTarget::new(b_ret, vec![ret_err])));
+    eb.terminate(b_ret, RTerm::Return(Some(p_ret)));
+    let eval_func = eb.finish();
+
+    let eval_js = render_func("eval", &eval_func, &interns, Some(&abi), Some(&eval_sig));
+    assert!(
+        eval_js.contains("try {"),
+        "Invoke must stay guarded:\n{eval_js}"
+    );
+    assert!(
+        eval_js.contains("=== $se"),
+        "must test against $se:\n{eval_js}"
+    );
+    assert!(
+        eval_js.contains("$r1 = void 0") || eval_js.contains("$r1 = undefined"),
+        "must clear $r1 after capturing err:\n{eval_js}"
+    );
+    assert!(
+        !eval_js.contains("TAG"),
+        "recursive SentinelResult callee must emit ZERO {{ TAG }} allocations:\n{eval_js}"
+    );
+
+    // Escaping canonical wrapper calling `eval` (no `target_abi`).
+    let mut wb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 31,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let wx = wb.param(t_u32, OriginId(0));
+    let wres = wb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: eval_id,
+                link_name: s_eval,
+            },
+            args: vec![wx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wres)));
+    let wrapper_func = wb.finish();
+
+    let wrapper_js = render_func("wrapper", &wrapper_func, &interns, Some(&abi), None);
+    assert!(
+        wrapper_js.contains("=== $se"),
+        "escaping caller must branch on $se:\n{wrapper_js}"
+    );
+    assert!(
+        wrapper_js.contains("TAG: 0") && wrapper_js.contains("TAG: 1"),
+        "escaping caller must materialize canonical Ok/Err objects:\n{wrapper_js}"
+    );
+    assert!(
+        wrapper_js.contains("$r1 = void 0") || wrapper_js.contains("$r1 = undefined"),
+        "escaping caller must clear $r1 on Err:\n{wrapper_js}"
+    );
+}
+
+#[test]
+fn uniform_gt4_int_tag_enum_pads_hidden_class_and_hoists_immutable_fieldless_singleton() {
+    let mut interns = Interns::new();
+    let s_f0 = interns.intern_str("_0");
+    let s_f1 = interns.intern_str("_1");
+    let v_names: Vec<_> = (0..5)
+        .map(|i| interns.intern_str(&format!("V{i}")))
+        .collect();
+    let t_u32 = TypeId(1);
+    let t_enum_immut = TypeId(2);
+    let t_enum_mut = TypeId(3);
+
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W32,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mk_enum = |id: TypeId, hash: u64, needs_clone: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: hash,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v_names[0],
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_names[1],
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f1),
+                                ty: t_u32,
+                                offset: 8,
+                            },
+                        ],
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: v_names[2],
+                        fields: Vec::new(),
+                        logical_discr: 2,
+                    },
+                    VariantDescriptor {
+                        name: v_names[3],
+                        fields: Vec::new(),
+                        logical_discr: 3,
+                    },
+                    VariantDescriptor {
+                        name: v_names[4],
+                        fields: Vec::new(),
+                        logical_discr: 4,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    interns.intern_type(mk_enum(t_enum_immut, 40, false));
+    interns.types.set_specialized_enum_repr(
+        t_enum_immut,
+        rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+    interns.intern_type(mk_enum(t_enum_mut, 41, true));
+    interns.types.set_specialized_enum_repr(
+        t_enum_mut,
+        rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+
+    let build_fn = |enum_ty: TypeId, variant: u32, payload: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50 + u64::from(variant),
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: enum_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = b.param(t_u32, OriginId(0));
+        let agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: enum_ty,
+                variant,
+                active_field: None,
+                fields: if payload { vec![x] } else { Vec::new() },
+            },
+            enum_ty,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg)));
+        b.finish()
+    };
+
+    // 1. Mutable 5-variant enum pads both 1-field and fieldless variants to `{ TAG, _0, _1 }`
+    //    and does NOT hoist a shared singleton.
+    let mut_v0 = build_fn(t_enum_mut, 0, true);
+    let mut_v2 = build_fn(t_enum_mut, 2, false);
+    let js_mut_v0 = render_func("mut_v0", &mut_v0, &interns, None, None);
+    let js_mut_v2 = render_func("mut_v2", &mut_v2, &interns, None, None);
+    assert!(
+        js_mut_v0.contains("TAG: 0")
+            && js_mut_v0.contains("_0:")
+            && js_mut_v0.contains("_1: undefined"),
+        "1-field variant must be padded to uniform hidden class:\n{js_mut_v0}"
+    );
+    assert!(
+        js_mut_v2.contains("TAG: 2")
+            && js_mut_v2.contains("_0: undefined")
+            && js_mut_v2.contains("_1: undefined"),
+        "fieldless mutable variant must be padded inline:\n{js_mut_v2}"
+    );
+
+    // 2. Immutable 5-variant enum (`needs_clone = false`) with linked `items` hoists its
+    //    padded fieldless variant into `hoisted_consts` as `$es_h...`.
+    let immut_v2 = build_fn(t_enum_immut, 2, false);
+    let mut items = crate::lower::js::host::ItemIndex::new();
+    items.insert(
+        immut_v2.item,
+        crate::lower::js::host::ItemEntry {
+            name: "immut_v2".to_owned(),
+            params: Some(1),
+            result: Some(t_enum_immut),
+            arguments: vec![t_u32],
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    let opts = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..LinkOpts::default()
+    });
+    let plan = fuse::plan(&immut_v2, None, &interns.types, &interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("immut_v2"), None);
+    let mut cx = JsCx::with_plans(
+        &immut_v2,
+        &plan,
+        &interns.types,
+        &interns,
+        &opts,
+        &summary,
+        crate::lower::js::ProgramPlans {
+            items: &items,
+            ..crate::lower::js::ProgramPlans::default()
+        },
+    );
+    let expr = cx
+        .op_expr(
+            &immut_v2.blocks[FuncBuilder::ENTRY].plain_ops[0],
+            mires_jir_ssa::repr::ValueId(1),
+        )
+        .expect("lower immut_v2");
+    let rendered = jsast::expr_to_string(&expr);
+    assert!(
+        rendered.starts_with("$es_h"),
+        "expected hoisted fieldless singleton ident, got: {rendered}"
+    );
+    let hoisted = cx.take_hoisted_consts();
+    assert_eq!(hoisted.len(), 1);
+    let init_js = jsast::expr_to_string(hoisted.values().next().unwrap());
+    assert!(
+        init_js.contains("TAG: 2")
+            && init_js.contains("_0: undefined")
+            && init_js.contains("_1: undefined"),
+        "hoisted singleton must carry uniform padded hidden class: {init_js}"
+    );
+}
+
+#[test]
+fn uniform_2_variant_int_tag_pads_const_aggregate_hoists_singleton_and_trims_dispatch() {
+    let mut interns = Interns::new();
+    let s_f0 = interns.intern_str("_0");
+    let s_f1 = interns.intern_str("_1");
+    let v_some = interns.intern_str("Pair");
+    let v_none = interns.intern_str("None");
+    let t_u32 = TypeId(1);
+    let t_enum2 = TypeId(2);
+    let t_arr2 = TypeId(3);
+
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                width: rcgjs_object::jir::types::IntWidth::W32,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_u32,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_enum2,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 60,
+            },
+            args: Vec::new(),
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: v_some,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_f1),
+                                ty: t_u32,
+                                offset: 8,
+                            },
+                        ],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_none,
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_enum2,
+            unsized_tail: None,
+            enum_repr: Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    interns.types.set_specialized_enum_repr(
+        t_enum2,
+        rcgjs_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: false },
+    );
+    interns.intern_type(TypeDescriptor {
+        id: t_arr2,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_enum2,
+            length: 2,
+        },
+        layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: t_arr2,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    // 1. Nested `ConstTree::Aggregate([Variant(0, [1, 2]), Variant(1, [])])` pads variant 1.
+    let mut b_const = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 61,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: Vec::new(),
+            result: t_arr2,
+            abi: AbiSignature::default(),
+        },
+    );
+    let c_arr = b_const.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Aggregate(vec![
+            ConstTree::Variant {
+                variant: 0,
+                fields: vec![
+                    ConstTree::Scalar { bits: 1, bytes: 4 },
+                    ConstTree::Scalar { bits: 2, bytes: 4 },
+                ],
+            },
+            ConstTree::Variant {
+                variant: 1,
+                fields: Vec::new(),
+            },
+        ])),
+        t_arr2,
+        OriginId(0),
+    );
+    b_const.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c_arr)));
+    let f_const = b_const.finish();
+    let js_const = render_func("const_arr", &f_const, &interns, None, None);
+    assert!(
+        js_const.contains("{ TAG: 0, _0: 1, _1: 2 }")
+            && js_const.contains("{ TAG: 1, _0: undefined, _1: undefined }"),
+        "nested ConstTree::Aggregate enum variant must be uniformly padded:\n{js_const}"
+    );
+
+    // 2. 2-variant deeply immutable (`!needs_clone`) fieldless variant hoists to `$es_h...`.
+    let mut b_hoist = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 62,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: Vec::new(),
+            result: t_enum2,
+            abi: AbiSignature::default(),
+        },
+    );
+    let agg_none = b_hoist.op(
+        FuncBuilder::ENTRY,
+        OpKind::Aggregate {
+            ty: t_enum2,
+            variant: 1,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        t_enum2,
+        OriginId(0),
+    );
+    b_hoist.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg_none)));
+    let f_hoist = b_hoist.finish();
+    let mut items = crate::lower::js::host::ItemIndex::new();
+    items.insert(
+        f_hoist.item,
+        crate::lower::js::host::ItemEntry {
+            name: "hoist2".to_owned(),
+            params: Some(0),
+            result: Some(t_enum2),
+            arguments: Vec::new(),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        },
+    );
+    let opt_opts = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..LinkOpts::default()
+    });
+    let plan_h = fuse::plan(&f_hoist, None, &interns.types, &interns, &opt_opts);
+    let summary = ItemSummary::synthetic_available(JsName::from("hoist2"), None);
+    let mut cx = JsCx::with_plans(
+        &f_hoist,
+        &plan_h,
+        &interns.types,
+        &interns,
+        &opt_opts,
+        &summary,
+        crate::lower::js::ProgramPlans {
+            items: &items,
+            ..crate::lower::js::ProgramPlans::default()
+        },
+    );
+    let expr = cx
+        .op_expr(&f_hoist.blocks[FuncBuilder::ENTRY].plain_ops[0], agg_none)
+        .expect("lower hoist2");
+    assert!(
+        jsast::expr_to_string(&expr).starts_with("$es_h"),
+        "2-variant immutable IntTag fieldless variant must hoist: {}",
+        jsast::expr_to_string(&expr)
+    );
+
+    // 3. `Region::Dispatch` trims default throw under optimization and preserves full message unoptimized.
+    let mk_dispatch = || structurizer::Region::Dispatch {
+        sel: structurizer::SelId(0),
+        label: None,
+        cases: vec![(
+            structurizer::CaseId::ENTRY,
+            structurizer::Region::Break(None),
+        )],
+        trailing_break: true,
+    };
+    let (opt_stmts, _) = super::emit(&mut cx, mk_dispatch()).expect("emit opt");
+    let opt_js = jsast::program_to_string(&opt_stmts);
+    assert!(
+        opt_js.contains("throw __rt.js_abort(\"bad block\");"),
+        "optimized dispatch must emit trimmed js_abort: {opt_js}"
+    );
+
+    let unopt_opts = Opts::default();
+    let mut cx_unopt = JsCx::with_plans(
+        &f_hoist,
+        &plan_h,
+        &interns.types,
+        &interns,
+        &unopt_opts,
+        &summary,
+        crate::lower::js::ProgramPlans::default(),
+    );
+    let (unopt_stmts, _) = super::emit(&mut cx_unopt, mk_dispatch()).expect("emit unopt");
+    let unopt_js = jsast::program_to_string(&unopt_stmts);
+    assert!(
+        unopt_js.contains("throw new Error(\"rustc_codegen_js: bad block \" + $s0);"),
+        "unoptimized dispatch must preserve Error message: {unopt_js}"
+    );
+}
+
+fn render_and_verify_func(
+    name: &str,
+    func: &Func,
+    interns: &Interns,
+    abi: Option<&AbiPlan>,
+    target_abi: Option<&FlatSig>,
+) -> String {
+    use std::collections::BTreeSet;
+
+    let opts = Opts::from_link(LinkOpts {
+        optimizer: OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..LinkOpts::default()
+    });
+    let plan = fuse::plan(func, None, &interns.types, interns, &opts);
+    let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+    let active_abi = abi.map(|plan| crate::lower::ActiveAbi::new(plan).with_target(target_abi));
+    let mut cx = JsCx::with_plans(
+        func,
+        &plan,
+        &interns.types,
+        interns,
+        &opts,
+        &summary,
+        crate::lower::js::ProgramPlans {
+            active_abi,
+            ..crate::lower::js::ProgramPlans::for_opts(&opts)
+        },
+    );
+    let structured =
+        crate::lower::structure::structure(func, &plan, &interns.types, false).expect("structure");
+    let (emitted, tmps) = super::emit(&mut cx, structured.region).expect("emit");
+    let params: Vec<String> = func
+        .params()
+        .iter()
+        .map(|v| plan.names.get(v).cloned().unwrap_or_default())
+        .collect();
+    let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+    let mut decl_names: BTreeSet<String> = BTreeSet::new();
+    for (&v, local) in &plan.names {
+        if param_set.contains(local.as_str()) {
+            continue;
+        }
+        if plan.physical_slices.contains(&v) {
+            decl_names.insert(format!("{local}$buf"));
+            decl_names.insert(format!("{local}$off"));
+            decl_names.insert(format!("{local}$len"));
+        } else if plan.physical_slots.contains(&v) {
+            decl_names.insert(format!("{local}$buf"));
+            decl_names.insert(format!("{local}$off"));
+        } else {
+            decl_names.insert(local.clone());
+        }
+    }
+    for name in &plan.copy_temps {
+        decl_names.insert(name.clone());
+    }
+    if let Some(invoke) = &plan.invoke {
+        for name in invoke.declared_locals() {
+            decl_names.insert(name.to_owned());
+        }
+    }
+    for t in cx.temps() {
+        decl_names.insert(t);
+    }
+    for t in tmps {
+        decl_names.insert(t);
+    }
+    let mut body = Vec::with_capacity(decl_names.len() + emitted.len());
+    for local in decl_names {
+        body.push(jsast::let_uninit(local));
+    }
+    body.extend(emitted);
+    let decl = jsast::function(name.to_owned(), params, body);
+    let spills = active_abi.map_or(&[][..], crate::lower::ActiveAbi::spills);
+    let mut known_globals: BTreeSet<&str> = BTreeSet::new();
+    for spill in spills {
+        known_globals.insert(spill.as_str());
+    }
+    if let Some(se) = active_abi.and_then(crate::lower::ActiveAbi::sentinel_err_name) {
+        known_globals.insert(se.as_str());
+    }
+    known_globals.insert("$sn");
+    let cfg = crate::lower::js::verify_ast::VerifyConfig {
+        spills,
+        spills_exact: true,
+        known_globals,
+    };
+    if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&decl, &cfg) {
+        panic!(
+            "verify_ast failed for `{name}`:\n{}\nJS:\n{}",
+            crate::lower::js::verify_ast::format_errors(&errors),
+            jsast::stmt_to_string(&decl)
+        );
+    }
+    jsast::stmt_to_string(&decl)
+}
+
+#[test]
+fn track_b_all_zst_sentinel_lowers_with_zero_spills_and_passes_verify_ast() {
+    let mut interns = Interns::new();
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let s_fmt = interns.intern_str("write_fmt");
+
+    let t_u32 = TypeId(1);
+    let t_unit = TypeId(2);
+    let t_res = TypeId(3);
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 70,
+            },
+            args: vec![t_unit, t_unit],
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_unit,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_unit,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::Direct(
+                    rcgjs_object::jir::types::IntWidth::W8,
+                ),
+                result_ok_variant: Some(0),
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: base_facts(t_res),
+    };
+    res_d.js.is_indirect = true;
+    res_d.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(res_d);
+
+    let shape = SentinelResultShape {
+        ty: t_res,
+        ok_variant: 0,
+        ok_field: None,
+        err_variant: 1,
+        err_field: None,
+    };
+    let fmt_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 71,
+        },
+        instantiation: 0,
+    };
+    let fmt_sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::sentinel_result(t_res, shape)),
+        spill: 0,
+        returns_out_field: false,
+    };
+    let abi =
+        AbiPlan::for_target_test(fmt_id, JsName::new("write_fmt".to_owned()), fmt_sig.clone())
+            .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+    let mut fb = FuncBuilder::new(
+        fmt_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let x = fb.param(t_u32, OriginId(0));
+    let b_ok = fb.block();
+    let b_err = fb.block();
+    fb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: x,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_ok)],
+            default: BlockTarget::bare(b_err),
+        },
+    );
+    let u0 = fb.op(b_ok, OpKind::Const(ConstTree::Unit), t_unit, OriginId(0));
+    let ok = fb.op(
+        b_ok,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 0,
+            active_field: None,
+            fields: vec![u0],
+        },
+        t_res,
+        OriginId(0),
+    );
+    fb.terminate(b_ok, RTerm::Return(Some(ok)));
+    let u1 = fb.op(b_err, OpKind::Const(ConstTree::Unit), t_unit, OriginId(0));
+    let err = fb.op(
+        b_err,
+        OpKind::Aggregate {
+            ty: t_res,
+            variant: 1,
+            active_field: None,
+            fields: vec![u1],
+        },
+        t_res,
+        OriginId(0),
+    );
+    fb.terminate(b_err, RTerm::Return(Some(err)));
+    let fmt_func = fb.finish();
+
+    // Escaping caller calling `write_fmt`.
+    let mut wb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 72,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_res,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let wx = wb.param(t_u32, OriginId(0));
+    let wres = wb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: fmt_id,
+                link_name: s_fmt,
+            },
+            args: vec![wx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_res,
+        OriginId(0),
+    );
+    wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wres)));
+    let wrap_func = wb.finish();
+
+    let callee_js =
+        render_and_verify_func("write_fmt", &fmt_func, &interns, Some(&abi), Some(&fmt_sig));
+    assert!(
+        callee_js.contains("return $se;"),
+        "expected `return $se;`:\n{callee_js}"
+    );
+    assert!(
+        !callee_js.contains("$r1"),
+        "all-ZST sentinel must not touch $r1:\n{callee_js}"
+    );
+    assert!(
+        !callee_js.contains("TAG"),
+        "all-ZST sentinel callee must not allocate:\n{callee_js}"
+    );
+
+    let wrap_js = render_and_verify_func("wrap_fmt", &wrap_func, &interns, Some(&abi), None);
+    assert!(
+        wrap_js.contains("=== $se"),
+        "escaping caller must test === $se:\n{wrap_js}"
+    );
+    assert!(
+        !wrap_js.contains("$r1"),
+        "all-ZST escaping caller must not touch $r1:\n{wrap_js}"
+    );
+    assert!(
+        wrap_js.contains("TAG: \"Ok\"") && wrap_js.contains("TAG: \"Err\""),
+        "escaping caller must materialize Ok/Err objects:\n{wrap_js}"
+    );
+}
+
+#[test]
+fn track_b_niche_product_invoke_and_escaping_caller_pass_verify_ast() {
+    use crate::plan::abi_flat::{
+        LaneComponent, NichePayloadShape, NicheProductResultShape, ProductNode,
+    };
+
+    let mut interns = Interns::new();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_step = interns.intern_str("next_slice");
+
+    let t_u32 = TypeId(1);
+    let t_slice = TypeId(2);
+    let t_ref_slice = TypeId(3);
+    let t_opt_slice = TypeId(4);
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    let mut sl_d = TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_u32),
+        layout: LayoutFacts::unknown(false),
+        js: base_facts(t_slice),
+    };
+    sl_d.js.is_indirect = true;
+    interns.types.insert(sl_d);
+    let mut ref_sl_d = TypeDescriptor {
+        id: t_ref_slice,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_ref_slice),
+    };
+    ref_sl_d.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(ref_sl_d);
+    let mut opt_d = TypeDescriptor {
+        id: t_opt_slice,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 80,
+            },
+            args: vec![t_ref_slice],
+            kind: rcgjs_object::jir::types::AdtKind::Enum {
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_ref_slice,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                    },
+                ],
+                tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+            },
+            meta: rcgjs_object::jir::types::AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_slice),
+    };
+    opt_d.js.is_indirect = true;
+    opt_d.js.enum_repr = Some(rcgjs_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_slice,
+        rcgjs_object::jir::types::SpecializedEnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+
+    let shape = NicheProductResultShape {
+        ty: t_opt_slice,
+        none_variant: 0,
+        some_variant: 1,
+        some_field: 0,
+        payload: NichePayloadShape::Product(ProductNode::Leaf {
+            ty: t_ref_slice,
+            components: vec![
+                LaneComponent::Buffer,
+                LaneComponent::Offset,
+                LaneComponent::Length,
+            ],
+        }),
+    };
+    let step_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 81,
+        },
+        instantiation: 0,
+    };
+    let step_sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::niche_product_result(t_opt_slice, shape)),
+        spill: 2,
+        returns_out_field: false,
+    };
+    let abi = AbiPlan::for_target_test(
+        step_id,
+        JsName::new("next_slice".to_owned()),
+        step_sig.clone(),
+    )
+    .with_sentinel_err_test(JsName::new("$se".to_owned()));
+
+    // Recursive `next_slice(n)` using `RTerm::Invoke`, unboxed branch, and virtual return.
+    let mut sb = FuncBuilder::new(
+        step_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_opt_slice,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let n = sb.param(t_u32, OriginId(0));
+    let b_none = sb.block();
+    let b_rec = sb.block();
+    let b_norm = sb.block();
+    let b_unw = sb.block();
+    let b_is_none = sb.block();
+    let b_is_some = sb.block();
+    sb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: n,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_none)],
+            default: BlockTarget::bare(b_rec),
+        },
+    );
+    let none_v = sb.op(
+        b_none,
+        OpKind::Const(ConstTree::Variant {
+            variant: 0,
+            fields: Vec::new(),
+        }),
+        t_opt_slice,
+        OriginId(0),
+    );
+    sb.terminate(b_none, RTerm::Return(Some(none_v)));
+
+    let sub = sb.invoke_op(
+        b_rec,
+        ThrowingOpKind::Call {
+            callee: RCallee::Direct {
+                item: step_id,
+                link_name: s_step,
+            },
+            args: vec![n],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_opt_slice,
+        OriginId(0),
+        BlockTarget::bare(b_norm),
+        BlockTarget::bare(b_unw),
+    );
+    sb.terminate(b_unw, RTerm::Throw(None));
+    let discr = sb.op(b_norm, OpKind::Discriminant(sub), t_u32, OriginId(0));
+    sb.terminate(
+        b_norm,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: t_u32,
+            cases: vec![SwitchCase::bare(0, b_is_none)],
+            default: BlockTarget::bare(b_is_some),
+        },
+    );
+    let empty_sl = sb.op(
+        b_is_none,
+        OpKind::Const(ConstTree::Slice(Vec::new())),
+        t_ref_slice,
+        OriginId(0),
+    );
+    let some_empty = sb.op(
+        b_is_none,
+        OpKind::Aggregate {
+            ty: t_opt_slice,
+            variant: 1,
+            active_field: None,
+            fields: vec![empty_sl],
+        },
+        t_opt_slice,
+        OriginId(0),
+    );
+    sb.terminate(b_is_none, RTerm::Return(Some(some_empty)));
+
+    let sl = sb.op(
+        b_is_some,
+        OpKind::Field {
+            base: sub,
+            variant: Some(1),
+            field: 0,
+        },
+        t_ref_slice,
+        OriginId(0),
+    );
+    let ret_some = sb.op(
+        b_is_some,
+        OpKind::Aggregate {
+            ty: t_opt_slice,
+            variant: 1,
+            active_field: None,
+            fields: vec![sl],
+        },
+        t_opt_slice,
+        OriginId(0),
+    );
+    sb.terminate(b_is_some, RTerm::Return(Some(ret_some)));
+    let step_func = sb.finish();
+
+    // Escaping caller materializing canonical `null` / `{ $b, $o, $l }`.
+    let mut eb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 82,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_opt_slice,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let ex = eb.param(t_u32, OriginId(0));
+    let eres = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: step_id,
+                link_name: s_step,
+            },
+            args: vec![ex],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_opt_slice,
+        OriginId(0),
+    );
+    eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(eres)));
+    let esc_func = eb.finish();
+
+    let step_js = render_and_verify_func(
+        "next_slice",
+        &step_func,
+        &interns,
+        Some(&abi),
+        Some(&step_sig),
+    );
+    assert!(
+        step_js.contains("try {"),
+        "Invoke must stay inside try:\n{step_js}"
+    );
+    assert!(
+        step_js.contains("!== $se"),
+        "must capture spills under !== $se:\n{step_js}"
+    );
+    assert!(
+        step_js.contains("return $se;"),
+        "None must return $se:\n{step_js}"
+    );
+    assert!(
+        !step_js.contains("$b:"),
+        "unboxed NicheProduct callee must emit ZERO slice object literals:\n{step_js}"
+    );
+
+    let esc_js = render_and_verify_func("esc_slice", &esc_func, &interns, Some(&abi), None);
+    assert!(
+        esc_js.contains("=== $se"),
+        "escaping caller must branch on === $se:\n{esc_js}"
+    );
+    assert!(
+        esc_js.contains("null"),
+        "NullNiche escaping caller must materialize null:\n{esc_js}"
+    );
+    assert!(
+        esc_js.contains("$b:"),
+        "escaping caller must materialize slice object:\n{esc_js}"
+    );
+}
+
+#[test]
+fn track_b_slice_result_lowers_unboxed_and_escaping_callers_and_passes_verify_ast() {
+    let mut interns = Interns::new();
+    let s_get = interns.intern_str("as_slice");
+
+    let t_u32 = TypeId(1);
+    let t_slice = TypeId(2);
+    let t_ref_slice = TypeId(3);
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: rcgjs_object::jir::types::IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.int = Some(IntFacts {
+        signed: false,
+        width: rcgjs_object::jir::types::IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    let mut sl_d = TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_u32),
+        layout: LayoutFacts::unknown(false),
+        js: base_facts(t_slice),
+    };
+    sl_d.js.is_indirect = true;
+    interns.types.insert(sl_d);
+    let mut ref_sl_d = TypeDescriptor {
+        id: t_ref_slice,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_slice,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_ref_slice),
+    };
+    ref_sl_d.js.pointer_form = Some(PointerForm::FatSlice);
+    interns.types.insert(ref_sl_d);
+
+    let get_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 90,
+        },
+        instantiation: 0,
+    };
+    let get_sig = FlatSig {
+        params: vec![None],
+        result: Some(FlatResult::slice_result(t_ref_slice, true)),
+        spill: 1,
+        returns_out_field: false,
+    };
+    let abi = AbiPlan::for_target_test(get_id, JsName::new("as_slice".to_owned()), get_sig.clone());
+
+    let mut gb = FuncBuilder::new(
+        get_id,
+        Signature {
+            arguments: vec![t_u32],
+            result: t_ref_slice,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let _p = gb.param(t_u32, OriginId(0));
+    let sl = gb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Slice(Vec::new())),
+        t_ref_slice,
+        OriginId(0),
+    );
+    gb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+    let get_func = gb.finish();
+
+    // Unboxed caller reading `.len()` with zero slice object allocation.
+    let mut ub = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 91,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let ux = ub.param(t_u32, OriginId(0));
+    let usl = ub.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_id,
+                link_name: s_get,
+            },
+            args: vec![ux],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_ref_slice,
+        OriginId(0),
+    );
+    let ulen = ub.op(
+        FuncBuilder::ENTRY,
+        OpKind::Unary {
+            op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+            v: usl,
+            ty: t_ref_slice,
+        },
+        t_u32,
+        OriginId(0),
+    );
+    ub.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ulen)));
+    let unboxed_func = ub.finish();
+
+    // Escaping caller materializing `{ $b, $o: 0, $l }` once.
+    let mut eb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 92,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_u32],
+            result: t_ref_slice,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let ex = eb.param(t_u32, OriginId(0));
+    let esl = eb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: get_id,
+                link_name: s_get,
+            },
+            args: vec![ex],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        t_ref_slice,
+        OriginId(0),
+    );
+    eb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(esl)));
+    let escaping_func = eb.finish();
+
+    let callee_js =
+        render_and_verify_func("as_slice", &get_func, &interns, Some(&abi), Some(&get_sig));
+    assert!(
+        callee_js.contains("$r1 ="),
+        "zero-offset slice callee must write len to $r1:\n{callee_js}"
+    );
+    assert!(
+        !callee_js.contains("$r2"),
+        "zero-offset slice callee must not use $r2:\n{callee_js}"
+    );
+
+    let unboxed_js = render_and_verify_func("read_len", &unboxed_func, &interns, Some(&abi), None);
+    assert!(
+        !unboxed_js.contains("$b:"),
+        "unboxed slice caller must not allocate a slice object:\n{unboxed_js}"
+    );
+
+    let esc_js = render_and_verify_func("escape_slice", &escaping_func, &interns, Some(&abi), None);
+    assert!(
+        esc_js.contains("$b:") && esc_js.contains("$o: 0") && esc_js.contains("$l:"),
+        "escaping zero-offset slice caller must materialize canonical slice with $o: 0:\n{esc_js}"
+    );
+}
+
+#[test]
+fn transparent_i64_field_read_stays_in_pair_lanes_without_bigint_roundtrip() {
+    use rcgjs_object::jir::semantic::BinaryOp;
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, FieldDescriptor, IntFacts, IntWidth, TransparentField,
+    };
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let t_u64 = TypeId(1);
+    let t_wrap = TypeId(2);
+    let wrap_name = interns.intern_str("Group64");
+
+    let mut u64_js = JsFacts {
+        int: Some(IntFacts {
+            signed: false,
+            width: IntWidth::W64,
+        }),
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        unsized_tail: None,
+        peeled: t_u64,
+        enum_repr: None,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.types.insert(TypeDescriptor {
+        id: t_u64,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: u64_js.clone(),
+    });
+    u64_js.transparent = Some(TransparentField {
+        field: 0,
+        ty: t_u64,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_wrap,
+        name: Some(wrap_name),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 505,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: wrap_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_u64,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: u64_js,
+    });
+
+    // `fn unwrap_and_add(g: Group64) -> u64 { g.0.wrapping_add(1) }`
+    let mut fb = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 506,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_wrap],
+            result: t_u64,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let p_g = fb.param(t_wrap, OriginId(0));
+    let v_inner = fb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Field {
+            base: p_g,
+            variant: None,
+            field: 0,
+        },
+        t_u64,
+        OriginId(0),
+    );
+    let v_one = fb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 1, bytes: 8 }),
+        t_u64,
+        OriginId(0),
+    );
+    let v_sum = fb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: v_inner,
+            r: v_one,
+            ty: t_u64,
+        },
+        t_u64,
+        OriginId(0),
+    );
+    fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v_sum)));
+    let func = fb.finish();
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+    let region = crate::lower::structure::structure(&func, &plan, &interns.types, false)
+        .expect("structure must succeed")
+        .region;
+    let name = JsName::from("unwrap_and_add");
+    let summary = ItemSummary::synthetic_available(name.clone(), None);
+    let body = rcgjs_object::jir::semantic::Body::Function(rcgjs_object::jir::semantic::FnBody {
+        item: func.item,
+        locals: rcgjs_object::index_vec::IndexVec::new(),
+        blocks: rcgjs_object::index_vec::IndexVec::new(),
+        semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+        signature: func.sig.clone(),
+    });
+    let input = crate::lower::LowerInput {
+        name: &name,
+        summary: &summary,
+        body: &body,
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &opts,
+        items: super::super::host::EMPTY_ITEMS,
+        drop_glue: super::super::host::EMPTY_DROP_GLUE,
+        vtables: &super::super::unsize::EMPTY_VTABLES,
+        phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: None,
+        nested_clone: crate::lower::NestedClone::default(),
+        str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+        track_panic_unwind: false,
+    };
+    let lowered = super::super::function::lower(&input, &func, &plan, region)
+        .expect("function::lower must succeed");
+    let js = jsast::stmt_to_string(&lowered.decl);
+    // Param unpacks once into `($v0$lo, $v0$hi)` and return repacks once; reading `g.0`
+    // MUST NOT introduce an intermediate `BigInt(` pack/unpack roundtrip.
+    assert_eq!(
+        js.matches("BigInt(").count(),
+        2,
+        "transparent i64 OpKind::Field must stay in (lo, hi) pair lanes with only return pack:\n{js}"
+    );
+    assert_eq!(
+        js.matches("BigInt.asIntN(32").count(),
+        2,
+        "expected only the single param entry unpack (lo + hi), no field-read re-unpack:\n{js}"
+    );
+}

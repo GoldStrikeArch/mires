@@ -2439,3 +2439,1644 @@ fn local_binding_state_transitions_enforce_single_write_consistent_and_read_orde
     assert!(single.is_disqualified());
     assert_eq!(single.into_bound(), None);
 }
+
+#[test]
+fn bigint_props_block_arrow_unpack_temp_does_not_poison_property() {
+    let pack = |lo: Expr, hi: Expr| {
+        Expr::Binary(
+            BinOp::BitOr,
+            Box::new(Expr::Binary(
+                BinOp::Shl,
+                Box::new(jsast::call(
+                    jsast::id("BigInt"),
+                    vec![Expr::Binary(
+                        BinOp::UShr,
+                        Box::new(hi),
+                        Box::new(Expr::Num(0.0)),
+                    )],
+                )),
+                Box::new(Expr::BigInt("32".to_owned())),
+            )),
+            Box::new(jsast::call(
+                jsast::id("BigInt"),
+                vec![Expr::Binary(
+                    BinOp::UShr,
+                    Box::new(lo),
+                    Box::new(Expr::Num(0.0)),
+                )],
+            )),
+        )
+    };
+    let unpack_lo = |src: Expr| {
+        Expr::Binary(
+            BinOp::BitOr,
+            Box::new(jsast::call(
+                jsast::id("Number"),
+                vec![jsast::method_call(
+                    jsast::id("BigInt"),
+                    "asIntN",
+                    vec![Expr::Num(32.0), src],
+                )],
+            )),
+            Box::new(Expr::Num(0.0)),
+        )
+    };
+    let unpack_hi = |src: Expr| {
+        unpack_lo(Expr::Binary(
+            BinOp::Shr,
+            Box::new(src),
+            Box::new(Expr::BigInt("32".to_owned())),
+        ))
+    };
+
+    let make_fn = jsast::function(
+        "make_builder",
+        vec!["lo".to_owned(), "hi".to_owned()],
+        vec![Stmt::Return(Some(Expr::Object(vec![
+            (
+                "fold_seed".to_owned(),
+                pack(Expr::Ident("lo".to_owned()), Expr::Ident("hi".to_owned())),
+            ),
+            (
+                "escaped_seed".to_owned(),
+                pack(Expr::Ident("lo".to_owned()), Expr::Ident("hi".to_owned())),
+            ),
+        ])))],
+    );
+    // Outlined switch-arm style block-bodied `Expr::Arrow` unpacking `b.fold_seed` via a local.
+    let outlined_arrow = jsast::const_(
+        "$ol_arm_0",
+        Expr::Arrow(
+            vec!["b".to_owned()],
+            ArrowBody::Block(vec![
+                Stmt::Lets(vec![("$t0".to_owned(), None)]),
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::ident("$t0"),
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("b".to_owned())),
+                        "fold_seed".to_owned(),
+                    )),
+                )),
+                Stmt::Return(Some(Expr::Binary(
+                    BinOp::BitXor,
+                    Box::new(unpack_lo(Expr::Ident("$t0".to_owned()))),
+                    Box::new(unpack_hi(Expr::Ident("$t0".to_owned()))),
+                ))),
+            ]),
+        ),
+    );
+    // Nested block-bodied arrow inside a function: unpacks `fold_seed` via a `let` initializer
+    // and escapes `escaped_seed` directly (verifying escaping arrows still disqualify).
+    let nested_arrow_fn = jsast::function(
+        "with_closures",
+        vec!["b".to_owned()],
+        vec![
+            Stmt::Let(
+                "f".to_owned(),
+                Some(Expr::Arrow(
+                    vec!["x".to_owned()],
+                    ArrowBody::Block(vec![
+                        Stmt::Let(
+                            "$v".to_owned(),
+                            Some(Expr::Member(
+                                Box::new(Expr::Ident("x".to_owned())),
+                                "fold_seed".to_owned(),
+                            )),
+                        ),
+                        Stmt::Return(Some(unpack_lo(Expr::Ident("$v".to_owned())))),
+                    ]),
+                )),
+            ),
+            Stmt::Let(
+                "g".to_owned(),
+                Some(Expr::Arrow(
+                    vec!["x".to_owned()],
+                    ArrowBody::Block(vec![Stmt::Return(Some(Expr::Member(
+                        Box::new(Expr::Ident("x".to_owned())),
+                        "escaped_seed".to_owned(),
+                    )))]),
+                )),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::call(jsast::id("f"), vec![jsast::id("b")]),
+                jsast::call(jsast::id("g"), vec![jsast::id("b")]),
+            ]))),
+        ],
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ecma_target: EcmaTarget::Es2018,
+        ..crate::opts::LinkOpts::default()
+    });
+    let (_, lowered, _, _, _) = test_run(
+        opts,
+        vec![
+            ("make_builder", make_fn),
+            ("$ol_arm_0", outlined_arrow),
+            ("with_closures", nested_arrow_fn),
+        ],
+    );
+
+    let make_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
+    let arrow_js = jsast::stmt_to_string(&lowered[1].1.as_ref().unwrap().decl);
+    let nested_js = jsast::stmt_to_string(&lowered[2].1.as_ref().unwrap().decl);
+
+    assert!(
+        make_js.contains("fold_seed$lo:")
+            && make_js.contains("fold_seed$hi:")
+            && !make_js.contains("fold_seed:"),
+        "block-bodied arrow unpacking must not disqualify `fold_seed`:\n{make_js}"
+    );
+    assert!(
+        make_js.contains("escaped_seed:"),
+        "escaping arrow read must still disqualify `escaped_seed`:\n{make_js}"
+    );
+    assert!(
+        arrow_js.contains("$t0$lo")
+            && arrow_js.contains("$t0$hi")
+            && arrow_js.contains("b.fold_seed$lo")
+            && arrow_js.contains("b.fold_seed$hi")
+            && !arrow_js.contains("BigInt")
+            && !arrow_js.contains("b.fold_seed;"),
+        "outlined block-bodied arrow must rewrite temp unpacks cleanly:\n{arrow_js}"
+    );
+    assert!(
+        nested_js.contains("$v$lo")
+            && nested_js.contains("x.fold_seed$lo")
+            && !nested_js.contains("x.fold_seed;")
+            && nested_js.contains("x.escaped_seed"),
+        "nested block-bodied arrow must rewrite `fold_seed` while preserving `escaped_seed`:\n{nested_js}"
+    );
+}
+
+#[test]
+fn deduplicates_pure_const_items_and_seeds_table_dedup_respecting_exports_and_mutations() {
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let pair_arr = || {
+        jsast::array(vec![
+            jsast::array(vec![Expr::Num(65.0), Expr::Num(90.0)]),
+            jsast::array(vec![Expr::Num(97.0), Expr::Num(122.0)]),
+            jsast::array(vec![Expr::Num(48.0), Expr::Num(57.0)]),
+            jsast::array(vec![Expr::Num(95.0), Expr::Num(95.0)]),
+            jsast::array(vec![Expr::Num(45.0), Expr::Num(45.0)]),
+            jsast::array(vec![Expr::Num(46.0), Expr::Num(46.0)]),
+            jsast::array(vec![Expr::Num(58.0), Expr::Num(58.0)]),
+            jsast::array(vec![Expr::Num(47.0), Expr::Num(47.0)]),
+        ])
+    };
+    let int_arr = || jsast::array((0..8).map(|i| Expr::Num(f64::from(i))).collect());
+
+    let register_const = |name: &str,
+                          decl: Stmt,
+                          kind: ItemKind,
+                          exported: bool,
+                          table: &mut BTreeMap<JsName, LinkItem>,
+                          defined: &mut BTreeSet<JsName>,
+                          live: &mut BTreeSet<JsName>,
+                          lowered: &mut Vec<LoweredRow>| {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, kind, "");
+        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        if exported {
+            item.linkage = Linkage::exported(js_name.clone());
+        }
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    };
+
+    // Two identical pure internal `ItemKind::Const` nested tables (`$cr$h_a` and `$cr$h_b`), plus
+    // two outer tables referencing them (`$cr$h_outer_1` and `$cr$h_outer_2`) to test fixpoint dedup.
+    register_const(
+        "$cr$h_a",
+        jsast::const_("$cr$h_a", pair_arr()),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    register_const(
+        "$cr$h_b",
+        jsast::const_("$cr$h_b", pair_arr()),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    register_const(
+        "$cr$h_outer_1",
+        jsast::const_(
+            "$cr$h_outer_1",
+            jsast::object(vec![
+                ("$b".to_owned(), jsast::id("$cr$h_a")),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(8.0)),
+            ]),
+        ),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    register_const(
+        "$cr$h_outer_2",
+        jsast::const_(
+            "$cr$h_outer_2",
+            jsast::object(vec![
+                ("$b".to_owned(), jsast::id("$cr$h_b")),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(8.0)),
+            ]),
+        ),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    // Exported const and mutated const with identical RHS must NOT be redirected away.
+    register_const(
+        "$cr$h_exp",
+        jsast::const_("$cr$h_exp", pair_arr()),
+        ItemKind::Const,
+        true,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    register_const(
+        "$ms$h_ro",
+        jsast::const_("$ms$h_ro", int_arr()),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+    register_const(
+        "$ms$h_mut",
+        jsast::const_("$ms$h_mut", int_arr()),
+        ItemKind::Const,
+        false,
+        &mut table,
+        &mut defined,
+        &mut live,
+        &mut lowered,
+    );
+
+    // Function using `$cr$h_outer_2` (should redirect to `$cr$h_outer_1`), `$cr$h_exp` (kept),
+    // mutating `$ms$h_mut` (kept), AND declaring local read-only copies of both `pair_arr()` and
+    // `int_arr()` (both should reuse seeded `$cr$h_a` / `$ms$h_ro` instead of emitting `$hc_*`!).
+    let user_fn = jsast::function(
+        "use_all",
+        vec!["i".to_owned()],
+        vec![
+            Stmt::Let("local_pairs".to_owned(), Some(pair_arr())),
+            Stmt::Let("local_ints".to_owned(), Some(int_arr())),
+            Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::index(jsast::id("$ms$h_mut"), Expr::Num(0.0)),
+                Box::new(Expr::Num(99.0)),
+            )),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("$cr$h_outer_2"),
+                jsast::id("$cr$h_exp"),
+                jsast::index(
+                    jsast::index(jsast::id("local_pairs"), jsast::id("i")),
+                    Expr::Num(0.0),
+                ),
+                jsast::index(jsast::id("local_ints"), jsast::id("i")),
+                jsast::index(jsast::id("$ms$h_mut"), jsast::id("i")),
+            ]))),
+        ],
+    );
+    let user_name = JsName::new("use_all".to_owned());
+    table.insert(
+        user_name.clone(),
+        make_link_item("use_all", ItemKind::Fn, ""),
+    );
+    defined.insert(user_name.clone());
+    live.insert(user_name);
+    lowered.push(make_lowered_row("use_all", user_fn));
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        ..crate::opts::LinkOpts::default()
+    });
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(
+        added,
+        "const deduplication must signal reachability recomputation"
+    );
+
+    let hc_count = table
+        .keys()
+        .filter(|name| name.as_str().starts_with("$hc_"))
+        .count();
+    assert_eq!(
+        hc_count, 0,
+        "seeded table_dedup must reuse `$cr$h_a` and `$ms$h_ro` instead of synthesizing `$hc_*`:\n{:?}",
+        table.keys().collect::<Vec<_>>()
+    );
+
+    let user_item = lowered.last().unwrap().1.as_ref().unwrap();
+    let user_js = jsast::stmt_to_string(&user_item.decl);
+    assert!(
+        user_js.contains("$cr$h_outer_1")
+            && !user_js.contains("$cr$h_outer_2")
+            && !user_js.contains("$cr$h_b"),
+        "expected fixpoint dedup `$cr$h_outer_2 -> $cr$h_outer_1`:\n{user_js}"
+    );
+    assert!(
+        user_js.contains("$cr$h_a[i][0]") && user_js.contains("$ms$h_ro[i]"),
+        "expected local tables to reuse seeded `$cr$h_a` and `$ms$h_ro`:\n{user_js}"
+    );
+    assert!(
+        user_js.contains("$cr$h_exp") && user_js.contains("$ms$h_mut"),
+        "exported and mutated const bindings must remain distinct:\n{user_js}"
+    );
+    assert!(user_item.refs.contains("$cr$h_outer_1"));
+    assert!(user_item.refs.contains("$cr$h_a"));
+    assert!(user_item.refs.contains("$ms$h_ro"));
+    assert!(!user_item.refs.contains("$cr$h_outer_2"));
+}
+
+#[test]
+fn deduplicates_shared_location_filenames_into_single_fn_const() {
+    let mk_loc = |path: &str, line: f64, col: f64| {
+        Expr::Object(vec![
+            (
+                "filename".to_owned(),
+                jsast::rt_call("str_bytes", vec![jsast::string(path)]),
+            ),
+            ("line".to_owned(), Expr::Num(line)),
+            ("col".to_owned(), Expr::Num(col)),
+        ])
+    };
+    let fn_sites = jsast::function(
+        "panic_sites",
+        vec!["k".to_owned()],
+        vec![Stmt::Return(Some(jsast::array(vec![
+            mk_loc("crates/regex/src/pikevm.rs", 10.0, 5.0),
+            mk_loc("crates/regex/src/pikevm.rs", 25.0, 9.0),
+            mk_loc("crates/regex/src/pikevm.rs", 40.0, 12.0),
+            mk_loc("crates/regex/src/unique.rs", 7.0, 1.0),
+        ])))],
+    );
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        str_repr: rcgjs_object::opts::StrRepr::Bytes,
+        ..crate::opts::LinkOpts::default()
+    });
+    let (table, lowered, defined, live, added) = test_run(opts, vec![("panic_sites", fn_sites)]);
+    assert!(added);
+
+    let fn_consts: Vec<&LinkItem> = table
+        .values()
+        .filter(|it| it.name.as_str().starts_with("$fn_"))
+        .collect();
+    assert_eq!(
+        fn_consts.len(),
+        1,
+        "expected exactly 1 shared `$fn_0` const for repeated filename (unique stays inline): {:?}",
+        fn_consts
+            .iter()
+            .map(|i| (&i.name, &i.js))
+            .collect::<Vec<_>>()
+    );
+    let shared_fn = fn_consts[0];
+    assert!(
+        shared_fn
+            .js
+            .contains("__rt.bstr_bytes_const(\"crates/regex/src/pikevm.rs\")"),
+        "expected shared filename const to use bstr_bytes_const:\n{}",
+        shared_fn.js
+    );
+    assert!(defined.contains(&shared_fn.name) && live.contains(&shared_fn.name));
+
+    let hc_locs: Vec<&LinkItem> = table
+        .values()
+        .filter(|it| it.name.as_str().starts_with("$hc_"))
+        .collect();
+    assert_eq!(hc_locs.len(), 4, "expected 4 distinct Location consts");
+
+    let shared_users: Vec<&LinkItem> = hc_locs
+        .iter()
+        .copied()
+        .filter(|it| it.refs.contains(&shared_fn.name))
+        .collect();
+    assert_eq!(
+        shared_users.len(),
+        3,
+        "all 3 pikevm.rs locations must reference `{}`",
+        shared_fn.name
+    );
+    for loc in &shared_users {
+        assert!(
+            loc.js
+                .contains(&format!("filename: {}", shared_fn.name.as_str()))
+                && !loc.js.contains("pikevm.rs"),
+            "location record must reference shared filename const:\n{}",
+            loc.js
+        );
+    }
+
+    let unique_loc = hc_locs
+        .iter()
+        .copied()
+        .find(|it| it.js.contains("unique.rs"))
+        .expect("unique location stays inline");
+    assert!(
+        unique_loc
+            .js
+            .contains("__rt.bstr_bytes_const(\"crates/regex/src/unique.rs\")"),
+        "unique location filename must stay inline with bstr_bytes_const:\n{}",
+        unique_loc.js
+    );
+
+    // Linker topological ordering must emit `$fn_0` BEFORE every `$hc_*` referencing it (no TDZ).
+    let reachable: Vec<JsName> = table.keys().cloned().collect();
+    let ordered = super::super::order(&table, &reachable);
+    let fn_pos = ordered
+        .iter()
+        .position(|it| it.name == shared_fn.name)
+        .expect("$fn_0 in ordered output");
+    for loc in &shared_users {
+        let loc_pos = ordered
+            .iter()
+            .position(|it| it.name == loc.name)
+            .expect("$hc_* in ordered output");
+        assert!(
+            fn_pos < loc_pos,
+            "`{}` (pos {fn_pos}) must precede `{}` (pos {loc_pos})",
+            shared_fn.name,
+            loc.name
+        );
+    }
+
+    let fn_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
+    assert!(!fn_js.contains("pikevm.rs") && !fn_js.contains("unique.rs"));
+}
+
+fn run_node_check(script: &str) {
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .expect("spawn node");
+    assert!(
+        out.status.success(),
+        "node check failed (status={:?}):\nstdout:\n{}\nstderr:\n{}\nscript:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        script,
+    );
+}
+
+#[test]
+fn compact_encoders_roundtrip_bit_for_bit_in_node_against_runtime_shim() {
+    use super::tables::{encode_av46_pairs, encode_hex_u64, encode_hex_u8};
+    use jsc_runtime::rt_helper::ShimHelper;
+
+    let all_bytes: Vec<u8> = (0u8..=255).collect();
+    let hex_all = encode_hex_u8(&all_bytes);
+    assert_eq!(hex_all.len(), 512);
+    assert!(hex_all
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+    let tuples_k2: Vec<[u8; 2]> = (0..24)
+        .map(|i| [((i * 19 + 7) & 0xff) as u8, ((i * 37 + 13) & 0xff) as u8])
+        .collect();
+    let flat_k2: Vec<u8> = tuples_k2.iter().flatten().copied().collect();
+    let hex_k2 = encode_hex_u8(&flat_k2);
+
+    let tuples_k4: Vec<[u8; 4]> = (0..18)
+        .map(|i| {
+            [
+                (i * 11) as u8,
+                (255 - i * 7) as u8,
+                (i * 29 + 3) as u8,
+                ((i * 53) & 0xff) as u8,
+            ]
+        })
+        .collect();
+    let flat_k4: Vec<u8> = tuples_k4.iter().flatten().copied().collect();
+    let hex_k4 = encode_hex_u8(&flat_k4);
+
+    let u64_vals: Vec<u64> = vec![
+        0,
+        1,
+        0xff,
+        0xffff,
+        u64::from(u32::MAX),
+        1u64 << 32,
+        0x0123_4567_89ab_cdef,
+        0x428a_2f98_d728_ae22,
+        1u64 << 63,
+        i64::MAX as u64,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let hex_u64 = encode_hex_u64(&u64_vals);
+    assert_eq!(hex_u64.len(), u64_vals.len() * 16);
+
+    // Covers monotonic Unicode ranges, negative/non-monotonic deltas, every alphabet boundary
+    // around `"` (0x22) and `\` (0x5C), base-46 digit boundaries (45/46/46^2), and full 32-bit
+    // signed/unsigned extremes.
+    let pairs: Vec<(i64, i64)> = vec![
+        (0, 0),
+        (1, 22),
+        (23, 45),
+        (46, 68),
+        (69, 91),
+        (65, 90),
+        (97, 122),
+        (122, 122),
+        (122 - 23, 122 - 24),
+        (0x0370, 0x03ff),
+        (0x0370, 0x0370 + 57),
+        (0x0370 + 58, 0x0370 + 91),
+        (0x10000, 0x10ffff),
+        (2161, 0),
+        (1000, 50),
+        (i64::from(i32::MIN), i64::from(i32::MAX)),
+        (0, i64::from(u32::MAX)),
+        (i64::from(u32::MAX), 0),
+    ];
+    let av46 = encode_av46_pairs(&pairs);
+    assert!(
+        av46.bytes()
+            .all(|b| (0x21..=0x7E).contains(&b) && b != b'"' && b != b'\\'),
+        "av46 must emit only unescaped printable ASCII excluding '\"' and '\\\\': {av46}"
+    );
+
+    let used = BTreeSet::from([
+        ShimHelper::HexU8.js_name().to_owned(),
+        ShimHelper::HexU8Tuples.js_name().to_owned(),
+        ShimHelper::HexU64.js_name().to_owned(),
+        ShimHelper::Av46Pairs.js_name().to_owned(),
+    ]);
+    let shim =
+        crate::runtime_emit::emit_minimal_shim(&used, crate::runtime_emit::RuntimeFormat::Script)
+            .expect("emit minimal shim");
+    let expected_k2_json = format!(
+        "[{}]",
+        tuples_k2
+            .iter()
+            .map(|r| format!("[{},{}]", r[0], r[1]))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let expected_k4_json = format!(
+        "[{}]",
+        tuples_k4
+            .iter()
+            .map(|r| format!("[{},{},{},{}]", r[0], r[1], r[2], r[3]))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let expected_u64_js = format!(
+        "[{}]",
+        u64_vals
+            .iter()
+            .map(|v| format!("{v}n"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let expected_pairs_json = format!(
+        "[{}]",
+        pairs
+            .iter()
+            .map(|(lo, hi)| format!("[{lo},{hi}]"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+
+    let script = format!(
+        r#"{shim}
+const assert = require("assert");
+const u8 = globalThis.__rt.hex_u8({hex_all:?});
+assert.ok(u8 instanceof Uint8Array);
+assert.strictEqual(u8.length, 256);
+for (let i = 0; i < 256; i++) assert.strictEqual(u8[i], i);
+
+const k2 = globalThis.__rt.hex_u8_tuples({hex_k2:?}, 2);
+assert.ok(Array.isArray(k2) && k2.every(Array.isArray));
+assert.deepStrictEqual(k2, {expected_k2_json});
+
+const k4 = globalThis.__rt.hex_u8_tuples({hex_k4:?}, 4);
+assert.ok(Array.isArray(k4) && k4.every(Array.isArray));
+assert.deepStrictEqual(k4, {expected_k4_json});
+
+const u64s = globalThis.__rt.hex_u64({hex_u64:?});
+assert.ok(Array.isArray(u64s) && u64s.every((x) => typeof x === "bigint"));
+assert.deepStrictEqual(u64s, {expected_u64_js});
+
+const pairs = globalThis.__rt.av46_pairs({av46:?});
+assert.ok(Array.isArray(pairs) && pairs.every(Array.isArray));
+assert.deepStrictEqual(pairs, {expected_pairs_json});
+"#
+    );
+    run_node_check(&script);
+}
+
+#[test]
+fn compacts_immutable_const_tables_and_nested_struct_fields_preserving_runtime_types_in_node() {
+    use jsc_runtime::rt_helper::ShimHelper;
+
+    // 1. Nested immutable static struct with unsorted [[u8; 2]; 20] (prefers hex_u8_tuples),
+    //    [[u8; 4]; 16] (hex_u8_tuples), and sorted [[u8; 2]; 20] (prefers av46_pairs).
+    let unsorted_pairs: Vec<Expr> = (0..20)
+        .map(|i| {
+            let a = if i % 2 == 0 { 240 - i * 3 } else { 10 + i * 2 };
+            let b = if i % 2 == 0 { 15 + i * 2 } else { 235 - i * 3 };
+            jsast::array(vec![Expr::Num(a as f64), Expr::Num(b as f64)])
+        })
+        .collect();
+    let sorted_u8_pairs: Vec<Expr> = (0..20)
+        .map(|i| {
+            let lo = 10 + i * 6;
+            let hi = lo + 4;
+            jsast::array(vec![Expr::Num(lo as f64), Expr::Num(hi as f64)])
+        })
+        .collect();
+    let tuples4: Vec<Expr> = (0..16)
+        .map(|i| {
+            jsast::array(vec![
+                Expr::Num((100 + i) as f64),
+                Expr::Num((120 + i) as f64),
+                Expr::Num((140 + i) as f64),
+                Expr::Num((160 + i) as f64),
+            ])
+        })
+        .collect();
+    let static_struct_aa = Stmt::Let(
+        "$aa".to_owned(),
+        Some(Expr::Object(vec![
+            (
+                "trie".to_owned(),
+                Expr::Object(vec![("tag".to_owned(), Expr::Num(1.0))]),
+            ),
+            (
+                "scalars16".to_owned(),
+                Expr::Object(vec![
+                    ("$b".to_owned(), jsast::array(unsorted_pairs)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(20.0)),
+                ]),
+            ),
+            ("u8_sorted".to_owned(), jsast::array(sorted_u8_pairs)),
+            ("quads".to_owned(), jsast::array(tuples4)),
+        ])),
+    );
+
+    // 2. Nested immutable static struct with [u64; 16] (compacts via hex_u64) alongside small
+    //    [0n..12n] (must NOT expand when plain is smaller on Latest).
+    let large_u64s: Vec<Expr> = (0..16u64)
+        .map(|i| Expr::BigInt((0x1000_0000_0000_0000u64 + i * 0x0123_4567_89ab_cdef).to_string()))
+        .collect();
+    let small_u64s: Vec<Expr> = (0..12u64).map(|i| Expr::BigInt(i.to_string())).collect();
+    let static_struct_d8 = Stmt::Let(
+        "$d8".to_owned(),
+        Some(Expr::Object(vec![
+            ("pow10".to_owned(), jsast::array(large_u64s.clone())),
+            ("small".to_owned(), jsast::array(small_u64s)),
+        ])),
+    );
+
+    // 3. ES2018-guarded BigInt array preserves the `typeof BigInt === "function"` guard.
+    let guarded_bi = jsast::const_(
+        "$bi_es18",
+        jsast::cond(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, jsast::id("BigInt")),
+                jsast::string("function"),
+            ),
+            jsast::array(large_u64s),
+            jsast::array(Vec::new()),
+        ),
+    );
+
+    // 4. Unicode range table (> 255 values) compacts via `av46_pairs`.
+    let unicode_ranges: Vec<Expr> = (0..20)
+        .map(|i| {
+            let lo = 0x0370 + i * 16;
+            let hi = lo + 7;
+            jsast::array(vec![Expr::Num(lo as f64), Expr::Num(hi as f64)])
+        })
+        .collect();
+    let const_ranges = jsast::const_("$ranges", jsast::array(unicode_ranges));
+
+    // 5. Read-only static `[u8; 40]` upgraded by Pass 3 -> `Uint8Array` -> compacted to `hex_u8`.
+    let ro_bytes_arr: Vec<Expr> = (0..40).map(|i| Expr::Num((100 + i * 3) as f64)).collect();
+    let static_ro_u8 = Stmt::Let(
+        "$ro_u8".to_owned(),
+        Some(jsast::array(ro_bytes_arr.clone())),
+    );
+
+    // 6. Large unpooled proven-`u8` slice-only `$msb$h*` (40 bytes) -> compacted to `hex_u8`.
+    let large_slice_name = format!(
+        "{}00000000000000aa",
+        crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX
+    );
+    let large_slice_const = jsast::const_(&large_slice_name, jsast::array(ro_bytes_arr));
+
+    let reader_fn = jsast::function(
+        "read_all",
+        vec!["i".to_owned()],
+        vec![Stmt::Return(Some(jsast::array(vec![
+            jsast::index(jsast::id("$ro_u8"), jsast::id("i")),
+            Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&large_slice_name)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(40.0)),
+            ]),
+            jsast::id("$aa"),
+            jsast::id("$d8"),
+            jsast::id("$bi_es18"),
+            jsast::id("$ranges"),
+        ])))],
+    );
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    // Register `__rt` as an external ESM shim import in `defined` (NOT yet in `live`) to verify
+    // `hoist_consts::run` activates `__rt` in `live` and signals reachability recomputation.
+    let rt_name = JsName::new("__rt".to_owned());
+    defined.insert(rt_name.clone());
+    table.insert(
+        rt_name,
+        make_link_item(
+            "__rt",
+            ItemKind::Import,
+            "import * as __rt from './shim.mjs';",
+        ),
+    );
+
+    for (name, kind, decl) in [
+        ("$aa", ItemKind::Static, static_struct_aa),
+        ("$d8", ItemKind::Static, static_struct_d8),
+        ("$bi_es18", ItemKind::Const, guarded_bi),
+        ("$ranges", ItemKind::Const, const_ranges),
+        ("$ro_u8", ItemKind::Static, static_ro_u8),
+        (
+            large_slice_name.as_str(),
+            ItemKind::Const,
+            large_slice_const,
+        ),
+        ("read_all", ItemKind::Fn, reader_fn),
+    ] {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, kind, "");
+        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSize),
+        ecma_target: EcmaTarget::Latest,
+        ..crate::opts::LinkOpts::default()
+    });
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(
+        added,
+        "introducing __rt must signal reachability recomputation"
+    );
+    assert!(
+        live.contains("__rt"),
+        "introducing __rt.* compact decoders must mark external __rt live"
+    );
+
+    let js_of = |name: &str| {
+        let item = lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == name)
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .unwrap();
+        assert!(
+            item.refs.contains("__rt"),
+            "compacted item `{name}` must include `__rt` in refs: {:?}",
+            item.refs
+        );
+        jsast::stmt_to_string(&item.decl)
+    };
+
+    let aa_js = js_of("$aa");
+    assert!(
+        aa_js.contains("__rt.hex_u8_tuples(")
+            && aa_js.contains(", 2)")
+            && aa_js.contains(", 4)")
+            && aa_js.contains("__rt.av46_pairs("),
+        "expected unsorted u8 pairs -> hex_u8_tuples(2), quads -> hex_u8_tuples(4), sorted u8 pairs -> av46_pairs:\n{aa_js}"
+    );
+    let d8_js = js_of("$d8");
+    assert!(
+        d8_js.contains("pow10: __rt.hex_u64(") && d8_js.contains("small: [0n, 1n,"),
+        "expected large u64 array compacted and small u64 array kept plain on Latest:\n{d8_js}"
+    );
+    let bi_es18_js = js_of("$bi_es18");
+    assert!(
+        bi_es18_js.contains("typeof BigInt === \"function\" ? __rt.hex_u64("),
+        "expected ES2018 BigInt guard preserved:\n{bi_es18_js}"
+    );
+    let ranges_js = js_of("$ranges");
+    assert!(
+        ranges_js.contains("__rt.av46_pairs("),
+        "expected Unicode range table compacted via av46_pairs:\n{ranges_js}"
+    );
+    let ro_u8_js = js_of("$ro_u8");
+    assert!(
+        ro_u8_js.starts_with("const $ro_u8 = __rt.hex_u8("),
+        "expected Pass-3-upgraded read-only [u8; 40] compacted via hex_u8:\n{ro_u8_js}"
+    );
+    let large_slice_js = js_of(&large_slice_name);
+    assert!(
+        large_slice_js.contains("__rt.hex_u8("),
+        "expected large unpooled proven-u8 slice-only $msb$h* compacted via hex_u8:\n{large_slice_js}"
+    );
+
+    // Execute all compacted declarations in Node against real `runtime/shim.js` decoders.
+    let used = BTreeSet::from([
+        ShimHelper::HexU8.js_name().to_owned(),
+        ShimHelper::HexU8Tuples.js_name().to_owned(),
+        ShimHelper::HexU64.js_name().to_owned(),
+        ShimHelper::Av46Pairs.js_name().to_owned(),
+    ]);
+    let shim =
+        crate::runtime_emit::emit_minimal_shim(&used, crate::runtime_emit::RuntimeFormat::Script)
+            .expect("emit minimal shim");
+    let script = format!(
+        r#"{shim}
+const assert = require("assert");
+{aa_js}
+{d8_js}
+{bi_es18_js}
+{ranges_js}
+{ro_u8_js}
+{large_slice_js}
+assert.ok(Array.isArray($aa.scalars16.$b) && $aa.scalars16.$b.length === 20);
+assert.deepStrictEqual($aa.scalars16.$b[0], [240, 15]);
+assert.deepStrictEqual($aa.scalars16.$b[1], [12, 232]);
+assert.deepStrictEqual($aa.u8_sorted[0], [10, 14]);
+assert.deepStrictEqual($aa.u8_sorted[19], [124, 128]);
+assert.deepStrictEqual($aa.quads[15], [115, 135, 155, 175]);
+assert.ok(Array.isArray($d8.pow10) && $d8.pow10.length === 16);
+assert.strictEqual($d8.pow10[0], 0x1000000000000000n);
+assert.strictEqual($d8.pow10[1], 0x1123456789abcdefn);
+assert.deepStrictEqual($bi_es18, $d8.pow10);
+assert.ok(Array.isArray($ranges) && $ranges.length === 20);
+assert.deepStrictEqual($ranges[0], [0x0370, 0x0377]);
+assert.deepStrictEqual($ranges[19], [0x0370 + 19 * 16, 0x0370 + 19 * 16 + 7]);
+assert.ok($ro_u8 instanceof Uint8Array && $ro_u8.length === 40 && $ro_u8[0] === 100 && $ro_u8[39] === 217);
+assert.ok({large_slice_name} instanceof Uint8Array && {large_slice_name}[39] === 217);
+"#
+    );
+    run_node_check(&script);
+}
+
+#[test]
+fn compact_const_tables_rejects_mutated_static_mut_exported_raw_and_preserves_plain_array_type() {
+    use crate::item::LinkJir;
+    use crate::jir::semantic::{ConstTree, StaticBody};
+    use crate::jir::Body;
+
+    let pairs_20 = || {
+        jsast::array(
+            (0..20)
+                .map(|i| {
+                    jsast::array(vec![
+                        Expr::Num((20 + i * 2) as f64),
+                        Expr::Num((21 + i * 2) as f64),
+                    ])
+                })
+                .collect(),
+        )
+    };
+    let bytes_40 = || jsast::array((0..40).map(|i| Expr::Num((100 + i * 3) as f64)).collect());
+    let zero_one_64 = || {
+        jsast::new(
+            jsast::id("Uint8Array"),
+            vec![jsast::array(
+                (0..64)
+                    .map(|i| Expr::Num(if i % 16 == 0 { 1.0 } else { 0.0 }))
+                    .collect(),
+            )],
+        )
+    };
+    let u128_12 = || {
+        jsast::array(
+            (0..12)
+                .map(|i| Expr::BigInt(format!("3402823669209384634633746074317682114{i:02}")))
+                .collect(),
+        )
+    };
+    let neg_bi_12 = || {
+        jsast::array(
+            (0..12)
+                .map(|i| {
+                    Expr::Unary(
+                        UnOp::Neg,
+                        Box::new(Expr::BigInt(format!("184467440737095516{i:02}"))),
+                    )
+                })
+                .collect(),
+        )
+    };
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let mut add_item = |name: &str, kind: ItemKind, decl: Stmt, exported: bool, jir: LinkJir| {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, kind, "");
+        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        if exported {
+            item.linkage = Linkage::exported(js_name.clone());
+        }
+        item.jir = jir;
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    };
+
+    // 1. Mutated static array.
+    add_item(
+        "MUT_PAIRS",
+        ItemKind::Static,
+        Stmt::Let("MUT_PAIRS".to_owned(), Some(pairs_20())),
+        false,
+        LinkJir::default(),
+    );
+    // 2. `static mut` item (mutable: true in JIR StaticBody, no direct AST mutation).
+    let mut_static_jir = LinkJir::from_decoded(
+        rcgjs_object::jir::summary::ItemSummary::synthetic_available(
+            JsName::new("STATIC_MUT".to_owned()),
+            None,
+        ),
+        Body::Static(StaticBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            ty: TypeId(1),
+            init: ConstTree::Unit,
+            mutable: true,
+        }),
+        rcgjs_object::jir::origin::OriginTable::empty(rcgjs_object::jir::interns::StrId(0)),
+        std::sync::Arc::new(Interns::default()),
+        rcgjs_object::opts::StrRepr::Bytes,
+    );
+    add_item(
+        "STATIC_MUT",
+        ItemKind::Static,
+        Stmt::Let("STATIC_MUT".to_owned(), Some(pairs_20())),
+        false,
+        mut_static_jir,
+    );
+    // 3. Exported const.
+    add_item(
+        "EXP_PAIRS",
+        ItemKind::Const,
+        jsast::const_("EXP_PAIRS", pairs_20()),
+        true,
+        LinkJir::default(),
+    );
+    // 4. Raw-JS referenced const.
+    add_item(
+        "RAW_PAIRS",
+        ItemKind::Const,
+        jsast::const_("RAW_PAIRS", pairs_20()),
+        false,
+        LinkJir::default(),
+    );
+    // 5. Plain `[u8; 40]` escaping bare (must preserve `Array.isArray === true`).
+    add_item(
+        "ESC_U8",
+        ItemKind::Const,
+        jsast::const_("ESC_U8", bytes_40()),
+        false,
+        LinkJir::default(),
+    );
+    // 6. 0/1 Uint8Array LUT (insufficient savings vs hex_u8).
+    add_item(
+        "LUT_01",
+        ItemKind::Const,
+        jsast::const_("LUT_01", zero_one_64()),
+        false,
+        LinkJir::default(),
+    );
+    // 7. u128 (> u64::MAX) and negative BigInt arrays.
+    add_item(
+        "U128_ARR",
+        ItemKind::Const,
+        jsast::const_("U128_ARR", u128_12()),
+        false,
+        LinkJir::default(),
+    );
+    add_item(
+        "NEG_BI_ARR",
+        ItemKind::Const,
+        jsast::const_("NEG_BI_ARR", neg_bi_12()),
+        false,
+        LinkJir::default(),
+    );
+    // 8. Function mutating MUT_PAIRS, returning ESC_U8 bare, and touching RAW_PAIRS in Raw JS.
+    add_item(
+        "driver_fn",
+        ItemKind::Fn,
+        jsast::function(
+            "driver_fn",
+            vec![],
+            vec![
+                Stmt::ExprStmt(Expr::Assign(
+                    AssignTarget::index(
+                        jsast::index(jsast::id("MUT_PAIRS"), Expr::Num(0.0)),
+                        Expr::Num(0.0),
+                    ),
+                    Box::new(Expr::Num(99.0)),
+                )),
+                Stmt::Raw("void RAW_PAIRS;".to_owned()),
+                Stmt::Return(Some(jsast::array(vec![
+                    jsast::id("ESC_U8"),
+                    jsast::id("STATIC_MUT"),
+                    jsast::id("EXP_PAIRS"),
+                    jsast::id("LUT_01"),
+                    jsast::id("U128_ARR"),
+                    jsast::id("NEG_BI_ARR"),
+                ]))),
+            ],
+        ),
+        false,
+        LinkJir::default(),
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSize),
+        ..crate::opts::LinkOpts::default()
+    });
+    let _ = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+
+    for name in [
+        "MUT_PAIRS",
+        "STATIC_MUT",
+        "EXP_PAIRS",
+        "RAW_PAIRS",
+        "ESC_U8",
+        "LUT_01",
+        "U128_ARR",
+        "NEG_BI_ARR",
+    ] {
+        let item = lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == name)
+            .and_then(|(_, r, _, _)| r.as_ref().ok())
+            .unwrap();
+        let js = jsast::stmt_to_string(&item.decl);
+        assert!(
+            !js.contains("__rt."),
+            "ineligible item `{name}` must NOT be compacted:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn pools_small_immutable_byte_and_int_slice_backing_arrays_in_use_order_with_dedup_and_node_exec() {
+    use jsc_runtime::rt_helper::ShimHelper;
+
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let u8_prefix = crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX;
+    let mut byte_names = Vec::new();
+    let mut byte_data: Vec<Vec<u8>> = Vec::new();
+    // 18 proven-u8 slice backing arrays (`$msb$h*`) with distinct lengths 2..=5.
+    for i in 0..18usize {
+        let name = format!("{u8_prefix}{i:016x}");
+        let len = 2 + (i % 4);
+        let bytes: Vec<u8> = (0..len).map(|j| (65 + ((i * 3 + j) % 26)) as u8).collect();
+        let decl = jsast::const_(
+            &name,
+            jsast::array(bytes.iter().map(|&b| Expr::Num(f64::from(b))).collect()),
+        );
+        let js_name = JsName::new(name.clone());
+        table.insert(js_name.clone(), make_link_item(&name, ItemKind::Const, ""));
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(&name, decl));
+        byte_names.push(name);
+        byte_data.push(bytes);
+    }
+
+    // 20 general integer slice backing arrays (`$ms$h*`): 1-elem u32/char values (including <= 255
+    // AND > 255) plus a negative signed int slice to prove plain JS Array preservation.
+    let mut int_names = Vec::new();
+    let mut int_data: Vec<Vec<i64>> = Vec::new();
+    for i in 0..20usize {
+        let name = format!("$ms$h{i:016x}");
+        let vals: Vec<i64> = if i == 0 {
+            vec![65] // <= 255 non-u8 slice must stay in plain JS Array `$sp_i`!
+        } else if i == 19 {
+            vec![-17, 7919]
+        } else {
+            vec![7900 + i as i64]
+        };
+        let decl = jsast::const_(
+            &name,
+            jsast::array(vals.iter().map(|&v| Expr::Num(v as f64)).collect()),
+        );
+        let js_name = JsName::new(name.clone());
+        table.insert(js_name.clone(), make_link_item(&name, ItemKind::Const, ""));
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(&name, decl));
+        int_names.push(name);
+        int_data.push(vals);
+    }
+
+    // Reference byte slices in reverse-ish order (including repeated use of byte_names[0]) inside
+    // a function's read-only nested table (so Pass 1 hoists it after pooling!).
+    let mut use_indices: Vec<usize> = (0..18).rev().collect();
+    use_indices.push(0); // repeated reference shares the same offset
+    let byte_table_expr = jsast::array(
+        use_indices
+            .iter()
+            .map(|&idx| {
+                jsast::array(vec![
+                    Expr::Object(vec![
+                        ("$b".to_owned(), jsast::id(&byte_names[idx])),
+                        ("$o".to_owned(), Expr::Num(0.0)),
+                        ("$l".to_owned(), Expr::Num(byte_data[idx].len() as f64)),
+                    ]),
+                    Expr::Num(idx as f64),
+                ])
+            })
+            .collect(),
+    );
+    let fn_entities = jsast::function(
+        "lookup_byte_slice",
+        vec!["a".to_owned(), "i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(byte_table_expr)),
+            Stmt::Let(
+                "m".to_owned(),
+                Some(jsast::index(
+                    jsast::index(jsast::id("t"), jsast::id("i")),
+                    Expr::Num(0.0),
+                )),
+            ),
+            Stmt::Return(Some(jsast::rt_call(
+                "compare_bytes",
+                vec![
+                    jsast::id("m"),
+                    jsast::id("a"),
+                    jsast::member(jsast::id("m"), "$l"),
+                ],
+            ))),
+        ],
+    );
+    // Reference all 20 int slices sequentially in a module-level const table.
+    let int_table_decl = jsast::const_(
+        "$int_slices",
+        jsast::array(
+            (0..20)
+                .map(|i| {
+                    Expr::Object(vec![
+                        ("$b".to_owned(), jsast::id(&int_names[i])),
+                        ("$o".to_owned(), Expr::Num(0.0)),
+                        ("$l".to_owned(), Expr::Num(int_data[i].len() as f64)),
+                    ])
+                })
+                .collect(),
+        ),
+    );
+    for (name, kind, decl) in [
+        ("lookup_byte_slice", ItemKind::Fn, fn_entities),
+        ("$int_slices", ItemKind::Const, int_table_decl),
+    ] {
+        let js_name = JsName::new(name.to_owned());
+        let mut item = make_link_item(name, kind, "");
+        item.refs = super::super::lane::refs_of(&decl, &js_name);
+        table.insert(js_name.clone(), item);
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSize),
+        ..crate::opts::LinkOpts::default()
+    });
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(added, "slice pooling must report added items");
+
+    let sp_b = table
+        .get("$sp_b")
+        .expect("expected shared byte pool `$sp_b`");
+    let sp_i = table
+        .get("$sp_i")
+        .expect("expected shared int pool `$sp_i`");
+    assert!(
+        sp_b.js.contains("__rt.hex_u8("),
+        "expected `$sp_b` initialized via __rt.hex_u8:\n{}",
+        sp_b.js
+    );
+    assert!(
+        sp_i.js.contains("const $sp_i = [65, 7901, 7902,") && sp_i.js.contains("-17, 7919]"),
+        "expected `$sp_i` initialized as plain JS Array in use-order:\n{}",
+        sp_i.js
+    );
+
+    // Every dead individual backing const must be removed from table, defined, and live.
+    for name in byte_names.iter().chain(int_names.iter()) {
+        assert!(!table.contains_key(name.as_str()), "dead `{name}` in table");
+        assert!(!defined.contains(name.as_str()), "dead `{name}` in defined");
+        assert!(!live.contains(name.as_str()), "dead `{name}` in live");
+    }
+
+    // Pass 1 must still have hoisted `lookup_byte_slice`'s table into `$hc_0`, referencing `$sp_b`.
+    let hc = table
+        .values()
+        .find(|it| it.name.as_str().starts_with("$hc_"))
+        .expect("expected Pass 1 to hoist table referencing `$sp_b`");
+    assert!(
+        hc.refs.contains("$sp_b"),
+        "hoisted table must reference `$sp_b`: {:?}",
+        hc.refs
+    );
+
+    // Int table must have monotonically increasing offsets `$o: 0, 1, 2, ..., 19`.
+    let int_slices_item = lowered
+        .iter()
+        .find(|(n, _, _, _)| n.as_str() == "$int_slices")
+        .and_then(|(_, r, _, _)| r.as_ref().ok())
+        .unwrap();
+    let int_slices_js = jsast::stmt_to_string(&int_slices_item.decl);
+    assert!(int_slices_item.refs.contains("$sp_i"));
+    for off in 0..20 {
+        let needle = format!("{{ $b: $sp_i, $o: {off},");
+        assert!(
+            int_slices_js.contains(&needle),
+            "expected monotonic offset `{needle}` in:\n{int_slices_js}"
+        );
+    }
+
+    // Linker topological ordering emits `$sp_b` before `$hc_*` (no TDZ).
+    let reachable: Vec<JsName> = table.keys().cloned().collect();
+    let ordered = super::super::order(&table, &reachable);
+    let sp_b_pos = ordered
+        .iter()
+        .position(|it| it.name.as_str() == "$sp_b")
+        .unwrap();
+    let hc_pos = ordered.iter().position(|it| it.name == hc.name).unwrap();
+    assert!(sp_b_pos < hc_pos, "`$sp_b` must precede `{}`", hc.name);
+
+    // Execute in Node against real `runtime/shim.js` (`hex_u8`, `compare_bytes`, `slice_ptr_eq`).
+    let used = BTreeSet::from([
+        ShimHelper::HexU8.js_name().to_owned(),
+        ShimHelper::CompareBytes.js_name().to_owned(),
+        ShimHelper::SlicePtrEq.js_name().to_owned(),
+    ]);
+    let shim =
+        crate::runtime_emit::emit_minimal_shim(&used, crate::runtime_emit::RuntimeFormat::Script)
+            .expect("emit minimal shim");
+    let fn_js = jsast::stmt_to_string(
+        &lowered
+            .iter()
+            .find(|(n, _, _, _)| n.as_str() == "lookup_byte_slice")
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .decl,
+    );
+    let first_bytes = &byte_data[17]; // `use_indices[0] == 17`
+    let last_bytes = &byte_data[0]; // `use_indices[17] == 0` and `use_indices[18] == 0`
+    let script = format!(
+        r#"{shim}
+const assert = require("assert");
+{}
+{}
+{}
+{int_slices_js}
+{fn_js}
+assert.ok($sp_b instanceof Uint8Array);
+assert.ok(Array.isArray($sp_i));
+assert.strictEqual(lookup_byte_slice({{ $b: {first_bytes:?}, $o: 0, $l: {} }}, 0), 0);
+assert.strictEqual(lookup_byte_slice({{ $b: {last_bytes:?}, $o: 0, $l: {} }}, 17), 0);
+assert.strictEqual(lookup_byte_slice({{ $b: {last_bytes:?}, $o: 0, $l: {} }}, 18), 0);
+assert.strictEqual(globalThis.__rt.slice_ptr_eq({}[17][0], {}[18][0]), true);
+assert.strictEqual(globalThis.__rt.slice_ptr_eq({}[0][0], {}[1][0]), false);
+assert.strictEqual($int_slices[0].$b[$int_slices[0].$o], 65);
+assert.strictEqual($int_slices[10].$b[$int_slices[10].$o], 7910);
+assert.strictEqual($int_slices[19].$b[$int_slices[19].$o], -17);
+assert.strictEqual($int_slices[19].$b[$int_slices[19].$o + 1], 7919);
+"#,
+        sp_b.js,
+        sp_i.js,
+        hc.js,
+        first_bytes.len(),
+        last_bytes.len(),
+        last_bytes.len(),
+        hc.name.as_str(),
+        hc.name.as_str(),
+        hc.name.as_str(),
+        hc.name.as_str(),
+    );
+    run_node_check(&script);
+}
+
+#[test]
+fn slice_pooling_rejects_mutated_bare_escape_nonzero_off_mismatched_len_exported_shadowed_and_chunked(
+) {
+    let u8_prefix = crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX;
+
+    let build_fixture = |count: usize, include_bad: bool| {
+        let mut table = BTreeMap::new();
+        let mut defined = BTreeSet::new();
+        let mut live = BTreeSet::new();
+        let mut lowered = Vec::new();
+        let mut good_names = Vec::new();
+
+        for i in 0..count {
+            let name = format!("{u8_prefix}{i:016x}");
+            let decl = jsast::const_(
+                &name,
+                jsast::array(vec![
+                    Expr::Num((65 + i) as f64),
+                    Expr::Num((97 + i) as f64),
+                    Expr::Num((48 + (i % 10)) as f64),
+                ]),
+            );
+            let js_name = JsName::new(name.clone());
+            table.insert(js_name.clone(), make_link_item(&name, ItemKind::Const, ""));
+            defined.insert(js_name.clone());
+            live.insert(js_name);
+            lowered.push(make_lowered_row(&name, decl));
+            good_names.push(name);
+        }
+
+        let mut uses: Vec<Expr> = good_names
+            .iter()
+            .map(|name| {
+                Expr::Object(vec![
+                    ("$b".to_owned(), jsast::id(name)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(3.0)),
+                ])
+            })
+            .collect();
+
+        let mut stmts = Vec::new();
+        if include_bad {
+            let bad_specs = [
+                (format!("{u8_prefix}000000000000bad0"), false), // mutated
+                (format!("{u8_prefix}000000000000bad1"), false), // bare escape
+                (format!("{u8_prefix}000000000000bad2"), false), // $o != 0
+                (format!("{u8_prefix}000000000000bad3"), false), // $l != array.len()
+                (format!("{u8_prefix}000000000000bad4"), true),  // exported
+                (format!("{u8_prefix}000000000000bad5"), false), // shadowed by param
+                (format!("{u8_prefix}000000000000bad6"), false), // assign target slice
+                (format!("{u8_prefix}000000000000bad7"), false), // raw JS ref
+            ];
+            for (i, (name, exported)) in bad_specs.iter().enumerate() {
+                let decl = jsast::const_(
+                    name,
+                    jsast::array(vec![
+                        Expr::Num((10 + i) as f64),
+                        Expr::Num((20 + i) as f64),
+                        Expr::Num((30 + i) as f64),
+                    ]),
+                );
+                let js_name = JsName::new(name.clone());
+                let mut item = make_link_item(name, ItemKind::Const, "");
+                if *exported {
+                    item.linkage = Linkage::exported(js_name.clone());
+                }
+                table.insert(js_name.clone(), item);
+                defined.insert(js_name.clone());
+                live.insert(js_name);
+                lowered.push(make_lowered_row(name, decl));
+            }
+            // Mutate bad0.
+            stmts.push(Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::index(jsast::id(&bad_specs[0].0), Expr::Num(0.0)),
+                Box::new(Expr::Num(99.0)),
+            )));
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[0].0)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(3.0)),
+            ]));
+            // Bare escape bad1.
+            uses.push(jsast::id(&bad_specs[1].0));
+            // $o != 0 on bad2.
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[2].0)),
+                ("$o".to_owned(), Expr::Num(1.0)),
+                ("$l".to_owned(), Expr::Num(3.0)),
+            ]));
+            // $l != 3 on bad3.
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[3].0)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(2.0)),
+            ]));
+            // Exported bad4.
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[4].0)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(3.0)),
+            ]));
+            // Shadowed bad5 inside a separate function with param of same name.
+            let shadow_fn = jsast::function(
+                "shadow_user",
+                vec![bad_specs[5].0.clone()],
+                vec![Stmt::Return(Some(Expr::Object(vec![
+                    ("$b".to_owned(), jsast::id(&bad_specs[5].0)),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(3.0)),
+                ])))],
+            );
+            let sh_name = JsName::new("shadow_user".to_owned());
+            table.insert(
+                sh_name.clone(),
+                make_link_item("shadow_user", ItemKind::Fn, ""),
+            );
+            defined.insert(sh_name.clone());
+            live.insert(sh_name);
+            lowered.push(make_lowered_row("shadow_user", shadow_fn));
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[5].0)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(3.0)),
+            ]));
+            // Assign target slice on bad6.
+            stmts.push(Stmt::ExprStmt(Expr::Assign(
+                AssignTarget::index(
+                    jsast::member(
+                        Expr::Object(vec![
+                            ("$b".to_owned(), jsast::id(&bad_specs[6].0)),
+                            ("$o".to_owned(), Expr::Num(0.0)),
+                            ("$l".to_owned(), Expr::Num(3.0)),
+                        ]),
+                        "$b",
+                    ),
+                    Expr::Num(0.0),
+                ),
+                Box::new(Expr::Num(1.0)),
+            )));
+            // Raw JS ref on bad7.
+            stmts.push(Stmt::Raw(format!("void {};", bad_specs[7].0)));
+            uses.push(Expr::Object(vec![
+                ("$b".to_owned(), jsast::id(&bad_specs[7].0)),
+                ("$o".to_owned(), Expr::Num(0.0)),
+                ("$l".to_owned(), Expr::Num(3.0)),
+            ]));
+        }
+
+        stmts.push(Stmt::Return(Some(jsast::array(uses))));
+        let user_fn = jsast::function("use_slices", vec![], stmts);
+        let u_name = JsName::new("use_slices".to_owned());
+        let mut u_item = make_link_item("use_slices", ItemKind::Fn, "");
+        u_item.refs = super::super::lane::refs_of(&user_fn, &u_name);
+        table.insert(u_name.clone(), u_item);
+        defined.insert(u_name.clone());
+        live.insert(u_name);
+        lowered.push(make_lowered_row("use_slices", user_fn));
+
+        (table, lowered, defined, live, good_names)
+    };
+
+    // Case 1: 16 good + 8 bad -> only the 16 good pool into `$sp_b`, ALL 8 bad stay intact!
+    let (mut table, mut lowered, mut defined, mut live, good_names) = build_fixture(16, true);
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSize),
+        ..crate::opts::LinkOpts::default()
+    });
+    assert!(run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    ));
+    assert!(table.contains_key("$sp_b"), "16 good bindings must pool");
+    for good in &good_names {
+        assert!(
+            !table.contains_key(good.as_str()),
+            "`{good}` should be pooled"
+        );
+    }
+    for bad_idx in 0..8 {
+        let bad_name = format!("{u8_prefix}000000000000bad{bad_idx}");
+        assert!(
+            table.contains_key(bad_name.as_str()),
+            "ineligible `{bad_name}` must NOT be pooled or removed"
+        );
+    }
+
+    // Case 2: Below threshold (15 < 16) -> no `$sp_b` created.
+    let (mut table_small, mut lowered_small, mut defined_small, mut live_small, _) =
+        build_fixture(15, false);
+    let _ = run(
+        &mut table_small,
+        &mut lowered_small,
+        &mut defined_small,
+        &mut live_small,
+        &opts,
+        false,
+    );
+    assert!(
+        !table_small.contains_key("$sp_b"),
+        "15 < 16 eligible slices must NOT create a pool"
+    );
+
+    // Case 3: Chunked build -> pooling must be disabled.
+    let (mut table_chunk, mut lowered_chunk, mut defined_chunk, mut live_chunk, _) =
+        build_fixture(16, false);
+    let chunked_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(crate::opts::Profile::ReleaseSize),
+        module: rcgjs_object::opts::ModuleConfig::Esm(rcgjs_object::opts::EsmConfig {
+            chunks: vec![("lazy".to_owned(), "use_slices".to_owned())],
+            ..rcgjs_object::opts::EsmConfig::default()
+        }),
+        ..crate::opts::LinkOpts::default()
+    });
+    let _ = run(
+        &mut table_chunk,
+        &mut lowered_chunk,
+        &mut defined_chunk,
+        &mut live_chunk,
+        &chunked_opts,
+        false,
+    );
+    assert!(
+        !table_chunk.contains_key("$sp_b"),
+        "chunked builds must NOT pool slice backing arrays across chunk boundaries"
+    );
+}

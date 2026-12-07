@@ -127,11 +127,24 @@ impl StrProvState {
 }
 
 /// Atomically refreshed whole-program byte-view and heap analysis snapshot.
-#[derive(Default)]
 struct HeapSnapshot {
     byte_views: ByteViewPlan,
     heap: HeapPlan,
     plain_box_only: bool,
+    windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+    has_int_to_ptr: bool,
+}
+
+impl Default for HeapSnapshot {
+    fn default() -> Self {
+        Self {
+            byte_views: ByteViewPlan::default(),
+            heap: HeapPlan::default(),
+            plain_box_only: false,
+            windowed_chunk_slice_params: BTreeMap::new(),
+            has_int_to_ptr: true,
+        }
+    }
 }
 
 /// Pre-repr native container mode snapshot kept in lockstep between `repr.bodies` and post-repr
@@ -180,6 +193,14 @@ struct LaneIndexes<'a> {
 impl LaneIndexes<'_> {
     fn heap(&self) -> &HeapPlan {
         &self.heap_state.heap
+    }
+
+    fn windowed_chunk_slice_params(&self) -> &BTreeMap<JsName, u64> {
+        &self.heap_state.windowed_chunk_slice_params
+    }
+
+    fn has_int_to_ptr(&self) -> bool {
+        self.heap_state.has_int_to_ptr
     }
 
     fn byte_views(&self) -> ByteViewPlan {
@@ -1210,6 +1231,14 @@ impl<'a> PhaseB1Planned<'a> {
             }
         }
         abi_excluded.extend(self.stage_b1.fat_region.abi_excluded_ids());
+        // Preserve unflattened `&[[E; N]]` / `&mut [[E; N]]` parameters on functions proven safe
+        // for windowed chunk slices so `abi_flat` does not strip `$w` into `(buf, off, len)` lanes
+        // and force callers back onto `__rt.chunk_slice` (`new Proxy`).
+        for name in self.core.indexes.windowed_chunk_slice_params().keys() {
+            if let Some(Ok(func)) = self.funcs.get(name) {
+                abi_excluded.insert(func.item);
+            }
+        }
         let precomputed_effects = self.stage_b1.effects.fresh();
         let mut plan = if PassGroup::AbiFlat.is_disabled() {
             AbiPlan::default()
@@ -1315,6 +1344,8 @@ impl<'a> PhaseB2Ready<'a> {
                     soa: &soa_plan,
                     fat_region: &self.stage_b1.fat_region,
                     effects: self.stage_b1.effects.latest(),
+                    windowed_chunk_slice_params: self.core.indexes.windowed_chunk_slice_params(),
+                    has_int_to_ptr: self.core.indexes.has_int_to_ptr(),
                     defined: &self.core.defined,
                     live: &self.core.live,
                     fault: self.core.fault,
@@ -1956,7 +1987,7 @@ impl LaneCore<'_> {
             {
                 for (name, item) in self.table.iter_mut() {
                     if item.kind == ItemKind::Const
-                        && name.as_str().starts_with("$hc")
+                        && (name.as_str().starts_with("$hc") || name.as_str().starts_with("$fn_"))
                         && self.live.contains(name)
                     {
                         if let Some(rewritten) =
@@ -2290,6 +2321,8 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
         byte_views,
         heap,
         plain_box_only: analysis.plain_box_only,
+        windowed_chunk_slice_params: analysis.windowed_chunk_slice_params,
+        has_int_to_ptr: analysis.has_int_to_ptr,
     }
 }
 
@@ -3009,6 +3042,8 @@ struct LowerAllCx<'a> {
     soa: &'a SoaPlan,
     fat_region: &'a InstalledFatRegion,
     effects: Option<&'a EffectsSummaries>,
+    windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
+    has_int_to_ptr: bool,
     defined: &'a BTreeSet<JsName>,
     live: &'a BTreeSet<JsName>,
     fault: Option<&'a str>,
@@ -3166,6 +3201,7 @@ fn lower_one_item(
     lcx: &LowerAllCx<'_>,
     opt_cx: &OptFuncCx<'_>,
     ascii: Option<&crate::analysis::ascii::AsciiFacts>,
+    readonly_callees: Option<&Arc<BTreeSet<JsName>>>,
     work: LowerWorkItem<'_>,
 ) -> (usize, Lowered, bool) {
     let LowerWorkItem {
@@ -3220,11 +3256,16 @@ fn lower_one_item(
                     Ok((func, opt_stats, opt_alloc)) => {
                         stats = opt_stats;
                         alloc = opt_alloc;
-                        crate::lower::lower_func_with_plans(
+                        crate::lower::lower_func_with_pass_plans(
                             &input,
                             &func,
-                            (!is_fat).then(|| ascii.map(|a| a.for_item(name))).flatten(),
-                            Some(lcx.soa),
+                            crate::lower::LowerPassPlans {
+                                ascii: (!is_fat).then(|| ascii.map(|a| a.for_item(name))).flatten(),
+                                soa: Some(lcx.soa),
+                                windowed_chunk_slice_params: Some(lcx.windowed_chunk_slice_params),
+                                has_int_to_ptr: lcx.has_int_to_ptr,
+                                readonly_callees,
+                            },
                         )
                     }
                 }
@@ -3322,8 +3363,33 @@ fn lower_all(
         };
         blocks(b).cmp(&blocks(a)).then_with(|| a.idx.cmp(&b.idx))
     });
+    let readonly_callees: Option<Arc<BTreeSet<JsName>>> = lcx.effects.map(|effects| {
+        let mut set = BTreeSet::new();
+        for (name, state) in effects.iter() {
+            if state
+                .usable()
+                .is_some_and(|summary| summary.purity != crate::analysis::effects::Purity::Effect)
+                && !lcx.repr.bodies.contains_key(name)
+                && !lcx.repr.touched.contains(name)
+            {
+                set.insert(name.clone());
+            }
+        }
+        for (clone, source) in lcx.plan.clones() {
+            if set.contains(source) {
+                set.insert(clone.clone());
+            }
+        }
+        Arc::new(set)
+    });
     let results = crate::par::map_owned(work, |item_work| {
-        lower_one_item(lcx, &opt_cx, ascii.as_ref(), item_work)
+        lower_one_item(
+            lcx,
+            &opt_cx,
+            ascii.as_ref(),
+            readonly_callees.as_ref(),
+            item_work,
+        )
     });
 
     let mut ordered: Vec<Option<Lowered>> = (0..total).map(|_| None).collect();
@@ -3521,10 +3587,14 @@ struct PreparedCommit {
     action: CommitAction,
 }
 
-/// Fast O(prefix) pre-filter matching `post_opt::coalesce::collect_candidates(..., 221)`:
+/// Fast O(prefix) pre-filter matching `post_opt::coalesce::CoalescePolicy::min_prefix_uninit`:
 /// returns `true` iff `decl` is a `FunctionDecl` whose leading `let`/`const` prefix declares at
-/// least 221 uninitialized `let` locals.
-fn has_coalesce_uninit_threshold(decl: &jsast::Stmt) -> bool {
+/// least `policy.min_prefix_uninit()` uninitialized `let` locals.
+fn has_coalesce_uninit_threshold(
+    decl: &jsast::Stmt,
+    policy: crate::lower::js::post_opt::CoalescePolicy,
+) -> bool {
+    let threshold = policy.min_prefix_uninit();
     let jsast::Stmt::FunctionDecl { body, .. } = decl else {
         return false;
     };
@@ -3534,7 +3604,7 @@ fn has_coalesce_uninit_threshold(decl: &jsast::Stmt) -> bool {
             jsast::Stmt::Let(_, init) => {
                 if init.is_none() {
                     uninit += 1;
-                    if uninit >= 221 {
+                    if uninit >= threshold {
                         return true;
                     }
                 }
@@ -3543,7 +3613,7 @@ fn has_coalesce_uninit_threshold(decl: &jsast::Stmt) -> bool {
                 for (_, init) in decls {
                     if init.is_none() {
                         uninit += 1;
-                        if uninit >= 221 {
+                        if uninit >= threshold {
                             return true;
                         }
                     }
@@ -3651,13 +3721,19 @@ fn prepare_commits(
     } else {
         BTreeSet::new()
     };
-    let needs_coalesce = run_post_opt
+    let is_size_mode = opts.link.profile == Some(crate::opts::Profile::ReleaseSize);
+    let needs_speed_coalesce = !is_size_mode
+        && run_post_opt
         && opts.is_optimized()
         && lowered.iter().any(|(_, res, _, _)| {
-            res.as_ref()
-                .is_ok_and(|item| has_coalesce_uninit_threshold(&item.decl))
+            res.as_ref().is_ok_and(|item| {
+                has_coalesce_uninit_threshold(
+                    &item.decl,
+                    crate::lower::js::post_opt::CoalescePolicy::Speed { is_recursive: true },
+                )
+            })
         });
-    let recursive_fns = needs_coalesce.then(|| {
+    let recursive_fns = needs_speed_coalesce.then(|| {
         if crate::par::num_threads() <= 1 {
             crate::lower::js::post_opt::recursive_function_names(
                 lowered
@@ -3828,11 +3904,18 @@ fn prepare_apply(
     if rewrote_decl {
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
-    let coalesced =
-        run_post_opt && opts.is_optimized() && has_coalesce_uninit_threshold(&lowered.decl);
-    if coalesced {
-        crate::lower::js::post_opt::coalesce_disjoint_locals_decl(&mut lowered.decl, is_recursive);
-    }
+    let coalesce_policy = if opts.link.profile == Some(crate::opts::Profile::ReleaseSize) {
+        crate::lower::js::post_opt::CoalescePolicy::Size
+    } else {
+        crate::lower::js::post_opt::CoalescePolicy::Speed { is_recursive }
+    };
+    let coalesced = run_post_opt
+        && opts.is_optimized()
+        && has_coalesce_uninit_threshold(&lowered.decl, coalesce_policy)
+        && crate::lower::js::post_opt::coalesce_disjoint_locals_decl(
+            &mut lowered.decl,
+            coalesce_policy,
+        );
     if let Some(cfg) = verify_cfg {
         if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, cfg) {
             let message = format!(

@@ -1,0 +1,651 @@
+//! Zero-cost expression carriers ([`Int32Expr`], [`BigIntExpr`], [`I64PairExpr`]) and
+//! pack/unpack/cast/float/byte conversion helpers for 64-bit scalar-pair lowering.
+
+use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
+
+use super::super::{ast_util, JsCx};
+use super::helpers::{
+    HELPER_BITS_TO_F64, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI, HELPER_I64_F32, HELPER_U64_F32,
+};
+
+/// The `(lo, hi)` variable names for a named 64-bit SSA binding or temporary.
+pub fn pair_names(base: &str) -> (String, String) {
+    (format!("{base}$lo"), format!("{base}$hi"))
+}
+
+/// Zero-cost carrier for a JavaScript expression normalized to a signed 32-bit `Int32`
+/// (`-2^31..=2^31 - 1`, equivalent to `expr | 0`).
+///
+/// Distinct from [`BigIntExpr`] and raw [`Expr`] so 32-bit `i64_pair` lanes cannot be silently
+/// mixed with `BigInt` expressions or unnormalized doubles.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Int32Expr(Expr);
+
+impl Int32Expr {
+    /// Wraps an expression already known to evaluate to a normalized signed 32-bit `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn from_i32(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Normalizes an arbitrary numeric JS expression to signed `Int32` via `expr | 0`.
+    #[inline]
+    #[must_use]
+    pub fn wrap(expr: Expr) -> Self {
+        Self(jsast::i32_wrap(expr))
+    }
+
+    /// Builds a signed 32-bit integer numeric literal.
+    #[inline]
+    #[must_use]
+    pub fn lit(val: i32) -> Self {
+        Self(jsast::num(f64::from(val)))
+    }
+
+    /// Builds the constant `0` signed 32-bit lane.
+    #[inline]
+    #[must_use]
+    pub fn zero() -> Self {
+        Self::lit(0)
+    }
+
+    /// References a local/global variable known to hold a signed 32-bit `Int32`.
+    #[inline]
+    #[must_use]
+    pub fn ident(name: impl Into<String>) -> Self {
+        Self(jsast::id(name))
+    }
+
+    /// Coerces a boolean JS condition to `0 | 1` (`cond ? 1 : 0`) without recording
+    /// `NumberOrOddball` feedback in V8.
+    #[inline]
+    #[must_use]
+    pub fn from_bool(cond: Expr) -> Self {
+        Self(jsast::cond(cond, jsast::num(1.0), jsast::num(0.0)))
+    }
+
+    /// If this lane is a compile-time constant 32-bit integer, returns its signed `i32` bits.
+    #[inline]
+    #[must_use]
+    pub fn const_val(&self) -> Option<i32> {
+        const_i32(&self.0)
+    }
+
+    /// Whether this lane is the compile-time constant `0`.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.const_val() == Some(0)
+    }
+
+    /// Whether this lane is safe to re-read multiple times without side effects or cost.
+    #[inline]
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
+        is_trivial(&self.0)
+    }
+
+    /// Reinterprets this signed 32-bit lane as an unsigned `u32` JS number (`expr >>> 0`).
+    #[inline]
+    #[must_use]
+    pub fn into_u32_expr(self) -> Expr {
+        jsast::u32_wrap(self.0)
+    }
+
+    /// Captures this lane into a `$tN` temporary in `stmts` unless already trivial.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        if self.is_trivial() {
+            self
+        } else {
+            Self(materialize(cx, stmts, self.0))
+        }
+    }
+
+    /// Borrows the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a JavaScript expression holding a canonical `BigInt` value.
+///
+/// Distinct from [`Int32Expr`] and [`I64PairExpr`] so 64-bit `(lo, hi)` pairs and JS `BigInt`
+/// expressions cannot be silently mixed across arithmetic, cast, and array-unpacking boundaries.
+#[repr(transparent)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct BigIntExpr(Expr);
+
+impl BigIntExpr {
+    /// Wraps an expression known to evaluate to a JavaScript `BigInt`.
+    #[inline]
+    #[must_use]
+    pub fn from_bigint(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    /// Whether this expression is safe to evaluate multiple times without side effects or cost.
+    #[inline]
+    #[must_use]
+    pub fn is_trivial(&self) -> bool {
+        is_trivial(&self.0)
+    }
+
+    /// Captures this `BigInt` expression into a `$tN` temporary unless already trivial.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        Self(materialize(cx, stmts, self.0))
+    }
+
+    /// Unpacks a trivial canonical `BigInt` expression into a signed-`Int32` [`I64PairExpr`].
+    #[must_use]
+    pub fn unpack_to_pair(self) -> I64PairExpr {
+        let as_int_n = |arg: Expr| {
+            jsast::call(
+                jsast::member(jsast::id("BigInt"), "asIntN"),
+                vec![jsast::num(32.0), arg],
+            )
+        };
+        let lo = Int32Expr::wrap(jsast::to_number(as_int_n(self.0.clone())));
+        let hi_shifted = jsast::binary(JsBinOp::Shr, self.0, jsast::bigint(32u32));
+        let hi = Int32Expr::wrap(jsast::to_number(as_int_n(hi_shifted)));
+        I64PairExpr::new(lo, hi)
+    }
+
+    /// Materializes `self` if non-trivial and unpacks it into a signed-`Int32` [`I64PairExpr`].
+    #[must_use]
+    pub fn materialize_and_unpack(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> I64PairExpr {
+        self.materialize(cx, stmts).unpack_to_pair()
+    }
+
+    /// Unwraps the underlying JS AST expression.
+    #[inline]
+    #[must_use]
+    pub fn into_expr(self) -> Expr {
+        self.0
+    }
+}
+
+/// Zero-cost carrier for a 64-bit integer lowered as two normalized signed-`Int32` lanes `(lo, hi)`.
+///
+/// Distinct from [`BigIntExpr`] so `(lo, hi)` arithmetic, bitwise, shift, comparison, div/rem,
+/// array-element, and coercion helpers never confuse a 32-bit lane with a `BigInt` expression.
+#[derive(Clone, Debug, PartialEq)]
+pub struct I64PairExpr {
+    pub lo: Int32Expr,
+    pub hi: Int32Expr,
+}
+
+impl I64PairExpr {
+    /// Constructs a 64-bit pair from its normalized low and high [`Int32Expr`] lanes.
+    #[inline]
+    #[must_use]
+    pub fn new(lo: Int32Expr, hi: Int32Expr) -> Self {
+        Self { lo, hi }
+    }
+
+    /// Wraps a raw `(lo, hi)` expression tuple known to hold normalized signed-`Int32` lanes.
+    #[inline]
+    #[must_use]
+    pub fn from_pair((lo, hi): (Expr, Expr)) -> Self {
+        Self {
+            lo: Int32Expr::from_i32(lo),
+            hi: Int32Expr::from_i32(hi),
+        }
+    }
+
+    /// Splits a raw 64-bit bit pattern into normalized signed-`Int32` literal lanes.
+    #[inline]
+    #[must_use]
+    pub fn literal(raw: u128) -> Self {
+        let lo = (raw as u32) as i32;
+        let hi = ((raw as u64) >> 32) as i32;
+        Self::new(Int32Expr::lit(lo), Int32Expr::lit(hi))
+    }
+
+    /// Builds the constant `0` 64-bit pair `(0, 0)`.
+    #[inline]
+    #[must_use]
+    pub fn zero() -> Self {
+        Self::new(Int32Expr::zero(), Int32Expr::zero())
+    }
+
+    /// If both lanes are compile-time constants, returns the combined 64-bit bit pattern.
+    #[inline]
+    #[must_use]
+    pub fn const_u64(&self) -> Option<u64> {
+        let lo = self.lo.const_val()?;
+        let hi = self.hi.const_val()?;
+        Some(u64::from(lo as u32) | (u64::from(hi as u32) << 32))
+    }
+
+    /// Whether both lanes are the compile-time constant `0`.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.lo.is_zero() && self.hi.is_zero()
+    }
+
+    /// Whether this pair is the compile-time constant `1` (`(1, 0)`).
+    #[inline]
+    #[must_use]
+    pub fn is_one(&self) -> bool {
+        self.lo.const_val() == Some(1) && self.hi.is_zero()
+    }
+
+    /// Materializes either lane that is non-trivial into a `$tN` temporary.
+    #[inline]
+    #[must_use]
+    pub fn materialize(self, cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>) -> Self {
+        Self::new(
+            self.lo.materialize(cx, stmts),
+            self.hi.materialize(cx, stmts),
+        )
+    }
+
+    /// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit [`BigIntExpr`].
+    ///
+    /// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018
+    /// and latest JS syntax targets validate cleanly.
+    #[must_use]
+    pub fn into_bigint(self, signed: bool) -> BigIntExpr {
+        let lo_u32 = jsast::call(jsast::id("BigInt"), vec![self.lo.into_u32_expr()]);
+        let hi_word = if signed {
+            self.hi.into_expr()
+        } else {
+            self.hi.into_u32_expr()
+        };
+        let hi_big = jsast::call(jsast::id("BigInt"), vec![hi_word]);
+        let shifted_hi = jsast::binary(JsBinOp::Shl, hi_big, jsast::bigint(32u32));
+        BigIntExpr::from_bigint(jsast::binary(JsBinOp::BitOr, shifted_hi, lo_u32))
+    }
+
+    /// Unpacks a trivial canonical [`BigIntExpr`] into a signed-`Int32` [`I64PairExpr`].
+    #[inline]
+    #[must_use]
+    pub fn from_bigint_to_pair(src: BigIntExpr) -> Self {
+        src.unpack_to_pair()
+    }
+
+    /// Unwraps into the raw `(lo, hi)` JS AST expression tuple.
+    #[inline]
+    #[must_use]
+    pub fn into_pair(self) -> (Expr, Expr) {
+        (self.lo.into_expr(), self.hi.into_expr())
+    }
+}
+
+/// Splits a raw 64-bit bit pattern into normalized signed `Int32` literals `(lo, hi)`.
+pub fn literal_pair(raw: u128) -> (Expr, Expr) {
+    I64PairExpr::literal(raw).into_pair()
+}
+
+/// If `expr` is an integer numeric literal in signed/unsigned 32-bit range, returns its `i32` bits.
+pub fn const_i32(expr: &Expr) -> Option<i32> {
+    if let Some(v) = ast_util::exact_int_lit(expr) {
+        return i32::try_from(v)
+            .ok()
+            .or_else(|| u32::try_from(v).ok().map(|u| u as i32));
+    }
+    match expr {
+        Expr::Unary(JsUnOp::Neg, inner) => const_i32(inner).map(i32::wrapping_neg),
+        Expr::Unary(JsUnOp::BitNot, inner) => const_i32(inner).map(|v| !v),
+        Expr::Binary(JsBinOp::BitOr, lhs, rhs) if const_i32(rhs) == Some(0) => const_i32(lhs),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is safe to evaluate multiple times without side effects or cost.
+pub fn is_trivial(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Undefined
+    )
+}
+
+/// Captures `expr` into a `$tN` temporary in `stmts` unless it is already trivial.
+pub fn materialize(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
+    cx.bind_atom(expr, stmts)
+}
+
+/// Materializes `(lo, hi)` only when either lane is non-trivial.
+pub fn materialize_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pair: (Expr, Expr),
+) -> (Expr, Expr) {
+    I64PairExpr::from_pair(pair)
+        .materialize(cx, stmts)
+        .into_pair()
+}
+
+/// Packs normalized signed-`Int32` `(lo, hi)` into a canonical 64-bit JS `BigInt`.
+///
+/// Uses `BigInt("32")` under `EcmaTarget::Es2018` via `jsast::bigint(32u32)` so both ES2018 and
+/// latest JS syntax targets validate cleanly.
+pub fn pack_bigint(signed: bool, lo: Expr, hi: Expr) -> Expr {
+    I64PairExpr::from_pair((lo, hi))
+        .into_bigint(signed)
+        .into_expr()
+}
+
+/// Extracts `(lo_expr, hi_expr)` from a canonical `BigInt` expression `src` (already trivial).
+pub fn unpack_bigint_exprs(src: Expr) -> (Expr, Expr) {
+    I64PairExpr::from_bigint_to_pair(BigIntExpr::from_bigint(src)).into_pair()
+}
+
+/// Emits statements unpacking a canonical `BigInt` expression `src` into `(dst_lo, dst_hi)`.
+#[allow(
+    dead_code,
+    reason = "i64 pair unpacking helper retained for lowering tests and extensions"
+)]
+pub fn emit_unpack_bigint(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    src: Expr,
+    dst_lo: &str,
+    dst_hi: &str,
+) {
+    let pair = BigIntExpr::from_bigint(src).materialize_and_unpack(cx, stmts);
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_lo),
+        pair.lo.into_expr(),
+    ));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_hi),
+        pair.hi.into_expr(),
+    ));
+}
+
+/// Assigns `pair` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
+/// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
+pub fn emit_assign_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    dst_lo: &str,
+    dst_hi: &str,
+    pair: I64PairExpr,
+) {
+    let lo = pair.lo.into_expr();
+    let hi = pair.hi.into_expr();
+    let hi_reads_dst_lo = ast_util::expr_mentions_ident(&hi, dst_lo);
+    if !hi_reads_dst_lo {
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        return;
+    }
+    if ast_util::expr_has_call(&lo) {
+        let (bind_lo, tmp_lo) = cx.temp(lo);
+        stmts.push(bind_lo);
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(dst_lo),
+            tmp_lo,
+        ));
+        return;
+    }
+    if !ast_util::expr_mentions_ident(&lo, dst_hi) {
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_hi), hi));
+        stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+        return;
+    }
+    let (bind_hi, tmp_hi) = cx.temp(hi);
+    stmts.push(bind_hi);
+    stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst_lo), lo));
+    stmts.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(dst_hi),
+        tmp_hi,
+    ));
+}
+
+/// Assigns `(lo, hi)` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
+/// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
+pub fn emit_assign_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    dst_lo: &str,
+    dst_hi: &str,
+    pair: (Expr, Expr),
+) {
+    emit_assign_pair_typed(cx, stmts, dst_lo, dst_hi, I64PairExpr::from_pair(pair));
+}
+
+/// Emits `expr` as a statement when it may have side effects (calls, assignments, raw JS).
+pub(super) fn discard_effect(stmts: &mut Vec<Stmt>, expr: Expr) {
+    if !jsast::is_droppable(&expr) {
+        stmts.push(Stmt::ExprStmt(expr));
+    }
+}
+
+pub(super) fn discard_i32_effect(stmts: &mut Vec<Stmt>, expr: Int32Expr) {
+    discard_effect(stmts, expr.into_expr());
+}
+
+pub(super) fn discard_pair_effects(stmts: &mut Vec<Stmt>, pair: I64PairExpr) {
+    discard_i32_effect(stmts, pair.lo);
+    discard_i32_effect(stmts, pair.hi);
+}
+
+/// Returns `val` directly if `dropped` is droppable, otherwise `(dropped, val)`.
+pub(super) fn keep_effect_i32(dropped: Expr, val: Int32Expr) -> Int32Expr {
+    if jsast::is_droppable(&dropped) {
+        val
+    } else {
+        Int32Expr::from_i32(jsast::seq(vec![dropped, val.into_expr()]))
+    }
+}
+
+fn cast_to_i64_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    from_signed: bool,
+    from_is_bool: bool,
+    from_is_128: bool,
+    val: Expr,
+) -> I64PairExpr {
+    if from_is_bool {
+        return I64PairExpr::new(Int32Expr::from_bool(val), Int32Expr::zero());
+    }
+    if from_is_128 {
+        return BigIntExpr::from_bigint(val).materialize_and_unpack(cx, stmts);
+    }
+    let lo = Int32Expr::wrap(val).materialize(cx, stmts);
+    let hi = if from_signed {
+        Int32Expr::from_i32(jsast::binary(
+            JsBinOp::Shr,
+            lo.as_expr().clone(),
+            jsast::num(31.0),
+        ))
+    } else {
+        Int32Expr::zero()
+    };
+    I64PairExpr::new(lo, hi)
+}
+
+/// Widens a small integer / `bool` / `char` / `BigInt` (`i128`/`u128`) into `(lo, hi)`.
+pub fn cast_to_i64_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    from_signed: bool,
+    from_bits: u32,
+    from_is_bool: bool,
+    from_is_128: bool,
+    val: Expr,
+) -> (Expr, Expr) {
+    let _ = from_bits;
+    cast_to_i64_pair_typed(cx, stmts, from_signed, from_is_bool, from_is_128, val).into_pair()
+}
+
+fn i64_pair_to_float_typed(signed: bool, float_bits: u32, pair: I64PairExpr) -> Expr {
+    if float_bits == 32 {
+        let helper = if signed {
+            HELPER_I64_F32
+        } else {
+            HELPER_U64_F32
+        };
+        return jsast::call(
+            jsast::id(helper),
+            vec![pair.lo.into_expr(), pair.hi.into_expr()],
+        );
+    }
+    let hi_num = if signed {
+        pair.hi.into_expr()
+    } else {
+        pair.hi.into_u32_expr()
+    };
+    let hi_scaled = jsast::binary(JsBinOp::Mul, hi_num, jsast::num(4294967296.0));
+    jsast::binary(JsBinOp::Add, hi_scaled, pair.lo.into_u32_expr())
+}
+
+/// Converts a 64-bit `(lo, hi)` pair into `f32` or `f64` with ZERO `BigInt` and without
+/// `f64` intermediate double-rounding on `f32`.
+pub fn i64_pair_to_float(signed: bool, float_bits: u32, pair: (Expr, Expr)) -> Expr {
+    i64_pair_to_float_typed(signed, float_bits, I64PairExpr::from_pair(pair))
+}
+
+fn float_to_i64_pair_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    val: Expr,
+) -> I64PairExpr {
+    let call = jsast::call(jsast::id(HELPER_F2I), vec![val, jsast::boolean(signed)]);
+    let (bind, lo) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
+}
+
+/// Converts an `f32`/`f64` expression into `(lo, hi)` using Rust saturating float-to-int rules.
+pub fn float_to_i64_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    signed: bool,
+    val: Expr,
+) -> (Expr, Expr) {
+    float_to_i64_pair_typed(cx, stmts, signed, val).into_pair()
+}
+
+fn pack_8_bytes_typed(bytes: [Expr; 8]) -> I64PairExpr {
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
+    let mask_u8 = |e: Expr| -> Expr {
+        if let Some(c) = const_i32(&e) {
+            jsast::num(f64::from(c & 255))
+        } else {
+            jsast::binary(JsBinOp::BitAnd, e, jsast::num(255.0))
+        }
+    };
+    let combine4 = |x0: Expr, x1: Expr, x2: Expr, x3: Expr| -> Int32Expr {
+        let x0 = mask_u8(x0);
+        let x1 = mask_u8(x1);
+        let x2 = mask_u8(x2);
+        let s1 = jsast::binary(JsBinOp::Shl, x1, jsast::num(8.0));
+        let s2 = jsast::binary(JsBinOp::Shl, x2, jsast::num(16.0));
+        let s3 = jsast::binary(JsBinOp::Shl, x3, jsast::num(24.0));
+        let lo2 = jsast::binary(JsBinOp::BitOr, x0, s1);
+        let hi2 = jsast::binary(JsBinOp::BitOr, s2, s3);
+        Int32Expr::from_i32(jsast::binary(JsBinOp::BitOr, lo2, hi2))
+    };
+    I64PairExpr::new(combine4(b0, b1, b2, b3), combine4(b4, b5, b6, b7))
+}
+
+/// Packs 8 byte (`u8`) expressions `[b0..b7]` (little endian) directly into signed `Int32` `(lo, hi)`.
+pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
+    pack_8_bytes_typed(bytes).into_pair()
+}
+
+/// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
+pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
+    let arr = materialize(cx, stmts, arr);
+    let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
+    pack_8_bytes_typed([
+        idx(0),
+        idx(1),
+        idx(2),
+        idx(3),
+        idx(4),
+        idx(5),
+        idx(6),
+        idx(7),
+    ])
+    .into_pair()
+}
+
+fn i64_pair_to_bytes_expr_typed(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pair: I64PairExpr,
+) -> Expr {
+    let pair = pair.materialize(cx, stmts);
+    let extract = |word: &Int32Expr, byte_idx: u32| {
+        let shifted = if byte_idx == 0 {
+            word.as_expr().clone()
+        } else {
+            jsast::binary(
+                JsBinOp::UShr,
+                word.as_expr().clone(),
+                jsast::num(f64::from(byte_idx * 8)),
+            )
+        };
+        if byte_idx == 3 {
+            shifted
+        } else {
+            jsast::binary(JsBinOp::BitAnd, shifted, jsast::num(255.0))
+        }
+    };
+    jsast::array(vec![
+        extract(&pair.lo, 0),
+        extract(&pair.lo, 1),
+        extract(&pair.lo, 2),
+        extract(&pair.lo, 3),
+        extract(&pair.hi, 0),
+        extract(&pair.hi, 1),
+        extract(&pair.hi, 2),
+        extract(&pair.hi, 3),
+    ])
+}
+
+/// Converts a 64-bit `(lo, hi)` pair into a `[u8; 8]` array literal with ZERO `BigInt`.
+pub fn i64_pair_to_bytes_expr(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pair: (Expr, Expr),
+) -> Expr {
+    i64_pair_to_bytes_expr_typed(cx, stmts, I64PairExpr::from_pair(pair))
+}
+
+fn f64_to_bits_pair_typed(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> I64PairExpr {
+    let call = jsast::call(jsast::id(HELPER_F64_TO_BITS), vec![val]);
+    let (bind, lo) = cx.temp(call);
+    stmts.push(bind);
+    I64PairExpr::new(Int32Expr::from_i32(lo), Int32Expr::ident(HELPER_HI))
+}
+
+/// Bit-casts an `f64` expression to `(lo, hi)` via reusable 8-byte buffer views.
+pub fn f64_to_bits_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> (Expr, Expr) {
+    f64_to_bits_pair_typed(cx, stmts, val).into_pair()
+}
+
+fn bits_pair_to_f64_typed(pair: I64PairExpr) -> Expr {
+    jsast::call(
+        jsast::id(HELPER_BITS_TO_F64),
+        vec![pair.lo.into_expr(), pair.hi.into_expr()],
+    )
+}
+
+/// Bit-casts a 64-bit `(lo, hi)` pair back to `f64`.
+pub fn bits_pair_to_f64(pair: (Expr, Expr)) -> Expr {
+    bits_pair_to_f64_typed(I64PairExpr::from_pair(pair))
+}

@@ -1,0 +1,794 @@
+//! Rewriting `TypeTable` / shared `Interns` and `ConstTree` constants according to an
+//! [`EnumReprPlan`], plus move-consumed [`EnumUndoSnapshot`] rollback support.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::{
+    Body, ConstTree, Constant, Operand, OperandKind, Rvalue, StatementKind, Terminator, TypeId,
+};
+use rcgjs_object::jir::types::{
+    AdtKind, FieldKey, PointerForm, SpecializedEnumRepr, TransparentField, TypeDescriptor,
+    TypeKind, TypeTable,
+};
+
+use crate::analysis::type_escape::{peel_global, transparent_step, InternsKey, TypeCycleGuard};
+use crate::item::{JsName, LinkItem};
+use crate::lower::js::value;
+
+use super::EnumReprPlan;
+
+/// Move-consumed rollback token holding original `Body`s for items whose `ConstTree` constants
+/// were rewritten in place by link-time newtype erasure.
+#[derive(Clone, Debug, Default)]
+pub struct EnumUndoSnapshot {
+    bodies: Vec<(JsName, Body)>,
+}
+
+impl EnumUndoSnapshot {
+    /// Restores all recorded pre-specialization `Body`s back into `table`, consuming the token so
+    /// a rollback snapshot cannot be replayed twice.
+    pub fn restore(self, table: &mut BTreeMap<JsName, LinkItem>) {
+        for (name, body) in self.bodies {
+            if let Some(item) = table.get_mut(&name) {
+                let _ = item.jir.replace_body(body);
+            }
+        }
+    }
+}
+
+/// Computes topological erasure depth for a candidate newtype so inner newtypes are applied
+/// before outer newtypes wrapping them.
+fn newtype_chain_depth(
+    start: TypeId,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+    mut lookup_inner: impl FnMut(TypeId) -> Option<TypeId>,
+) -> u32 {
+    let mut cur = start;
+    let mut depth = 0u32;
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(cur) {
+        let next = erasures
+            .get(&cur)
+            .map(|tf| tf.ty)
+            .or_else(|| lookup_inner(cur));
+        match next {
+            Some(n) if n != cur => {
+                depth += 1;
+                cur = n;
+            }
+            _ => break,
+        }
+    }
+    depth
+}
+
+/// Applies `erasures` to `global_types` before enum niche selection so `Option<Newtype>` observes
+/// the exact peeled inner type.
+pub(super) fn apply_newtype_erasures_to_global(
+    global_types: &mut BTreeMap<TypeId, TypeDescriptor>,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+) {
+    let mut ordered: Vec<(u32, TypeId, TransparentField)> = erasures
+        .iter()
+        .map(|(&id, &tf)| {
+            let depth = newtype_chain_depth(id, erasures, |t| {
+                global_types.get(&t).and_then(transparent_step)
+            });
+            (depth, id, tf)
+        })
+        .collect();
+    ordered.sort_by_key(|&(d, id, _)| (d, id));
+
+    for (_, id, tf) in ordered {
+        let target_peeled = peel_global(tf.ty, global_types);
+        let Some(target) = global_types.get(&target_peeled).cloned() else {
+            continue;
+        };
+        if let Some(desc) = global_types.get_mut(&id) {
+            apply_transparent_facts(desc, tf, &target);
+        }
+    }
+
+    // Cascade `peeled` + facts on any pre-existing outer transparent / `Pattern` wrappers.
+    let wrapper_ids: Vec<TypeId> = global_types
+        .values()
+        .filter_map(|d| (d.js.peeled != d.id).then_some(d.id))
+        .collect();
+    for id in wrapper_ids {
+        let new_peeled = peel_global(id, global_types);
+        if global_types[&id].js.peeled != new_peeled {
+            if let Some(target) = global_types.get(&new_peeled).cloned() {
+                if let Some(desc) = global_types.get_mut(&id) {
+                    copy_peeled_facts(desc, &target);
+                }
+            }
+        }
+    }
+}
+
+fn apply_transparent_facts(
+    desc: &mut TypeDescriptor,
+    tf: TransparentField,
+    target: &TypeDescriptor,
+) {
+    desc.js.transparent = Some(tf);
+    copy_peeled_facts(desc, target);
+    if let Some(field) = desc.js.fields.get_mut(tf.field as usize) {
+        field.key = FieldKey::Transparent;
+    }
+    if let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. },
+        ..
+    } = &mut desc.kind
+    {
+        if let Some(field) = fields.get_mut(tf.field as usize) {
+            field.key = FieldKey::Transparent;
+        }
+    }
+}
+
+fn copy_peeled_facts(desc: &mut TypeDescriptor, target: &TypeDescriptor) {
+    let crosses_union = desc.js.crosses_transparent_union || target.js.crosses_transparent_union;
+    desc.js.peeled = target.js.peeled;
+    desc.js.int = target.js.int;
+    desc.js.is_indirect = if crosses_union {
+        false
+    } else {
+        target.js.is_indirect
+    };
+    desc.js.needs_clone = target.js.needs_clone;
+    desc.js.enum_repr = target.js.enum_repr;
+    desc.js.pointer_form = target.js.pointer_form;
+    desc.js.byte_element = target.js.byte_element;
+    desc.js.unsized_tail = target.js.unsized_tail;
+    desc.js.crosses_transparent_union = crosses_union;
+}
+
+/// Applies `plan` (`newtype_erasures`, `decisions`, and `immutable_int_tag_enums`) to every live
+/// item's `TypeTable`, deduplicating mutated `Arc<Interns>` by original pointer identity so items
+/// from the same crate share one table.
+pub(super) fn rewrite_shared_interns(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    plan: &EnumReprPlan,
+    record_undo: bool,
+) -> EnumUndoSnapshot {
+    let mut undo = EnumUndoSnapshot::default();
+    let mut mutated_interns: BTreeMap<InternsKey, Arc<Interns>> = BTreeMap::new();
+    let mut rewritten_arcs: BTreeSet<InternsKey> = BTreeSet::new();
+    // Pin replaced `Arc<Interns>` allocations until both loops finish: if an original `Arc` were
+    // dropped mid-pass, the allocator (e.g. glibc tcache) could hand its exact address to a later
+    // `Arc::new(cloned)`, causing ABA collisions in `mutated_interns`.
+    let mut pinned_orig: Vec<Arc<Interns>> = Vec::new();
+    let sentinel_str = plan.sentinel_none.as_ref().map(JsName::as_str);
+    for name in reachable {
+        let Some(item) = table.get_mut(name) else {
+            continue;
+        };
+        let Some(orig_interns) = item.jir.interns() else {
+            continue;
+        };
+        let key = InternsKey::of(orig_interns);
+        if rewritten_arcs.contains(&key) {
+            continue;
+        }
+        let shared = if let Some(cached) = mutated_interns.get(&key) {
+            cached.clone()
+        } else {
+            let mut cloned = orig_interns.clone();
+            apply_decisions_to_table(
+                &mut cloned.types,
+                &plan.newtype_erasures,
+                &plan.decisions,
+                &plan.immutable_int_tag_enums,
+                sentinel_str,
+            );
+            let arc = Arc::new(cloned);
+            rewritten_arcs.insert(InternsKey::of(&arc));
+            mutated_interns.insert(key, arc.clone());
+            arc
+        };
+        if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
+            pinned_orig.push(prev);
+        }
+        if !plan.newtype_erasures.is_empty() {
+            if let Some(body) = item.jir.body_mut() {
+                rewrite_body_const_trees_recorded(
+                    name,
+                    body,
+                    &shared.types,
+                    &plan.newtype_erasures,
+                    record_undo.then_some(&mut undo.bodies),
+                );
+            }
+        }
+    }
+    // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so no
+    // downstream table scan can ever observe a pre-specialization `TypeTable`.
+    for (name, item) in table.iter_mut() {
+        let Some(orig_interns) = item.jir.interns() else {
+            continue;
+        };
+        let key = InternsKey::of(orig_interns);
+        if rewritten_arcs.contains(&key) {
+            continue;
+        }
+        if let Some(shared) = mutated_interns.get(&key) {
+            if let Some(prev) = item.jir.swap_shared_interns(shared.clone()) {
+                pinned_orig.push(prev);
+            }
+            if !plan.newtype_erasures.is_empty() {
+                if let Some(body) = item.jir.body_mut() {
+                    rewrite_body_const_trees_recorded(
+                        name,
+                        body,
+                        &shared.types,
+                        &plan.newtype_erasures,
+                        record_undo.then_some(&mut undo.bodies),
+                    );
+                }
+            }
+        }
+    }
+    drop(pinned_orig);
+    undo
+}
+
+fn const_tree_has_aggregate(tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Aggregate(_) => true,
+        ConstTree::Variant { fields, .. }
+        | ConstTree::Slice(fields)
+        | ConstTree::ConstSlot {
+            elements: fields, ..
+        } => fields.iter().any(const_tree_has_aggregate),
+        ConstTree::Reference(inner) | ConstTree::Dyn { data: inner, .. } => {
+            const_tree_has_aggregate(inner)
+        }
+        _ => false,
+    }
+}
+
+fn body_has_aggregate_const(body: &Body) -> bool {
+    match body {
+        Body::Static(static_body) => const_tree_has_aggregate(&static_body.init),
+        Body::Vtable(_) => false,
+        Body::Function(fn_body) => {
+            let op_has_agg = |op: &Operand| match &op.kind {
+                OperandKind::Constant(Constant::Memory(tree)) => const_tree_has_aggregate(tree),
+                _ => false,
+            };
+            fn_body.blocks.iter().any(|block| {
+                block.statements.iter().any(|stmt| match &stmt.kind {
+                    StatementKind::Assign { value, .. } => match value {
+                        Rvalue::Use(op)
+                        | Rvalue::Repeat { value: op, .. }
+                        | Rvalue::Cast { value: op, .. }
+                        | Rvalue::Unary { value: op, .. }
+                        | Rvalue::WrapUnsafeBinder(op) => op_has_agg(op),
+                        Rvalue::Binary { left, right, .. } => op_has_agg(left) || op_has_agg(right),
+                        Rvalue::Aggregate { operands, .. } => operands.iter().any(op_has_agg),
+                        _ => false,
+                    },
+                    StatementKind::Assume(op) => op_has_agg(op),
+                    StatementKind::CopyNonOverlapping {
+                        source,
+                        destination,
+                        count,
+                    } => op_has_agg(source) || op_has_agg(destination) || op_has_agg(count),
+                    _ => false,
+                }) || match &block.terminator {
+                    Terminator::Switch { discriminant, .. } => op_has_agg(discriminant),
+                    Terminator::Assert { condition, .. } => op_has_agg(condition),
+                    Terminator::Call(call) => {
+                        call.callee.indirect_function().is_some_and(&op_has_agg)
+                            || call.arguments.iter().any(op_has_agg)
+                    }
+                    _ => false,
+                }
+            })
+        }
+    }
+}
+
+fn rewrite_body_const_trees_recorded(
+    name: &JsName,
+    body: &mut Body,
+    types: &TypeTable,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+    body_undo: Option<&mut Vec<(JsName, Body)>>,
+) {
+    if !body_has_aggregate_const(body) {
+        return;
+    }
+    let Some(undo) = body_undo else {
+        let _ = rewrite_body_const_trees(body, types, erasures);
+        return;
+    };
+    let snapshot = body.clone();
+    if rewrite_body_const_trees(body, types, erasures) {
+        undo.push((name.clone(), snapshot));
+    }
+}
+
+/// Unwraps `ConstTree::Aggregate` wrappers for structs newly erased in `erasures` (without
+/// stripping wrappers that were already transparent in the backend) so every downstream pass
+/// (`const_fold`, `const_i64_pair`, `partial_escape`, `range`, `witness`, `constant.rs`) sees
+/// canonical peeled constants. Returns `true` if at least one `ConstTree::Aggregate` was stripped.
+fn rewrite_body_const_trees(
+    body: &mut Body,
+    types: &TypeTable,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+) -> bool {
+    let mut changed = false;
+    match body {
+        Body::Static(static_body) => {
+            changed |=
+                rewrite_const_tree(&mut static_body.init, static_body.ty, types, erasures, 0);
+        }
+        Body::Vtable(_) => {}
+        Body::Function(fn_body) => {
+            let mut rewrite_op = |op: &mut Operand| {
+                if let OperandKind::Constant(Constant::Memory(tree)) = &mut op.kind {
+                    changed |= rewrite_const_tree(tree, op.ty, types, erasures, 0);
+                }
+            };
+            for block in &mut fn_body.blocks {
+                for stmt in &mut block.statements {
+                    match &mut stmt.kind {
+                        StatementKind::Assign { value, .. } => match value {
+                            Rvalue::Use(op)
+                            | Rvalue::Repeat { value: op, .. }
+                            | Rvalue::Cast { value: op, .. }
+                            | Rvalue::Unary { value: op, .. }
+                            | Rvalue::WrapUnsafeBinder(op) => rewrite_op(op),
+                            Rvalue::Binary { left, right, .. } => {
+                                rewrite_op(left);
+                                rewrite_op(right);
+                            }
+                            Rvalue::Aggregate { operands, .. } => {
+                                for op in operands {
+                                    rewrite_op(op);
+                                }
+                            }
+                            Rvalue::Reference { .. }
+                            | Rvalue::RawPointer { .. }
+                            | Rvalue::Discriminant(_)
+                            | Rvalue::CopyForDeref(_)
+                            | Rvalue::Reborrow { .. } => {}
+                        },
+                        StatementKind::Assume(op) => rewrite_op(op),
+                        StatementKind::CopyNonOverlapping {
+                            source,
+                            destination,
+                            count,
+                        } => {
+                            rewrite_op(source);
+                            rewrite_op(destination);
+                            rewrite_op(count);
+                        }
+                        StatementKind::SetDiscriminant { .. }
+                        | StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                        | StatementKind::Nop => {}
+                    }
+                }
+                match &mut block.terminator {
+                    Terminator::Switch { discriminant, .. } => rewrite_op(discriminant),
+                    Terminator::Assert { condition, .. } => rewrite_op(condition),
+                    Terminator::Call(call) => {
+                        if let Some(function) = call.callee.indirect_function_mut() {
+                            rewrite_op(function);
+                        }
+                        for arg in &mut call.arguments {
+                            rewrite_op(arg);
+                        }
+                    }
+                    Terminator::Goto(_)
+                    | Terminator::Drop { .. }
+                    | Terminator::Return
+                    | Terminator::Unreachable
+                    | Terminator::UnwindResume
+                    | Terminator::UnwindTerminate(_)
+                    | Terminator::FalseEdge { .. }
+                    | Terminator::FalseUnwind { .. } => {}
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn rewrite_const_tree(
+    tree: &mut ConstTree,
+    ty: TypeId,
+    types: &TypeTable,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+    depth: u32,
+) -> bool {
+    if depth > 256 {
+        return false;
+    }
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if let Some(&tf) = erasures.get(&ty) {
+        let mut changed = false;
+        if let ConstTree::Aggregate(fields) = tree {
+            if let TypeKind::Adt {
+                kind: AdtKind::Struct {
+                    fields: sfields, ..
+                },
+                ..
+            } = &desc.kind
+            {
+                let idx = tf.field as usize;
+                if fields.len() == sfields.len() && idx < fields.len() {
+                    let inner = std::mem::replace(&mut fields[idx], ConstTree::Unit);
+                    *tree = inner;
+                    changed = true;
+                }
+            }
+        }
+        changed |= rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
+        return changed;
+    }
+    // Pre-existing backend-transparent wrappers and pattern types were already peeled by
+    // `backend/src/jir/encode/constant.rs::const_tree`, so do NOT strip `ConstTree::Aggregate`.
+    if let Some(tf) = desc.js.transparent {
+        if tf.ty != ty {
+            return rewrite_const_tree(tree, tf.ty, types, erasures, depth + 1);
+        }
+        return false;
+    }
+    if let TypeKind::Pattern(base) = desc.kind {
+        if base != ty {
+            return rewrite_const_tree(tree, base, types, erasures, depth + 1);
+        }
+        return false;
+    }
+
+    let mut changed = false;
+    match tree {
+        ConstTree::Aggregate(fields) => match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields: af, .. } | AdtKind::Union { fields: af, .. },
+                ..
+            } => {
+                for (sub, fd) in fields.iter_mut().zip(af) {
+                    changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if let Some(v) = variants.first() {
+                    for (sub, fd) in fields.iter_mut().zip(&v.fields) {
+                        changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
+                    }
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for (sub, &e_ty) in fields.iter_mut().zip(elems) {
+                    changed |= rewrite_const_tree(sub, e_ty, types, erasures, depth + 1);
+                }
+            }
+            TypeKind::Array { element, .. } => {
+                let elem = *element;
+                for sub in fields.iter_mut() {
+                    changed |= rewrite_const_tree(sub, elem, types, erasures, depth + 1);
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for (sub, &u_ty) in fields.iter_mut().zip(upvars) {
+                    changed |= rewrite_const_tree(sub, u_ty, types, erasures, depth + 1);
+                }
+            }
+            _ => {}
+        },
+        ConstTree::ConstSlot { elements, .. } => {
+            if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
+                desc.kind
+            {
+                for sub in elements.iter_mut() {
+                    changed |= rewrite_const_tree(sub, pointee, types, erasures, depth + 1);
+                }
+            }
+        }
+        ConstTree::Variant { variant, fields } => {
+            if let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            {
+                if let Some(v) = variants.get(*variant as usize) {
+                    for (sub, fd) in fields.iter_mut().zip(&v.fields) {
+                        changed |= rewrite_const_tree(sub, fd.ty, types, erasures, depth + 1);
+                    }
+                }
+            }
+        }
+        ConstTree::Reference(inner) => {
+            if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
+                desc.kind
+            {
+                changed |= rewrite_const_tree(inner, pointee, types, erasures, depth + 1);
+            }
+        }
+        ConstTree::Slice(elems) => {
+            let elem_ty = match desc.kind {
+                TypeKind::Slice(e) | TypeKind::Array { element: e, .. } => Some(e),
+                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                    match types.get(types.peeled(pointee)).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => Some(*e),
+                        _ => Some(pointee),
+                    }
+                }
+                _ => None,
+            };
+            if let Some(e) = elem_ty {
+                for sub in elems.iter_mut() {
+                    changed |= rewrite_const_tree(sub, e, types, erasures, depth + 1);
+                }
+            }
+        }
+        ConstTree::Dyn { data, concrete, .. } => {
+            let concrete_ty = *concrete;
+            if let ConstTree::Reference(inner) = data.as_mut() {
+                changed |= rewrite_const_tree(inner, concrete_ty, types, erasures, depth + 1);
+            } else {
+                changed |= rewrite_const_tree(data, concrete_ty, types, erasures, depth + 1);
+            }
+        }
+        ConstTree::Unit
+        | ConstTree::Scalar { .. }
+        | ConstTree::Str(_)
+        | ConstTree::Address(_)
+        | ConstTree::SliceAddress { .. }
+        | ConstTree::Global { .. }
+        | ConstTree::StaticField { .. }
+        | ConstTree::StaticSlice { .. } => {}
+    }
+    changed
+}
+
+/// Applies `newtype_erasures`, `decisions`, and `immutable_int_tag_enums` to one `TypeTable`,
+/// cascading to transparent/pattern wrappers and references whose pointee transitioned from
+/// `is_indirect = true` to `false`.
+fn apply_decisions_to_table(
+    table: &mut TypeTable,
+    newtype_erasures: &BTreeMap<TypeId, TransparentField>,
+    decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
+    immutable_int_tag_enums: &BTreeSet<TypeId>,
+    sentinel_none: Option<&str>,
+) {
+    // Pass 0: Erase single-non-ZST-field newtypes in ascending wrapper depth order, then cascade
+    // `peeled` and JS facts onto any pre-existing outer transparent / `Pattern` wrappers.
+    if !newtype_erasures.is_empty() {
+        let mut ordered: Vec<(u32, TypeId, TransparentField)> = newtype_erasures
+            .iter()
+            .filter(|(&id, _)| table.get(id).is_some())
+            .map(|(&id, &tf)| {
+                let depth = newtype_chain_depth(id, newtype_erasures, |t| {
+                    table.get(t).and_then(transparent_step)
+                });
+                (depth, id, tf)
+            })
+            .collect();
+        ordered.sort_by_key(|&(d, id, _)| (d, id));
+
+        for (_, id, tf) in ordered {
+            let target_peeled = table.peeled(tf.ty);
+            let Some(target) = table.get(target_peeled).cloned() else {
+                continue;
+            };
+            if let Some(desc) = table.get_mut(id) {
+                apply_transparent_facts(desc, tf, &target);
+            }
+        }
+
+        let outer_wrappers: Vec<(TypeId, TypeId)> = table
+            .descriptors()
+            .iter()
+            .filter_map(|desc| {
+                if desc.js.peeled == desc.id {
+                    return None;
+                }
+                let next_peeled = table.peeled(desc.js.peeled);
+                (next_peeled != desc.js.peeled).then_some((desc.id, next_peeled))
+            })
+            .collect();
+        for (id, new_peeled) in outer_wrappers {
+            let Some(target) = table.get(new_peeled).cloned() else {
+                continue;
+            };
+            if let Some(desc) = table.get_mut(id) {
+                copy_peeled_facts(desc, &target);
+            }
+        }
+    }
+
+    // Pass 1a: `IntTag { fieldless: true }` first so `needs_clone` is false when `NullNiche` /
+    // `SentinelNiche` queries its payload.
+    for (&id, &repr) in decisions {
+        if let SpecializedEnumRepr::IntTag { fieldless: true } = repr {
+            if table.get(id).is_some() {
+                table.set_specialized_enum_repr(id, repr);
+            }
+            if let Some(desc) = table.get_mut(id) {
+                desc.js.is_indirect = false;
+                desc.js.needs_clone = false;
+            }
+        }
+    }
+
+    // Pass 1b: `NullNiche` before `SentinelNiche`, so `Option<Option<T>>` (`SentinelNiche`)
+    // reads the updated `needs_clone` of its inner `NullNiche` `Option<T>`.
+    let null_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = decisions
+        .iter()
+        .filter_map(|(&id, &repr)| {
+            let SpecializedEnumRepr::NullNiche { some_variant, .. } = repr else {
+                return None;
+            };
+            let desc = table.get(id)?;
+            let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            else {
+                return None;
+            };
+            let payload_ty = variants.get(some_variant as usize)?.fields.first()?.ty;
+            let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
+            Some((id, repr, payload_needs_clone))
+        })
+        .collect();
+    for (id, repr, payload_needs_clone) in null_niche_updates {
+        table.set_specialized_enum_repr(id, repr);
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = false;
+            desc.js.needs_clone = payload_needs_clone;
+        }
+    }
+    let sentinel_niche_updates: Vec<(TypeId, SpecializedEnumRepr, bool)> = decisions
+        .iter()
+        .filter_map(|(&id, &repr)| {
+            let SpecializedEnumRepr::SentinelNiche {
+                some_variant,
+                some_field,
+                ..
+            } = repr
+            else {
+                return None;
+            };
+            let desc = table.get(id)?;
+            let TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } = &desc.kind
+            else {
+                return None;
+            };
+            let payload_ty = variants
+                .get(some_variant as usize)?
+                .fields
+                .get(some_field as usize)?
+                .ty;
+            let payload_needs_clone = table.needs_clone(table.peeled(payload_ty));
+            Some((id, repr, payload_needs_clone))
+        })
+        .collect();
+    for (id, repr, payload_needs_clone) in sentinel_niche_updates {
+        table.set_specialized_enum_repr(id, repr);
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = false;
+            desc.js.needs_clone = payload_needs_clone;
+        }
+    }
+    for (&id, &repr) in decisions {
+        if let SpecializedEnumRepr::IntTag { fieldless: false } = repr {
+            if table.get(id).is_some() {
+                table.set_specialized_enum_repr(id, repr);
+            }
+            if let Some(desc) = table.get_mut(id) {
+                if immutable_int_tag_enums.contains(&id) {
+                    desc.js.needs_clone = false;
+                }
+            }
+        }
+    }
+    table.set_sentinel_none(sentinel_none.map(str::to_owned));
+
+    // Pass 2: Cascade enum facts to transparent and `Pattern` wrappers whose `peeled` changed.
+    let wrapper_updates: Vec<(TypeId, Option<SpecializedEnumRepr>, bool, bool)> = table
+        .descriptors()
+        .iter()
+        .filter_map(|desc| {
+            let peeled = desc.js.peeled;
+            if peeled == desc.id
+                || (!decisions.contains_key(&peeled) && !immutable_int_tag_enums.contains(&peeled))
+            {
+                return None;
+            }
+            let target = table.get(peeled)?;
+            let is_indirect = if desc.js.crosses_transparent_union {
+                false
+            } else {
+                target.js.is_indirect
+            };
+            Some((
+                desc.id,
+                table.specialized_enum_repr(peeled),
+                is_indirect,
+                target.js.needs_clone,
+            ))
+        })
+        .collect();
+    for (id, spec_repr, is_indirect, needs_clone) in wrapper_updates {
+        if let Some(spec) = spec_repr {
+            table.set_specialized_enum_repr(id, spec);
+        }
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = is_indirect;
+            desc.js.needs_clone = needs_clone;
+        }
+    }
+
+    // Pass 3: Cascade `PointerForm::Thin -> PointerForm::Slot` on references whose pointee became
+    // direct (`!is_indirect`), then propagate updated `pointer_form` to transparent wrappers.
+    let ref_updates: Vec<TypeId> = table
+        .descriptors()
+        .iter()
+        .filter_map(|desc| {
+            if desc.js.pointer_form != Some(PointerForm::Thin) {
+                return None;
+            }
+            let TypeKind::Reference { pointee, .. } = desc.kind else {
+                return None;
+            };
+            if table.is_indirect(pointee) || !value::is_slot_pointee(table, pointee) {
+                return None;
+            }
+            if value::is_str(table, pointee)
+                || table.unsized_tail(pointee).is_some()
+                || matches!(
+                    value::kind(table, pointee),
+                    Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })
+                )
+            {
+                return None;
+            }
+            Some(desc.id)
+        })
+        .collect();
+    for id in ref_updates {
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.pointer_form = Some(PointerForm::Slot);
+        }
+    }
+
+    let ptr_wrapper_updates: Vec<(TypeId, Option<PointerForm>)> = table
+        .descriptors()
+        .iter()
+        .filter_map(|desc| {
+            let peeled = desc.js.peeled;
+            if peeled == desc.id {
+                return None;
+            }
+            let target = table.get(peeled)?;
+            if target.js.pointer_form != desc.js.pointer_form {
+                Some((desc.id, target.js.pointer_form))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (id, pointer_form) in ptr_wrapper_updates {
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.pointer_form = pointer_form;
+        }
+    }
+}

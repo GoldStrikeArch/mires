@@ -45,7 +45,7 @@ use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
+    BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
 };
 use rcgjs_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
 use rcgjs_object::object::ItemKind;
@@ -69,8 +69,11 @@ pub use containers::{
     ta_zero_is_numeric_zero, ty_effectively_needs_drop, view_final_struct_field,
 };
 
-use array_identity::compute_identity_free_array_params;
-use boxes::{scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx, BoxScanAcc};
+use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
+use boxes::{
+    compute_safe_field_ref_params, scan_func_for_boxes_with_tails, zst_key_of, BoxFinalizeCtx,
+    BoxScanAcc,
+};
 use containers::{
     collect_embedded_arr_vecs, func_uses_string_internals, func_uses_vec_internals,
     is_raw_vec_drop_glue, scan_func_for_packed_arr_vecs, vec_resize_is_ta,
@@ -620,12 +623,19 @@ pub fn analyze_reachable_with_fat_str<F: std::borrow::Borrow<Func> + Sync>(
 }
 
 /// Result of whole-program heap analysis: the [`HeapPlan`] consumed by JIR lowering plus
-/// `plain_box_only`, which holds when every remaining `__rt.box(x)` site is proven never to
-/// observe `_boxes` WeakMap tracking and can lower directly to `{ $b: [x], $o: 0 }`.
+/// `plain_box_only` (every remaining `__rt.box(x)` site can lower directly to `{ $b: [x], $o: 0 }`),
+/// inter-procedural `windowed_chunk_slice_params`, and `has_int_to_ptr`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapAnalysis {
     pub plan: HeapPlan,
     pub plain_box_only: bool,
+    /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
+    /// parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }` records directly.
+    pub windowed_chunk_slice_params: BTreeMap<JsName, u64>,
+    /// Whether any reachable code can forge a pointer from an integer (`PointerWithExposedProvenance`,
+    /// int-to-ptr `Transmute`, int+ptr `Union` punning, direct `__rt.resolve_addr`, or opaque/fallback
+    /// items), requiring `NativeStrFromVec` to resolve numeric raw pointers via `__rt.resolve_addr`.
+    pub has_int_to_ptr: bool,
 }
 
 /// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots,
@@ -708,16 +718,10 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
             && skip_native_vec
             && !reach.vec_internally_accessed
             && !eff_non_rc_raw_alloc;
-        // `native_string` (`{ s, cap }`) is decoupled from `typed_heap` / `native_vec`: it only
-        // requires fail-closing when `!next_typed && !next_vec` if `String::into_bytes` would
-        // synthesize an unregistered `RawVec` (`nstr_into_vec`), or if `String::from_utf8*` could
-        // read an exposed numeric raw-alloc pointer (`non_rc_raw_alloc_reachable`).
-        let next_string = skip_native_string
-            && !reach.string_internally_accessed
-            && (next_typed
-                || next_vec
-                || (!reach.native_str_into_bytes_reachable
-                    && !(eff_non_rc_raw_alloc && reach.native_str_from_vec_reachable)));
+        // `native_string` (`{ s, cap }`) is decoupled from `typed_heap` / `native_vec`:
+        // `nstr_into_vec` registers its `Uint8Array` in `_blocks` whenever `_blocks !== null`, and
+        // `NativeStrFromVec` resolves numeric raw-alloc pointers via `__rt.resolve_addr(ptr, 1)`.
+        let next_string = skip_native_string && !reach.string_internally_accessed;
         if next_typed == typed_heap_enabled
             && next_string == skip_native_string
             && next_vec == skip_native_vec
@@ -744,14 +748,18 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
                     isolation.debug_reason,
                 );
             }
-            let identity_free_array_params = if opts.is_optimized() && !byte_views.raw_byte_derefs()
-            {
-                compute_identity_free_array_params(table, funcs, &reach.reachable_jir)
-            } else {
-                BTreeMap::new()
-            };
+            let (identity_free_array_params, windowed_chunk_slice_params) =
+                if opts.is_optimized() && !byte_views.raw_byte_derefs() {
+                    (
+                        compute_identity_free_array_params(table, funcs, &reach.reachable_jir),
+                        compute_windowed_chunk_slice_params(table, funcs, &reach.reachable_jir),
+                    )
+                } else {
+                    (BTreeMap::new(), BTreeMap::new())
+                };
             let mut analysis = reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
             analysis.plan.identity_free_array_params = identity_free_array_params;
+            analysis.windowed_chunk_slice_params = windowed_chunk_slice_params;
             return analysis;
         }
         if debug_enabled()
@@ -836,6 +844,7 @@ struct HeapReachState<'a, F> {
     has_fallback_fn: bool,
     has_fallback_byte_retype: bool,
     has_non_rc_fallback_raw_alloc: bool,
+    has_int_to_ptr: bool,
     reachable_jir: BTreeSet<JsName>,
     reachable_non_rc_jir: BTreeSet<JsName>,
     addr_taken_items: BTreeSet<JsName>,
@@ -858,6 +867,7 @@ pub(super) struct ReachOutcome {
     pub(super) has_fallback_fn: bool,
     pub(super) has_fallback_byte_retype: bool,
     pub(super) has_non_rc_fallback_raw_alloc: bool,
+    has_int_to_ptr: bool,
     pub(super) reachable_jir: BTreeSet<JsName>,
     pub(super) reachable_non_rc_jir: BTreeSet<JsName>,
     pub(super) addr_taken_items: BTreeSet<JsName>,
@@ -913,6 +923,8 @@ impl ReachOutcome {
                 all_zst_fields_observed,
             },
             plain_box_only: boxes.plain_box_only,
+            windowed_chunk_slice_params: BTreeMap::new(),
+            has_int_to_ptr: self.has_int_to_ptr || self.has_fallback_fn,
         }
     }
 }
@@ -927,6 +939,9 @@ struct ItemReachRole {
 impl<'a, F> HeapReachState<'a, F> {
     fn visit_native_body(&mut self, body: &NativeBody, from_non_rc: bool) {
         for ident in reach::native_body_idents(body) {
+            if ident == "resolve_addr" {
+                self.has_int_to_ptr = true;
+            }
             if let Some((key, _)) = self.table.get_key_value(ident.as_str()) {
                 self.addr_taken_items.insert(key.clone());
                 self.bfs.enqueue(key, from_non_rc);
@@ -1087,6 +1102,9 @@ impl<'a, F> HeapReachState<'a, F> {
                     self.native_vec_from_raw_parts_reachable = true;
                 }
             }
+            if item.js.contains("__rt.resolve_addr(") {
+                self.has_int_to_ptr = true;
+            }
             if item.js.contains("__rt.alloc(")
                 || item.js.contains("__rt.alloc_zeroed(")
                 || item.js.contains("__rt.realloc(")
@@ -1175,6 +1193,7 @@ impl<'a, F> HeapReachState<'a, F> {
             has_fallback_fn: self.has_fallback_fn,
             has_fallback_byte_retype: self.has_fallback_byte_retype,
             has_non_rc_fallback_raw_alloc: self.has_non_rc_fallback_raw_alloc,
+            has_int_to_ptr: self.has_int_to_ptr,
             reachable_jir: self.reachable_jir,
             reachable_non_rc_jir: self.reachable_non_rc_jir,
             addr_taken_items: self.addr_taken_items,
@@ -1210,6 +1229,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
         has_fallback_fn: false,
         has_fallback_byte_retype: false,
         has_non_rc_fallback_raw_alloc: false,
+        has_int_to_ptr: false,
         reachable_jir: BTreeSet::new(),
         reachable_non_rc_jir: BTreeSet::new(),
         addr_taken_items: BTreeSet::new(),
@@ -1319,10 +1339,12 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             native_vec_from_raw_parts_reachable: bool,
             native_str_into_bytes_reachable: bool,
             native_str_from_vec_reachable: bool,
+            has_int_to_ptr: bool,
             addr_taken_items: BTreeSet<JsName>,
             packed_arr_candidates: BTreeSet<TypeId>,
             packed_arr_disqualified: BTreeSet<TypeId>,
         }
+        let safe_field_ref_params = compute_safe_field_ref_params(&jir_items);
         let skip_native_string = state.op_policy.native_string;
         let skip_native_vec = state.op_policy.native_vec;
         let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
@@ -1333,6 +1355,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
             .collect();
         let jir_ref = &jir_items;
         let tail_ref = &tail_ptr_maps;
+        let safe_refs = &safe_field_ref_params;
         let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
             let mut local = JirScanChunk::default();
             for &(_, item, func, interns) in &jir_ref[range.clone()] {
@@ -1348,6 +1371,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     interns,
                     is_drop_glue,
                     tail_map,
+                    Some(safe_refs),
                     &mut local.box_acc,
                 );
                 scan_func_for_conversion_hooks_and_addr_taken(
@@ -1359,6 +1383,10 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                     &mut local.native_str_from_vec_reachable,
                     &mut local.addr_taken_items,
                 );
+                if !local.has_int_to_ptr && scan_func_for_int_to_ptr(func, &interns.types, interns)
+                {
+                    local.has_int_to_ptr = true;
+                }
                 if skip_native_string && func_uses_string_internals(func, &interns.types, interns) {
                     local.string_internally_accessed = true;
                 }
@@ -1387,6 +1415,7 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(
                 partial.native_vec_from_raw_parts_reachable;
             state.native_str_into_bytes_reachable |= partial.native_str_into_bytes_reachable;
             state.native_str_from_vec_reachable |= partial.native_str_from_vec_reachable;
+            state.has_int_to_ptr |= partial.has_int_to_ptr;
             state.addr_taken_items.extend(partial.addr_taken_items);
             state
                 .packed_arr_candidates
@@ -1590,4 +1619,246 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
         }
     }
     out
+}
+
+fn ty_contains_ptr(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    let peeled = table.peeled(ty);
+    if table.is_zst(peeled) {
+        return false;
+    }
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. } | TypeKind::FnPtr { .. }) => {
+            true
+        }
+        Some(
+            TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Never
+            | TypeKind::Str
+            | TypeKind::FnDef { .. },
+        ) => false,
+        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+            ty_contains_ptr(table, *element, depth + 1)
+        }
+        Some(TypeKind::Tuple(elems)) => elems.iter().any(|e| ty_contains_ptr(table, *e, depth + 1)),
+        Some(TypeKind::Adt { kind, .. }) => match kind {
+            AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => fields
+                .iter()
+                .any(|f| ty_contains_ptr(table, f.ty, depth + 1)),
+            AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| ty_contains_ptr(table, f.ty, depth + 1))
+            }),
+            AdtKind::Opaque => true,
+        },
+        Some(TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. }) => {
+            upvars.iter().any(|u| ty_contains_ptr(table, *u, depth + 1))
+        }
+        Some(TypeKind::Pattern(base)) => ty_contains_ptr(table, *base, depth + 1),
+        Some(
+            TypeKind::Coroutine(_)
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Opaque,
+        )
+        | None => true,
+    }
+}
+
+fn union_has_int_and_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(TypeKind::Adt {
+        kind: AdtKind::Union { fields, .. },
+        ..
+    }) = table.get(peeled).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    let mut has_ptr = false;
+    let mut has_non_ptr_non_zst = false;
+    for f in fields {
+        if table.is_zst(f.ty) {
+            continue;
+        }
+        if ty_contains_ptr(table, f.ty, 0) {
+            has_ptr = true;
+        } else {
+            has_non_ptr_non_zst = true;
+        }
+    }
+    has_ptr && has_non_ptr_non_zst
+}
+
+fn build_val_defs(func: &Func) -> Vec<Option<&mires_jir_ssa::repr::Op>> {
+    let mut defs = vec![None; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                defs[res.0 as usize] = Some(op);
+            }
+        }
+    }
+    defs
+}
+
+fn is_small_const_addr<'a>(
+    func: &'a Func,
+    table: &TypeTable,
+    defs_cache: &mut Option<Vec<Option<&'a mires_jir_ssa::repr::Op>>>,
+    mut v: mires_jir_ssa::repr::ValueId,
+) -> bool {
+    let defs = defs_cache.get_or_insert_with(|| build_val_defs(func));
+    for _ in 0..8 {
+        let Some(def) = defs.get(v.0 as usize).copied().flatten() else {
+            return false;
+        };
+        match &def.kind {
+            OpKind::Const(ConstTree::Scalar { bits, .. }) => return *bits < 4096,
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src,
+                ..
+            } => v = *src,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: src,
+                from,
+                ..
+            } if table
+                .int_info(table.peeled(*from))
+                .is_some_and(|(signed, _)| !signed) =>
+            {
+                v = *src;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Soundly detects whether any reachable operation in `func` can construct a pointer from an
+/// integer (`>= 4096`), requiring `__rt.resolve_addr` when converting `Vec<u8>` to `String`.
+fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: &Interns) -> bool {
+    let mut defs_cache = None;
+    for b_id in reachable_blocks(func, table) {
+        let Some(block) = func.blocks.get(b_id) else {
+            continue;
+        };
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Cast {
+                    kind: CastKind::PointerWithExposedProvenance,
+                    v,
+                    to,
+                    ..
+                } => {
+                    if ty_contains_ptr(table, *to, 0)
+                        && !is_small_const_addr(func, table, &mut defs_cache, *v)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v,
+                    from,
+                    to,
+                } => {
+                    if ty_contains_ptr(table, *to, 0)
+                        && !ty_contains_ptr(table, *from, 0)
+                        && !is_small_const_addr(func, table, &mut defs_cache, *v)
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Intrinsic {
+                    name, types, args, ..
+                } => {
+                    let Some(iname) = interns.str(*name) else {
+                        continue;
+                    };
+                    if iname.contains("exposed_provenance") {
+                        if !args
+                            .first()
+                            .is_some_and(|a| is_small_const_addr(func, table, &mut defs_cache, *a))
+                        {
+                            return true;
+                        }
+                    } else if matches!(iname, "transmute" | "transmute_unchecked")
+                        && types.len() >= 2
+                        && ty_contains_ptr(table, types[1], 0)
+                        && !ty_contains_ptr(table, types[0], 0)
+                        && !args
+                            .first()
+                            .is_some_and(|a| is_small_const_addr(func, table, &mut defs_cache, *a))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    if *bits >= 4096
+                        && op
+                            .result
+                            .is_some_and(|r| ty_contains_ptr(table, func.values[r].ty, 0))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Runtime { member, .. },
+                    ..
+                } => {
+                    if interns.str(*member) == Some("resolve_addr") {
+                        return true;
+                    }
+                }
+                OpKind::Call {
+                    callee: RCallee::Foreign { symbol, .. },
+                    ..
+                } => {
+                    let is_known_alloc = interns.str(*symbol).is_some_and(|s| {
+                        is_raw_alloc_shim_name(s) || s.contains("__rust_alloc_error_handler")
+                    });
+                    if !is_known_alloc
+                        && op
+                            .result
+                            .is_some_and(|r| ty_contains_ptr(table, func.values[r].ty, 0))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::Field { base, .. } => {
+                    if union_has_int_and_ptr(table, func.values[*base].ty)
+                        && op
+                            .result
+                            .is_some_and(|r| ty_contains_ptr(table, func.values[r].ty, 0))
+                    {
+                        return true;
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let (_, stopped) =
+                        walk_place_fields(func, table, root, path, |container, _| {
+                            if union_has_int_and_ptr(table, container) {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        });
+                    if stopped {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }

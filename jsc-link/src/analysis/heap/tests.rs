@@ -2252,15 +2252,174 @@ fn native_string_decouples_from_typed_heap_and_fails_closed_on_vec_conversions()
     );
 
     let into_bytes = run_case(Some(StandardOperation::NativeStrIntoBytes));
+    assert!(!into_bytes.typed_heap_enabled && !into_bytes.native_vec_enabled);
     assert!(
-        !into_bytes.native_string_enabled,
-        "NativeStrIntoBytes without typed_heap/native_vec must fail closed to avoid unregistered nstr_into_vec"
+        into_bytes.native_string_enabled,
+        "NativeStrIntoBytes stays compatible with _blocks via _blk_alloc in nstr_into_vec"
     );
 
     let from_vec = run_case(Some(StandardOperation::NativeStrFromVec));
+    assert!(!from_vec.typed_heap_enabled && !from_vec.native_vec_enabled);
     assert!(
-        !from_vec.native_string_enabled,
-        "NativeStrFromVec with unisolated non_rc_raw_alloc_reachable must fail closed"
+        from_vec.native_string_enabled,
+        "NativeStrFromVec resolves numeric raw-alloc pointers via __rt.resolve_addr"
+    );
+
+    // Fail-closed check: direct internal `.vec` access on `String` MUST still disable native_string.
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(1);
+    let u8_ty = TypeId(2);
+    let vec_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let vec_field = interns.intern_str("vec");
+    let str_name = interns.intern_str("String");
+    let vec_name = interns.intern_str("Vec");
+    let dealloc_sym = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+    interns
+        .types
+        .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    let mut vec_desc = make_desc(
+        3,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            args: vec![u8_ty],
+            kind: AdtKind::Struct {
+                name: vec_name,
+                fields: Vec::new(),
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    vec_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+    interns.types.insert(vec_desc);
+    let mut str_desc = make_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: str_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(vec_field),
+                    ty: vec_ty,
+                    offset: 0,
+                }],
+            },
+            meta: AdtMeta::default(),
+        },
+        12,
+        true,
+    );
+    str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+    interns.types.insert(str_desc);
+
+    let mut internal_fn = empty_func(
+        9,
+        vec![
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 3,
+                            local_hash: 2,
+                        },
+                        symbol: dealloc_sym,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            },
+            Op {
+                result: Some(ValueId(1)),
+                origin: OriginId(0),
+                kind: OpKind::Field {
+                    base: ValueId(0),
+                    variant: None,
+                    field: 0,
+                },
+            },
+        ],
+        vec![
+            ValueDef {
+                ty: str_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: vec_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ],
+    );
+    *internal_fn.params_mut() = vec![ValueId(0)];
+    internal_fn.sig.arguments = vec![str_ty];
+    internal_fn.sig.result = unit_ty;
+
+    let entry_name = JsName::new("entry".to_owned());
+    let dealloc_name = JsName::new("_RNvCs1_7___rustc14___rust_dealloc".to_owned());
+    let mut table = BTreeMap::new();
+    table.insert(
+        entry_name.clone(),
+        make_item(
+            "entry",
+            "app::entry",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns),
+            BodySemantic::Ordinary,
+        ),
+    );
+    table.insert(
+        dealloc_name,
+        make_item(
+            "_RNvCs1_7___rustc14___rust_dealloc",
+            "__rustc::__rust_dealloc",
+            ItemKind::Alloc,
+            false,
+            AllocatorProvider::Default,
+            None,
+            BodySemantic::Ordinary,
+        ),
+    );
+    let mut funcs = BTreeMap::new();
+    funcs.insert(entry_name, Ok(internal_fn));
+    let speed_opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let accessed = analyze_reachable(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &speed_opts,
+        ByteViewPlan::proxy_free_elide_scalar(),
+    );
+    assert!(
+        !accessed.native_string_enabled,
+        "direct String.vec field access must still disable native_string"
     );
 }
 
@@ -3767,7 +3926,13 @@ fn peeled_typed_array_kind_accepts_safe_wrappers_and_rejects_unsafe_ones() {
 
 #[test]
 fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() {
-    let run_case = |cast_param_ref: bool| {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        SliceOnlyWithEscapedBorrow,
+        UnrelatedParamCastWithLocalDeref,
+        ParamCastWithEscapedBorrow,
+    }
+    let run_case = |mode: Mode| {
         let mut interns = Interns::default();
         let u8_ty = TypeId(1);
         let slice_u8_ty = TypeId(2);
@@ -3777,6 +3942,7 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         let usize_ty = TypeId(6);
         let change_ty = TypeId(7);
         let ref_change_ty = TypeId(8);
+        let pair_ty = TypeId(9);
         interns.types.insert(make_desc(
             1,
             TypeKind::Integer {
@@ -3838,6 +4004,12 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         interns
             .types
             .insert(make_ptr_desc(8, change_ty, false, false));
+        interns.types.insert(make_desc(
+            9,
+            TypeKind::Tuple(vec![ref_u8_ty, usize_ty]),
+            8,
+            true,
+        ));
 
         let mk_op = |res: Option<u32>, kind: OpKind| Op {
             result: res.map(ValueId),
@@ -3864,7 +4036,7 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
                 mutable: false,
             },
         )];
-        let values = vec![
+        let mut values = vec![
             mk_val(ref_change_ty),
             mk_val(ref_slice_u8_ty),
             mk_val(ref_u8_ty),
@@ -3872,42 +4044,96 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
             mk_val(ptr_u8_ty),
             mk_val(usize_ty),
         ];
-        if cast_param_ref {
-            ops.push(mk_op(
-                Some(4),
-                OpKind::Cast {
-                    kind: CastKind::PointerCoercion,
-                    v: ValueId(2),
-                    from: ref_u8_ty,
-                    to: ptr_u8_ty,
-                },
-            ));
-        } else {
-            ops.push(mk_op(
-                Some(4),
-                OpKind::RawView {
-                    root: Root::Value(ValueId(1)),
-                    path: vec![
-                        Proj::Deref,
-                        Proj::ConstantIndex {
-                            offset: 0,
-                            min_length: 1,
-                            from_end: false,
-                        },
-                    ],
-                    mutable: false,
-                },
-            ));
+        match mode {
+            Mode::SliceOnlyWithEscapedBorrow => {
+                values.push(mk_val(pair_ty));
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::RawView {
+                        root: Root::Value(ValueId(1)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::ConstantIndex {
+                                offset: 0,
+                                min_length: 1,
+                                from_end: false,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(4),
+                        from: ptr_u8_ty,
+                        to: usize_ty,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(6),
+                    OpKind::Aggregate {
+                        ty: pair_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(3), ValueId(5)],
+                    },
+                ));
+            }
+            Mode::UnrelatedParamCastWithLocalDeref => {
+                values.push(mk_val(u8_ty));
+                ops.push(mk_op(Some(6), OpKind::Deref(ValueId(3))));
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(2),
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(4),
+                        from: ptr_u8_ty,
+                        to: usize_ty,
+                    },
+                ));
+            }
+            Mode::ParamCastWithEscapedBorrow => {
+                values.push(mk_val(pair_ty));
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(2),
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(4),
+                        from: ptr_u8_ty,
+                        to: usize_ty,
+                    },
+                ));
+                ops.push(mk_op(
+                    Some(6),
+                    OpKind::Aggregate {
+                        ty: pair_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![ValueId(3), ValueId(5)],
+                    },
+                ));
+            }
         }
-        ops.push(mk_op(
-            Some(5),
-            OpKind::Cast {
-                kind: CastKind::PointerExposeProvenance,
-                v: ValueId(4),
-                from: ptr_u8_ty,
-                to: usize_ty,
-            },
-        ));
         let mut root_func = empty_func(1, ops, values);
         *root_func.params_mut() = vec![ValueId(0), ValueId(1), ValueId(2)];
         root_func.sig.arguments = vec![ref_change_ty, ref_slice_u8_ty, ref_u8_ty];
@@ -3947,15 +4173,20 @@ fn slice_elem_raw_ptr_does_not_poison_unrelated_struct_with_same_scalar_field() 
         )
     };
 
-    let (slice_only, change_def) = run_case(false);
+    let (slice_only, change_def) = run_case(Mode::SliceOnlyWithEscapedBorrow);
     assert!(
         !slice_only.plan.boxed_defs.contains(&change_def),
         "&raw const slice[0] address observation must NOT poison unrelated struct with a u8 field"
     );
-    let (param_cast, change_def2) = run_case(true);
+    let (local_only, change_def_local) = run_case(Mode::UnrelatedParamCastWithLocalDeref);
+    assert!(
+        !local_only.plan.boxed_defs.contains(&change_def_local),
+        "non-escaping &change.kind (only dereferenced) must stay unboxed despite unrelated &u8 -> *const u8"
+    );
+    let (param_cast, change_def2) = run_case(Mode::ParamCastWithEscapedBorrow);
     assert!(
         param_cast.plan.boxed_defs.contains(&change_def2),
-        "opaque &u8 parameter cast to *const u8 and address-observed MUST keep struct boxed"
+        "escaping &change.kind alongside opaque &u8 -> *const u8 address observation MUST keep struct boxed"
     );
 }
 
@@ -4150,4 +4381,1975 @@ fn ptr_prov_exact_convergence_exceeds_eight_block_param_hops() {
         !unverified.typed_heap_enabled && unverified.non_rc_raw_alloc_reachable,
         "12-hop external parameter chain to __rust_dealloc must converge and fail closed"
     );
+}
+
+#[test]
+fn flow_sensitive_field_slot_containers_positive_and_adversarial_soundness() {
+    use mires_jir_ssa::repr::{CellDef, CellId, SwitchCase};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        // Positive (must stay UNBOXED despite unrelated `memchr_like(&u8)` casting `&u8 -> *const u8 -> usize`):
+        DirectReadWriteAndReborrow,
+        SafeLeafAndRecursiveCallee,
+        IdentityHelperToDerefOnly,
+        SafeNonAddressTakenCell,
+        ChainedFieldNonEscaping,
+        // Adversarial (must be BOXED):
+        DirectCastToRaw,
+        PassedToRawCastingCallee,
+        MutuallyRecursiveSccToRawCast,
+        IdentityHelperToRawCast,
+        EscapeViaAggregate,
+        EscapeViaReturn,
+        PhiBlockArgLoopToRawCast,
+        AddressTakenCellEscape,
+        SliceViewEscape,
+        RawViewOnFieldRef,
+        ForeignCallEscape,
+        IndirectCallEscape,
+        ChainedFieldCastToRaw,
+    }
+
+    let run = |case: Case| -> (HeapAnalysis, DefinitionId, DefinitionId) {
+        let mut interns = Interns::default();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let ref_u8_ty = TypeId(4);
+        let ref_mut_u8_ty = TypeId(5);
+        let ptr_u8_ty = TypeId(6);
+        let slice_u8_ty = TypeId(7);
+        let ref_slice_u8_ty = TypeId(8);
+        let node_ty = TypeId(9);
+        let ref_node_ty = TypeId(10);
+        let ref_mut_node_ty = TypeId(11);
+        let outer_ty = TypeId(12);
+        let ref_outer_ty = TypeId(13);
+        let pair_ty = TypeId(14);
+        let fn_ptr_ty = TypeId(15);
+        let ref_ref_u8_ty = TypeId(16);
+
+        let node_def = DefinitionId {
+            crate_id: 91,
+            local_hash: 1001,
+        };
+        let outer_def = DefinitionId {
+            crate_id: 91,
+            local_hash: 1002,
+        };
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(3, TypeKind::Bool, 1, false));
+        interns.types.insert(make_ptr_desc(4, u8_ty, false, false));
+        interns.types.insert(make_ptr_desc(5, u8_ty, false, true));
+        interns.types.insert(make_ptr_desc(6, u8_ty, true, false));
+        let mut slice_desc = make_desc(7, TypeKind::Slice(u8_ty), 0, true);
+        slice_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN);
+        interns.types.insert(slice_desc);
+        interns
+            .types
+            .insert(make_ptr_desc(8, slice_u8_ty, false, false));
+
+        let s_node = interns.intern_str("Node");
+        let s_tag = interns.intern_str("tag");
+        let s_cnt = interns.intern_str("cnt");
+        let s_outer = interns.intern_str("Outer");
+        let s_inner = interns.intern_str("inner");
+        interns.types.insert(make_desc(
+            9,
+            TypeKind::Adt {
+                def: node_def,
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_tag),
+                            ty: u8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_cnt),
+                            ty: usize_ty,
+                            offset: 4,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(10, node_ty, false, false));
+        interns
+            .types
+            .insert(make_ptr_desc(11, node_ty, false, true));
+        interns.types.insert(make_desc(
+            12,
+            TypeKind::Adt {
+                def: outer_def,
+                args: vec![],
+                kind: AdtKind::Struct {
+                    name: s_outer,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: node_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            8,
+            true,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(13, outer_ty, false, false));
+        interns.types.insert(make_desc(
+            14,
+            TypeKind::Tuple(vec![ref_u8_ty, usize_ty]),
+            8,
+            true,
+        ));
+        interns.types.insert(make_desc(
+            15,
+            TypeKind::FnPtr {
+                sig: rcgjs_object::jir::interns::SigId(0),
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(make_ptr_desc(16, ref_u8_ty, false, false));
+
+        let sym_memchr = interns.intern_str("util$memchr_like");
+        let sym_safe_leaf = interns.intern_str("util$safe_leaf");
+        let sym_safe_rec = interns.intern_str("util$safe_rec");
+        let sym_id_ref = interns.intern_str("util$id_ref");
+        let sym_raw_callee = interns.intern_str("util$raw_callee");
+        let sym_scc_a = interns.intern_str("util$scc_a");
+        let sym_scc_b = interns.intern_str("util$scc_b");
+        let sym_borrow_ret = interns.intern_str("util$borrow_ret");
+        let sym_foreign = interns.intern_str("ext_observe_ref");
+
+        let mk_op = |res: Option<u32>, kind: OpKind| Op {
+            result: res.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let mk_val = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let direct_callee = |hash: u64, link_name| RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 91,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            link_name,
+        };
+
+        // Unrelated function present in EVERY test case: casts an arbitrary `&u8` param to
+        // `*const u8` and exposes its provenance as `usize` (globally populates both
+        // `ref_to_raw_slot_ptrs[u8]` and `observed_slot_ptrs[u8]`).
+        let mut memchr_fn = empty_func(
+            20,
+            vec![
+                mk_op(
+                    Some(1),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ),
+                mk_op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: ValueId(1),
+                        from: ptr_u8_ty,
+                        to: usize_ty,
+                    },
+                ),
+            ],
+            vec![mk_val(ref_u8_ty), mk_val(ptr_u8_ty), mk_val(usize_ty)],
+        );
+        *memchr_fn.params_mut() = vec![ValueId(0)];
+        memchr_fn.sig.arguments = vec![ref_u8_ty];
+        memchr_fn.sig.result = usize_ty;
+        memchr_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(2)));
+
+        // Safe leaf: `fn safe_leaf(x: &u8) -> u8 { *x }`
+        let mut safe_leaf_fn = empty_func(
+            21,
+            vec![mk_op(Some(1), OpKind::Deref(ValueId(0)))],
+            vec![mk_val(ref_u8_ty), mk_val(u8_ty)],
+        );
+        *safe_leaf_fn.params_mut() = vec![ValueId(0)];
+        safe_leaf_fn.sig.arguments = vec![ref_u8_ty];
+        safe_leaf_fn.sig.result = u8_ty;
+        safe_leaf_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
+
+        // Safe recursive callee: `fn safe_rec(x: &u8, c: bool) -> u8 { if c { *x } else { safe_rec(x, true) } }`
+        let safe_rec_fn = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 91,
+                    local_hash: 22,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ref_u8_ty, bool_ty],
+                result: u8_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                mk_val(ref_u8_ty),
+                mk_val(bool_ty),
+                mk_val(u8_ty),
+                mk_val(u8_ty),
+            ]),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![],
+                    term: RTerm::Switch {
+                        scrut: ValueId(1),
+                        scrut_ty: bool_ty,
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
+                    },
+                },
+                RBlock {
+                    params: vec![],
+                    plain_ops: vec![mk_op(Some(2), OpKind::Deref(ValueId(0)))],
+                    term: RTerm::Return(Some(ValueId(2))),
+                },
+                RBlock {
+                    params: vec![],
+                    plain_ops: vec![mk_op(
+                        Some(3),
+                        OpKind::Call {
+                            callee: direct_callee(22, sym_safe_rec),
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(3))),
+                },
+            ]),
+        };
+
+        // Identity helper: `fn id_ref(x: &u8) -> &u8 { x }`
+        let mut id_ref_fn = empty_func(23, vec![], vec![mk_val(ref_u8_ty)]);
+        *id_ref_fn.params_mut() = vec![ValueId(0)];
+        id_ref_fn.sig.arguments = vec![ref_u8_ty];
+        id_ref_fn.sig.result = ref_u8_ty;
+        id_ref_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(0)));
+
+        // Unsafe raw-casting callee: `fn raw_callee(x: &u8) -> usize { x as *const u8 as usize }`
+        let mut raw_callee_fn = memchr_fn.clone();
+        raw_callee_fn.item.definition.local_hash = 24;
+
+        // Mutually recursive SCC: `scc_a(x)` calls `scc_b(x)`, `scc_b(x)` calls `scc_a(x)` or `raw_callee(x)`.
+        let mut scc_a_fn = empty_func(
+            25,
+            vec![mk_op(
+                Some(2),
+                OpKind::Call {
+                    callee: direct_callee(26, sym_scc_b),
+                    args: vec![ValueId(0), ValueId(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            )],
+            vec![mk_val(ref_u8_ty), mk_val(bool_ty), mk_val(usize_ty)],
+        );
+        *scc_a_fn.params_mut() = vec![ValueId(0), ValueId(1)];
+        scc_a_fn.sig.arguments = vec![ref_u8_ty, bool_ty];
+        scc_a_fn.sig.result = usize_ty;
+        scc_a_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(2)));
+
+        let scc_b_fn = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 91,
+                    local_hash: 26,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ref_u8_ty, bool_ty],
+                result: usize_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                mk_val(ref_u8_ty),
+                mk_val(bool_ty),
+                mk_val(usize_ty),
+                mk_val(usize_ty),
+            ]),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    params: vec![ValueId(0), ValueId(1)],
+                    plain_ops: vec![],
+                    term: RTerm::Switch {
+                        scrut: ValueId(1),
+                        scrut_ty: bool_ty,
+                        cases: vec![SwitchCase::bare(0, RBlockId(2))],
+                        default: BlockTarget::bare(RBlockId(1)),
+                    },
+                },
+                RBlock {
+                    params: vec![],
+                    plain_ops: vec![mk_op(
+                        Some(2),
+                        OpKind::Call {
+                            callee: direct_callee(24, sym_raw_callee),
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(2))),
+                },
+                RBlock {
+                    params: vec![],
+                    plain_ops: vec![mk_op(
+                        Some(3),
+                        OpKind::Call {
+                            callee: direct_callee(25, sym_scc_a),
+                            args: vec![ValueId(0), ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(3))),
+                },
+            ]),
+        };
+
+        // Helper returning `&node.tag`: `fn borrow_ret(n: &Node) -> &u8 { &n.tag }`
+        let mut borrow_ret_fn = empty_func(
+            27,
+            vec![mk_op(
+                Some(1),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u8_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+            )],
+            vec![mk_val(ref_node_ty), mk_val(ref_u8_ty)],
+        );
+        *borrow_ret_fn.params_mut() = vec![ValueId(0)];
+        borrow_ret_fn.sig.arguments = vec![ref_node_ty];
+        borrow_ret_fn.sig.result = ref_u8_ty;
+        borrow_ret_fn.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
+
+        // Root params:
+        // v0: &mut Node, v1: &Node, v2: &u8 (unrelated), v3: bool, v4: &Outer, v5: fn(&u8) -> u8
+        let mut root_vals = vec![
+            mk_val(ref_mut_node_ty),
+            mk_val(ref_node_ty),
+            mk_val(ref_u8_ty),
+            mk_val(bool_ty),
+            mk_val(ref_outer_ty),
+            mk_val(fn_ptr_ty),
+            mk_val(usize_ty), // v6 = memchr_like(v2)
+        ];
+        let mut root_ops = vec![mk_op(
+            Some(6),
+            OpKind::Call {
+                callee: direct_callee(20, sym_memchr),
+                args: vec![ValueId(2)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        )];
+        let mut root_cells: IndexVec<CellId, CellDef> = IndexVec::new();
+        let mut extra_blocks: Vec<RBlock> = Vec::new();
+        let mut entry_term = RTerm::Return(Some(ValueId(6)));
+
+        let push_val = |vals: &mut Vec<ValueDef>, ty: TypeId| -> ValueId {
+            let id = ValueId(vals.len() as u32);
+            vals.push(mk_val(ty));
+            id
+        };
+
+        let borrow_node_tag = |ops: &mut Vec<Op>, vals: &mut Vec<ValueDef>, mutable: bool| {
+            let v = push_val(vals, if mutable { ref_mut_u8_ty } else { ref_u8_ty });
+            ops.push(mk_op(
+                Some(v.0),
+                OpKind::BorrowView {
+                    root: Root::Value(if mutable { ValueId(0) } else { ValueId(1) }),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u8_ty,
+                        },
+                    ],
+                    mutable,
+                },
+            ));
+            v
+        };
+
+        match case {
+            Case::DirectReadWriteAndReborrow => {
+                let r_mut = borrow_node_tag(&mut root_ops, &mut root_vals, true);
+                let reborrow = push_val(&mut root_vals, ref_mut_u8_ty);
+                let c7 = push_val(&mut root_vals, u8_ty);
+                let r_imm = push_val(&mut root_vals, ref_u8_ty);
+                let loaded = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(reborrow.0),
+                        OpKind::BorrowView {
+                            root: Root::Value(r_mut),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(c7.0),
+                        OpKind::Const(ConstTree::Scalar { bits: 7, bytes: 1 }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: reborrow,
+                            v: c7,
+                        },
+                    ),
+                    mk_op(
+                        Some(r_imm.0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: reborrow,
+                            from: ref_mut_u8_ty,
+                            to: ref_u8_ty,
+                        },
+                    ),
+                    mk_op(Some(loaded.0), OpKind::Deref(r_imm)),
+                ]);
+            }
+            Case::SafeLeafAndRecursiveCallee => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let a = push_val(&mut root_vals, u8_ty);
+                let b = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(a.0),
+                        OpKind::Call {
+                            callee: direct_callee(21, sym_safe_leaf),
+                            args: vec![r],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(b.0),
+                        OpKind::Call {
+                            callee: direct_callee(22, sym_safe_rec),
+                            args: vec![r, ValueId(3)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ]);
+            }
+            Case::IdentityHelperToDerefOnly => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let r2 = push_val(&mut root_vals, ref_u8_ty);
+                let loaded = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(r2.0),
+                        OpKind::Call {
+                            callee: direct_callee(23, sym_id_ref),
+                            args: vec![r],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(Some(loaded.0), OpKind::Deref(r2)),
+                ]);
+            }
+            Case::SafeNonAddressTakenCell => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                root_cells.push(CellDef {
+                    ty: ref_u8_ty,
+                    boxed: false,
+                    origin: OriginId(0),
+                });
+                let loaded_ref = push_val(&mut root_vals, ref_u8_ty);
+                let val = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: r,
+                        },
+                    ),
+                    mk_op(Some(loaded_ref.0), OpKind::CellLoad(CellId(0))),
+                    mk_op(Some(val.0), OpKind::Deref(loaded_ref)),
+                ]);
+            }
+            Case::ChainedFieldNonEscaping => {
+                let r = push_val(&mut root_vals, ref_u8_ty);
+                let v = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(r.0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(4)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: node_ty,
+                                },
+                                Proj::Field {
+                                    field: 0,
+                                    ty: u8_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(Some(v.0), OpKind::Deref(r)),
+                ]);
+            }
+            Case::DirectCastToRaw => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let p = push_val(&mut root_vals, ptr_u8_ty);
+                root_ops.push(mk_op(
+                    Some(p.0),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: r,
+                        from: ref_u8_ty,
+                        to: ptr_u8_ty,
+                    },
+                ));
+            }
+            Case::PassedToRawCastingCallee => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let addr = push_val(&mut root_vals, usize_ty);
+                root_ops.push(mk_op(
+                    Some(addr.0),
+                    OpKind::Call {
+                        callee: direct_callee(24, sym_raw_callee),
+                        args: vec![r],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+            Case::MutuallyRecursiveSccToRawCast => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let addr = push_val(&mut root_vals, usize_ty);
+                root_ops.push(mk_op(
+                    Some(addr.0),
+                    OpKind::Call {
+                        callee: direct_callee(25, sym_scc_a),
+                        args: vec![r, ValueId(3)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+            Case::IdentityHelperToRawCast => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let r2 = push_val(&mut root_vals, ref_u8_ty);
+                let p = push_val(&mut root_vals, ptr_u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(r2.0),
+                        OpKind::Call {
+                            callee: direct_callee(23, sym_id_ref),
+                            args: vec![r],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(p.0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: r2,
+                            from: ref_u8_ty,
+                            to: ptr_u8_ty,
+                        },
+                    ),
+                ]);
+            }
+            Case::EscapeViaAggregate => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let tup = push_val(&mut root_vals, pair_ty);
+                root_ops.push(mk_op(
+                    Some(tup.0),
+                    OpKind::Aggregate {
+                        ty: pair_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![r, ValueId(6)],
+                    },
+                ));
+            }
+            Case::EscapeViaReturn => {
+                let r = push_val(&mut root_vals, ref_u8_ty);
+                let loaded = push_val(&mut root_vals, u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(r.0),
+                        OpKind::Call {
+                            callee: direct_callee(27, sym_borrow_ret),
+                            args: vec![ValueId(1)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(Some(loaded.0), OpKind::Deref(r)),
+                ]);
+            }
+            Case::PhiBlockArgLoopToRawCast => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let phi_p = push_val(&mut root_vals, ref_u8_ty);
+                let raw_p = push_val(&mut root_vals, ptr_u8_ty);
+                entry_term = RTerm::Goto(BlockTarget::new(RBlockId(1), vec![r]));
+                extra_blocks.push(RBlock {
+                    params: vec![phi_p],
+                    plain_ops: vec![mk_op(
+                        Some(raw_p.0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: phi_p,
+                            from: ref_u8_ty,
+                            to: ptr_u8_ty,
+                        },
+                    )],
+                    term: RTerm::Switch {
+                        scrut: ValueId(3),
+                        scrut_ty: bool_ty,
+                        cases: vec![SwitchCase::new(
+                            0,
+                            BlockTarget::new(RBlockId(1), vec![phi_p]),
+                        )],
+                        default: BlockTarget::bare(RBlockId(2)),
+                    },
+                });
+                extra_blocks.push(RBlock {
+                    params: vec![],
+                    plain_ops: vec![],
+                    term: RTerm::Return(Some(ValueId(6))),
+                });
+            }
+            Case::AddressTakenCellEscape => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                root_cells.push(CellDef {
+                    ty: ref_u8_ty,
+                    boxed: true,
+                    origin: OriginId(0),
+                });
+                let cell_ref = push_val(&mut root_vals, ref_ref_u8_ty);
+                root_ops.extend([
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: r,
+                        },
+                    ),
+                    mk_op(
+                        Some(cell_ref.0),
+                        OpKind::BorrowView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                ]);
+            }
+            Case::SliceViewEscape => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let one = push_val(&mut root_vals, usize_ty);
+                let sl = push_val(&mut root_vals, ref_slice_u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(one.0),
+                        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                    ),
+                    mk_op(Some(sl.0), OpKind::SliceView { ptr: r, len: one }),
+                ]);
+            }
+            Case::RawViewOnFieldRef => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let p = push_val(&mut root_vals, ptr_u8_ty);
+                root_ops.push(mk_op(
+                    Some(p.0),
+                    OpKind::RawView {
+                        root: Root::Value(r),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                ));
+            }
+            Case::ForeignCallEscape => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                root_ops.push(mk_op(
+                    None,
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 1,
+                            },
+                            symbol: sym_foreign,
+                        },
+                        args: vec![r],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+            Case::IndirectCallEscape => {
+                let r = borrow_node_tag(&mut root_ops, &mut root_vals, false);
+                let res = push_val(&mut root_vals, u8_ty);
+                root_ops.push(mk_op(
+                    Some(res.0),
+                    OpKind::Call {
+                        callee: RCallee::Indirect {
+                            function: ValueId(5),
+                            signature: fn_ptr_ty,
+                        },
+                        args: vec![r],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+            Case::ChainedFieldCastToRaw => {
+                let r = push_val(&mut root_vals, ref_u8_ty);
+                let p = push_val(&mut root_vals, ptr_u8_ty);
+                root_ops.extend([
+                    mk_op(
+                        Some(r.0),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(4)),
+                            path: vec![
+                                Proj::Deref,
+                                Proj::Field {
+                                    field: 0,
+                                    ty: node_ty,
+                                },
+                                Proj::Field {
+                                    field: 0,
+                                    ty: u8_ty,
+                                },
+                            ],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(p.0),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: r,
+                            from: ref_u8_ty,
+                            to: ptr_u8_ty,
+                        },
+                    ),
+                ]);
+            }
+        }
+
+        let mut blocks = vec![RBlock {
+            params: vec![
+                ValueId(0),
+                ValueId(1),
+                ValueId(2),
+                ValueId(3),
+                ValueId(4),
+                ValueId(5),
+            ],
+            plain_ops: root_ops,
+            term: entry_term,
+        }];
+        blocks.extend(extra_blocks);
+
+        let root_func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 91,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![
+                    ref_mut_node_ty,
+                    ref_node_ty,
+                    ref_u8_ty,
+                    bool_ty,
+                    ref_outer_ty,
+                    fn_ptr_ty,
+                ],
+                result: usize_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: root_cells,
+            values: IndexVec::from(root_vals),
+            blocks: IndexVec::from(blocks),
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let add_fn = |table: &mut BTreeMap<JsName, LinkItem>,
+                      funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+                      name: &str,
+                      dp: &str,
+                      is_root: bool,
+                      f: Func| {
+            let js = JsName::new(name.to_owned());
+            table.insert(
+                js.clone(),
+                make_item(
+                    name,
+                    dp,
+                    ItemKind::Fn,
+                    is_root,
+                    AllocatorProvider::Default,
+                    Some(interns.clone()),
+                    BodySemantic::Ordinary,
+                ),
+            );
+            funcs.insert(js, Ok(f));
+        };
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "root",
+            "user::root",
+            true,
+            root_func,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$memchr_like",
+            "util::memchr_like",
+            false,
+            memchr_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$safe_leaf",
+            "util::safe_leaf",
+            false,
+            safe_leaf_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$safe_rec",
+            "util::safe_rec",
+            false,
+            safe_rec_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$id_ref",
+            "util::id_ref",
+            false,
+            id_ref_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$raw_callee",
+            "util::raw_callee",
+            false,
+            raw_callee_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$scc_a",
+            "util::scc_a",
+            false,
+            scc_a_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$scc_b",
+            "util::scc_b",
+            false,
+            scc_b_fn,
+        );
+        add_fn(
+            &mut table,
+            &mut funcs,
+            "util$borrow_ret",
+            "util::borrow_ret",
+            false,
+            borrow_ret_fn,
+        );
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            str_repr: crate::opts::StrRepr::Bytes,
+            ..crate::opts::LinkOpts::default()
+        });
+        let analysis = analyze_reachable_with_str_prov_ex(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            false,
+            false,
+        );
+        (analysis, node_def, outer_def)
+    };
+
+    // Positive cases: container MUST stay unboxed even though `util::memchr_like` casts
+    // `&u8 -> *const u8` and observes its address.
+    for case in [
+        Case::DirectReadWriteAndReborrow,
+        Case::SafeLeafAndRecursiveCallee,
+        Case::IdentityHelperToDerefOnly,
+        Case::SafeNonAddressTakenCell,
+        Case::ChainedFieldNonEscaping,
+    ] {
+        let (analysis, node_def, outer_def) = run(case);
+        assert!(
+            !analysis.plan.boxed_defs.contains(&node_def)
+                && !analysis.plan.boxed_defs.contains(&outer_def),
+            "positive case {case:?} must keep Node/Outer unboxed, got boxed_defs={:?}",
+            analysis.plan.boxed_defs
+        );
+    }
+
+    // Adversarial cases: container MUST be boxed!
+    for case in [
+        Case::DirectCastToRaw,
+        Case::PassedToRawCastingCallee,
+        Case::MutuallyRecursiveSccToRawCast,
+        Case::IdentityHelperToRawCast,
+        Case::EscapeViaAggregate,
+        Case::EscapeViaReturn,
+        Case::PhiBlockArgLoopToRawCast,
+        Case::AddressTakenCellEscape,
+        Case::SliceViewEscape,
+        Case::RawViewOnFieldRef,
+        Case::ForeignCallEscape,
+        Case::IndirectCallEscape,
+    ] {
+        let (analysis, node_def, _) = run(case);
+        assert!(
+            analysis.plan.boxed_defs.contains(&node_def),
+            "adversarial case {case:?} MUST keep Node boxed, got boxed_defs={:?}",
+            analysis.plan.boxed_defs
+        );
+    }
+
+    // Chained field-of-field `&outer.inner.tag` cast to raw MUST box BOTH `Outer` and `Inner` (`Node`).
+    let (chained_raw, node_def, outer_def) = run(Case::ChainedFieldCastToRaw);
+    assert!(
+        chained_raw.plan.boxed_defs.contains(&node_def)
+            && chained_raw.plan.boxed_defs.contains(&outer_def),
+        "chained BorrowView(&outer.inner.tag) cast to raw MUST box both Outer and Node, got {:?}",
+        chained_raw.plan.boxed_defs
+    );
+}
+
+#[test]
+fn windowed_chunk_slice_params_fixpoint_and_adversarial_escapes() {
+    use mires_jir_ssa::repr::{CellDef, CellId};
+    use rcgjs_object::jir::semantic::UnaryOp;
+
+    let mut interns = Interns::new();
+    let u8_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let unit_ty = TypeId(3);
+    let arr64_ty = TypeId(4);
+    let slice_arr64_ty = TypeId(5);
+    let ref_slice_arr64_ty = TypeId(6);
+    let raw_arr64_ty = TypeId(7);
+    let ref_arr64_ty = TypeId(8);
+    let bool_ty = TypeId(9);
+
+    interns.types.insert(make_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        1,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns
+        .types
+        .insert(make_desc(3, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(make_desc(
+        4,
+        TypeKind::Array {
+            element: u8_ty,
+            length: 64,
+        },
+        64,
+        true,
+    ));
+    let mut slice_desc = make_desc(5, TypeKind::Slice(arr64_ty), 0, true);
+    slice_desc.layout = LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap());
+    interns.types.insert(slice_desc);
+    interns.types.insert(make_desc(
+        6,
+        TypeKind::Reference {
+            pointee: slice_arr64_ty,
+            mutable: false,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        7,
+        TypeKind::RawPointer {
+            pointee: arr64_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(make_desc(
+        8,
+        TypeKind::Reference {
+            pointee: arr64_ty,
+            mutable: false,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(make_desc(9, TypeKind::Bool, 1, false));
+
+    let sym_leaf = interns.intern_str("sha2$compress_leaf");
+    let sym_chain = interns.intern_str("sha2$update_chain");
+    let sym_rec = interns.intern_str("sha2$rec_pass");
+    let sym_cell_ok = interns.intern_str("sha2$cell_ok");
+    let sym_bad_index = interns.intern_str("sha2$bad_index");
+    let sym_bad_subslice = interns.intern_str("sha2$bad_subslice");
+    let sym_bad_return = interns.intern_str("sha2$bad_return");
+    let sym_bad_transmute = interns.intern_str("sha2$bad_transmute");
+    let sym_bad_addr_cell = interns.intern_str("sha2$bad_addr_cell");
+    let sym_bad_caller = interns.intern_str("sha2$bad_caller");
+    let sym_exported = interns.intern_str("sha2$exported_fn");
+    let sym_slice_sort = interns.intern_str("sha2$slice_sort_fn");
+
+    let vd = |ty: TypeId| ValueDef {
+        ty,
+        origin: OriginId(0),
+        carrier: Carrier::Baseline,
+    };
+    let mk_op = |result: Option<u32>, kind: OpKind| Op {
+        result: result.map(ValueId),
+        origin: OriginId(0),
+        kind,
+    };
+    let mk_item_id = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 7,
+            local_hash: h,
+        },
+        instantiation: 1,
+    };
+    let mk_call = |h: u64, link_name, args: Vec<ValueId>| OpKind::Call {
+        callee: RCallee::Direct {
+            item: mk_item_id(h),
+            link_name,
+        },
+        args,
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+
+    // 1. Safe leaf: `fn compress_leaf(state: usize, blocks: &[[u8; 64]])` using PtrMetadata +
+    //    Cast(*const [u8; 64]) + Offset + Eq + BorrowView([Deref]).
+    let leaf_fn = Func {
+        item: mk_item_id(1),
+        sig: Signature {
+            arguments: vec![usize_ty, ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
+            vd(usize_ty),           // 0: state
+            vd(ref_slice_arr64_ty), // 1: blocks
+            vd(usize_ty),           // 2: len
+            vd(raw_arr64_ty),       // 3: ptr
+            vd(raw_arr64_ty),       // 4: end
+            vd(bool_ty),            // 5: ptr == end
+            vd(ref_arr64_ty),       // 6: &*ptr
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    Some(2),
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: ValueId(1),
+                        ty: usize_ty,
+                    },
+                ),
+                mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(1),
+                        from: ref_slice_arr64_ty,
+                        to: raw_arr64_ty,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: ValueId(3),
+                        r: ValueId(2),
+                        ty: raw_arr64_ty,
+                    },
+                ),
+                mk_op(
+                    Some(5),
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: ValueId(3),
+                        r: ValueId(4),
+                        ty: bool_ty,
+                    },
+                ),
+                mk_op(
+                    Some(6),
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId(3)),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // 2. Safe 2-level caller: `update_chain(state, blocks)` forwards `blocks` to `compress_leaf`.
+    let chain_fn = Func {
+        item: mk_item_id(2),
+        sig: Signature {
+            arguments: vec![usize_ty, ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(usize_ty), vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![mk_op(
+                None,
+                mk_call(1, sym_leaf, vec![ValueId(0), ValueId(1)]),
+            )],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // 3. Safe self-recursive pass-through (greatest fixpoint must keep bit 0 set).
+    let rec_fn = Func {
+        item: mk_item_id(3),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(None, mk_call(3, sym_rec, vec![ValueId(0)]))],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // 4. Safe non-address-taken cell roundtrip (`CellStore` + `CellLoad` -> `PtrMetadata`).
+    let cell_ok_fn = Func {
+        item: mk_item_id(4),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: usize_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::from(vec![CellDef {
+            ty: ref_slice_arr64_ty,
+            origin: OriginId(0),
+            boxed: false,
+        }]),
+        values: IndexVec::from(vec![
+            vd(ref_slice_arr64_ty),
+            vd(ref_slice_arr64_ty),
+            vd(usize_ty),
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(None, OpKind::CellAlloc(CellId(0))),
+                mk_op(
+                    None,
+                    OpKind::CellStore {
+                        cell: CellId(0),
+                        v: ValueId(0),
+                    },
+                ),
+                mk_op(Some(1), OpKind::CellLoad(CellId(0))),
+                mk_op(
+                    Some(2),
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: ValueId(1),
+                        ty: usize_ty,
+                    },
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    // Adversarial 1: `Proj::Index` on `&[[u8; 64]]`.
+    let bad_index_fn = Func {
+        item: mk_item_id(10),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty, usize_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(usize_ty), vd(ref_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![mk_op(
+                Some(2),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![Proj::Deref, Proj::Index(ValueId(1))],
+                    mutable: false,
+                },
+            )],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // Adversarial 2: `Proj::Subslice` on `&[[u8; 64]]`.
+    let bad_subslice_fn = Func {
+        item: mk_item_id(11),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(1),
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Subslice {
+                            from: 1,
+                            to: 0,
+                            from_end: true,
+                        },
+                    ],
+                    mutable: false,
+                },
+            )],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // Adversarial 3: `Return` of chunk slice.
+    let bad_return_fn = Func {
+        item: mk_item_id(12),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: ref_slice_arr64_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: Vec::new(),
+            term: RTerm::Return(Some(ValueId(0))),
+        }]),
+    };
+
+    // Adversarial 4: `CastKind::Transmute`.
+    let bad_transmute_fn = Func {
+        item: mk_item_id(13),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(raw_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![mk_op(
+                Some(1),
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: ValueId(0),
+                    from: ref_slice_arr64_ty,
+                    to: raw_arr64_ty,
+                },
+            )],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // Adversarial 5: address-taken cell (`BorrowView(Root::Cell(0))`).
+    let bad_addr_cell_fn = Func {
+        item: mk_item_id(14),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::from(vec![CellDef {
+            ty: ref_slice_arr64_ty,
+            origin: OriginId(0),
+            boxed: false,
+        }]),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0)],
+            plain_ops: vec![
+                mk_op(None, OpKind::CellAlloc(CellId(0))),
+                mk_op(
+                    None,
+                    OpKind::CellStore {
+                        cell: CellId(0),
+                        v: ValueId(0),
+                    },
+                ),
+                mk_op(
+                    Some(1),
+                    OpKind::BorrowView {
+                        root: Root::Cell(CellId(0)),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // Adversarial 6: caller forwarding to `bad_index` must also be cleared by fixpoint.
+    let bad_caller_fn = Func {
+        item: mk_item_id(15),
+        sig: Signature {
+            arguments: vec![ref_slice_arr64_ty, usize_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(ref_slice_arr64_ty), vd(usize_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![mk_op(
+                None,
+                mk_call(10, sym_bad_index, vec![ValueId(0), ValueId(1)]),
+            )],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    // Root calling every candidate so all are reachable.
+    let root_fn = Func {
+        item: mk_item_id(99),
+        sig: Signature {
+            arguments: vec![usize_ty, ref_slice_arr64_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vd(usize_ty), vd(ref_slice_arr64_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(None, mk_call(2, sym_chain, vec![ValueId(0), ValueId(1)])),
+                mk_op(None, mk_call(3, sym_rec, vec![ValueId(1)])),
+                mk_op(None, mk_call(4, sym_cell_ok, vec![ValueId(1)])),
+                mk_op(
+                    None,
+                    mk_call(15, sym_bad_caller, vec![ValueId(1), ValueId(0)]),
+                ),
+                mk_op(None, mk_call(11, sym_bad_subslice, vec![ValueId(1)])),
+                mk_op(None, mk_call(12, sym_bad_return, vec![ValueId(1)])),
+                mk_op(None, mk_call(13, sym_bad_transmute, vec![ValueId(1)])),
+                mk_op(None, mk_call(14, sym_bad_addr_cell, vec![ValueId(1)])),
+                mk_op(
+                    None,
+                    mk_call(16, sym_exported, vec![ValueId(0), ValueId(1)]),
+                ),
+                mk_op(
+                    None,
+                    mk_call(17, sym_slice_sort, vec![ValueId(0), ValueId(1)]),
+                ),
+            ],
+            term: RTerm::Return(None),
+        }]),
+    };
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let add = |table: &mut BTreeMap<JsName, LinkItem>,
+               funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+               name: &str,
+               linkage: Linkage,
+               semantic: BodySemantic,
+               f: Func| {
+        let mut item = make_item(
+            name,
+            name,
+            ItemKind::Fn,
+            linkage.is_root(),
+            AllocatorProvider::Default,
+            Some(interns.clone()),
+            semantic,
+        );
+        item.linkage = linkage;
+        let js = JsName::new(name.to_owned());
+        table.insert(js.clone(), item);
+        funcs.insert(js, Ok(f));
+    };
+
+    add(
+        &mut table,
+        &mut funcs,
+        "root",
+        Linkage::rooted("root".into()),
+        BodySemantic::Ordinary,
+        root_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$compress_leaf",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        leaf_fn.clone(),
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$update_chain",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        chain_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$rec_pass",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        rec_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$cell_ok",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        cell_ok_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_index",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_index_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_subslice",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_subslice_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_return",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_return_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_transmute",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_transmute_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_addr_cell",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_addr_cell_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$bad_caller",
+        Linkage::internal(),
+        BodySemantic::Ordinary,
+        bad_caller_fn,
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$exported_fn",
+        Linkage::exported("sha2_exported".into()),
+        BodySemantic::Ordinary,
+        leaf_fn.clone(),
+    );
+    add(
+        &mut table,
+        &mut funcs,
+        "sha2$slice_sort_fn",
+        Linkage::internal(),
+        BodySemantic::Standard(StandardOperation::SliceSort),
+        leaf_fn,
+    );
+
+    let opts = Opts::from_link(crate::opts::LinkOpts {
+        optimizer: crate::opts::OptimizerConfig::on(),
+        profile: Some(Profile::ReleaseSpeed),
+        ..crate::opts::LinkOpts::default()
+    });
+    let analysis = analyze_reachable_with_str_prov_ex(
+        &table,
+        &funcs,
+        &BTreeMap::new(),
+        &opts,
+        ByteViewPlan::proxy_free_elide_scalar(),
+        false,
+        false,
+    );
+    let win = &analysis.windowed_chunk_slice_params;
+    assert_eq!(win.get("sha2$compress_leaf").copied(), Some(1u64 << 1));
+    assert_eq!(win.get("sha2$update_chain").copied(), Some(1u64 << 1));
+    assert_eq!(win.get("sha2$rec_pass").copied(), Some(1u64 << 0));
+    assert_eq!(win.get("sha2$cell_ok").copied(), Some(1u64 << 0));
+    for bad in [
+        "sha2$bad_index",
+        "sha2$bad_subslice",
+        "sha2$bad_return",
+        "sha2$bad_transmute",
+        "sha2$bad_addr_cell",
+        "sha2$bad_caller",
+        "sha2$exported_fn",
+        "sha2$slice_sort_fn",
+    ] {
+        assert_eq!(
+            win.get(bad).copied(),
+            None,
+            "unsafe/excluded function `{bad}` MUST NOT appear in windowed_chunk_slice_params: {win:?}"
+        );
+    }
+}
+
+#[test]
+fn has_int_to_ptr_elides_dangling_and_flags_exposed_provenance_transmute_union_and_fallback() {
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        DanglingAndMaybeUninitOnly,
+        DynamicExposedProvenance,
+        LargeConstExposedProvenance,
+        IntToPtrTransmute,
+        IntPtrUnionRead,
+        FallbackFn,
+    }
+
+    let run = |scenario: Scenario| -> bool {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let unit_ty = TypeId(3);
+        let mut_u8_ty = TypeId(4);
+        let maybe_uninit_ptr_ty = TypeId(5);
+        let int_ptr_union_ty = TypeId(6);
+
+        let k_uninit = interns.intern_str("uninit");
+        let k_val = interns.intern_str("value");
+        let k_u = interns.intern_str("u");
+        let k_p = interns.intern_str("p");
+        let sym_fallback = interns.intern_str("opaque$fallback");
+
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(make_desc(3, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            5,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                args: vec![mut_u8_ty],
+                kind: AdtKind::Union {
+                    name: k_uninit,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_uninit),
+                            ty: unit_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_val),
+                            ty: mut_u8_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 51,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Union {
+                    name: k_u,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_u),
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k_p),
+                            ty: mut_u8_ty,
+                            offset: 0,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            4,
+            false,
+        ));
+
+        let vd = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        let mut values = vec![
+            vd(usize_ty),            // 0: dynamic addr
+            vd(maybe_uninit_ptr_ty), // 1: MaybeUninit<*mut u8>
+            vd(int_ptr_union_ty),    // 2: union { u: usize, p: *mut u8 }
+            vd(usize_ty),            // 3: const 1
+            vd(mut_u8_ty),           // 4: result ptr
+        ];
+        let mut ops = vec![
+            mk_op(
+                Some(3),
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            ),
+            // NonNull::dangling() (`1 as *mut u8`): small const < 4096 must NOT trigger.
+            mk_op(
+                Some(4),
+                OpKind::Cast {
+                    kind: CastKind::PointerWithExposedProvenance,
+                    v: ValueId(3),
+                    from: usize_ty,
+                    to: mut_u8_ty,
+                },
+            ),
+            // MaybeUninit<*mut u8> union read has only ZST `()` sibling, must NOT trigger.
+            mk_op(
+                Some(4),
+                OpKind::Field {
+                    base: ValueId(1),
+                    variant: None,
+                    field: 1,
+                },
+            ),
+        ];
+        match scenario {
+            Scenario::DanglingAndMaybeUninitOnly => {}
+            Scenario::DynamicExposedProvenance => {
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PointerWithExposedProvenance,
+                        v: ValueId(0),
+                        from: usize_ty,
+                        to: mut_u8_ty,
+                    },
+                ));
+            }
+            Scenario::LargeConstExposedProvenance => {
+                values.push(vd(usize_ty)); // 5: const 8192
+                ops.push(mk_op(
+                    Some(5),
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8192,
+                        bytes: 4,
+                    }),
+                ));
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PointerWithExposedProvenance,
+                        v: ValueId(5),
+                        from: usize_ty,
+                        to: mut_u8_ty,
+                    },
+                ));
+            }
+            Scenario::IntToPtrTransmute => {
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: ValueId(0),
+                        from: usize_ty,
+                        to: mut_u8_ty,
+                    },
+                ));
+            }
+            Scenario::IntPtrUnionRead => {
+                ops.push(mk_op(
+                    Some(4),
+                    OpKind::Field {
+                        base: ValueId(2),
+                        variant: None,
+                        field: 1,
+                    },
+                ));
+            }
+            Scenario::FallbackFn => {
+                ops.push(mk_op(
+                    None,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 99,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: sym_fallback,
+                        },
+                        args: Vec::new(),
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                ));
+            }
+        }
+
+        let root_fn = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![usize_ty, maybe_uninit_ptr_ty, int_ptr_union_ty],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: ops,
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        table.insert(
+            JsName::new("root".to_owned()),
+            make_item(
+                "root",
+                "user::root",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns),
+                BodySemantic::Ordinary,
+            ),
+        );
+        funcs.insert(JsName::new("root".to_owned()), Ok(root_fn));
+        if matches!(scenario, Scenario::FallbackFn) {
+            table.insert(
+                JsName::new("opaque$fallback".to_owned()),
+                make_item(
+                    "opaque$fallback",
+                    "opaque::fallback",
+                    ItemKind::Fn,
+                    false,
+                    AllocatorProvider::Default,
+                    None,
+                    BodySemantic::Ordinary,
+                ),
+            );
+        }
+
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        analyze_reachable_with_str_prov_ex(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            false,
+            false,
+        )
+        .has_int_to_ptr
+    };
+
+    assert!(
+        !run(Scenario::DanglingAndMaybeUninitOnly),
+        "NonNull::dangling (<4096) and MaybeUninit<*mut u8> must keep has_int_to_ptr = false"
+    );
+    for bad in [
+        Scenario::DynamicExposedProvenance,
+        Scenario::LargeConstExposedProvenance,
+        Scenario::IntToPtrTransmute,
+        Scenario::IntPtrUnionRead,
+        Scenario::FallbackFn,
+    ] {
+        assert!(
+            run(bad),
+            "scenario {bad:?} MUST conservatively set has_int_to_ptr = true"
+        );
+    }
 }

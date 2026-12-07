@@ -157,8 +157,13 @@ impl VecLenTracker {
         let table = ctx.table;
         let (cell_borrows, cell_len_mutated) = Self::scan_vec_cells(doms, ctx);
         let val_vec_root = Self::scan_vec_root_keys(doms, func, table, &cell_borrows);
-        let root_len_mutated =
-            Self::collect_mutated_vec_roots(func, table, &cell_len_mutated, &val_vec_root);
+        let root_len_mutated = Self::collect_mutated_vec_roots(
+            func,
+            table,
+            ctx.interns,
+            &cell_len_mutated,
+            &val_vec_root,
+        );
 
         // Map `ParamSliceEqLen` equivalence: canon slice param `pb` -> canon slice param `pa`.
         let mut param_eq_slice_len: BTreeMap<ValueId, ValueId> = BTreeMap::new();
@@ -325,8 +330,15 @@ impl VecLenTracker {
         }
         for &b in &doms.rpo {
             for &param in &func.blocks[b].params {
-                if b.0 != 0 && is_global_vec_ty(table, func.values[param].ty) {
-                    val_vec_root.insert(param, VecRootKey::Value(param));
+                if b.0 != 0 {
+                    let pty = func.values[param].ty;
+                    if is_global_vec_ty(table, pty)
+                        || table
+                            .pointee(pty)
+                            .is_some_and(|pt| is_global_vec_ty(table, pt))
+                    {
+                        val_vec_root.insert(param, VecRootKey::Value(param));
+                    }
                 }
             }
             for op in func.blocks[b].all_ops() {
@@ -375,6 +387,7 @@ impl VecLenTracker {
     fn collect_mutated_vec_roots(
         func: &Func,
         table: &TypeTable,
+        interns: Option<&crate::jir::interns::Interns>,
         cell_len_mutated: &BTreeSet<CellId>,
         val_vec_root: &BTreeMap<ValueId, VecRootKey>,
     ) -> BTreeSet<VecRootKey> {
@@ -383,6 +396,8 @@ impl VecLenTracker {
             .copied()
             .map(VecRootKey::Cell)
             .collect();
+        let mut edge_transfers: Vec<(VecRootKey, VecRootKey)> = Vec::new();
+        let mut cell_transfers: Vec<(VecRootKey, CellId)> = Vec::new();
         for block in &func.blocks {
             for op in block.all_ops() {
                 match &op.kind {
@@ -417,6 +432,45 @@ impl VecLenTracker {
                             }
                         }
                     }
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::CellStore { cell, v } => {
+                        if let Some(&rk) = val_vec_root.get(v) {
+                            cell_transfers.push((rk, *cell));
+                        }
+                    }
+                    OpKind::Field { base, field, .. }
+                        if interns.is_some_and(|i| {
+                            is_vec_len_field(table, i, func.values[*base].ty, *field)
+                        }) => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(v),
+                        path,
+                        mutable,
+                    } => {
+                        let safe = matches!(path.as_slice(), [] | [Proj::Deref])
+                            || (!mutable
+                                && interns.is_some_and(|i| {
+                                    let bty = table
+                                        .pointee(func.values[*v].ty)
+                                        .unwrap_or(func.values[*v].ty);
+                                    matches!(
+                                        path.as_slice(),
+                                        [Proj::Field { field, .. }]
+                                            | [Proj::Deref, Proj::Field { field, .. }]
+                                            if is_vec_len_field(table, i, bty, *field)
+                                    )
+                                }));
+                        if !safe {
+                            if let Some(&rk) = val_vec_root.get(v) {
+                                root_len_mutated.insert(rk);
+                            }
+                        }
+                    }
                     OpKind::SetField { base, .. } => {
                         if let Some(&rk) = val_vec_root.get(base) {
                             root_len_mutated.insert(rk);
@@ -437,11 +491,64 @@ impl VecLenTracker {
                             }
                         }
                     },
-                    _ => {}
+                    _ => {
+                        op.kind.for_each_use(|u| {
+                            if let Some(&rk) = val_vec_root.get(&u) {
+                                if !is_immut_ref_ty(table, func.values[u].ty) {
+                                    root_len_mutated.insert(rk);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            for (target, args) in block.term.edges() {
+                for (&arg, &param) in args.iter().zip(&func.blocks[target].params) {
+                    if let Some(&arg_rk) = val_vec_root.get(&arg) {
+                        if !is_immut_ref_ty(table, func.values[arg].ty) {
+                            if let Some(&param_rk) = val_vec_root.get(&param) {
+                                edge_transfers.push((arg_rk, param_rk));
+                            } else {
+                                root_len_mutated.insert(arg_rk);
+                            }
+                        }
+                    }
                 }
             }
         }
+        // Propagate length mutation across block-param edge transfers and cell stores (a `NativeVec`
+        // SSA value shares object identity with any `Cell` or block param it flows into).
+        loop {
+            let mut changed = false;
+            for &(from_rk, to_rk) in &edge_transfers {
+                if root_len_mutated.contains(&to_rk) && root_len_mutated.insert(from_rk) {
+                    changed = true;
+                }
+                if root_len_mutated.contains(&from_rk) && root_len_mutated.insert(to_rk) {
+                    changed = true;
+                }
+            }
+            for &(val_rk, cell) in &cell_transfers {
+                let cell_rk = VecRootKey::Cell(cell);
+                if root_len_mutated.contains(&cell_rk) && root_len_mutated.insert(val_rk) {
+                    changed = true;
+                }
+                if root_len_mutated.contains(&val_rk) && root_len_mutated.insert(cell_rk) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         root_len_mutated
+    }
+
+    fn is_mutated_vec_root(&self, v: ValueId, cv: ValueId) -> bool {
+        self.val_vec_root
+            .get(&v)
+            .or_else(|| self.val_vec_root.get(&cv))
+            .is_some_and(|rk| self.root_len_mutated.contains(rk))
     }
 
     fn len_origin(&self, v: ValueId, cv: ValueId) -> Option<LenOrigin> {
@@ -487,12 +594,14 @@ impl VecLenTracker {
         result: ValueId,
     ) -> Option<ValueId> {
         let cv = canon[vec_val];
-        match self.len_origin(vec_val, cv) {
-            Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
-            Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
-                self.vec_len.insert(result, origin);
+        if !self.is_mutated_vec_root(vec_val, cv) {
+            match self.len_origin(vec_val, cv) {
+                Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
+                Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
+                    self.vec_len.insert(result, origin);
+                }
+                None => {}
             }
-            None => {}
         }
         if let Some(&rk) = self
             .val_vec_root
@@ -665,6 +774,9 @@ impl Analysis {
                         tracker.store_to_cell(*cell, *v, cv);
                     }
                     OpKind::Call { semantic, .. } if !is_vec_len_preserving_call(semantic) => {
+                        tracker.block_root_len.clear();
+                    }
+                    OpKind::Intrinsic { .. } => {
                         tracker.block_root_len.clear();
                     }
                     OpKind::SetField { .. } | OpKind::StoreThrough { .. }
@@ -861,15 +973,18 @@ impl Analysis {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
+        let result_mutated = tracker.is_mutated_vec_root(result, result);
         match semantic {
             CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed)
-                if !args.is_empty() =>
+                if !args.is_empty() && !result_mutated =>
             {
                 tracker
                     .vec_len
                     .insert(result, LenOrigin::Dynamic(self.canon(args[0])));
             }
-            CallSemantic::Standard(StandardOperation::VecFromElem) if args.len() >= 2 => {
+            CallSemantic::Standard(StandardOperation::VecFromElem)
+                if args.len() >= 2 && !result_mutated =>
+            {
                 tracker
                     .vec_len
                     .insert(result, LenOrigin::Dynamic(self.canon(args[1])));
@@ -879,10 +994,12 @@ impl Analysis {
                 | StandardOperation::NativeVecNew
                 | StandardOperation::VecWithCapacity
                 | StandardOperation::NativeVecWithCapacity,
-            ) => {
+            ) if !result_mutated => {
                 tracker.vec_len.insert(result, LenOrigin::Const(0));
             }
-            CallSemantic::Standard(StandardOperation::NativeVecFromArray) if !args.is_empty() => {
+            CallSemantic::Standard(StandardOperation::NativeVecFromArray)
+                if !args.is_empty() && !result_mutated =>
+            {
                 let aty = table.peeled(func.values[args[0]].ty);
                 if let Some(TypeKind::Array { length, .. }) = table.get(aty).map(|d| &d.kind) {
                     tracker
@@ -890,19 +1007,28 @@ impl Analysis {
                         .insert(result, LenOrigin::Const(u128::from(*length)));
                 }
             }
-            CallSemantic::Standard(StandardOperation::VecClone) if !args.is_empty() => {
+            CallSemantic::Standard(StandardOperation::VecClone)
+                if !args.is_empty() && !result_mutated =>
+            {
                 let a0 = args[0];
-                if let Some(&origin) = tracker.vec_len.get(&a0) {
-                    tracker.vec_len.insert(result, origin);
-                } else if let Some(&VecRootKey::Cell(c)) = tracker.val_vec_root.get(&a0) {
-                    if !tracker.cell_len_mutated.contains(&c) {
-                        tracker.load_from_cell(c, result);
-                    } else if let Some(&rl) = tracker.block_root_len.get(&VecRootKey::Cell(c)) {
+                let ca0 = self.canon(a0);
+                if !tracker.is_mutated_vec_root(a0, ca0) {
+                    if let Some(origin) = tracker.len_origin(a0, ca0) {
+                        tracker.vec_len.insert(result, origin);
+                    } else if let Some(&VecRootKey::Cell(c)) = tracker.val_vec_root.get(&a0) {
+                        if !tracker.cell_len_mutated.contains(&c) {
+                            tracker.load_from_cell(c, result);
+                        }
+                    }
+                } else if let Some(&rk) = tracker.val_vec_root.get(&a0) {
+                    if let Some(&rl) = tracker.block_root_len.get(&rk) {
                         tracker.vec_len.insert(result, LenOrigin::Dynamic(rl));
                     }
                 }
             }
-            CallSemantic::Standard(StandardOperation::SliceToVec) if !args.is_empty() => {
+            CallSemantic::Standard(StandardOperation::SliceToVec)
+                if !args.is_empty() && !result_mutated =>
+            {
                 if let Ok(sl) = self.peel_slice_source(func, table, interns, args[0], None) {
                     tracker.vec_len.insert(result, LenOrigin::Dynamic(sl));
                 }
@@ -920,7 +1046,9 @@ impl Analysis {
             ) if !args.is_empty() => {
                 let a0 = args[0];
                 let ca0 = self.canon(a0);
-                tracker.propagate_val(a0, ca0, result);
+                if !tracker.is_mutated_vec_root(a0, ca0) {
+                    tracker.propagate_val(a0, ca0, result);
+                }
                 if let Some(&rk) = tracker.val_vec_root.get(&a0) {
                     tracker.val_vec_root.insert(result, rk);
                     if let VecRootKey::Cell(c) = rk {
@@ -943,7 +1071,7 @@ impl Analysis {
                     }
                 }
             }
-            CallSemantic::Ordinary => {
+            CallSemantic::Ordinary if !result_mutated => {
                 if let RCallee::Direct { item, .. } = callee {
                     if let Some(ret_len) =
                         ctx.arena_facts.and_then(|af| af.return_vec_len.get(item))

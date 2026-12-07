@@ -1143,21 +1143,25 @@ impl JsCx<'_> {
                 setup.push(bb);
                 let (bl, l) = self.temp(jsast::member(b.clone(), "length"));
                 setup.push(bl);
-                setup.push(jsast::expr_stmt(jsast::method_call(
-                    b.clone(),
-                    "push",
-                    vec![val.clone()],
-                )));
-                setup.push(jsast::assign_stmt(
-                    jsast::AssignTarget::member(v, "len"),
-                    jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
-                ));
                 if tracked {
+                    // `nv_box_track_slot(b, l, val)` writes `b[l] = val` (appending at `b.length`
+                    // with zero holes, preserving `PACKED_ELEMENTS` and `b.length === l + 1`) and
+                    // registers `_boxes`, avoiding a redundant `b.push(val)` double-write.
                     setup.push(jsast::expr_stmt(call_rt(
                         ShimHelper::NvBoxTrackSlot,
                         vec![b.clone(), l.clone(), val.clone()],
                     )));
+                } else {
+                    setup.push(jsast::expr_stmt(jsast::method_call(
+                        b.clone(),
+                        "push",
+                        vec![val.clone()],
+                    )));
                 }
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v, "len"),
+                    jsast::binary(jsast::BinOp::Add, l.clone(), jsast::num(1)),
+                ));
                 if !is_mut {
                     return Ok(Some(Lowered::Done(setup)));
                 }
@@ -1702,6 +1706,157 @@ mod v6_2d_tests {
         assert!(
             indirect.is_none(),
             "indirect Vec<Struct> must decline resize bulk fill"
+        );
+    }
+
+    #[test]
+    fn packed_tracked_native_vec_push_avoids_double_write() {
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(1);
+        let elem_ty = TypeId(2);
+        let vec_ty = TypeId(3);
+        let mut_vec_ty = TypeId(4);
+
+        let base_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            unsized_tail: None,
+            peeled: id,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let elem_def = DefinitionId {
+            crate_id: 0,
+            local_hash: 77,
+        };
+        let table: &mut TypeTable = &mut interns.types;
+        table.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(unit_ty),
+        });
+        let mut elem_js = base_js(elem_ty);
+        elem_js.is_indirect = true;
+        elem_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: elem_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: elem_def,
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: elem_js,
+        });
+        let mut vec_js = base_js(vec_ty);
+        vec_js.is_indirect = true;
+        table.insert(TypeDescriptor {
+            id: vec_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                args: vec![elem_ty],
+                kind: AdtKind::Struct {
+                    name: rcgjs_object::jir::StrId(0),
+                    fields: Vec::new(),
+                },
+                meta: rcgjs_object::jir::types::AdtMeta {
+                    candidate: RepresentationCandidate::Vec,
+                    allocator: AllocatorIdentity::Global,
+                    ..Default::default()
+                },
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js: vec_js,
+        });
+        let mut ref_js = base_js(mut_vec_ty);
+        ref_js.pointer_form = Some(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: mut_vec_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vec_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: ref_js,
+        });
+
+        let sig = Signature {
+            arguments: vec![mut_vec_ty, elem_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 42,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let entry = b.block();
+        let v_arg = b.param(mut_vec_ty, OriginId(0));
+        let x_arg = b.param(elem_ty, OriginId(0));
+        b.terminate(entry, RTerm::Return(None));
+        let func = b.finish();
+        let mut plan = crate::lower::plan::Plan::default();
+        plan.names.insert(v_arg, "v".to_owned());
+        plan.names.insert(x_arg, "x".to_owned());
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_push_tracked"), None);
+        let mut heap = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        heap.packed_arr_vec_types.insert(vec_ty);
+        heap.boxed_defs.insert(elem_def);
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap),
+                ..ProgramPlans::default()
+            },
+        );
+        let dummy_op = Op {
+            result: None,
+            origin: OriginId(0),
+            kind: OpKind::Copy(v_arg),
+        };
+        let lowered = cx
+            .lower_native_vec_call(&dummy_op, StandardOperation::NativeVecPush, &[v_arg, x_arg])
+            .expect("push lowering")
+            .expect("must lower NativeVecPush");
+        let Lowered::Done(stmts) = lowered else {
+            panic!("expected Lowered::Done");
+        };
+        let printed = jsast::program_to_string(&stmts);
+        assert!(
+            printed.contains("__rt.nv_box_track_slot(") && !printed.contains(".push("),
+            "tracked packed NativeVec::push must write once via nv_box_track_slot without .push():\n{printed}"
         );
     }
 }

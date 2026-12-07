@@ -48,8 +48,42 @@ pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+thread_local! {
+    static ACTIVE_READONLY_CALLEES: RefCell<Option<Arc<BTreeSet<JsName>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Scoped RAII guard binding the active thread's read-only callee set across the
+/// `function::finish -> post_opt -> loop_opt::hoist` boundary so early returns or panics always
+/// restore the previous slot.
+pub(super) struct ReadonlyCalleesGuard {
+    prev: Option<Arc<BTreeSet<JsName>>>,
+}
+
+impl ReadonlyCalleesGuard {
+    pub(super) fn enter(callees: Option<Arc<BTreeSet<JsName>>>) -> Self {
+        let prev = ACTIVE_READONLY_CALLEES.with(|slot| slot.replace(callees));
+        Self { prev }
+    }
+}
+
+impl Drop for ReadonlyCalleesGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_READONLY_CALLEES.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Returns the active thread's read-only callee set, if bound by [`ReadonlyCalleesGuard`].
+pub(super) fn active_readonly_callees() -> Option<Arc<BTreeSet<JsName>>> {
+    ACTIVE_READONLY_CALLEES.with(|slot| slot.borrow().clone())
+}
 
 /// The ten link-time JS-AST / representation optimization groups toggleable via
 /// `JSC_DISABLE_PASSES` (comma/whitespace-separated).
@@ -531,6 +565,8 @@ pub struct ProgramPlans<'a> {
     pub hoists_bigints: bool,
     pub byte_views: crate::analysis::byte_views::ByteViewPlan,
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
+    pub has_int_to_ptr: bool,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
@@ -563,6 +599,8 @@ impl Default for ProgramPlans<'_> {
             hoists_bigints: false,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
+            windowed_chunk_slice_params: None,
+            has_int_to_ptr: true,
             soa: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
@@ -609,6 +647,12 @@ pub struct LowerEnv<'a> {
     pub byte_views: crate::analysis::byte_views::ByteViewPlan,
     /// Whole-program Tier A typed-heap and `_boxes` tracking plan (`analysis::heap`).
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
+    /// parameters proven safe to receive windowed `{ $b, $o, $l, $w: N }` records directly.
+    pub windowed_chunk_slice_params: Option<&'a BTreeMap<JsName, u64>>,
+    /// Whether any reachable code can forge a pointer from an integer (`>= 4096`), requiring
+    /// `NativeStrFromVec` to resolve numeric raw pointers via `__rt.resolve_addr`.
+    pub has_int_to_ptr: bool,
     /// Whole-program Structure-of-Arrays (SoA) plan for non-escaping `Vec<FlatStruct, Global>`.
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
@@ -1207,6 +1251,21 @@ impl<'a> LowerEnv<'a> {
     pub fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
         self.heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
+    }
+
+    /// Returns the bitmask of parameters of `callee` proven safe to receive windowed chunk slices
+    /// (`{ $b, $o, $l, $w: N }`), or `0` when absent.
+    pub fn windowed_chunk_slice_param_mask(&self, callee: &str) -> u64 {
+        self.windowed_chunk_slice_params
+            .and_then(|map| map.get(callee))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether any reachable code can forge a numeric pointer `>= 4096`, requiring
+    /// `NativeStrFromVec` to emit `__rt.resolve_addr`.
+    pub fn has_int_to_ptr(&self) -> bool {
+        self.has_int_to_ptr
     }
 
     /// Whether this lowering hoists BigInt constants.
@@ -2284,6 +2343,8 @@ impl<'a> JsCx<'a> {
                 hoists_bigints: plans.hoists_bigints,
                 byte_views: plans.byte_views,
                 heap: plans.heap,
+                windowed_chunk_slice_params: plans.windowed_chunk_slice_params,
+                has_int_to_ptr: plans.has_int_to_ptr,
                 soa: plans.soa,
                 nested_clone,
                 ascii: plans.ascii,

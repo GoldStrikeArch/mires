@@ -4603,3 +4603,518 @@ fn translation_validation_inlining_preserves_semantics() {
     )
     .expect("inlining must preserve observable JIR-R semantics");
 }
+
+#[test]
+fn speed_sole_caller_scalar_array_leaf_inlines_into_large_caller_and_stays_bounded() {
+    use crate::jir::types::{AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntWidth};
+
+    const U64: TypeId = TypeId(20);
+    const ARR_U64_16: TypeId = TypeId(21);
+    const PAIR_STRUCT: TypeId = TypeId(22);
+
+    let add_types = |prog: &mut Prog| {
+        let base_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let mut u64_js = base_js(U64);
+        u64_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W64,
+        });
+        prog.interns.intern_type(TypeDescriptor {
+            id: U64,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: u64_js,
+        });
+        let mut arr_js = base_js(ARR_U64_16);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        prog.interns.intern_type(TypeDescriptor {
+            id: ARR_U64_16,
+            name: None,
+            kind: TypeKind::Array {
+                element: U64,
+                length: 16,
+            },
+            layout: LayoutFacts::sized(128, std::num::NonZeroU64::new(8).unwrap()),
+            js: arr_js,
+        });
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(prog.strid("a")),
+                ty: U64,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(prog.strid("b")),
+                ty: U64,
+                offset: 8,
+            },
+        ];
+        let mut pair_js = base_js(PAIR_STRUCT);
+        pair_js.is_indirect = true;
+        pair_js.needs_clone = true;
+        pair_js.fields = pair_fields.clone();
+        let pair_name = prog.strid("Pair64");
+        prog.interns.intern_type(TypeDescriptor {
+            id: PAIR_STRUCT,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 22,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: pair_name,
+                    fields: pair_fields,
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: pair_js,
+        });
+    };
+
+    // Builds a non-trivial leaf (> 8 ops so NOT `speed_tiny_exempt`) returning `ret_ty`.
+    let build_leaf = |ret_ty: TypeId, id: u64| -> Func {
+        let mut b = FuncBuilder::new(
+            item(id),
+            Signature {
+                arguments: vec![U64],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U64, O);
+        let mut cur = x;
+        let mut elems = Vec::new();
+        let n_elems = if ret_ty == ARR_U64_16 {
+            16
+        } else if ret_ty == PAIR_STRUCT {
+            2
+        } else {
+            10
+        };
+        for i in 0..n_elems {
+            let k = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: (i as u128) + 1,
+                    bytes: 8,
+                }),
+                U64,
+                O,
+            );
+            cur = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: k,
+                    ty: U64,
+                },
+                U64,
+                O,
+            );
+            elems.push(cur);
+        }
+        let ret = if ret_ty == ARR_U64_16 || ret_ty == PAIR_STRUCT {
+            b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: ret_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: elems,
+                },
+                ret_ty,
+                O,
+            )
+        } else {
+            cur
+        };
+        b.terminate(e, RTerm::Return(Some(ret)));
+        b.finish()
+    };
+
+    let run_case = |ret_ty: TypeId,
+                    caller_bytes: u64,
+                    callee_bytes: u64,
+                    sole: bool,
+                    call_sites: usize,
+                    profile: crate::opts::Profile|
+     -> (InlineStats, Prog, Func, Func, StrId) {
+        let mut prog = Prog::new();
+        add_types(&mut prog);
+        let leaf_str = prog.strid("load_words");
+        let leaf = build_leaf(ret_ty, 100);
+        prog.add("load_words", leaf.clone());
+
+        let mut cb = FuncBuilder::new(
+            item(101),
+            Signature {
+                arguments: vec![U64],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = cb.param(U64, O);
+        let mut last = None;
+        for _ in 0..call_sites {
+            let r = cb.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(100),
+                        link_name: leaf_str,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                ret_ty,
+                O,
+            );
+            last = Some(r);
+        }
+        cb.terminate(e, RTerm::Return(last));
+        let caller_before = cb.finish();
+        prog.add("compress", caller_before.clone());
+
+        let caller_name = JsName::new("compress".to_owned());
+        let leaf_name = JsName::new("load_words".to_owned());
+        let sizes = BTreeMap::from([
+            (caller_name.clone(), caller_bytes),
+            (leaf_name, callee_bytes),
+        ]);
+        let stats = {
+            let interns = &prog.interns;
+            let funcs = &mut prog.funcs;
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|name| (name.clone(), interns)).collect();
+            let graph = callgraph::build(funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        metadata_dummy_refs(funcs[name].as_ref().unwrap(), interns),
+                    )
+                })
+                .collect();
+            run_with_config(
+                funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &ItemIndex::new(),
+                    measure: &|name, func, meta| {
+                        if name != &caller_name {
+                            return Some((sizes[name], BTreeSet::new()));
+                        }
+                        let (_, refs) = measurement(func, meta);
+                        let rem = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                            .count();
+                        let inlined = (call_sites - rem) as u64;
+                        Some((caller_bytes + inlined * (callee_bytes + 40), refs))
+                    },
+                    sole_referrer: &move |_, _| sole,
+                    zombie_free: &|_| true,
+                    program_bytes: 200_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(profile),
+                    call_retargets: None,
+                    fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
+                },
+            )
+        };
+        (stats, prog, caller_before, leaf, leaf_str)
+    };
+
+    // 1. Sole-caller 587-byte leaf returning `[u64; 16]` inlines into a 60 KB caller under ReleaseSpeed.
+    let (stats, prog, caller_before, leaf, leaf_str) = run_case(
+        ARR_U64_16,
+        60_000,
+        587,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(
+        stats.applied, 1,
+        "sole-caller [u64; 16] leaf must inline into 60 KB caller"
+    );
+    assert_eq!(prog.calls_in("compress"), 0);
+
+    // Semantic equivalence check via `rcgjs_interp`.
+    let before_callees = BTreeMap::from([(leaf_str, &leaf)]);
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = [0u64, 42, u64::MAX - 5]
+        .into_iter()
+        .map(|v| -> rcgjs_interp::InputCase {
+            Box::new(move |_| {
+                vec![rcgjs_interp::Value::from_int(
+                    u128::from(v),
+                    rcgjs_interp::IntWidth::W64,
+                    false,
+                )]
+            })
+        })
+        .collect();
+    rcgjs_interp::compare_funcs_resolved(
+        &caller_before,
+        prog.func("compress"),
+        &prog.interns.types,
+        &prog.interns,
+        &hooks,
+        rcgjs_interp::CalleeResolution::WithMaps {
+            before: Some(&before_callees),
+            after: None,
+            trace: rcgjs_interp::ResolvedCallTrace::Ignore,
+        },
+        &cases,
+    )
+    .expect("inlining [u64; 16] leaf preserves exact semantics");
+
+    // 2. Small scalar struct return also inlines into a 60 KB caller under ReleaseSpeed.
+    let (stats_struct, prog_struct, ..) = run_case(
+        PAIR_STRUCT,
+        60_000,
+        600,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_struct.applied, 1);
+    assert_eq!(prog_struct.calls_in("compress"), 0);
+
+    // 3. Non-sole-caller stays bounded.
+    let (stats_shared, prog_shared, ..) = run_case(
+        ARR_U64_16,
+        60_000,
+        587,
+        false,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_shared.applied, 0);
+    assert_eq!(prog_shared.calls_in("compress"), 1);
+
+    // 4. Multi-site sole caller (`call_count == 2`) stays bounded.
+    let (stats_multi, prog_multi, ..) = run_case(
+        ARR_U64_16,
+        60_000,
+        587,
+        true,
+        2,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_multi.applied, 0);
+    assert_eq!(prog_multi.calls_in("compress"), 2);
+
+    // 5. Huge callee (`> 1024` B) stays bounded.
+    let (stats_huge_callee, prog_huge_callee, ..) = run_case(
+        ARR_U64_16,
+        60_000,
+        1_500,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_huge_callee.applied, 0);
+    assert_eq!(prog_huge_callee.calls_in("compress"), 1);
+
+    // 6. Pathological caller (`> 128 KiB`) stays bounded.
+    let (stats_huge_caller, prog_huge_caller, ..) = run_case(
+        ARR_U64_16,
+        140_000,
+        587,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_huge_caller.applied, 0);
+    assert_eq!(prog_huge_caller.calls_in("compress"), 1);
+
+    // 7. Plain scalar return (not indirect aggregate) stays bounded above `SPEED_SMALL_SOLE_CALLER_CAP`.
+    let (stats_scalar, prog_scalar, ..) = run_case(
+        U64,
+        60_000,
+        587,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSpeed,
+    );
+    assert_eq!(stats_scalar.applied, 0);
+    assert_eq!(prog_scalar.calls_in("compress"), 1);
+
+    // 8. `ReleaseSize` (`SizeFirst`) remains strictly conservative.
+    let (stats_size, prog_size, ..) = run_case(
+        ARR_U64_16,
+        60_000,
+        587,
+        true,
+        1,
+        crate::opts::Profile::ReleaseSize,
+    );
+    assert_eq!(stats_size.applied, 0);
+    assert_eq!(prog_size.calls_in("compress"), 1);
+}
+
+#[test]
+fn speed_loop_leaf_helper_within_loop_footprint_inlines_cleanly() {
+    let mut prog = Prog::new();
+    let helper_str = prog.strid("read_unaligned_leaf");
+
+    // 10-op leaf helper (e.g. an 8-byte unaligned read once range folds its dead checks).
+    let mut hb = FuncBuilder::new(item(200), sig(1));
+    let x = hb.param(I32, O);
+    let mut acc = x;
+    for i in 1..=5u128 {
+        let c = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: i, bytes: 4 }),
+            I32,
+            O,
+        );
+        acc = hb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::BitOr,
+                l: acc,
+                r: c,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+    }
+    hb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+    prog.add("read_unaligned_leaf", hb.finish());
+
+    // Caller with a loop calling `read_unaligned_leaf`.
+    let mut fb = FuncBuilder::new(item(201), sig(1));
+    let p = fb.param(I32, O);
+    let hdr = fb.block();
+    let exit = fb.block();
+    let hp = fb.block_param(hdr, I32, O);
+    fb.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Goto(BlockTarget::new(hdr, vec![p])),
+    );
+    let v = fb.op(
+        hdr,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(200),
+                link_name: helper_str,
+            },
+            args: vec![hp],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        I32,
+        O,
+    );
+    fb.terminate(
+        hdr,
+        RTerm::Switch {
+            scrut: v,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::new(0, BlockTarget::new(exit, vec![v]))],
+            default: BlockTarget::new(hdr, vec![v]),
+        },
+    );
+    let ep = fb.block_param(exit, I32, O);
+    fb.terminate(exit, RTerm::Return(Some(ep)));
+    prog.add("loop_caller", fb.finish());
+
+    let caller_name = JsName::new("loop_caller".to_owned());
+    let helper_name = JsName::new("read_unaligned_leaf".to_owned());
+    let sizes = BTreeMap::from([(caller_name.clone(), 12_000), (helper_name, 420)]);
+    let stats = {
+        let interns = &prog.interns;
+        let funcs = &mut prog.funcs;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            funcs.keys().map(|name| (name.clone(), interns)).collect();
+        let graph = callgraph::build(funcs, &interns_map);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    metadata_dummy_refs(funcs[name].as_ref().unwrap(), interns),
+                )
+            })
+            .collect();
+        run_with_config(
+            funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, meta| {
+                    if name != &caller_name {
+                        return Some((sizes[name], BTreeSet::new()));
+                    }
+                    let (_, refs) = measurement(func, meta);
+                    let rem = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.all_ops())
+                        .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                        .count();
+                    let inlined = 1u64.saturating_sub(rem as u64);
+                    Some((12_000 + inlined * 450, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 100_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
+            },
+        )
+    };
+    assert_eq!(
+        stats.applied, 1,
+        "in-loop leaf helper within SPEED_LOOP_CALLEE_FOOTPRINT must inline"
+    );
+    assert_eq!(prog.calls_in("loop_caller"), 0);
+}

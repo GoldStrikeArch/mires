@@ -10,8 +10,8 @@ use mires_jsast::jsast::{
 
 use super::super::ast_util::{
     any_local_expr_in_stmts, any_local_stmt, collect_written_idents_stmts, count_ident_reads_expr,
-    count_ident_reads_stmts, expr_has_side_effect, expr_mentions_ident, rt_shim_call,
-    rt_shim_member, scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts,
+    count_ident_reads_stmts, expr_has_side_effect, expr_mentions_ident, has_unlabeled_switch_break,
+    rt_shim_call, rt_shim_member, scan_local_rw_usage, subst_ident_stmts, tally_ident_reads_stmts,
     visit_local_blocks_mut, visit_local_writes_stmts, LocalWrite,
 };
 use super::fold::{fold_stmt_list, SimpleLit};
@@ -124,6 +124,7 @@ pub(super) fn fold_constants_and_switches(
     for _ in 0..3 {
         let mut changed = strip_redundant_read_array_slices(body, local_names);
         changed |= fold_stmt_list(body, local_names);
+        changed |= strip_dead_else_in_stmts(body);
         if !uninit_locals.is_empty() {
             let rw = scan_local_rw_usage(body, Some(uninit_locals));
             if !rw.has_raw {
@@ -142,6 +143,155 @@ pub(super) fn fold_constants_and_switches(
             break;
         }
     }
+}
+
+// =============================================================================================
+// Unwrapping redundant `else` blocks after unconditionally terminating `then` bodies
+// =============================================================================================
+
+/// Whether `stmt` (outside nested functions/arrows) contains `break <label>;` or verbatim `Raw`
+/// code that could target `<label>`.
+fn stmt_may_break_to_label(stmt: &Stmt, label: &str) -> bool {
+    match stmt {
+        Stmt::Break(Some(target)) => target == label,
+        Stmt::Raw(_) => true,
+        Stmt::FunctionDecl { .. } => false,
+        Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => {
+            b.iter().any(|s| stmt_may_break_to_label(s, label))
+        }
+        Stmt::If(_, then_b, else_b) => {
+            then_b.iter().any(|s| stmt_may_break_to_label(s, label))
+                || else_b
+                    .as_ref()
+                    .is_some_and(|eb| eb.iter().any(|s| stmt_may_break_to_label(s, label)))
+        }
+        Stmt::Switch(_, cases) => cases
+            .iter()
+            .any(|c| c.body().iter().any(|s| stmt_may_break_to_label(s, label))),
+        Stmt::Labeled(inner_lbl, inner) => {
+            if inner_lbl == label {
+                false
+            } else {
+                stmt_may_break_to_label(inner, label)
+            }
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            body.iter().any(|s| stmt_may_break_to_label(s, label))
+                || handler.iter().any(|s| stmt_may_break_to_label(s, label))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `stmt` unconditionally transfers control out of its enclosing block so normal
+/// completion after `stmt` is unreachable.
+fn stmt_unconditionally_terminates(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return(_) | Stmt::Throw(_) | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::Block(b) => stmts_unconditionally_terminate(b),
+        Stmt::If(_, then_b, Some(else_b)) => {
+            stmts_unconditionally_terminate(then_b) && stmts_unconditionally_terminate(else_b)
+        }
+        Stmt::Switch(_, cases) => {
+            let has_default = cases
+                .iter()
+                .any(|c| matches!(c, jsast::SwitchCase::Default { .. }));
+            let Some(last) = cases.last() else {
+                return false;
+            };
+            has_default
+                && stmts_unconditionally_terminate(last.body())
+                && cases.iter().all(|c| {
+                    !has_unlabeled_switch_break(c.body())
+                        && !any_local_stmt(c.body(), |s| matches!(s, Stmt::Raw(_)))
+                })
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            stmts_unconditionally_terminate(body) && stmts_unconditionally_terminate(handler)
+        }
+        Stmt::Labeled(lbl, inner) => {
+            stmt_unconditionally_terminates(inner) && !stmt_may_break_to_label(inner, lbl)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_unconditionally_terminate(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_unconditionally_terminates)
+}
+
+/// Whether `stmts` introduces any block-scoped binding (`let`, `const`, `function`) or verbatim
+/// `Raw` code at the top level of the block, which must NOT be hoisted into an enclosing scope.
+fn stmts_have_top_level_decl_or_raw(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::Let(..)
+                | Stmt::Lets(..)
+                | Stmt::Const(..)
+                | Stmt::FunctionDecl { .. }
+                | Stmt::Raw(_)
+        )
+    })
+}
+
+fn strip_dead_else_in_stmt_children(stmt: &mut Stmt) -> bool {
+    match stmt {
+        Stmt::FunctionDecl { .. } => false,
+        Stmt::Block(b) | Stmt::LoopForever(b) | Stmt::While(_, b) => strip_dead_else_in_stmts(b),
+        Stmt::If(_, then_b, else_b) => {
+            let mut changed = strip_dead_else_in_stmts(then_b);
+            if let Some(eb) = else_b {
+                changed |= strip_dead_else_in_stmts(eb);
+            }
+            changed
+        }
+        // Recurse only into child statement lists inside `inner`; NEVER unwrap an `If` that is
+        // the direct single body of a `Labeled` statement (would change `break label` scope).
+        Stmt::Labeled(_, inner) => strip_dead_else_in_stmt_children(inner),
+        Stmt::Switch(_, cases) => {
+            let mut changed = false;
+            for c in cases {
+                changed |= strip_dead_else_in_stmts(c.body_mut());
+            }
+            changed
+        }
+        Stmt::TryCatch { body, handler, .. } => {
+            let mut changed = strip_dead_else_in_stmts(body);
+            changed |= strip_dead_else_in_stmts(handler);
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Unwraps `if (cond) { <terminates> } else { else_stmts }` into
+/// `if (cond) { <terminates> } else_stmts...` whenever `then_body` unconditionally terminates and
+/// `else_stmts` introduces no top-level block-scoped declarations.
+fn strip_dead_else_in_stmts(stmts: &mut Vec<Stmt>) -> bool {
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < stmts.len() {
+        changed |= strip_dead_else_in_stmt_children(&mut stmts[i]);
+        let can_unwrap = match &stmts[i] {
+            Stmt::If(_, then_b, Some(else_b)) => {
+                stmts_unconditionally_terminate(then_b) && !stmts_have_top_level_decl_or_raw(else_b)
+            }
+            _ => false,
+        };
+        if can_unwrap {
+            let Stmt::If(_, _, else_opt) = &mut stmts[i] else {
+                unreachable!()
+            };
+            let else_stmts = else_opt.take().expect("checked Some");
+            if !else_stmts.is_empty() {
+                stmts.splice(i + 1..i + 1, else_stmts);
+            }
+            changed = true;
+        }
+        i += 1;
+    }
+    changed
 }
 
 // =============================================================================================
@@ -678,13 +828,24 @@ pub(super) fn cleanup_dead_local_assigns(body: &mut Vec<Stmt>, local_names: &Has
 /// (`PostOptMode::SizeFirst` and `SpeedFirst`), avoiding per-access TypedArray view allocations
 /// on full-buffer window slots without inflating inline probe costs.
 pub(super) fn elide_full_length_raw_array_subarray(body: &mut [Stmt]) {
+    fn is_pure_member_chain(mut expr: &Expr) -> bool {
+        for _ in 0..8 {
+            match expr {
+                Expr::Ident(_) => return true,
+                Expr::Member(obj, _) => expr = obj,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn is_pure_slot_atom(expr: &Expr) -> bool {
         matches!(expr, Expr::Ident(_) | Expr::Num(_))
             || matches!(
                 expr,
                 Expr::Member(obj, prop)
-                    if matches!(obj.as_ref(), Expr::Ident(_))
-                        && (prop == mires_jsast::ptr::BUF || prop == mires_jsast::ptr::OFF)
+                    if (prop == mires_jsast::ptr::BUF || prop == mires_jsast::ptr::OFF)
+                        && is_pure_member_chain(obj)
             )
     }
 

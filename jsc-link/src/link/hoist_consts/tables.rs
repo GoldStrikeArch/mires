@@ -1,15 +1,23 @@
 //! Read-only scalar lookup table, nested scalar array, and constant slice hoisting,
-//! plus TypedArray wrapping for read-only numeric tables when `opts.is_optimized()`.
+//! TypedArray wrapping, compact constant-table encoding (`hex_u8`, `hex_u8_tuples`,
+//! `hex_u64`, `av46_pairs`), and immutable small slice-backing pooling when `opts.is_optimized()`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use jsc_runtime::rt_helper::ShimHelper;
+
 use crate::item::{ItemKind, JsName, LinkItem};
+use crate::jir::Body;
 use crate::jsast::{
     self, walk_expr, walk_stmt, ArgOrElem, AssignTarget, Expr, Stmt, UnOp, Visit, VisitMut,
 };
+use crate::opts::{EcmaTarget, Opts};
 
 use super::exclusions::ProgramExclusions;
-use super::{par_chunks, LocalBindingState, LoweredEntry, LoweredEntryMut, LoweredRow};
+use super::{
+    build_synthesized_link_item_for, par_chunks, par_for_each_lowered_mut, LocalBindingState,
+    LoweredEntry, LoweredEntryMut, LoweredRow,
+};
 
 /// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
 /// names shadowed by local bindings inside the function so shadowed locals are never treated as
@@ -255,6 +263,26 @@ pub(super) fn collect_bound_idents(
     }
     visit_bound_idents(body, true, &mut |name| {
         out.insert(name.to_owned());
+    });
+    out
+}
+
+/// Collects the subset of `targets` that are lexically bound anywhere inside `stmt` (including
+/// function/arrow parameters, `let`/`const`, `catch` bindings, and nested functions).
+///
+/// Allocates nothing when no bound identifier hits `targets`.
+pub(super) fn collect_bound_idents_in_set(
+    stmt: &Stmt,
+    targets: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if targets.is_empty() {
+        return out;
+    }
+    visit_bound_idents(std::slice::from_ref(stmt), true, &mut |name| {
+        if targets.contains(name) {
+            out.insert(name.to_owned());
+        }
     });
     out
 }
@@ -1837,5 +1865,1106 @@ pub(super) fn upgrade_readonly_static_int_arrays(
         };
         item.decl = upgraded;
         item.refs = super::super::lane::refs_of(&item.decl, item_name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact Constant-Table Encoding (`hex_u8`, `hex_u8_tuples`, `hex_u64`, `av46_pairs`)
+// ---------------------------------------------------------------------------
+
+const COMPACT_HEX_U8_MIN_LEN: usize = 32;
+/// Minimum net compact byte savings required before rewriting `new Uint8Array([...])` (or a
+/// proven read-only `u8` slice backing array) to `__rt.hex_u8("...")`. Prevents rewriting
+/// single-digit `0`/`1` LUTs where `[0,1,...]` and `"0001..."` both cost 2 bytes/element.
+const COMPACT_HEX_U8_MIN_SAVINGS: usize = 16;
+const COMPACT_HEX_U8_TUPLES_MIN_LEN: usize = 16;
+const COMPACT_HEX_U8_TUPLES_MIN_K: usize = 2;
+const COMPACT_HEX_U8_TUPLES_MAX_K: usize = 8;
+const COMPACT_HEX_U64_MIN_LEN: usize = 12;
+const COMPACT_AV46_PAIRS_MIN_LEN: usize = 16;
+
+const SLICE_POOL_MAX_ELEMS: usize = 64;
+const SLICE_POOL_MIN_BINDINGS: usize = 16;
+
+const fn decimal_u64_len(mut v: u64) -> usize {
+    if v == 0 {
+        return 1;
+    }
+    let mut len = 0usize;
+    while v > 0 {
+        len += 1;
+        v /= 10;
+    }
+    len
+}
+
+const fn decimal_i64_len(v: i64) -> usize {
+    if v < 0 {
+        1 + decimal_u64_len(v.unsigned_abs())
+    } else {
+        decimal_u64_len(v as u64)
+    }
+}
+
+const fn decimal_u8_len(b: u8) -> usize {
+    if b < 10 {
+        1
+    } else if b < 100 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Encodes `bytes` into an even-length lowercase hexadecimal string matching `__rt.hex_u8` and
+/// `__rt.hex_u8_tuples` in `runtime/shim.js`.
+pub(super) fn encode_hex_u8(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Encodes `vals` into concatenated 16-char lowercase big-endian hexadecimal chunks matching
+/// `__rt.hex_u64` in `runtime/shim.js`.
+pub(super) fn encode_hex_u64(vals: &[u64]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(vals.len() * 16);
+    for &v in vals {
+        for shift in (0..16).rev() {
+            let nib = ((v >> (shift * 4)) & 0x0f) as usize;
+            out.push(HEX[nib] as char);
+        }
+    }
+    out
+}
+
+/// Maps a base-92 digit `0..=91` to the printable ASCII alphabet `0x21..=0x7E \ {'"', '\\'}`
+/// matching `__rt.av46_pairs` in `runtime/shim.js`.
+const fn av46_digit_to_byte(d: u8) -> u8 {
+    debug_assert!(d < 92);
+    let mut c = d + 33;
+    if c >= b'"' {
+        c += 1;
+    }
+    if c >= b'\\' {
+        c += 1;
+    }
+    c
+}
+
+const fn zigzag_i64(delta: i64) -> u64 {
+    if delta >= 0 {
+        (delta as u64) * 2
+    } else {
+        delta.unsigned_abs() * 2 - 1
+    }
+}
+
+fn encode_av46_varint(mut v: u64, out: &mut String) {
+    // 46^10 > 2^55, well above the max zigzag value for safe integer deltas (< 2^34).
+    let mut digits = [0u8; 12];
+    let mut len = 0usize;
+    digits[len] = (v % 46) as u8;
+    len += 1;
+    v /= 46;
+    while v > 0 {
+        digits[len] = 46 + (v % 46) as u8;
+        len += 1;
+        v /= 46;
+    }
+    for &d in digits[..len].iter().rev() {
+        out.push(av46_digit_to_byte(d) as char);
+    }
+}
+
+/// Encodes `(lo, hi)` integer pairs using 1-byte-aligned MSB-first base-46 varints with zigzag
+/// sequential delta coding (`lo = cur += d_lo; hi = cur += d_hi`), matching `__rt.av46_pairs`
+/// in `runtime/shim.js`.
+pub(super) fn encode_av46_pairs(pairs: &[(i64, i64)]) -> String {
+    let mut out = String::with_capacity(pairs.len() * 3);
+    let mut cur: i64 = 0;
+    for &(lo, hi) in pairs {
+        let d_lo = lo - cur;
+        cur = lo;
+        let d_hi = hi - cur;
+        cur = hi;
+        encode_av46_varint(zigzag_i64(d_lo), &mut out);
+        encode_av46_varint(zigzag_i64(d_hi), &mut out);
+    }
+    out
+}
+
+fn parse_u64_str(s: &str) -> Option<u64> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+}
+
+/// Parses a non-negative `u64` BigInt literal (`Expr::BigInt` or `BigInt("..." | num)`),
+/// returning `(value, compact_printed_len)` for `ecma_target`.
+fn exact_u64_bigint_lit(expr: &Expr, ecma_target: EcmaTarget) -> Option<(u64, usize)> {
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+    match expr {
+        Expr::BigInt(digits) => {
+            let val = parse_u64_str(digits)?;
+            let printed_len = match ecma_target {
+                // `BigInt("<digits>")` -> 10 + digits.len()
+                EcmaTarget::Es2018 => 10 + digits.len(),
+                // `<digits>n` -> 1 + digits.len()
+                EcmaTarget::Latest => 1 + digits.len(),
+            };
+            Some((val, printed_len))
+        }
+        Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") => {
+            match args.as_slice() {
+                [ArgOrElem::Value(Expr::Str(s))] => {
+                    let val = parse_u64_str(s)?;
+                    Some((val, 10 + s.len()))
+                }
+                [ArgOrElem::Value(Expr::Num(n))]
+                    if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_SAFE_INT_F64 =>
+                {
+                    let val = *n as u64;
+                    Some((val, 8 + decimal_u64_len(val)))
+                }
+                [ArgOrElem::Value(Expr::RawNum(s))] => {
+                    let val = parse_u64_str(s)?;
+                    Some((val, 8 + s.len()))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compact runtime call overhead (excluding string payload) for `__rt.<helper>("<payload>")`.
+const fn rt_unary_str_call_overhead(helper: ShimHelper) -> usize {
+    // `__rt.` (5) + helper + `("")` (4)
+    5 + helper.js_name().len() + 4
+}
+
+/// Compact runtime call overhead (excluding string payload) for `__rt.hex_u8_tuples("<payload>",k)`.
+const fn rt_hex_u8_tuples_call_overhead() -> usize {
+    // `__rt.` (5) + `hex_u8_tuples` (13) + `("",k)` (6, k in 2..=8 is always 1 digit)
+    5 + ShimHelper::HexU8Tuples.js_name().len() + 6
+}
+
+fn plain_u8_array_elems_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let digits: usize = bytes.iter().map(|&b| decimal_u8_len(b)).sum();
+    digits + (bytes.len() - 1)
+}
+
+fn plain_u8_typed_array_len(bytes: &[u8]) -> usize {
+    // `new Uint8Array([` (16) + elems + `])` (2)
+    18 + plain_u8_array_elems_len(bytes)
+}
+
+fn parse_u8_array_elems(elems: &[ArgOrElem]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let v = elem.as_value().and_then(exact_int_lit)?;
+        let b = u8::try_from(v).ok()?;
+        bytes.push(b);
+    }
+    Some(bytes)
+}
+
+/// Validated compact encoding plan for a single immutable constant array/TypedArray expression.
+enum CompactTablePlan {
+    HexU8(Vec<u8>),
+    HexU8Tuples { k: u8, bytes: Vec<u8> },
+    HexU64(Vec<u64>),
+    Av46Pairs(String),
+}
+
+impl CompactTablePlan {
+    fn into_expr(self) -> Expr {
+        match self {
+            Self::HexU8(bytes) => jsast::rt_call(
+                ShimHelper::HexU8.js_name(),
+                vec![jsast::string(encode_hex_u8(&bytes))],
+            ),
+            Self::HexU8Tuples { k, bytes } => jsast::rt_call(
+                ShimHelper::HexU8Tuples.js_name(),
+                vec![
+                    jsast::string(encode_hex_u8(&bytes)),
+                    Expr::Num(f64::from(k)),
+                ],
+            ),
+            Self::HexU64(vals) => jsast::rt_call(
+                ShimHelper::HexU64.js_name(),
+                vec![jsast::string(encode_hex_u64(&vals))],
+            ),
+            Self::Av46Pairs(encoded) => jsast::rt_call(
+                ShimHelper::Av46Pairs.js_name(),
+                vec![jsast::string(encoded)],
+            ),
+        }
+    }
+}
+
+fn plan_compact_u8_typed_array(expr: &Expr) -> Option<CompactTablePlan> {
+    let Expr::New(ctor, args) = expr else {
+        return None;
+    };
+    if !matches!(ctor.as_ref(), Expr::Ident(id) if id == "Uint8Array") {
+        return None;
+    }
+    let [ArgOrElem::Value(Expr::Array(elems))] = args.as_slice() else {
+        return None;
+    };
+    if elems.len() < COMPACT_HEX_U8_MIN_LEN {
+        return None;
+    }
+    let bytes = parse_u8_array_elems(elems)?;
+    let plain_len = plain_u8_typed_array_len(&bytes);
+    let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
+    (encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len)
+        .then_some(CompactTablePlan::HexU8(bytes))
+}
+
+fn plan_compact_u64_array(
+    elems: &[ArgOrElem],
+    ecma_target: EcmaTarget,
+) -> Option<CompactTablePlan> {
+    if elems.len() < COMPACT_HEX_U64_MIN_LEN {
+        return None;
+    }
+    // Fast reject before allocating when the first element is not a u64 BigInt literal.
+    exact_u64_bigint_lit(elems[0].as_value()?, ecma_target)?;
+    let mut vals = Vec::with_capacity(elems.len());
+    let mut plain_len = 2 + (elems.len() - 1);
+    for elem in elems {
+        let (v, printed_len) = exact_u64_bigint_lit(elem.as_value()?, ecma_target)?;
+        vals.push(v);
+        plain_len += printed_len;
+    }
+    let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU64) + vals.len() * 16;
+    (encoded_len < plain_len).then_some(CompactTablePlan::HexU64(vals))
+}
+
+fn plan_compact_nested_int_tuples(elems: &[ArgOrElem]) -> Option<CompactTablePlan> {
+    let n = elems.len();
+    if n < COMPACT_HEX_U8_TUPLES_MIN_LEN {
+        return None;
+    }
+    let Expr::Array(first_row) = elems[0].as_value()? else {
+        return None;
+    };
+    let k = first_row.len();
+    if !(COMPACT_HEX_U8_TUPLES_MIN_K..=COMPACT_HEX_U8_TUPLES_MAX_K).contains(&k) {
+        return None;
+    }
+
+    let mut plain_len = 2 + (n - 1);
+    if k == 2 {
+        let mut pairs: Vec<(i64, i64)> = Vec::with_capacity(n);
+        let mut all_u8 = true;
+        for elem in elems {
+            let Expr::Array(row) = elem.as_value()? else {
+                return None;
+            };
+            if row.len() != 2 {
+                return None;
+            }
+            let lo = exact_int_lit(row[0].as_value()?)?;
+            let hi = exact_int_lit(row[1].as_value()?)?;
+            if !(0..=255).contains(&lo) || !(0..=255).contains(&hi) {
+                all_u8 = false;
+            }
+            // `[lo,hi]` -> 3 + len(lo) + len(hi)
+            plain_len += 3 + decimal_i64_len(lo) + decimal_i64_len(hi);
+            pairs.push((lo, hi));
+        }
+
+        let is_sorted_ranges =
+            pairs.iter().all(|&(lo, hi)| lo <= hi) && pairs.windows(2).all(|w| w[0].1 <= w[1].0);
+        let av46_cand = (n >= COMPACT_AV46_PAIRS_MIN_LEN).then(|| {
+            let encoded = encode_av46_pairs(&pairs);
+            let len = rt_unary_str_call_overhead(ShimHelper::Av46Pairs) + encoded.len();
+            (len, encoded)
+        });
+        let hex_len = all_u8.then(|| rt_hex_u8_tuples_call_overhead() + n * 4);
+
+        match (av46_cand, hex_len) {
+            (Some((a_len, encoded)), Some(h_len)) => {
+                // Prefer `av46_pairs` over `hex_u8_tuples(..., 2)` only for sorted range pairs
+                // where sequential delta varint coding stays compact; unsorted `[[u8; 2]; N]`
+                // byte tables stay on byte-aligned 16-symbol hex for stronger Brotli compression.
+                if is_sorted_ranges && encoded.len() < n * 4 && a_len < plain_len {
+                    Some(CompactTablePlan::Av46Pairs(encoded))
+                } else if h_len < plain_len {
+                    let mut bytes = Vec::with_capacity(n * 2);
+                    for (lo, hi) in pairs {
+                        bytes.push(lo as u8);
+                        bytes.push(hi as u8);
+                    }
+                    Some(CompactTablePlan::HexU8Tuples { k: 2, bytes })
+                } else if a_len < plain_len {
+                    Some(CompactTablePlan::Av46Pairs(encoded))
+                } else {
+                    None
+                }
+            }
+            (Some((a_len, encoded)), None) => {
+                (a_len < plain_len).then_some(CompactTablePlan::Av46Pairs(encoded))
+            }
+            (None, Some(h_len)) if h_len < plain_len => {
+                let mut bytes = Vec::with_capacity(n * 2);
+                for (lo, hi) in pairs {
+                    bytes.push(lo as u8);
+                    bytes.push(hi as u8);
+                }
+                Some(CompactTablePlan::HexU8Tuples { k: 2, bytes })
+            }
+            _ => None,
+        }
+    } else {
+        let mut bytes: Vec<u8> = Vec::with_capacity(n * k);
+        for elem in elems {
+            let Expr::Array(row) = elem.as_value()? else {
+                return None;
+            };
+            if row.len() != k {
+                return None;
+            }
+            plain_len += 2 + (k - 1);
+            for cell in row {
+                let v = exact_int_lit(cell.as_value()?)?;
+                let b = u8::try_from(v).ok()?;
+                plain_len += decimal_u8_len(b);
+                bytes.push(b);
+            }
+        }
+        let encoded_len = rt_hex_u8_tuples_call_overhead() + bytes.len() * 2;
+        (encoded_len < plain_len).then_some(CompactTablePlan::HexU8Tuples { k: k as u8, bytes })
+    }
+}
+
+fn plan_compact_expr(
+    expr: &Expr,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> Option<CompactTablePlan> {
+    match expr {
+        Expr::New(..) if allow_hex_u8 => plan_compact_u8_typed_array(expr),
+        Expr::Array(elems) => plan_compact_u64_array(elems, ecma_target)
+            .or_else(|| plan_compact_nested_int_tuples(elems)),
+        _ => None,
+    }
+}
+
+/// Recursively compacts eligible immutable constant array/TypedArray literals inside pure
+/// structural constant initializers (arrays, objects, and ES2018 `BigInt` guard conditionals).
+///
+/// Preserves exact JS runtime types (`Uint8Array` stays `Uint8Array`, plain `Array` stays plain
+/// `Array`). Never recurses into functions, arrows, or arbitrary calls.
+pub(super) fn compact_const_expr(
+    expr: &mut Expr,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> bool {
+    if let Some(plan) = plan_compact_expr(expr, ecma_target, allow_hex_u8) {
+        *expr = plan.into_expr();
+        return true;
+    }
+    let mut changed = false;
+    match expr {
+        Expr::Object(entries) => {
+            for (_, val) in entries {
+                changed |= compact_const_expr(val, ecma_target, allow_hex_u8);
+            }
+        }
+        Expr::Array(elems) => {
+            for elem in elems {
+                if let ArgOrElem::Value(val) = elem {
+                    changed |= compact_const_expr(val, ecma_target, allow_hex_u8);
+                }
+            }
+        }
+        Expr::Cond(_, then_e, else_e) => {
+            changed |= compact_const_expr(then_e, ecma_target, allow_hex_u8);
+            changed |= compact_const_expr(else_e, ecma_target, allow_hex_u8);
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Compacts eligible constant tables inside a module-level `Stmt::Const` or `Stmt::Let`.
+pub(super) fn compact_const_stmt(
+    stmt: &mut Stmt,
+    ecma_target: EcmaTarget,
+    allow_hex_u8: bool,
+) -> bool {
+    match stmt {
+        Stmt::Const(_, init) | Stmt::Let(_, Some(init)) => {
+            compact_const_expr(init, ecma_target, allow_hex_u8)
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict Slice-Only Constant Backing Use Verification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SliceUseState {
+    Active {
+        first_order: Option<usize>,
+        uses: usize,
+    },
+    Disqualified,
+}
+
+impl SliceUseState {
+    const fn new() -> Self {
+        Self::Active {
+            first_order: None,
+            uses: 0,
+        }
+    }
+
+    fn record_use(&mut self, order: usize) {
+        if let Self::Active { first_order, uses } = self {
+            if first_order.is_none() {
+                *first_order = Some(order);
+            }
+            *uses += 1;
+        }
+    }
+
+    fn disqualify(&mut self) {
+        *self = Self::Disqualified;
+    }
+}
+
+/// Matches a read-only slice literal `{ $b: <cand>, $o: 0, $l: <len> }` where `<len>` equals the
+/// candidate's exact backing array length.
+fn match_slice_const_ref<'a>(
+    expr: &'a Expr,
+    cand_lens: &BTreeMap<String, usize>,
+) -> Option<&'a str> {
+    let Expr::Object(entries) = expr else {
+        return None;
+    };
+    if entries.len() != 3 {
+        return None;
+    }
+    let ((k0, buf), (k1, off), (k2, len)) = (&entries[0], &entries[1], &entries[2]);
+    if k0 != mires_jsast::ptr::BUF || k1 != mires_jsast::ptr::OFF || k2 != mires_jsast::ptr::LEN {
+        return None;
+    }
+    let Expr::Ident(name) = buf else {
+        return None;
+    };
+    let &expected_len = cand_lens.get(name.as_str())?;
+    (exact_int_lit(off) == Some(0) && exact_int_lit(len) == Some(expected_len as i64))
+        .then_some(name.as_str())
+}
+
+/// Verifies across all live lowered items that each candidate in `cand_lens` is referenced
+/// strictly inside `{ $b: <cand>, $o: 0, $l: <len> }` read-only slice literals (never bare, never
+/// shadowed, never mutated, never with `$o != 0` or mismatched `$l`), recording deterministic
+/// first-encounter use order for pool packing.
+fn verify_slice_only_const_uses(
+    lowered: &[LoweredRow],
+    live: &BTreeSet<JsName>,
+    cand_lens: &BTreeMap<String, usize>,
+) -> BTreeMap<String, SliceUseState> {
+    let mut states: BTreeMap<String, SliceUseState> = cand_lens
+        .keys()
+        .map(|k| (k.clone(), SliceUseState::new()))
+        .collect();
+    if states.is_empty() {
+        return states;
+    }
+
+    struct Scanner<'a> {
+        cand_lens: &'a BTreeMap<String, usize>,
+        states: &'a mut BTreeMap<String, SliceUseState>,
+        next_order: usize,
+        in_assign_target: bool,
+    }
+
+    impl Scanner<'_> {
+        fn disqualify(&mut self, id: &str) {
+            if let Some(state) = self.states.get_mut(id) {
+                state.disqualify();
+            }
+        }
+    }
+
+    impl Visit for Scanner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => self.disqualify(n),
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.disqualify(n);
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => self.disqualify(binding),
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.disqualify(name);
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            let prev = self.in_assign_target;
+            self.in_assign_target = true;
+            if let AssignTarget::Ident(id) = target {
+                self.disqualify(id);
+            }
+            jsast::walk_assign_target(self, target);
+            self.in_assign_target = prev;
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.in_assign_target {
+                if let Some(name) = match_slice_const_ref(expr, self.cand_lens) {
+                    if let Some(state) = self.states.get_mut(name) {
+                        let order = self.next_order;
+                        self.next_order += 1;
+                        state.record_use(order);
+                    }
+                    return;
+                }
+            }
+            match expr {
+                Expr::Ident(id) => self.disqualify(id),
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        self.disqualify(p);
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scanner = Scanner {
+        cand_lens,
+        states: &mut states,
+        next_order: 0,
+        in_assign_target: false,
+    };
+    for row in lowered {
+        let entry = LoweredEntry::from_row(row);
+        if !live.contains(entry.name) || cand_lens.contains_key(entry.name.as_str()) {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        // Visit every live non-candidate item (not only those whose free `refs` mention a
+        // candidate) so lexical shadowing of a candidate name inside any item disqualifies it
+        // cleanly and prevents `SlicePoolRewriter` from ever rewriting a shadowed local binding.
+        scanner.visit_stmt(&item.decl);
+    }
+
+    states
+}
+
+/// Pass 4: Compacts eligible immutable constant tables across `lowered` (`hex_u8`,
+/// `hex_u8_tuples`, `hex_u64`, `av46_pairs`), plus large unpooled proven-`u8` slice-only
+/// `$msb$h*` backing arrays (`len >= 32`).
+///
+/// Returns `true` if any `__rt.*` compact decoder call was introduced.
+pub(super) fn compact_const_tables(
+    table: &BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    exclusions: &ProgramExclusions,
+    mutated_idents: &BTreeSet<String>,
+    opts: &Opts,
+) -> bool {
+    let ecma_target = opts.link.ecma_target;
+    let uint8_shadowed = defined.contains("Uint8Array");
+
+    // 1. Identify large unpooled proven-`u8` (`$msb$h*`) slice-only backing arrays (`len >= 32`)
+    //    whose every occurrence across the program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`.
+    let mut slice_u8_cands: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let name = entry.name;
+        if !live.contains(name)
+            || !name
+                .as_str()
+                .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX)
+        {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        let Some(t_item) = table.get(name) else {
+            continue;
+        };
+        if t_item.kind != ItemKind::Const
+            || t_item.order.is_some()
+            || t_item.linkage.is_exported()
+            || t_item.linkage.fixed_name().is_some()
+            || !t_item.refs.is_empty()
+            || exclusions.raw_tokens.contains(name.as_str())
+            || mutated_idents.contains(name.as_str())
+        {
+            continue;
+        }
+        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+            continue;
+        };
+        if decl_name != name.as_str() || elems.len() < COMPACT_HEX_U8_MIN_LEN {
+            continue;
+        }
+        let Some(bytes) = parse_u8_array_elems(elems) else {
+            continue;
+        };
+        let plain_len = 2 + plain_u8_array_elems_len(&bytes);
+        let encoded_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + bytes.len() * 2;
+        if encoded_len + COMPACT_HEX_U8_MIN_SAVINGS <= plain_len {
+            slice_u8_cands.insert(name.as_str().to_owned(), bytes);
+        }
+    }
+    if !slice_u8_cands.is_empty() {
+        disqualify_non_lowered_refs(table, lowered, live, |keep| {
+            slice_u8_cands.retain(|k, _| keep(k));
+        });
+        let cand_lens: BTreeMap<String, usize> = slice_u8_cands
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect();
+        let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+        slice_u8_cands.retain(|k, _| {
+            matches!(
+                states.get(k),
+                Some(SliceUseState::Active { uses, .. }) if *uses >= 1
+            )
+        });
+    }
+
+    // 2. Compact every eligible immutable `Stmt::Const` / `Stmt::Let` in `lowered`.
+    let mut used_rt = false;
+    for row in lowered.iter_mut() {
+        let mut entry = LoweredEntryMut::from_row(row);
+        let name = entry.name;
+        if !live.contains(name) {
+            continue;
+        }
+        let Some(item) = entry.item_mut() else {
+            continue;
+        };
+        if let Some(bytes) = slice_u8_cands.remove(name.as_str()) {
+            let init = CompactTablePlan::HexU8(bytes).into_expr();
+            item.decl = Stmt::Const(name.as_str().to_owned(), init);
+            item.refs = super::super::lane::refs_of(&item.decl, name);
+            used_rt = true;
+            continue;
+        }
+        let is_top_const_or_let = match &item.decl {
+            Stmt::Const(n, _) | Stmt::Let(n, Some(_)) => n == name.as_str(),
+            _ => false,
+        };
+        if !is_top_const_or_let {
+            continue;
+        }
+        if table.get(name).is_some_and(|t| {
+            t.linkage.is_exported()
+                || t.kind == ItemKind::Import
+                || t.jir
+                    .body()
+                    .and_then(Body::as_static)
+                    .is_some_and(|s| s.mutable)
+        }) {
+            continue;
+        }
+        if exclusions.raw_tokens.contains(name.as_str()) || mutated_idents.contains(name.as_str()) {
+            continue;
+        }
+        if compact_const_stmt(&mut item.decl, ecma_target, !uint8_shadowed) {
+            item.refs = super::super::lane::refs_of(&item.decl, name);
+            used_rt = true;
+        }
+    }
+    used_rt
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Small Slice-Backing Pool (`$sp_b` / `$sp_i`)
+// ---------------------------------------------------------------------------
+
+enum SliceCandidateElems {
+    Bytes(Vec<u8>),
+    Ints(Vec<i64>),
+}
+
+impl SliceCandidateElems {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(v) => v.len(),
+            Self::Ints(v) => v.len(),
+        }
+    }
+}
+
+pub(super) struct SlicePoolOutcome {
+    pub(super) added_any: bool,
+    pub(super) used_rt_helper: bool,
+}
+
+fn pick_fresh_pool_name(
+    base: &str,
+    table: &BTreeMap<JsName, LinkItem>,
+    defined: &BTreeSet<JsName>,
+    lowered: &[LoweredRow],
+    using_items: &[usize],
+) -> JsName {
+    for suffix in 0usize.. {
+        let candidate = if suffix == 0 {
+            JsName::new(base.to_owned())
+        } else {
+            JsName::new(format!("{base}_{suffix}"))
+        };
+        if table.contains_key(&candidate) || defined.contains(&candidate) {
+            continue;
+        }
+        let target = BTreeSet::from([candidate.as_str().to_owned()]);
+        let shadowed = using_items.iter().any(|&idx| {
+            LoweredEntry::from_row(&lowered[idx])
+                .item()
+                .is_some_and(|item| !collect_bound_idents_in_set(&item.decl, &target).is_empty())
+        });
+        if !shadowed {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded pool suffix search always finds a fresh name")
+}
+
+fn rewrite_pooled_slice_refs(
+    lowered: &mut [LoweredRow],
+    rewrites: &BTreeMap<String, (JsName, usize)>,
+) {
+    struct SlicePoolRewriter<'a> {
+        rewrites: &'a BTreeMap<String, (JsName, usize)>,
+        changed: bool,
+    }
+    impl VisitMut for SlicePoolRewriter<'_> {
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if let Expr::Object(entries) = expr {
+                if entries.len() == 3
+                    && entries[0].0 == mires_jsast::ptr::BUF
+                    && entries[1].0 == mires_jsast::ptr::OFF
+                    && entries[2].0 == mires_jsast::ptr::LEN
+                {
+                    if let Expr::Ident(id) = &entries[0].1 {
+                        if let Some((pool_name, offset)) = self.rewrites.get(id.as_str()) {
+                            entries[0].1 = Expr::Ident(pool_name.as_str().to_owned());
+                            entries[1].1 = Expr::Num(*offset as f64);
+                            self.changed = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    par_for_each_lowered_mut(lowered, |item_name, lowered_item| {
+        if rewrites.contains_key(item_name.as_str()) {
+            return;
+        }
+        if !lowered_item
+            .refs
+            .iter()
+            .any(|r| rewrites.contains_key(r.as_str()))
+        {
+            return;
+        }
+        let mut rw = SlicePoolRewriter {
+            rewrites,
+            changed: false,
+        };
+        rw.visit_stmt_mut(&mut lowered_item.decl);
+        if rw.changed {
+            lowered_item.refs = super::super::lane::refs_of(&lowered_item.decl, item_name);
+        }
+    });
+}
+
+/// Pools small (`1..=64` elements) immutable slice-backing `ItemKind::Const` arrays whose EVERY
+/// use across the entire program is strictly `{ $b: <ident>, $o: 0, $l: <len> }`:
+///
+/// - Proven Rust `u8` backing arrays (`$msb$h*`, `>= 16` bindings) pack into one shared
+///   `Uint8Array` pool (`const $sp_b = __rt.hex_u8("...")` or `new Uint8Array([...])`).
+/// - All other small integer backing arrays (`>= 16` bindings) pack into one shared plain JS
+///   `Array` pool (`const $sp_i = [...]`) in first-encounter use-order with sequence deduplication,
+///   preserving exact `Array.isArray` and element semantics.
+///
+/// Disabled on chunked builds so chunk-specific constants are never pulled into the shared chunk.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "whole-program slice pooling reads/updates table, lowered items, live/defined/const sets, exclusions, and opts"
+)]
+pub(super) fn pool_small_slice_consts(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    lowered: &mut [LoweredRow],
+    defined: &mut BTreeSet<JsName>,
+    live: &mut BTreeSet<JsName>,
+    const_items: &mut BTreeSet<String>,
+    exclusions: &ProgramExclusions,
+    mutated_idents: &BTreeSet<String>,
+    opts: &Opts,
+) -> SlicePoolOutcome {
+    if super::super::is_chunked(opts, table) {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let mut cands: BTreeMap<String, SliceCandidateElems> = BTreeMap::new();
+    for row in lowered.iter() {
+        let entry = LoweredEntry::from_row(row);
+        let name = entry.name;
+        if !live.contains(name) || !defined.contains(name) {
+            continue;
+        }
+        let Some(item) = entry.item() else { continue };
+        let Some(t_item) = table.get(name) else {
+            continue;
+        };
+        if t_item.kind != ItemKind::Const
+            || t_item.order.is_some()
+            || t_item.linkage.is_exported()
+            || t_item.linkage.fixed_name().is_some()
+            || !t_item.refs.is_empty()
+            || exclusions.raw_tokens.contains(name.as_str())
+            || mutated_idents.contains(name.as_str())
+        {
+            continue;
+        }
+        let Stmt::Const(decl_name, Expr::Array(elems)) = &item.decl else {
+            continue;
+        };
+        if decl_name != name.as_str() || elems.is_empty() || elems.len() > SLICE_POOL_MAX_ELEMS {
+            continue;
+        }
+        let is_proven_u8 = name
+            .as_str()
+            .starts_with(crate::lower::js::constant::U8_MEMORY_SLOT_PREFIX);
+        if is_proven_u8 {
+            if let Some(bytes) = parse_u8_array_elems(elems) {
+                cands.insert(name.as_str().to_owned(), SliceCandidateElems::Bytes(bytes));
+            }
+        } else {
+            let mut ints = Vec::with_capacity(elems.len());
+            let mut all_int = true;
+            for elem in elems {
+                if let Some(v) = elem.as_value().and_then(exact_int_lit) {
+                    ints.push(v);
+                } else {
+                    all_int = false;
+                    break;
+                }
+            }
+            if all_int {
+                cands.insert(name.as_str().to_owned(), SliceCandidateElems::Ints(ints));
+            }
+        }
+    }
+    if cands.len() < SLICE_POOL_MIN_BINDINGS {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    disqualify_non_lowered_refs(table, lowered, live, |keep| {
+        cands.retain(|k, _| keep(k));
+    });
+    if cands.len() < SLICE_POOL_MIN_BINDINGS {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let cand_lens: BTreeMap<String, usize> =
+        cands.iter().map(|(k, v)| (k.clone(), v.len())).collect();
+    let states = verify_slice_only_const_uses(lowered, live, &cand_lens);
+
+    let mut byte_eligible: Vec<(usize, String, Vec<u8>)> = Vec::new();
+    let mut int_eligible: Vec<(usize, String, Vec<i64>)> = Vec::new();
+    for (name, elems) in cands {
+        let Some(SliceUseState::Active {
+            first_order: Some(order),
+            uses,
+        }) = states.get(&name)
+        else {
+            continue;
+        };
+        if *uses == 0 {
+            continue;
+        }
+        match elems {
+            SliceCandidateElems::Bytes(bytes) => byte_eligible.push((*order, name, bytes)),
+            SliceCandidateElems::Ints(ints) => int_eligible.push((*order, name, ints)),
+        }
+    }
+
+    let do_bytes = byte_eligible.len() >= SLICE_POOL_MIN_BINDINGS;
+    let do_ints = int_eligible.len() >= SLICE_POOL_MIN_BINDINGS;
+    if !do_bytes && !do_ints {
+        return SlicePoolOutcome {
+            added_any: false,
+            used_rt_helper: false,
+        };
+    }
+
+    let mut pooled_names: BTreeSet<String> = BTreeSet::new();
+    if do_bytes {
+        for (_, name, _) in &byte_eligible {
+            pooled_names.insert(name.clone());
+        }
+    }
+    if do_ints {
+        for (_, name, _) in &int_eligible {
+            pooled_names.insert(name.clone());
+        }
+    }
+    let using_items: Vec<usize> = lowered
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let entry = LoweredEntry::from_row(row);
+            if !live.contains(entry.name) || pooled_names.contains(entry.name.as_str()) {
+                return None;
+            }
+            let item = entry.item()?;
+            item.refs
+                .iter()
+                .any(|r| pooled_names.contains(r.as_str()))
+                .then_some(idx)
+        })
+        .collect();
+
+    let mut rewrites: BTreeMap<String, (JsName, usize)> = BTreeMap::new();
+    let mut synthesized_pools: Vec<LinkItem> = Vec::new();
+    let mut used_rt_helper = false;
+
+    if do_bytes {
+        byte_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let pool_name = pick_fresh_pool_name("$sp_b", table, defined, lowered, &using_items);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut dedup: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        for (_, name, bytes) in byte_eligible {
+            let off = if let Some(&existing_off) = dedup.get(&bytes) {
+                existing_off
+            } else {
+                let start = buf.len();
+                buf.extend_from_slice(&bytes);
+                dedup.insert(bytes, start);
+                start
+            };
+            rewrites.insert(name, (pool_name.clone(), off));
+        }
+        let plain_ta_len = plain_u8_typed_array_len(&buf);
+        let hex_len = rt_unary_str_call_overhead(ShimHelper::HexU8) + buf.len() * 2;
+        let init_expr = if hex_len < plain_ta_len || defined.contains("Uint8Array") {
+            used_rt_helper = true;
+            CompactTablePlan::HexU8(buf).into_expr()
+        } else {
+            jsast::new(
+                jsast::id("Uint8Array"),
+                vec![jsast::array(
+                    buf.into_iter().map(|b| Expr::Num(f64::from(b))).collect(),
+                )],
+            )
+        };
+        let decl = jsast::const_(pool_name.as_str(), init_expr);
+        let item = build_synthesized_link_item_for(
+            pool_name.clone(),
+            ItemKind::Const,
+            decl,
+            "pooled immutable byte slice backing array",
+            opts,
+        );
+        defined.insert(pool_name.clone());
+        live.insert(pool_name.clone());
+        const_items.insert(pool_name.as_str().to_owned());
+        synthesized_pools.push(item);
+    }
+
+    if do_ints {
+        int_eligible.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let pool_name = pick_fresh_pool_name("$sp_i", table, defined, lowered, &using_items);
+        let mut buf: Vec<i64> = Vec::new();
+        let mut dedup: BTreeMap<Vec<i64>, usize> = BTreeMap::new();
+        for (_, name, ints) in int_eligible {
+            let off = if let Some(&existing_off) = dedup.get(&ints) {
+                existing_off
+            } else {
+                let start = buf.len();
+                buf.extend_from_slice(&ints);
+                dedup.insert(ints, start);
+                start
+            };
+            rewrites.insert(name, (pool_name.clone(), off));
+        }
+        let init_expr = jsast::array(buf.into_iter().map(|v| Expr::Num(v as f64)).collect());
+        let decl = jsast::const_(pool_name.as_str(), init_expr);
+        let item = build_synthesized_link_item_for(
+            pool_name.clone(),
+            ItemKind::Const,
+            decl,
+            "pooled immutable integer slice backing array",
+            opts,
+        );
+        defined.insert(pool_name.clone());
+        live.insert(pool_name.clone());
+        const_items.insert(pool_name.as_str().to_owned());
+        synthesized_pools.push(item);
+    }
+
+    // Rewrite every `{ $b: <cand>, $o: 0, $l: <len> }` -> `{ $b: <pool>, $o: <offset>, $l: <len> }`.
+    rewrite_pooled_slice_refs(lowered, &rewrites);
+
+    for pool_item in synthesized_pools {
+        table.insert(pool_item.name.clone(), pool_item);
+    }
+    for dead_name in rewrites.keys() {
+        let js_name = JsName::new(dead_name.clone());
+        table.remove(&js_name);
+        defined.remove(&js_name);
+        live.remove(&js_name);
+        const_items.remove(dead_name);
+    }
+
+    SlicePoolOutcome {
+        added_any: true,
+        used_rt_helper,
     }
 }

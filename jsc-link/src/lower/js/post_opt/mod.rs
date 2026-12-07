@@ -20,7 +20,9 @@ use mires_jsast::jsast::{self, Expr, Stmt};
 use super::ast_util::collect_fn_locals;
 use super::loop_opt;
 
-pub(crate) use coalesce::{coalesce_disjoint_locals_decl, recursive_function_names};
+pub(crate) use coalesce::{
+    coalesce_disjoint_locals_decl, recursive_function_names, CoalescePolicy,
+};
 #[allow(
     unused_imports,
     reason = "preserved post_opt helper API for sibling JS AST passes"

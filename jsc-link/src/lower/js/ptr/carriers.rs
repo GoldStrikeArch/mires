@@ -1,0 +1,609 @@
+//! Zero-cost typed JS pointer representation carriers (House Pattern #5).
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr::{self, BUF, LEN, OFF};
+use rcgjs_object::jir::types::{TypeId, TypeTable};
+
+use super::super::value;
+use super::super::{shim_call, JsCx};
+use super::{sequenced, slot_element_read, slot_element_target_parts, slot_element_unwrapped};
+
+// ---------------------------------------------------------------------------------------------
+// Zero-cost typed pointer-representation carriers (LW1 Step 3)
+// ---------------------------------------------------------------------------------------------
+
+/// Unscaled `{ $b, $o }` slot expression whose `$o` is measured in element units and which may be
+/// dereferenced directly into `$b[$o]`.
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct SlotExpr(Expr);
+
+/// Byte-scaled `{ $b, $o, $s }` slot (or scalar byte-view proxy) whose `$o` is measured in bytes
+/// against element size `$s`.
+///
+/// Intentionally exposes **no** direct dereference (`read` / `element`) method: callers must
+/// explicitly unscale into a [`SlotExpr`] via [`Self::unscale`], [`Self::unscale_scalar`],
+/// [`Self::unscale_uninit`], or [`Self::unscale_pod_scalar`] (or route through a byte-aware
+/// helper) before dereferencing.
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct ScaledSlotExpr(Expr);
+
+/// Windowed `{ $b, $o, $w }` slot naming `width` contiguous elements starting at `$b[$o]`
+/// (`*const/mut [E; N]`).
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct WindowSlotExpr(Expr);
+
+/// Fat slice pointer `{ $b, $o, $l }` (including fat `str` UTF-8 byte slices).
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct FatSliceExpr(Expr);
+
+/// General raw pointer `*const T` / `*mut T` (unscaled slot, scaled byte view, window, fat
+/// pointer, or numeric/dangling address).
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct RawPtrExpr(Expr);
+
+/// Safe Rust reference `&T` / `&mut T` (bare JS object for indirect aggregates, slot for direct
+/// scalars, JS string or fat slice for `&str`).
+#[derive(Clone, Debug, PartialEq)]
+#[repr(transparent)]
+pub(in super::super) struct RefExpr(Expr);
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl SlotExpr {
+    /// Builds `{ $b: buf, $o: off }`.
+    pub(in super::super) fn new(buf: Expr, off: Expr) -> Self {
+        Self(ptr::slot(buf, off))
+    }
+
+    /// Builds `{ $b: buf, $o: off, $f: 1 }` for an owned indirect aggregate field.
+    pub(in super::super) fn owned_field(buf: Expr, off: Expr) -> Self {
+        Self(ptr::owned_field_slot(buf, off))
+    }
+
+    /// Wraps an expression already known to carry an unscaled slot representation.
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn buf(&self) -> Expr {
+        ptr::slot_buf(self.0.clone())
+    }
+
+    pub(in super::super) fn off(&self) -> Expr {
+        ptr::slot_off(self.0.clone())
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub(in super::super) fn into_raw(self) -> RawPtrExpr {
+        RawPtrExpr(self.0)
+    }
+
+    /// Reads the element at this slot (`$b[$o]`), folding ephemeral `__rt.box(x)` directly to `x`.
+    pub(in super::super) fn read(self, cx: &mut JsCx<'_>) -> Expr {
+        slot_element_read(cx, self.0)
+    }
+
+    /// Produces the lvalue `$b[$o]` for this slot, collapsing zero-guards and slot literals.
+    pub(in super::super) fn element(self, cx: &mut JsCx<'_>) -> Expr {
+        slot_element_unwrapped(cx, self.0)
+    }
+
+    /// Produces `(setup_stmts, target)` for writing to `$b[$o]`, collapsing zero-guards and slot
+    /// literals while guaranteeing a syntactically legal [`jsast::AssignTarget`].
+    pub(in super::super) fn element_target(
+        self,
+        cx: &mut JsCx<'_>,
+    ) -> (Vec<Stmt>, jsast::AssignTarget) {
+        let (prefix, target) = slot_element_target_parts(cx, self.0);
+        let stmts = prefix.into_iter().map(jsast::expr_stmt).collect();
+        (stmts, target)
+    }
+
+    /// Steps this plain slot by `count` elements: `{ $b: p.$b, $o: p.$o + count }`.
+    pub(in super::super) fn offset_elements(&self, count: Expr) -> Self {
+        Self::new(self.buf(), jsast::binary(BinOp::Add, self.off(), count))
+    }
+
+    /// Scales this element-unit slot into a byte-unit [`ScaledSlotExpr`] via `__rt.scale`.
+    pub(in super::super) fn scale(
+        self,
+        elem_size: u64,
+        clone_arg: Option<Expr>,
+        field_map: Option<Expr>,
+    ) -> ScaledSlotExpr {
+        let mut args = vec![self.0, jsast::num(elem_size as f64)];
+        if let Some(fm) = field_map {
+            args.push(clone_arg.unwrap_or_else(jsast::undefined));
+            args.push(fm);
+        } else if let Some(clone) = clone_arg {
+            args.push(clone);
+        }
+        ScaledSlotExpr(shim_call(ShimHelper::Scale, args))
+    }
+
+    /// Scales this wide scalar slot into a byte-view [`ScaledSlotExpr`] via `__rt.scale_scalar`.
+    pub(in super::super) fn scale_scalar(
+        self,
+        elem_size: u64,
+        kind: Expr,
+        signed: bool,
+    ) -> ScaledSlotExpr {
+        let mut args = vec![self.0, jsast::num(elem_size as f64), kind];
+        if signed {
+            args.push(Expr::Bool(true));
+        }
+        ScaledSlotExpr(shim_call(ShimHelper::ScaleScalar, args))
+    }
+
+    /// Wraps this slot into a `width`-element [`WindowSlotExpr`] (`{ $b, $o, $w }`).
+    pub(in super::super) fn into_window(self, cx: &mut JsCx<'_>, width: u64) -> WindowSlotExpr {
+        let (setup, pointer) = cx.reread(self.0, &[BUF, OFF]);
+        let window = WindowSlotExpr::new(
+            ptr::slot_buf(pointer.clone()),
+            ptr::slot_off(pointer),
+            width,
+        );
+        WindowSlotExpr(sequenced(setup, window.into_expr()))
+    }
+
+    /// Wraps this slot into a POD window slot via `__rt.pod_window_slot`.
+    pub(in super::super) fn into_pod_window(self, width: Option<u64>) -> WindowSlotExpr {
+        let mut args = vec![self.0];
+        if let Some(w) = width {
+            args.push(jsast::num(w as f64));
+        }
+        WindowSlotExpr(shim_call(ShimHelper::PodWindowSlot, args))
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl ScaledSlotExpr {
+    /// Wraps an expression already known to carry a scaled byte-view slot.
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub(in super::super) fn into_raw(self) -> RawPtrExpr {
+        RawPtrExpr(self.0)
+    }
+
+    /// Steps this scaled byte slot by `count` bytes while preserving `$s`.
+    pub(in super::super) fn offset_bytes(&self, count: Expr) -> Self {
+        Self(jsast::object_of(vec![
+            (BUF, ptr::slot_buf(self.0.clone())),
+            (
+                OFF,
+                jsast::binary(BinOp::Add, ptr::slot_off(self.0.clone()), count),
+            ),
+            (ptr::SCALE, ptr::slot_scale(self.0.clone())),
+        ]))
+    }
+
+    /// Unscales this byte pointer into a dereferenceable [`SlotExpr`] via `__rt.unscale`.
+    pub(in super::super) fn unscale(
+        self,
+        target_size: u64,
+        mk: Expr,
+        clone_arg: Option<Expr>,
+        type_fp: Option<u32>,
+    ) -> SlotExpr {
+        let mut args = vec![self.0, jsast::num(target_size as f64), mk];
+        if let Some(fp) = type_fp {
+            args.push(clone_arg.unwrap_or_else(jsast::undefined));
+            args.push(jsast::num(f64::from(fp)));
+        } else if let Some(clone) = clone_arg {
+            args.push(clone);
+        }
+        SlotExpr(shim_call(ShimHelper::Unscale, args))
+    }
+
+    /// Unscales this byte pointer into a scalar [`SlotExpr`] via `__rt.unscale_scalar`.
+    pub(in super::super) fn unscale_scalar(
+        self,
+        target_size: u64,
+        mk: Expr,
+        kind: Expr,
+        type_fp: Option<u32>,
+    ) -> SlotExpr {
+        let mut args = vec![self.0, jsast::num(target_size as f64), mk, kind];
+        if let Some(fp) = type_fp {
+            args.push(jsast::num(f64::from(fp)));
+        }
+        SlotExpr(shim_call(ShimHelper::UnscaleScalar, args))
+    }
+
+    /// Unscales an uninitialized byte pointer into a [`SlotExpr`] via `__rt.unscale_uninit`.
+    pub(in super::super) fn unscale_uninit(
+        self,
+        target_size: u64,
+        mk: Expr,
+        clone_arg: Option<Expr>,
+    ) -> SlotExpr {
+        let mut args = vec![self.0, jsast::num(target_size as f64), mk];
+        if let Some(clone) = clone_arg {
+            args.push(clone);
+        }
+        SlotExpr(shim_call(ShimHelper::UnscaleUninit, args))
+    }
+
+    /// Unscales a byte pointer into a POD-wrapped scalar [`SlotExpr`] via `__rt.unscale_pod_scalar`.
+    pub(in super::super) fn unscale_pod_scalar(
+        self,
+        target_size: u64,
+        count: u64,
+        kind: Expr,
+        dag: Expr,
+        type_fp: Option<u32>,
+    ) -> SlotExpr {
+        let mut args = vec![
+            self.0,
+            jsast::num(target_size as f64),
+            jsast::num(count as f64),
+            kind,
+            dag,
+        ];
+        if let Some(fp) = type_fp {
+            args.push(jsast::num(f64::from(fp)));
+        }
+        SlotExpr(shim_call(ShimHelper::UnscalePodScalar, args))
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl WindowSlotExpr {
+    /// Builds `{ $b: buf, $o: off, $w: width }`.
+    pub(in super::super) fn new(buf: Expr, off: Expr, width: u64) -> Self {
+        Self(ptr::window_slot(buf, off, width))
+    }
+
+    /// Wraps an expression already known to carry an array pointer / window slot.
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub(in super::super) fn into_raw(self) -> RawPtrExpr {
+        RawPtrExpr(self.0)
+    }
+
+    /// Steps this window slot by `count` array windows (`$o + count * $w`) while preserving `$w`.
+    pub(in super::super) fn offset_windows(&self, count: Expr) -> Self {
+        let step = jsast::binary(BinOp::Mul, count, ptr::slot_window(self.0.clone()));
+        let off = jsast::binary(BinOp::Add, ptr::slot_off(self.0.clone()), step);
+        Self(jsast::object_of(vec![
+            (BUF, ptr::slot_buf(self.0.clone())),
+            (OFF, off),
+            (ptr::WINDOW, ptr::slot_window(self.0.clone())),
+        ]))
+    }
+
+    /// Unwindows this `[E; length]` array pointer down to an element [`SlotExpr`].
+    pub(in super::super) fn unwindow(self, length: u64) -> SlotExpr {
+        JsCx::lower_unwindow(self, length)
+    }
+
+    /// Emits `__rt.read_array(self, length)`.
+    pub(in super::super) fn read_array(self, length: u64) -> Expr {
+        shim_call(
+            ShimHelper::ReadArray,
+            vec![self.0, jsast::num(length as f64)],
+        )
+    }
+
+    /// Emits `__rt.write_array(self, value[, true[, true]])`.
+    pub(in super::super) fn write_array(
+        self,
+        value: Expr,
+        indirect: bool,
+        direct_plain: bool,
+    ) -> Expr {
+        let mut args = vec![self.0, value];
+        if indirect {
+            args.push(Expr::Bool(true));
+            if direct_plain {
+                args.push(Expr::Bool(true));
+            }
+        }
+        shim_call(ShimHelper::WriteArray, args)
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl FatSliceExpr {
+    /// Builds `{ $b: buf, $o: off, $l: len }`.
+    pub(in super::super) fn new(buf: Expr, off: Expr, len: Expr) -> Self {
+        Self(ptr::fat_slice(buf, off, len))
+    }
+
+    /// Builds a fat slice via `__rt.sfp` or `__rt.slice_from_parts`.
+    pub(in super::super) fn from_parts(
+        data: RawPtrExpr,
+        len: Expr,
+        byte_tag: Option<f64>,
+        use_sfp: bool,
+    ) -> Self {
+        if use_sfp {
+            Self(shim_call(ShimHelper::Sfp, vec![data.into_expr(), len]))
+        } else {
+            let mut args = vec![data.into_expr(), len];
+            if let Some(tag) = byte_tag {
+                args.push(jsast::num(tag));
+            }
+            Self(shim_call(ShimHelper::SliceFromParts, args))
+        }
+    }
+
+    /// Wraps an expression already known to carry a fat slice `{ $b, $o, $l }`.
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn buf(&self) -> Expr {
+        ptr::slot_buf(self.0.clone())
+    }
+
+    pub(in super::super) fn off(&self) -> Expr {
+        ptr::slot_off(self.0.clone())
+    }
+
+    pub(in super::super) fn len(&self) -> Expr {
+        ptr::slot_len(self.0.clone())
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub(in super::super) fn into_raw(self) -> RawPtrExpr {
+        RawPtrExpr(self.0)
+    }
+
+    /// Extracts `{ $b, $o }` from this fat slice without re-evaluating non-duplicable inputs.
+    pub(in super::super) fn into_data_slot(self, cx: &mut JsCx<'_>) -> SlotExpr {
+        let (setup, sb) = cx.reread(self.0, &[BUF, OFF]);
+        SlotExpr(sequenced(
+            setup,
+            SlotExpr::new(ptr::slot_buf(sb.clone()), ptr::slot_off(sb)).into_expr(),
+        ))
+    }
+
+    /// Decodes this UTF-8 byte slice into a JS string via `__rt.bytes_str`.
+    pub(in super::super) fn into_str(self, cx: &mut JsCx<'_>) -> Expr {
+        let (setup, bytes) = cx.reread(self.0, &[BUF, OFF, LEN]);
+        let decoded = shim_call(
+            ShimHelper::BytesStr,
+            vec![
+                ptr::slot_buf(bytes.clone()),
+                ptr::slot_off(bytes.clone()),
+                ptr::slot_len(bytes),
+            ],
+        );
+        sequenced(setup, decoded)
+    }
+
+    /// Detaches any memoized `str_bytes`/`bstr_bytes` view before mutable aliasing.
+    pub(in super::super) fn detach_str_memo(self) -> Self {
+        Self(shim_call(ShimHelper::DetachStrMemo, vec![self.0]))
+    }
+
+    /// Marks this byte slice as a live safe reference via `__rt.byte_slice_ref`.
+    pub(in super::super) fn byte_slice_ref(self, signed: bool) -> Self {
+        let mut args = vec![self.0];
+        if signed {
+            args.push(Expr::Bool(true));
+        }
+        Self(shim_call(ShimHelper::ByteSliceRef, args))
+    }
+
+    /// Compares two fat slice pointers for equality via `__rt.slice_ptr_eq`.
+    pub(in super::super) fn eq(self, rhs: Self) -> Expr {
+        shim_call(ShimHelper::SlicePtrEq, vec![self.0, rhs.0])
+    }
+
+    /// Compares two fat slice pointers with `op` via `__rt.slice_ptr_cmp`.
+    pub(in super::super) fn cmp(self, op: BinOp, rhs: Self, elem_size: u64) -> Expr {
+        jsast::binary(
+            op,
+            shim_call(
+                ShimHelper::SlicePtrCmp,
+                vec![self.0, rhs.0, jsast::num(elem_size as f64)],
+            ),
+            jsast::num(0),
+        )
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl RawPtrExpr {
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    pub(in super::super) fn into_slot_unchecked(self) -> SlotExpr {
+        SlotExpr(self.0)
+    }
+
+    pub(in super::super) fn into_scaled_unchecked(self) -> ScaledSlotExpr {
+        ScaledSlotExpr(self.0)
+    }
+
+    pub(in super::super) fn into_window_unchecked(self) -> WindowSlotExpr {
+        WindowSlotExpr(self.0)
+    }
+
+    pub(in super::super) fn into_fat_slice_unchecked(self) -> FatSliceExpr {
+        FatSliceExpr(self.0)
+    }
+
+    pub(in super::super) fn addr(self, stride: u64) -> Expr {
+        shim_call(ShimHelper::Addr, vec![self.0, jsast::num(stride as f64)])
+    }
+
+    pub(in super::super) fn eq(self, rhs: Self) -> Expr {
+        shim_call(ShimHelper::PtrEq, vec![self.0, rhs.0])
+    }
+
+    pub(in super::super) fn cmp(self, op: BinOp, rhs: Self, elem_size: u64) -> Expr {
+        jsast::binary(
+            op,
+            shim_call(
+                ShimHelper::PtrCmp,
+                vec![self.0, rhs.0, jsast::num(elem_size as f64)],
+            ),
+            jsast::num(0),
+        )
+    }
+
+    pub(in super::super) fn fat_eq(self, rhs: Self) -> Expr {
+        shim_call(ShimHelper::FatPtrEq, vec![self.0, rhs.0])
+    }
+
+    pub(in super::super) fn fat_cmp(self, op: BinOp, rhs: Self) -> Expr {
+        jsast::binary(
+            op,
+            shim_call(ShimHelper::FatPtrCmp, vec![self.0, rhs.0, jsast::num(1.0)]),
+            jsast::num(0),
+        )
+    }
+
+    pub(in super::super) fn offset_wrapping(self, count: Expr, size: u64) -> Self {
+        Self(shim_call(
+            ShimHelper::Offset,
+            vec![self.0, count, jsast::num(size as f64)],
+        ))
+    }
+
+    pub(in super::super) fn offset_from(self, rhs: Self) -> Expr {
+        shim_call(ShimHelper::OffsetFrom, vec![self.0, rhs.0])
+    }
+
+    /// Re-keys this raw/erased pointer into a `size`-byte [`SlotExpr`] via `__rt.thin`.
+    pub(in super::super) fn thin(self, size: u64, signed_byte: bool) -> SlotExpr {
+        let mut args = vec![self.0, jsast::num(size as f64)];
+        if signed_byte {
+            args.push(Expr::Bool(true));
+        }
+        SlotExpr(shim_call(ShimHelper::Thin, args))
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "complete zero-cost pointer-carrier API surface shared across ptr.rs lowering paths"
+)]
+impl RefExpr {
+    pub(in super::super) fn from_expr(expr: Expr) -> Self {
+        Self(expr)
+    }
+
+    pub(in super::super) fn as_expr(&self) -> &Expr {
+        &self.0
+    }
+
+    pub(in super::super) fn into_expr(self) -> Expr {
+        self.0
+    }
+
+    /// Boxes a bare JS object reference into a `{ $b, $o }` [`SlotExpr`] via `__rt.box`.
+    pub(in super::super) fn box_into_slot(self) -> SlotExpr {
+        SlotExpr(shim_call(ShimHelper::Box, vec![self.0]))
+    }
+
+    /// Converts an indirect reference into a raw [`SlotExpr`]: direct index/member storage becomes
+    /// `{ $b, $o }`, while bare object values box via `__rt.box`.
+    pub(in super::super) fn into_raw_indirect(self) -> SlotExpr {
+        match self.0 {
+            Expr::Index(base, key) => SlotExpr::new(*base, *key),
+            Expr::Member(base, name) => SlotExpr::new(*base, jsast::string(name)),
+            reference => RefExpr(reference).box_into_slot(),
+        }
+    }
+}
+
+/// Representation and mutability of one side of a `str`-involving pointer cast.
+///
+/// Mutable pointers (`&mut T`, `*mut T`) are always fat slices for `str`, so an immutable-style
+/// non-fat mutable representation is unrepresentable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StrPtrRepr {
+    /// Immutable non-raw reference (`&str` as JS string, or `&[u8]` / `&u8`).
+    RefConst,
+    /// Immutable raw/fat pointer (`*const str` / `NonNull<str>` / `Box<str>`, or `*const [u8]`).
+    FatConst,
+    /// Mutable reference or raw pointer (`&mut str` / `*mut str`, or `&mut [u8]` / `*mut [u8]`).
+    FatMut,
+}
+
+impl StrPtrRepr {
+    pub(super) fn from_ptr_ty(table: &TypeTable, ty: TypeId, fat_str: bool) -> Self {
+        if value::is_mutable_ptr(table, ty) {
+            Self::FatMut
+        } else if value::is_raw(table, ty) || (fat_str && value::is_const_str_ptr(table, ty)) {
+            Self::FatConst
+        } else {
+            Self::RefConst
+        }
+    }
+
+    pub(super) const fn is_fat(self) -> bool {
+        matches!(self, Self::FatConst | Self::FatMut)
+    }
+
+    pub(super) const fn is_mut(self) -> bool {
+        matches!(self, Self::FatMut)
+    }
+}

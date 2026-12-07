@@ -806,10 +806,18 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
 
 /// Collected candidate pointer-cast sites in one function that need escape analysis.
 #[derive(Default)]
-struct CastHits {
+struct CastHits<'a> {
     unscale_uninit_casts: Vec<(ValueId, Option<ValueId>)>,
     non_scalar_scales: Vec<(ValueId, u64, TypeId)>,
     scalar_scales: Vec<(ValueId, u64, TypeId, ScalarView)>,
+    direct_alloc_sites: Vec<(ValueId, DirectAllocKind, &'a [ValueId])>,
+}
+
+/// Kind of direct raw-allocator call outside `in_stdlib_alloc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectAllocKind {
+    Alloc,
+    Realloc,
 }
 
 /// Per-function context for byte-view escape and alignment checks.
@@ -825,6 +833,7 @@ struct ByteViewFuncCx<'a> {
     def_map: IndexVec<ValueId, Option<&'a Op>>,
     uses: IndexVec<ValueId, Vec<UseSite<'a>>>,
     cell_reads: IndexVec<CellId, Vec<ValueId>>,
+    cell_has_view: IndexVec<CellId, bool>,
     zero_consts: IndexVec<ValueId, bool>,
     u_consts: IndexVec<ValueId, Option<u128>>,
     scalar_origins: IndexVec<ValueId, Option<ScalarOrigin>>,
@@ -843,7 +852,11 @@ fn analyze_func(
     let ty_table = &interns.types;
     let in_stdlib_alloc = is_stdlib_alloc_wrapper(item, std_crate_ids);
     let reached = reachable_blocks(func, ty_table);
-    let (uses, cell_reads) = collect_value_uses(func, &reached);
+    let ValueUses {
+        uses,
+        cell_reads,
+        cell_has_view,
+    } = collect_value_uses(func, &reached);
     let def_map = collect_def_map(func, &reached);
     let zero_consts = collect_zero_consts(func, &reached);
     let u_consts = collect_unsigned_consts(func, ty_table, &reached);
@@ -911,16 +924,26 @@ fn analyze_func(
                         }
                     }
                 }
-                OpKind::Call { callee, .. } => {
-                    if !in_stdlib_alloc && is_direct_alloc_callee(callee, interns, items) {
-                        if debug {
-                            eprintln!(
-                                "[bv] {} ({}): direct_alloc",
-                                item.name.as_str(),
-                                item.debug_path
-                            );
+                OpKind::Call { callee, args, .. } => {
+                    if !in_stdlib_alloc {
+                        if let Some(alloc_kind) = direct_alloc_callee_kind(callee, interns, items) {
+                            if let Some(res) = op.result {
+                                cast_hits.direct_alloc_sites.push((
+                                    res,
+                                    alloc_kind,
+                                    args.as_slice(),
+                                ));
+                            } else {
+                                if debug {
+                                    eprintln!(
+                                        "[bv] {} ({}): direct_alloc_no_result",
+                                        item.name.as_str(),
+                                        item.debug_path
+                                    );
+                                }
+                                hazards.raw_byte_derefs = true;
+                            }
                         }
-                        hazards.raw_byte_derefs = true;
                     }
                 }
                 OpKind::Field { base, .. } => {
@@ -989,74 +1012,98 @@ fn analyze_func(
         def_map,
         uses,
         cell_reads,
+        cell_has_view,
         zero_consts,
         u_consts,
         scalar_origins,
         debug,
     };
 
-    for (src, res) in cast_hits.unscale_uninit_casts {
-        if !cx.unscale_uninit_source_is_private(src, res) {
-            if cx.debug {
-                eprintln!(
-                    "[bv] {} ({}): unscale_uninit_shared_or_escaped",
-                    cx.item.name.as_str(),
-                    cx.item.debug_path
-                );
-            }
-            hazards.raw_byte_derefs = true;
-        }
-    }
-
-    for (val, elem_size, eff_from) in cast_hits.non_scalar_scales {
-        if let Some(why) = cx.scale_value_escapes(val, elem_size, eff_from, None) {
-            if cx.debug {
-                eprintln!(
-                    "[bv] {} ({}): non_scalar_scale_escape ({why})",
-                    cx.item.name.as_str(),
-                    cx.item.debug_path
-                );
-            }
-            hazards.raw_byte_derefs = true;
-        }
-    }
-
-    for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
-        if let Some(why) = cx.scale_value_escapes(val, elem_size, eff_from, view.int_or_char()) {
-            if view
-                .int_or_char()
-                .is_some_and(|orig| cx.classify_local_scalar_byte_copy(val, orig).is_some())
-            {
-                continue;
-            }
-            if cx.debug {
-                eprintln!(
-                    "[bv] {} ({}): scalar_scale_escape ({why})",
-                    cx.item.name.as_str(),
-                    cx.item.debug_path
-                );
-            }
-            hazards.scalar_byte_views = true;
-        }
-    }
-
-    for (val, elem_size) in wide_rawvec_byte_ptrs {
-        if cx.rawvec_byte_ptr_escapes(val, elem_size) {
-            if cx.debug {
-                eprintln!(
-                    "[bv] {} ({}): rawvec_byte_ptr_escape",
-                    cx.item.name.as_str(),
-                    cx.item.debug_path
-                );
-            }
-            hazards.raw_byte_derefs = true;
-        }
-    }
-
+    cx.check_escape_hazards(cast_hits, wide_rawvec_byte_ptrs, &mut hazards);
     hazards
 }
 
 impl<'a> ByteViewFuncCx<'a> {
+    fn check_escape_hazards(
+        &self,
+        cast_hits: CastHits<'_>,
+        wide_rawvec_byte_ptrs: Vec<(ValueId, u64)>,
+        hazards: &mut ByteViewHazard,
+    ) {
+        for (res, alloc_kind, args) in cast_hits.direct_alloc_sites {
+            if let Some(why) = self.direct_alloc_escapes(res, alloc_kind, args) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): direct_alloc ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (src, res) in cast_hits.unscale_uninit_casts {
+            if !self.unscale_uninit_source_is_private(src, res) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): unscale_uninit_shared_or_escaped",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (val, elem_size, eff_from) in cast_hits.non_scalar_scales {
+            if let Some(why) = self.scale_value_escapes(val, elem_size, eff_from, None) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): non_scalar_scale_escape ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+
+        for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
+            if let Some(why) =
+                self.scale_value_escapes(val, elem_size, eff_from, view.int_or_char())
+            {
+                if view
+                    .int_or_char()
+                    .is_some_and(|orig| self.classify_local_scalar_byte_copy(val, orig).is_some())
+                {
+                    continue;
+                }
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): scalar_scale_escape ({why})",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.scalar_byte_views = true;
+            }
+        }
+
+        for (val, elem_size) in wide_rawvec_byte_ptrs {
+            if self.rawvec_byte_ptr_escapes(val, elem_size) {
+                if self.debug {
+                    eprintln!(
+                        "[bv] {} ({}): rawvec_byte_ptr_escape",
+                        self.item.name.as_str(),
+                        self.item.debug_path
+                    );
+                }
+                hazards.raw_byte_derefs = true;
+            }
+        }
+    }
+
     /// Checks whether an `unscale_uninit` cast's source pointer comes from a function-local cell
     /// (`OpKind::CellAlloc`) that is NEVER observed as bytes or escaped outside `unscale_uninit`
     /// casts (e.g., `core::slice::sort`'s local `MaybeUninit<[u8; N]>` scratch buffer).
@@ -1422,7 +1469,7 @@ pub(crate) fn find_local_scalar_byte_copies(
 ) -> Vec<LocalScalarByteCopy> {
     let ty_table = &interns.types;
     let reached = reachable_blocks(func, ty_table);
-    let (uses, _cell_reads) = collect_value_uses(func, &reached);
+    let uses = collect_value_uses(func, &reached).uses;
     let def_map = collect_def_map(func, &reached);
     let u_consts = collect_unsigned_consts(func, ty_table, &reached);
 
@@ -1532,57 +1579,68 @@ fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bo
         || path.contains(" as slice::")
 }
 
-fn is_direct_alloc_callee(
+fn direct_alloc_callee_kind(
     callee: &RCallee,
     interns: &Interns,
     items: &BTreeMap<JsName, LinkItem>,
-) -> bool {
+) -> Option<DirectAllocKind> {
     match callee {
-        RCallee::Runtime { member, .. } => matches!(
-            interns.str(*member).unwrap_or(""),
-            "alloc" | "alloc_zeroed" | "realloc"
-        ),
+        RCallee::Runtime { member, .. } => match interns.str(*member).unwrap_or("") {
+            "alloc" | "alloc_zeroed" => Some(DirectAllocKind::Alloc),
+            "realloc" => Some(DirectAllocKind::Realloc),
+            _ => None,
+        },
         RCallee::Foreign { symbol, .. } => {
             let sym = interns.str(*symbol).unwrap_or("");
-            (sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler"))
-                || sym.contains("__rust_realloc")
+            if sym.contains("__rust_alloc") && !sym.contains("__rust_alloc_error_handler") {
+                Some(DirectAllocKind::Alloc)
+            } else if sym.contains("__rust_realloc") {
+                Some(DirectAllocKind::Realloc)
+            } else {
+                None
+            }
         }
         RCallee::Direct { link_name, .. } => {
             let name = interns.str(*link_name).unwrap_or("");
-            if (name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler"))
-                || name.contains("__rust_realloc")
-            {
-                return true;
+            if name.contains("__rust_alloc") && !name.contains("__rust_alloc_error_handler") {
+                return Some(DirectAllocKind::Alloc);
+            }
+            if name.contains("__rust_realloc") {
+                return Some(DirectAllocKind::Realloc);
             }
             if let Some(target) = items.get(name) {
                 let dp = target.debug_path.as_str();
-                return matches!(
+                if matches!(
                     dp,
                     "alloc::alloc::alloc"
                         | "alloc::alloc::alloc_zeroed"
-                        | "alloc::alloc::realloc"
                         | "std::alloc::alloc"
                         | "std::alloc::alloc_zeroed"
-                        | "std::alloc::realloc"
                 ) || dp.starts_with("alloc::alloc::Global::alloc_impl")
                     || dp.starts_with("std::alloc::Global::alloc_impl")
                     || dp.starts_with("alloc::Global::alloc_impl")
-                    || dp.starts_with("alloc::alloc::Global::grow_impl")
-                    || dp.starts_with("std::alloc::Global::grow_impl")
-                    || dp.starts_with("alloc::Global::grow_impl")
-                    || dp
-                        .starts_with("<alloc::alloc::Global as core::alloc::Allocator>::allocate")
+                    || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::allocate")
                     || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::allocate")
                     || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::allocate")
                     || dp.starts_with("<alloc::Global as core::alloc::Allocator>::allocate")
+                {
+                    return Some(DirectAllocKind::Alloc);
+                }
+                if matches!(dp, "alloc::alloc::realloc" | "std::alloc::realloc")
+                    || dp.starts_with("alloc::alloc::Global::grow_impl")
+                    || dp.starts_with("std::alloc::Global::grow_impl")
+                    || dp.starts_with("alloc::Global::grow_impl")
                     || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::grow")
                     || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::grow")
                     || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::grow")
-                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::grow");
+                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::grow")
+                {
+                    return Some(DirectAllocKind::Realloc);
+                }
             }
-            false
+            None
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2013,17 +2071,18 @@ fn collect_unsigned_consts(
     map
 }
 
-fn collect_value_uses<'a>(
-    func: &'a Func,
-    reached: &BTreeSet<RBlockId>,
-) -> (
-    IndexVec<ValueId, Vec<UseSite<'a>>>,
-    IndexVec<CellId, Vec<ValueId>>,
-) {
+struct ValueUses<'a> {
+    uses: IndexVec<ValueId, Vec<UseSite<'a>>>,
+    cell_reads: IndexVec<CellId, Vec<ValueId>>,
+    cell_has_view: IndexVec<CellId, bool>,
+}
+
+fn collect_value_uses<'a>(func: &'a Func, reached: &BTreeSet<RBlockId>) -> ValueUses<'a> {
     let mut map: IndexVec<ValueId, Vec<UseSite<'a>>> =
         IndexVec::from_fn(func.values.len(), |_| Vec::new());
     let mut cell_reads: IndexVec<CellId, Vec<ValueId>> =
         IndexVec::from_elem(Vec::new(), func.cells.len());
+    let mut cell_has_view: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         if !reached.contains(&block_id) {
@@ -2032,6 +2091,19 @@ fn collect_value_uses<'a>(
         for op in block.all_ops() {
             for used in op.kind.uses() {
                 map[used].push(UseSite::Op(op));
+            }
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    cell_has_view[*cell] = true;
+                }
+                _ => {}
             }
             if let Some(res) = op.result {
                 match &op.kind {
@@ -2099,7 +2171,11 @@ fn collect_value_uses<'a>(
             }
         }
     }
-    (map, cell_reads)
+    ValueUses {
+        uses: map,
+        cell_reads,
+        cell_has_view,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2555,11 +2631,40 @@ fn is_pure_metadata_ret(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 impl<'a> ByteViewFuncCx<'a> {
+    fn is_null_or_zero_const(&self, start: ValueId) -> bool {
+        let mut cur = start;
+        let mut seen = BTreeSet::new();
+        while seen.insert(cur) {
+            if self.zero_consts[cur] {
+                return true;
+            }
+            let Some(op) = self.def_map[cur] else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) => cur = *v,
+                OpKind::Cast {
+                    kind:
+                        CastKind::PointerWithExposedProvenance
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::IntToInt
+                        | CastKind::Transmute,
+                    v,
+                    ..
+                } => cur = *v,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn classify_stdlib_ptr_call(
         &self,
         callee: &RCallee,
         result: Option<ValueId>,
         elem_size: Option<u64>,
+        exact_target: Option<TypeId>,
         expected_origin: Option<ScalarOrigin>,
     ) -> CallEffect {
         match callee {
@@ -2658,6 +2763,22 @@ impl<'a> ByteViewFuncCx<'a> {
                 {
                     return CallEffect::PropagateToResult;
                 }
+                // `core::ptr::{const_ptr,mut_ptr}::cast` (pure pointer cast without deref).
+                if target_is_std
+                    && (dp.starts_with("core::ptr::mut_ptr::<impl *mut T>::cast")
+                        || dp.starts_with("core::ptr::const_ptr::<impl *const T>::cast")
+                        || dp.starts_with("std::ptr::mut_ptr::<impl *mut T>::cast")
+                        || dp.starts_with("std::ptr::const_ptr::<impl *const T>::cast"))
+                {
+                    return classify_wrapper_cast_result(
+                        self.func,
+                        self.table,
+                        result,
+                        elem_size,
+                        exact_target,
+                        expected_origin,
+                    );
+                }
                 // NonNull / Unique constructors & pointer accessors ONLY (never read/write/as_ref!).
                 if target_is_std
                     && (dp.starts_with("core::ptr::non_null::NonNull")
@@ -2667,6 +2788,8 @@ impl<'a> ByteViewFuncCx<'a> {
                     if dp.ends_with("::new_unchecked")
                         || dp.ends_with("::new")
                         || dp.ends_with("::as_ptr")
+                        || dp.ends_with("::as_mut_ptr")
+                        || dp.ends_with("::as_non_null_ptr")
                     {
                         return CallEffect::PropagateToResult;
                     }
@@ -2676,6 +2799,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             self.table,
                             result,
                             elem_size,
+                            exact_target,
                             expected_origin,
                         );
                     }
@@ -2702,6 +2826,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             self.table,
                             result,
                             elem_size,
+                            exact_target,
                             expected_origin,
                         );
                     }
@@ -2781,6 +2906,7 @@ fn classify_wrapper_cast_result(
     table: &TypeTable,
     result: Option<ValueId>,
     elem_size: Option<u64>,
+    exact_target: Option<TypeId>,
     expected_origin: Option<ScalarOrigin>,
 ) -> CallEffect {
     let Some(res) = result else {
@@ -2790,10 +2916,100 @@ fn classify_wrapper_cast_result(
     if is_byte_ptr(table, res_ty) {
         return CallEffect::PropagateToResult;
     }
-    if matches_unscale_target(table, res_ty, elem_size, expected_origin) {
+    let ok = match (exact_target, elem_size) {
+        (Some(eff_from), Some(sz)) => {
+            matches_exact_unscale_target(table, res_ty, eff_from, sz, expected_origin)
+        }
+        _ => matches_unscale_target(table, res_ty, elem_size, expected_origin),
+    };
+    if ok {
         return CallEffect::Sink;
     }
     CallEffect::Escape
+}
+
+fn is_alloc_wrapper_ty(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    std_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if is_wrapper_aggregate(table, interns, ty, std_crate_ids) {
+        return true;
+    }
+    for candidate in [ty, table.peeled(ty)] {
+        if !is_std_adt(table, candidate, std_crate_ids) {
+            continue;
+        }
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        }) = table.get(candidate).map(|d| &d.kind)
+        {
+            if variants.len() == 2
+                && variants.iter().any(|v| interns.str(v.name) == Some("Ok"))
+                && variants.iter().any(|v| interns.str(v.name) == Some("Err"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn record_wide_typed_alloc_target(
+    target_ty: &mut Option<TypeId>,
+    table: &TypeTable,
+    to_ty: TypeId,
+) -> Result<(), &'static str> {
+    let Some(to_pt) = value::pointee_of(table, table.peeled(to_ty)) else {
+        return Err("alloc_non_ptr_cast");
+    };
+    let tp = table.peeled(to_pt);
+    let Some(sz) = value::size_of(table, tp) else {
+        return Err("alloc_unsized_cast");
+    };
+    if sz <= 1 || table.is_zst(tp) || table.unsized_tail(tp).is_some() || is_byte_int(table, tp) {
+        return Err("alloc_non_wide_cast");
+    }
+    match *target_ty {
+        None => {
+            *target_ty = Some(tp);
+            Ok(())
+        }
+        Some(prev) if prev == tp => Ok(()),
+        Some(_) => Err("alloc_multi_type_cast"),
+    }
+}
+
+fn same_byte_ptr_or_slice_to_byte_ptr(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    if same_byte_ptr_sign(table, from, to) {
+        return true;
+    }
+    let (Some(fp), Some(tp)) = (value::pointee_of(table, from), value::pointee_of(table, to))
+    else {
+        return false;
+    };
+    let from_elem = match value::kind(table, table.peeled(fp)) {
+        Some(TypeKind::Slice(e)) => table.peeled(*e),
+        _ => return false,
+    };
+    matches!(
+        (
+            value::kind(table, from_elem),
+            value::kind(table, table.peeled(tp))
+        ),
+        (
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                signed: s1,
+            }),
+            Some(TypeKind::Integer {
+                width: IntWidth::W8,
+                signed: s2,
+            }),
+        ) if s1 == s2
+    )
 }
 
 fn is_wrapper_aggregate(
@@ -2933,6 +3149,398 @@ fn is_sealed_wide_vec_container(
 }
 
 impl<'a> ByteViewFuncCx<'a> {
+    /// Checks whether a non-stdlib direct allocator call (`alloc`, `alloc_zeroed`, `realloc`,
+    /// `Global::allocate`/`grow`) can expose a pre-retype byte pointer, alias bytes with wide
+    /// elements, or retype into multiple/unknown element types.
+    ///
+    /// Returns `None` ONLY when the returned byte pointer never escapes, is never dereferenced,
+    /// written, offset, or sliced as bytes, and every non-null-check/non-dealloc use immediately
+    /// casts it to ONE concrete wide typed pointer (`size_of::<T>() > 1`, sized, non-ZST), and for
+    /// `Realloc`, the reallocated input pointer traces locally to a `*mut T -> *mut u8` cast for
+    /// that exact same `T`.
+    fn direct_alloc_escapes(
+        &self,
+        start: ValueId,
+        kind: DirectAllocKind,
+        alloc_args: &[ValueId],
+    ) -> Option<&'static str> {
+        let mut visited = BTreeSet::new();
+        let mut queue = vec![start];
+        let mut target_ty: Option<TypeId> = None;
+
+        while let Some(v) = queue.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            for site in &self.uses[v] {
+                match site {
+                    UseSite::EdgeArg(param) => queue.push(*param),
+                    UseSite::Return => return Some("return"),
+                    UseSite::OtherTerm => return Some("term"),
+                    UseSite::Op(op) => match &op.kind {
+                        OpKind::Move(_) | OpKind::Copy(_) => {
+                            if let Some(res) = op.result {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::CellStore { cell, .. } => {
+                            if self.cell_has_view[*cell] {
+                                return Some("cell_view");
+                            }
+                            queue.extend(self.cell_reads[*cell].iter().copied());
+                        }
+                        OpKind::Discriminant(_) => {}
+                        OpKind::Field { base, .. }
+                            if *base == v
+                                && is_alloc_wrapper_ty(
+                                    self.table,
+                                    self.interns,
+                                    self.func.values[*base].ty,
+                                    self.std_crate_ids,
+                                ) =>
+                        {
+                            if let Some(res) = op.result {
+                                let res_ty = self.func.values[res].ty;
+                                if !is_pure_metadata_ret(self.table, res_ty) {
+                                    queue.push(res);
+                                }
+                            }
+                        }
+                        OpKind::Aggregate { ty, .. }
+                            if is_alloc_wrapper_ty(
+                                self.table,
+                                self.interns,
+                                *ty,
+                                self.std_crate_ids,
+                            ) =>
+                        {
+                            if let Some(res) = op.result {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::Binary {
+                            op: BinaryOp::Eq | BinaryOp::Ne,
+                            l,
+                            r,
+                            ..
+                        } if (*l == v && self.is_null_or_zero_const(*r))
+                            || (*r == v && self.is_null_or_zero_const(*l)) => {}
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            ..
+                        } if op
+                            .result
+                            .is_some_and(|r| self.only_used_for_zero_equality(r)) => {}
+                        OpKind::Cast { from, to, .. }
+                            if same_byte_ptr_or_slice_to_byte_ptr(self.table, *from, *to) =>
+                        {
+                            if let Some(res) = op.result {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                            to,
+                            ..
+                        } => {
+                            if let Err(why) =
+                                record_wide_typed_alloc_target(&mut target_ty, self.table, *to)
+                            {
+                                return Some(why);
+                            }
+                        }
+                        OpKind::Call { callee, .. } => {
+                            match self.classify_direct_alloc_helper_call(
+                                callee,
+                                self.func.values[v].ty,
+                                op.result,
+                                &mut target_ty,
+                            ) {
+                                Ok(CallEffect::Sink) => {}
+                                Ok(CallEffect::PropagateToResult) => {
+                                    if let Some(res) = op.result {
+                                        queue.push(res);
+                                    }
+                                }
+                                Ok(CallEffect::Escape) => return Some("call"),
+                                Err(why) => return Some(why),
+                            }
+                        }
+                        OpKind::Drop { glue, .. } => {
+                            let dropped_ty = self.func.values[v].ty;
+                            if !is_safe_std_drop(
+                                glue,
+                                dropped_ty,
+                                self.table,
+                                self.interns,
+                                self.items,
+                                self.std_crate_ids,
+                            ) {
+                                return Some("drop");
+                            }
+                        }
+                        OpKind::Deref(_) => return Some("deref"),
+                        OpKind::StoreThrough { .. } => return Some("store_through"),
+                        OpKind::Binary { .. } => return Some("binary"),
+                        OpKind::Aggregate { .. } => return Some("aggregate"),
+                        OpKind::Cast { .. } => return Some("cast"),
+                        OpKind::Intrinsic { .. } => return Some("intrinsic"),
+                        OpKind::SliceView { .. } => return Some("slice_view"),
+                        OpKind::BorrowView { .. } | OpKind::RawView { .. } => return Some("view"),
+                        _ => return Some("other_op"),
+                    },
+                }
+            }
+        }
+
+        if kind == DirectAllocKind::Realloc {
+            let Some(tp) = target_ty else {
+                return Some("realloc_no_typed_cast");
+            };
+            if !self.realloc_old_ptr_matches_type(alloc_args, tp) {
+                return Some("realloc_old_ptr_mismatch");
+            }
+        }
+        None
+    }
+
+    fn classify_direct_alloc_helper_call(
+        &self,
+        callee: &RCallee,
+        src_ty: TypeId,
+        result: Option<ValueId>,
+        target_ty: &mut Option<TypeId>,
+    ) -> Result<CallEffect, &'static str> {
+        match callee {
+            RCallee::Nop => Ok(CallEffect::Sink),
+            RCallee::Runtime { member, .. } => match self.interns.str(*member).unwrap_or("") {
+                "dealloc" | "ptr_is_null" => Ok(CallEffect::Sink),
+                _ => Ok(CallEffect::Escape),
+            },
+            RCallee::Foreign { symbol, .. } => {
+                let sym = self.interns.str(*symbol).unwrap_or("");
+                if sym.contains("__rust_dealloc") {
+                    Ok(CallEffect::Sink)
+                } else {
+                    Ok(CallEffect::Escape)
+                }
+            }
+            RCallee::Direct { link_name, .. } => {
+                let name = self.interns.str(*link_name).unwrap_or("");
+                if name.contains("__rust_dealloc") {
+                    return Ok(CallEffect::Sink);
+                }
+                let Some(target) = self.items.get(name) else {
+                    return Ok(CallEffect::Escape);
+                };
+                let dp = target.debug_path.as_str();
+                let target_is_std = target.crate_name == "core"
+                    || target.crate_name == "alloc"
+                    || target.jir.body().is_some_and(|b| {
+                        self.std_crate_ids.contains(&b.item().definition.crate_id)
+                    });
+                if dp.starts_with("alloc::alloc::Global::deallocate")
+                    || dp.starts_with("alloc::Global::deallocate")
+                    || dp
+                        .starts_with("<alloc::alloc::Global as core::alloc::Allocator>::deallocate")
+                    || dp.starts_with("<alloc::Global as core::alloc::Allocator>::deallocate")
+                    || dp.starts_with("alloc::alloc::dealloc")
+                    || dp.starts_with("core::ptr::const_ptr::<impl *const T>::is_null")
+                    || dp.starts_with("core::ptr::mut_ptr::<impl *mut T>::is_null")
+                    || is_safe_std_drop_path(dp)
+                    || (target_is_std
+                        && (dp.starts_with("std::alloc::Global::deallocate")
+                            || dp.starts_with("<std::alloc::Global as ")
+                                && dp.ends_with("::deallocate")
+                            || dp.starts_with("std::alloc::dealloc")
+                            || dp.starts_with("std::ptr::const_ptr::<impl *const T>::is_null")
+                            || dp.starts_with("std::ptr::mut_ptr::<impl *mut T>::is_null")
+                            || dp.ends_with("::deallocate")
+                            || dp.ends_with("::deallocate_managed")
+                            || dp.ends_with("::dealloc_elems")
+                            || dp.contains("rcgjs_typed_dealloc")))
+                {
+                    return Ok(CallEffect::Sink);
+                }
+                if !target_is_std {
+                    return Ok(CallEffect::Escape);
+                }
+                let is_non_null = dp.starts_with("core::ptr::non_null::NonNull")
+                    || dp.starts_with("std::ptr::non_null::NonNull")
+                    || dp.starts_with("ptr::non_null::NonNull");
+                let is_unique = dp.starts_with("core::ptr::unique::Unique")
+                    || dp.starts_with("std::ptr::unique::Unique")
+                    || dp.starts_with("ptr::unique::Unique");
+                let is_raw_ptr_cast = dp.starts_with("core::ptr::mut_ptr::<impl *mut T>::cast")
+                    || dp.starts_with("core::ptr::const_ptr::<impl *const T>::cast")
+                    || dp.starts_with("std::ptr::mut_ptr::<impl *mut T>::cast")
+                    || dp.starts_with("std::ptr::const_ptr::<impl *const T>::cast");
+                if is_non_null
+                    && (dp.ends_with("::new_unchecked")
+                        || dp.ends_with("::new")
+                        || dp.ends_with("::as_ptr")
+                        || dp.ends_with("::as_mut_ptr")
+                        || dp.ends_with("::as_non_null_ptr"))
+                {
+                    return Ok(CallEffect::PropagateToResult);
+                }
+                if is_non_null && dp.ends_with("::len") {
+                    if result
+                        .is_none_or(|r| is_pure_metadata_ret(self.table, self.func.values[r].ty))
+                    {
+                        return Ok(CallEffect::Sink);
+                    }
+                    return Ok(CallEffect::Escape);
+                }
+                if is_unique
+                    && (dp.ends_with("::new_unchecked")
+                        || dp.ends_with("::new")
+                        || dp.ends_with("::as_ptr")
+                        || dp.ends_with("::as_non_null_ptr"))
+                {
+                    return Ok(CallEffect::PropagateToResult);
+                }
+                if is_raw_ptr_cast
+                    || ((is_non_null || is_unique)
+                        && (dp.ends_with("::cast") || dp.contains("::cast::<")))
+                {
+                    let Some(res) = result else {
+                        return Ok(CallEffect::Sink);
+                    };
+                    let res_ty = self.table.peeled(self.func.values[res].ty);
+                    if same_byte_ptr_or_slice_to_byte_ptr(
+                        self.table,
+                        self.table.peeled(src_ty),
+                        res_ty,
+                    ) {
+                        return Ok(CallEffect::PropagateToResult);
+                    }
+                    record_wide_typed_alloc_target(target_ty, self.table, res_ty)?;
+                    return Ok(CallEffect::Sink);
+                }
+                Ok(CallEffect::Escape)
+            }
+            _ => Ok(CallEffect::Escape),
+        }
+    }
+
+    fn realloc_old_ptr_matches_type(&self, alloc_args: &[ValueId], target_tp: TypeId) -> bool {
+        let Some(&old_ptr) = alloc_args.iter().find(|&&arg| {
+            let peeled = self.table.peeled(self.func.values[arg].ty);
+            value::pointee_of(self.table, peeled).is_some_and(|p| !self.table.is_zst(p))
+        }) else {
+            return false;
+        };
+        let mut cur = old_ptr;
+        let mut seen = BTreeSet::new();
+        while seen.insert(cur) {
+            let Some(op) = self.def_map[cur] else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(v) | OpKind::Move(v) => cur = *v,
+                OpKind::Field { base, .. }
+                    if is_alloc_wrapper_ty(
+                        self.table,
+                        self.interns,
+                        self.func.values[*base].ty,
+                        self.std_crate_ids,
+                    ) =>
+                {
+                    cur = *base;
+                }
+                OpKind::Aggregate { ty, fields, .. }
+                    if is_alloc_wrapper_ty(self.table, self.interns, *ty, self.std_crate_ids) =>
+                {
+                    let mut ptr_fields = fields.iter().copied().filter(|&f| {
+                        let ft = self.table.peeled(self.func.values[f].ty);
+                        value::pointee_of(self.table, ft).is_some_and(|p| !self.table.is_zst(p))
+                    });
+                    let Some(first) = ptr_fields.next() else {
+                        return false;
+                    };
+                    if ptr_fields.next().is_some() {
+                        return false;
+                    }
+                    cur = first;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v,
+                    from,
+                    to,
+                } => {
+                    if same_byte_ptr_or_slice_to_byte_ptr(self.table, *from, *to) {
+                        cur = *v;
+                        continue;
+                    }
+                    return value::pointee_of(self.table, self.table.peeled(*from))
+                        .is_some_and(|fp| self.table.peeled(fp) == target_tp);
+                }
+                OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    args,
+                    ..
+                } => {
+                    let Some(&arg0) = args.first() else {
+                        return false;
+                    };
+                    let name = self.interns.str(*link_name).unwrap_or("");
+                    let Some(target) = self.items.get(name) else {
+                        return false;
+                    };
+                    let target_is_std = target.crate_name == "core"
+                        || target.crate_name == "alloc"
+                        || target.jir.body().is_some_and(|b| {
+                            self.std_crate_ids.contains(&b.item().definition.crate_id)
+                        });
+                    if !target_is_std {
+                        return false;
+                    }
+                    let dp = target.debug_path.as_str();
+                    let is_nn = dp.starts_with("core::ptr::non_null::NonNull")
+                        || dp.starts_with("std::ptr::non_null::NonNull")
+                        || dp.starts_with("ptr::non_null::NonNull");
+                    let is_uniq = dp.starts_with("core::ptr::unique::Unique")
+                        || dp.starts_with("std::ptr::unique::Unique")
+                        || dp.starts_with("ptr::unique::Unique");
+                    let is_ptr_cast = dp.starts_with("core::ptr::mut_ptr::<impl *mut T>::cast")
+                        || dp.starts_with("core::ptr::const_ptr::<impl *const T>::cast")
+                        || dp.starts_with("std::ptr::mut_ptr::<impl *mut T>::cast")
+                        || dp.starts_with("std::ptr::const_ptr::<impl *const T>::cast");
+                    if (is_nn || is_uniq)
+                        && (dp.ends_with("::new_unchecked")
+                            || dp.ends_with("::new")
+                            || dp.ends_with("::as_ptr")
+                            || dp.ends_with("::as_mut_ptr")
+                            || dp.ends_with("::as_non_null_ptr"))
+                    {
+                        cur = arg0;
+                        continue;
+                    }
+                    if is_ptr_cast
+                        || ((is_nn || is_uniq)
+                            && (dp.ends_with("::cast") || dp.contains("::cast::<")))
+                    {
+                        let arg0_ty = self.table.peeled(self.func.values[arg0].ty);
+                        if value::pointee_of(self.table, arg0_ty)
+                            .is_some_and(|fp| self.table.peeled(fp) == target_tp)
+                        {
+                            return true;
+                        }
+                        if is_byte_ptr(self.table, arg0_ty) {
+                            cur = arg0;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Checks whether a `scale` / `scale_scalar` result escapes outside wide stdlib container
     /// plumbing (`RawVec`/`Vec`/`Box`/`IntoIter`/`dealloc`/`realloc`), or (when `origin` is
     /// `Some(ScalarOrigin)`) same-type whole-element `compare_bytes(a, b, n) == 0 / != 0`.
@@ -2974,6 +3582,20 @@ impl<'a> ByteViewFuncCx<'a> {
                         OpKind::CellStore { cell, .. } => {
                             queue.extend(self.cell_reads[*cell].iter().copied());
                         }
+                        OpKind::Discriminant(_) => {}
+                        OpKind::Binary {
+                            op: BinaryOp::Eq | BinaryOp::Ne,
+                            l,
+                            r,
+                            ..
+                        } if (*l == v && self.is_null_or_zero_const(*r))
+                            || (*r == v && self.is_null_or_zero_const(*l)) => {}
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            ..
+                        } if op
+                            .result
+                            .is_some_and(|r| self.only_used_for_zero_equality(r)) => {}
                         // Mutability cast `*mut u8 -> *const u8` (same signedness byte ptr).
                         OpKind::Cast { from, to, .. }
                             if same_byte_ptr_sign(self.table, *from, *to) =>
@@ -3008,7 +3630,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             // any subsequent extraction of its internal `RawVecInner` byte pointer.
                         }
                         OpKind::Aggregate { ty, .. }
-                            if is_wrapper_aggregate(
+                            if is_alloc_wrapper_ty(
                                 self.table,
                                 self.interns,
                                 *ty,
@@ -3031,7 +3653,8 @@ impl<'a> ByteViewFuncCx<'a> {
                             match self.classify_stdlib_ptr_call(
                                 callee,
                                 op.result,
-                                origin.map(ScalarOrigin::byte_size),
+                                Some(elem_size),
+                                Some(eff_from),
                                 origin,
                             ) {
                                 CallEffect::Sink => {}
@@ -3231,6 +3854,7 @@ impl<'a> ByteViewFuncCx<'a> {
                                 callee,
                                 op.result,
                                 Some(elem_size),
+                                None,
                                 None,
                             ) {
                                 CallEffect::Sink => {}
@@ -4207,7 +4831,11 @@ mod tests {
             }],
         );
         let reached = reachable_blocks(&f_same, &interns.types);
-        let (uses, cell_reads) = collect_value_uses(&f_same, &reached);
+        let ValueUses {
+            uses,
+            cell_reads,
+            cell_has_view,
+        } = collect_value_uses(&f_same, &reached);
         let def_map = collect_def_map(&f_same, &reached);
         let zero_consts = collect_zero_consts(&f_same, &reached);
         let u_consts = collect_unsigned_consts(&f_same, &interns.types, &reached);
@@ -4269,6 +4897,7 @@ mod tests {
             def_map,
             uses,
             cell_reads,
+            cell_has_view,
             zero_consts,
             u_consts,
             scalar_origins,
@@ -4833,5 +5462,743 @@ mod tests {
             vec![fb_js_name],
             "unknown intrinsic fallback MUST still be enqueued fail-closed"
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "comprehensive positive and adversarial fixtures for typed custom allocators"
+    )]
+    fn typed_custom_allocator_stays_proxy_free_and_fails_closed_on_byte_hazards() {
+        use mires_jir_ssa::repr::CellDef;
+        use rcgjs_object::jir::origin::CallerLocation;
+        use rcgjs_object::jir::semantic::CallSemantic;
+
+        #[derive(Clone, Copy, Debug)]
+        enum AllocCase {
+            // Positive:
+            AllocNullCheckAndSingleWideCast,
+            AllocViaNonNullCastToWideStruct,
+            ReallocSameWideStruct,
+            DeallocWideStruct,
+            // Adversarial:
+            DerefByteAfterWideCast,
+            StoreByteBeforeWideCast,
+            ByteOffsetBeforeWideCast,
+            EscapeViaReturn,
+            EscapeViaUserAggregate,
+            MultiTypeWideCasts,
+            CastToOneByteBool,
+            ReallocOpaqueOldPtr,
+            ReallocMismatchedType,
+            AddressTakenCellEscape,
+            UnknownCalleeEscape,
+        }
+
+        let run = |case: AllocCase| -> ByteViewHazard {
+            let mut interns = Interns::new();
+            let sym_alloc = interns.intern_str("_RNvCs1_7___rustc12___rust_alloc");
+            let sym_realloc = interns.intern_str("_RNvCs1_7___rustc14___rust_realloc");
+            let sym_dealloc = interns.intern_str("_RNvCs1_7___rustc14___rust_dealloc");
+            let sym_nn_new = interns.intern_str("core$ptr$non_null$NonNull$new");
+            let sym_nn_cast = interns.intern_str("core$ptr$non_null$NonNull$cast");
+            let sym_unknown = interns.intern_str("user$mystery_sink");
+            let s_some = interns.intern_str("Some");
+            let s_none = interns.intern_str("None");
+            let s_nn = interns.intern_str("NonNull");
+            let s_wide = interns.intern_str("WideItem");
+            let s_raw_table = interns.intern_str("RawTableInner");
+
+            let std_crate = 2u64;
+            let user_crate = 77u64;
+            let std_crates = BTreeSet::from([std_crate]);
+
+            let t_u8 = TypeId(0);
+            let t_u32 = TypeId(1);
+            let t_f32 = TypeId(2);
+            let t_u64 = TypeId(3);
+            let t_bool = TypeId(4);
+            let t_usize = TypeId(5);
+            let t_ptr_u8 = TypeId(6);
+            let t_ptr_u32 = TypeId(7);
+            let t_ptr_f32 = TypeId(8);
+            let t_ptr_u64 = TypeId(9);
+            let t_ptr_bool = TypeId(10);
+            let t_wide = TypeId(11);
+            let t_ptr_wide = TypeId(12);
+            let t_nn_u8 = TypeId(13);
+            let t_opt_nn_u8 = TypeId(14);
+            let t_nn_wide = TypeId(15);
+            let t_raw_table = TypeId(16);
+            let t_ptr_ptr_u8 = TypeId(17);
+
+            interns.types.insert(make_desc(
+                0,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8,
+                },
+                1,
+                Some((false, 8)),
+            ));
+            interns.types.insert(make_desc(
+                1,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                Some((false, 32)),
+            ));
+            interns
+                .types
+                .insert(make_desc(2, TypeKind::Float(FloatWidth::F32), 4, None));
+            interns.types.insert(make_desc(
+                3,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W64,
+                },
+                8,
+                Some((false, 64)),
+            ));
+            interns.types.insert(make_desc(4, TypeKind::Bool, 1, None));
+            interns.types.insert(make_desc(
+                5,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                Some((false, 32)),
+            ));
+            for (id, pointee) in [
+                (6, t_u8),
+                (7, t_u32),
+                (8, t_f32),
+                (9, t_u64),
+                (10, t_bool),
+                (12, t_wide),
+                (17, t_ptr_u8),
+            ] {
+                interns.types.insert(make_desc(
+                    id,
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: true,
+                    },
+                    4,
+                    None,
+                ));
+            }
+            let mut wide_desc = make_desc(
+                11,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 500,
+                    },
+                    args: vec![],
+                    kind: AdtKind::Struct {
+                        name: s_wide,
+                        fields: vec![],
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
+                },
+                16,
+                None,
+            );
+            wide_desc.js.is_indirect = true;
+            interns.types.insert(wide_desc);
+
+            let mut nn_u8_desc = make_desc(
+                13,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: std_crate,
+                        local_hash: 600,
+                    },
+                    args: vec![t_u8],
+                    kind: AdtKind::Struct {
+                        name: s_nn,
+                        fields: vec![],
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
+                },
+                4,
+                None,
+            );
+            nn_u8_desc.js.peeled = t_ptr_u8;
+            interns.types.insert(nn_u8_desc);
+
+            interns.types.insert(make_desc(
+                14,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: std_crate,
+                        local_hash: 601,
+                    },
+                    args: vec![t_nn_u8],
+                    kind: AdtKind::Enum {
+                        variants: vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: vec![],
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: vec![rcgjs_object::jir::types::FieldDescriptor {
+                                    key: rcgjs_object::jir::types::FieldKey::Index(0),
+                                    ty: t_nn_u8,
+                                    offset: 0,
+                                }],
+                                logical_discr: 1,
+                            },
+                        ],
+                        tag_layout: rcgjs_object::jir::types::EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
+                },
+                4,
+                None,
+            ));
+
+            let mut nn_wide_desc = make_desc(
+                15,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: std_crate,
+                        local_hash: 600,
+                    },
+                    args: vec![t_wide],
+                    kind: AdtKind::Struct {
+                        name: s_nn,
+                        fields: vec![],
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
+                },
+                4,
+                None,
+            );
+            nn_wide_desc.js.peeled = t_ptr_wide;
+            interns.types.insert(nn_wide_desc);
+
+            let mut rt_desc = make_desc(
+                16,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: user_crate,
+                        local_hash: 700,
+                    },
+                    args: vec![],
+                    kind: AdtKind::Struct {
+                        name: s_raw_table,
+                        fields: vec![],
+                    },
+                    meta: rcgjs_object::jir::types::AdtMeta::default(),
+                },
+                8,
+                None,
+            );
+            rt_desc.js.is_indirect = true;
+            interns.types.insert(rt_desc);
+
+            let mk_item = |name: &str, crate_name: &str, dp: &str| LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: rcgjs_object::item::ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: rcgjs_object::item::Linkage::internal(),
+                debug_path: dp.to_owned(),
+                crate_name: crate_name.to_owned(),
+                order: None,
+                map: rcgjs_object::object::ItemMap::default(),
+                dts: None,
+                optimization: rcgjs_object::item::OptimizationInfo::default(),
+                allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
+                jir: rcgjs_object::item::LinkJir::default(),
+            };
+            let user_item = mk_item("smallvec$try_grow", "custom_vec", "custom_vec::try_grow");
+            let mut items = BTreeMap::new();
+            items.insert(
+                JsName::new("core$ptr$non_null$NonNull$new".to_owned()),
+                mk_item(
+                    "core$ptr$non_null$NonNull$new",
+                    "core",
+                    "core::ptr::non_null::NonNull::<u8>::new",
+                ),
+            );
+            items.insert(
+                JsName::new("core$ptr$non_null$NonNull$cast".to_owned()),
+                mk_item(
+                    "core$ptr$non_null$NonNull$cast",
+                    "core",
+                    "core::ptr::non_null::NonNull::<u8>::cast::<WideItem>",
+                ),
+            );
+            items.insert(
+                JsName::new("user$mystery_sink".to_owned()),
+                mk_item(
+                    "user$mystery_sink",
+                    "custom_vec",
+                    "custom_vec::mystery_sink",
+                ),
+            );
+
+            let foreign_call = |res: Option<u32>, sym, args: Vec<ValueId>| {
+                op(
+                    res,
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 1,
+                            },
+                            symbol: sym,
+                        },
+                        args,
+                        track_caller: CallerLocation::default(),
+                        semantic: CallSemantic::Ordinary,
+                    },
+                )
+            };
+            let direct_call = |res: Option<u32>, sym, args: Vec<ValueId>| {
+                op(
+                    res,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: std_crate,
+                                    local_hash: 1,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: sym,
+                        },
+                        args,
+                        track_caller: CallerLocation::default(),
+                        semantic: CallSemantic::Ordinary,
+                    },
+                )
+            };
+
+            let mut cells: IndexVec<CellId, CellDef> = IndexVec::new();
+            let (values, params, ops, term) = match case {
+                AllocCase::AllocNullCheckAndSingleWideCast => (
+                    vec![t_usize, t_ptr_u8, t_usize, t_usize, t_bool, t_ptr_u32],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PointerExposeProvenance,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_usize,
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        ),
+                        op(
+                            Some(4),
+                            OpKind::Binary {
+                                op: BinaryOp::Eq,
+                                l: ValueId(2),
+                                r: ValueId(3),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            Some(5),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(5))),
+                ),
+                AllocCase::AllocViaNonNullCastToWideStruct => (
+                    vec![t_usize, t_ptr_u8, t_opt_nn_u8, t_usize, t_nn_u8, t_nn_wide],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        direct_call(Some(2), sym_nn_new, vec![ValueId(1)]),
+                        op(Some(3), OpKind::Discriminant(ValueId(2))),
+                        op(
+                            Some(4),
+                            OpKind::Field {
+                                base: ValueId(2),
+                                variant: Some(1),
+                                field: 0,
+                            },
+                        ),
+                        direct_call(Some(5), sym_nn_cast, vec![ValueId(4)]),
+                    ],
+                    RTerm::Return(Some(ValueId(5))),
+                ),
+                AllocCase::ReallocSameWideStruct => (
+                    vec![
+                        t_ptr_wide, t_usize, t_ptr_u8, t_ptr_u8, t_usize, t_usize, t_bool,
+                        t_ptr_wide,
+                    ],
+                    vec![ValueId(0), ValueId(1)],
+                    vec![
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(0),
+                                from: t_ptr_wide,
+                                to: t_ptr_u8,
+                            },
+                        ),
+                        foreign_call(Some(3), sym_realloc, vec![ValueId(2), ValueId(1)]),
+                        op(
+                            Some(4),
+                            OpKind::Cast {
+                                kind: CastKind::PointerExposeProvenance,
+                                v: ValueId(3),
+                                from: t_ptr_u8,
+                                to: t_usize,
+                            },
+                        ),
+                        op(
+                            Some(5),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                        ),
+                        op(
+                            Some(6),
+                            OpKind::Binary {
+                                op: BinaryOp::Eq,
+                                l: ValueId(4),
+                                r: ValueId(5),
+                                ty: t_usize,
+                            },
+                        ),
+                        op(
+                            Some(7),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(3),
+                                from: t_ptr_u8,
+                                to: t_ptr_wide,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(7))),
+                ),
+                AllocCase::DeallocWideStruct => (
+                    vec![t_ptr_wide, t_ptr_u8],
+                    vec![ValueId(0)],
+                    vec![
+                        op(
+                            Some(1),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(0),
+                                from: t_ptr_wide,
+                                to: t_ptr_u8,
+                            },
+                        ),
+                        foreign_call(None, sym_dealloc, vec![ValueId(1)]),
+                    ],
+                    RTerm::Return(None),
+                ),
+                AllocCase::DerefByteAfterWideCast => (
+                    vec![t_usize, t_ptr_u8, t_ptr_u32, t_u8],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                        op(Some(3), OpKind::Deref(ValueId(1))),
+                    ],
+                    RTerm::Return(Some(ValueId(3))),
+                ),
+                AllocCase::StoreByteBeforeWideCast => (
+                    vec![t_usize, t_ptr_u8, t_u8, t_ptr_u32],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 1 }),
+                        ),
+                        op(
+                            None,
+                            OpKind::StoreThrough {
+                                ptr: ValueId(1),
+                                v: ValueId(2),
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(3))),
+                ),
+                AllocCase::ByteOffsetBeforeWideCast => (
+                    vec![t_usize, t_ptr_u8, t_ptr_u8, t_ptr_wide],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Binary {
+                                op: BinaryOp::Offset,
+                                l: ValueId(1),
+                                r: ValueId(0),
+                                ty: t_ptr_u8,
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(2),
+                                from: t_ptr_u8,
+                                to: t_ptr_wide,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(3))),
+                ),
+                AllocCase::EscapeViaReturn => (
+                    vec![t_usize, t_ptr_u8],
+                    vec![ValueId(0)],
+                    vec![foreign_call(Some(1), sym_alloc, vec![ValueId(0)])],
+                    RTerm::Return(Some(ValueId(1))),
+                ),
+                AllocCase::EscapeViaUserAggregate => (
+                    vec![t_usize, t_ptr_u8, t_raw_table],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Aggregate {
+                                ty: t_raw_table,
+                                variant: 0,
+                                active_field: None,
+                                fields: vec![ValueId(1)],
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(2))),
+                ),
+                AllocCase::MultiTypeWideCasts => (
+                    vec![t_usize, t_ptr_u8, t_ptr_u32, t_ptr_f32],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_f32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(2))),
+                ),
+                AllocCase::CastToOneByteBool => (
+                    vec![t_usize, t_ptr_u8, t_ptr_bool],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_bool,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(2))),
+                ),
+                AllocCase::ReallocOpaqueOldPtr => (
+                    vec![t_ptr_u8, t_usize, t_ptr_u8, t_ptr_u32],
+                    vec![ValueId(0), ValueId(1)],
+                    vec![
+                        foreign_call(Some(2), sym_realloc, vec![ValueId(0), ValueId(1)]),
+                        op(
+                            Some(3),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(2),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(3))),
+                ),
+                AllocCase::ReallocMismatchedType => (
+                    vec![t_ptr_u64, t_usize, t_ptr_u8, t_ptr_u8, t_ptr_u32],
+                    vec![ValueId(0), ValueId(1)],
+                    vec![
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(0),
+                                from: t_ptr_u64,
+                                to: t_ptr_u8,
+                            },
+                        ),
+                        foreign_call(Some(3), sym_realloc, vec![ValueId(2), ValueId(1)]),
+                        op(
+                            Some(4),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(3),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(4))),
+                ),
+                AllocCase::AddressTakenCellEscape => {
+                    cells.push(CellDef {
+                        ty: t_ptr_u8,
+                        boxed: true,
+                        origin: OriginId(0),
+                    });
+                    (
+                        vec![t_usize, t_ptr_u8, t_ptr_ptr_u8, t_ptr_u32],
+                        vec![ValueId(0)],
+                        vec![
+                            op(None, OpKind::CellAlloc(CellId(0))),
+                            foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                            op(
+                                None,
+                                OpKind::CellStore {
+                                    cell: CellId(0),
+                                    v: ValueId(1),
+                                },
+                            ),
+                            op(
+                                Some(2),
+                                OpKind::RawView {
+                                    root: Root::Cell(CellId(0)),
+                                    path: vec![],
+                                    mutable: true,
+                                },
+                            ),
+                            op(
+                                Some(3),
+                                OpKind::Cast {
+                                    kind: CastKind::PtrToPtr,
+                                    v: ValueId(1),
+                                    from: t_ptr_u8,
+                                    to: t_ptr_u32,
+                                },
+                            ),
+                        ],
+                        RTerm::Return(Some(ValueId(3))),
+                    )
+                }
+                AllocCase::UnknownCalleeEscape => (
+                    vec![t_usize, t_ptr_u8, t_ptr_u32],
+                    vec![ValueId(0)],
+                    vec![
+                        foreign_call(Some(1), sym_alloc, vec![ValueId(0)]),
+                        direct_call(None, sym_unknown, vec![ValueId(1)]),
+                        op(
+                            Some(2),
+                            OpKind::Cast {
+                                kind: CastKind::PtrToPtr,
+                                v: ValueId(1),
+                                from: t_ptr_u8,
+                                to: t_ptr_u32,
+                            },
+                        ),
+                    ],
+                    RTerm::Return(Some(ValueId(2))),
+                ),
+            };
+
+            let mut func = make_func(
+                values,
+                vec![RBlock {
+                    params,
+                    plain_ops: ops,
+                    term,
+                }],
+            );
+            func.cells = cells;
+            analyze_func(&user_item, &func, &interns, &items, &std_crates, false)
+        };
+
+        for case in [
+            AllocCase::AllocNullCheckAndSingleWideCast,
+            AllocCase::AllocViaNonNullCastToWideStruct,
+            AllocCase::ReallocSameWideStruct,
+            AllocCase::DeallocWideStruct,
+        ] {
+            let h = run(case);
+            assert!(
+                !h.raw_byte_derefs && !h.scalar_byte_views,
+                "clean typed custom allocator {case:?} must stay ProxyFreeElideScalar, got {h:?}"
+            );
+        }
+
+        for case in [
+            AllocCase::DerefByteAfterWideCast,
+            AllocCase::StoreByteBeforeWideCast,
+            AllocCase::ByteOffsetBeforeWideCast,
+            AllocCase::EscapeViaReturn,
+            AllocCase::EscapeViaUserAggregate,
+            AllocCase::MultiTypeWideCasts,
+            AllocCase::CastToOneByteBool,
+            AllocCase::ReallocOpaqueOldPtr,
+            AllocCase::ReallocMismatchedType,
+            AllocCase::AddressTakenCellEscape,
+            AllocCase::UnknownCalleeEscape,
+        ] {
+            let h = run(case);
+            assert!(
+                h.raw_byte_derefs,
+                "adversarial raw allocator case {case:?} MUST force raw_byte_derefs, got {h:?}"
+            );
+        }
     }
 }

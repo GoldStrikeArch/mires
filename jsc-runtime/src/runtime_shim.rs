@@ -21,8 +21,41 @@ pub fn shim_counts() -> (u64, u64) {
     )
 }
 
-/// The consumer-side runtime, whose members price helper closures and supply emitted shims.
-pub const SHIM: &str = include_str!("../../runtime/shim.js");
+macro_rules! define_shim_parts {
+    ($($file:literal),+ $(,)?) => {
+        /// Ordered `(filename, source)` registry of the modular `runtime/shim/*.js` fragments.
+        ///
+        /// Matches `runtime/shim/manifest.json` in exact declaration order and concatenates
+        /// byte-for-byte into [`SHIM`].
+        pub const SHIM_PARTS: &[(&str, &str)] = &[
+            $(($file, include_str!(concat!("../../runtime/shim/", $file))),)+
+        ];
+
+        /// The consumer-side runtime, whose members price helper closures and supply emitted shims.
+        ///
+        /// Assembled directly from the modular `runtime/shim/*.js` sources so Cargo tracks every
+        /// fragment automatically without a `build.rs`.
+        pub const SHIM: &str = concat!(
+            $(include_str!(concat!("../../runtime/shim/", $file)),)+
+        );
+    };
+}
+
+define_shim_parts!(
+    "00_core.js",
+    "01_slots_boxes.js",
+    "02_addrs.js",
+    "03_ptr_ops.js",
+    "04_views_arrays.js",
+    "05_pod_views.js",
+    "06_utf8_bstr.js",
+    "07_num_fmt_parse.js",
+    "08_heap.js",
+    "09_host_async.js",
+    "10_native_collections.js",
+    "11_std_interop.js",
+    "12_table_decoders.js",
+);
 
 /// SHA-256 hex digest of the bundled `runtime/shim.js` source.
 pub fn runtime_source_sha256() -> String {
@@ -704,12 +737,27 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
                 "plain Vec/Box helper set unexpectedly pulled `{forbidden}`: {closure:?}"
             );
         }
-        for trigger in ["scale_scalar", "byte_sign", "read_byte", "write_byte"] {
+        // Only byte-view creators pull `_bv_enable`; raw byte reads/writes handle
+        // plain and retyped buffers directly without pulling byte-view machinery.
+        for trigger in [
+            "scale_scalar",
+            "byte_sign",
+            "pod_byte_view",
+            "pod_unbyte_view",
+        ] {
             let direct: BTreeSet<String> = [trigger.to_owned()].into_iter().collect();
             let trigger_closure = helper_closure(&direct);
             assert!(
                 trigger_closure.contains("_bv_enable"),
                 "`{trigger}` must pull `_bv_enable`: {trigger_closure:?}"
+            );
+        }
+        for reader in ["read_byte", "write_byte", "read_byte_at", "write_byte_at"] {
+            let direct: BTreeSet<String> = [reader.to_owned()].into_iter().collect();
+            let reader_closure = helper_closure(&direct);
+            assert!(
+                !reader_closure.contains("_bv_enable"),
+                "`{reader}` must NOT pull `_bv_enable`: {reader_closure:?}"
             );
         }
     }
@@ -970,11 +1018,12 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         }
 
         // 4) Native `{ s, cap }` String (`nstr_*`) helpers must stay isolated from UTF-16,
-        //    byte-string codecs/memos, byte-views, and the general heap.
+        //    byte-string codecs/memos, byte-views, and the general heap (with `nstr_into_vec`
+        //    only referencing `_blocks` behind an elidable `!== null` guard for `!typed_heap`
+        //    `String::into_bytes` soundness).
         for seed in [
             "nstr_with_cap",
             "nstr_reserve",
-            "nstr_into_vec",
             "nstr_into_nvec",
             "nstr_ascii_lower",
             "nstr_ascii_upper",
@@ -986,8 +1035,21 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
             assert_no_leaks(seed, &["_boxes"]);
         }
+        assert_no_leaks("nstr_into_vec", UTF16_HELPERS);
+        assert_no_leaks("nstr_into_vec", BSTR_CODECS);
+        assert_no_leaks("nstr_into_vec", BYTE_VIEW_HELPERS);
+        assert_no_leaks(
+            "nstr_into_vec",
+            &["alloc", "dealloc", "realloc", "_addrs", "_boxes"],
+        );
         assert_no_leaks("nstr_ascii_lower", &["nstr_ascii_upper"]);
         assert_no_leaks("nstr_ascii_upper", &["nstr_ascii_lower"]);
+
+        // 4b) Compact constant-table decoders stay completely self-contained.
+        for decoder in ["hex_u8", "hex_u8_tuples", "hex_u64", "av46_pairs"] {
+            let closure = assert_no_leaks(decoder, GENERAL_HEAP_HELPERS);
+            assert_eq!(closure, BTreeSet::from([decoder.to_owned()]));
+        }
 
         // 5) Tier-A typed heap (`t_*`) helpers must stay isolated from string models,
         //    byte-views, and the slow-path general WeakMap heap.
@@ -1358,6 +1420,45 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
         assert_eq!(
             shim_props, declared_props,
             "PtrProp::ALL must stay in 1:1 lockstep with `$`-prefixed property tags in runtime/shim.js"
+        );
+    }
+
+    #[test]
+    fn modular_shim_parts_match_manifest_and_bundle_byte_for_byte() {
+        let bundled = include_str!("../../runtime/shim.js");
+        assert_eq!(
+            SHIM.as_bytes(),
+            bundled.as_bytes(),
+            "SHIM assembled from runtime/shim/*.js drifted from runtime/shim.js; \
+             run `node scripts/build-shim.mjs`"
+        );
+
+        let joined: String = SHIM_PARTS.iter().map(|(_, src)| *src).collect();
+        assert_eq!(joined.as_bytes(), SHIM.as_bytes());
+
+        let manifest_raw = include_str!("../../runtime/shim/manifest.json");
+        let inner = manifest_raw
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("runtime/shim/manifest.json must be a JSON array");
+        let manifest_names: Vec<&str> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                entry
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or_else(|| {
+                        panic!("invalid JSON string entry `{entry}` in runtime/shim/manifest.json")
+                    })
+            })
+            .collect();
+        let part_names: Vec<&str> = SHIM_PARTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            part_names, manifest_names,
+            "SHIM_PARTS filenames must match runtime/shim/manifest.json in exact order"
         );
     }
 }

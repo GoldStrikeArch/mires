@@ -263,16 +263,25 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::Done(Vec::new())));
         }
 
-        // Phase 2C: Native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}` and inline
+        // Phase 2C: Constant-char `core::char::methods::encode_utf8*` folding (panic-free when
+        // destination buffer length is statically >= `ch.len_utf8()`, so `#[track_caller]` `$loc`
+        // is dead), native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}`, and inline
         // `core::slice::<impl [T]>::{reverse,revswap}` when optimized.
-        if self.opts.is_optimized() && !track_caller.is_tracked() {
+        if self.opts.is_optimized() {
             if self.bstr_enabled() {
-                if let Some(lowered) = self.lower_bstr_slice_search(op, callee, args)? {
+                if let Some(lowered) = self.try_lower_encode_utf8_raw(op, callee, args)? {
                     return Ok(Some(lowered));
                 }
             }
-            if let Some(lowered) = self.lower_slice_reverse(op, callee, args)? {
-                return Ok(Some(lowered));
+            if !track_caller.is_tracked() {
+                if self.bstr_enabled() {
+                    if let Some(lowered) = self.lower_bstr_slice_search(op, callee, args)? {
+                        return Ok(Some(lowered));
+                    }
+                }
+                if let Some(lowered) = self.lower_slice_reverse(op, callee, args)? {
+                    return Ok(Some(lowered));
+                }
             }
         }
 

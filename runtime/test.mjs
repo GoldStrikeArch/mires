@@ -357,3 +357,215 @@ test("addr_diff(a, b, es) matches addr(a, es) - addr(b, es) without minting same
   const o2 = { $b: otherStructs, $o: 2 };
   assert.equal(rt.addr_diff(o2, s2, 12), expectAddrDiff(o2, s2, 12));
 });
+
+test("nstr_into_vec registers in _blocks for _blk_get, realloc, and dealloc", () => {
+  const rt = makeRuntime();
+
+  // Empty NativeString produces dangling cap=0 RawVec without allocating a block.
+  const empty = rt.nstr_into_vec({ s: "", cap: 0 });
+  assert.equal(empty.len, 0);
+  assert.equal(empty.buf.inner.cap, 0);
+  assert.equal(empty.buf.inner.ptr, 1);
+
+  // Non-empty NativeString registers its Uint8Array in _blocks.
+  const vec = rt.nstr_into_vec({ s: "hello", cap: 8 });
+  assert.equal(vec.len, 5);
+  assert.equal(vec.buf.inner.cap, 8);
+  const ptr = vec.buf.inner.ptr;
+  assert.equal(Object.prototype.toString.call(ptr.$b), "[object Uint8Array]");
+  assert.equal(ptr.$b.length, 8);
+  assert.deepEqual(Array.from(ptr.$b.subarray(0, 5)), [104, 101, 108, 108, 111]);
+
+  const blk = rt._blk_get(ptr.$b);
+  assert.ok(blk !== undefined, "nstr_into_vec buffer must be registered in _blocks");
+  assert.equal(blk.bytes, 8);
+  assert.equal(blk.es, 1);
+  assert.equal(blk.fresh, false);
+  assert.equal(blk.sk, "u8");
+
+  // Realloc grows the registered Uint8Array cleanly and transfers block metadata.
+  const grown = rt.realloc(ptr, 8, 1, 16);
+  assert.equal(Object.prototype.toString.call(grown.$b), "[object Uint8Array]");
+  assert.equal(grown.$b.length, 16);
+  assert.deepEqual(Array.from(grown.$b.subarray(0, 5)), [104, 101, 108, 108, 111]);
+  assert.equal(rt._blk_get(ptr.$b), undefined, "old buffer should be unregistered after realloc");
+  assert.equal(rt._blk_get(grown.$b).bytes, 16);
+
+  // Dealloc frees cleanly and rejects double-free.
+  rt.dealloc(grown, 16, 1);
+  assert.equal(rt._blk_get(grown.$b), undefined);
+  assert.throws(() => rt.dealloc(grown, 16, 1), /cannot be deallocated/);
+
+  // When _blocks is null (typed_heap = true), nstr_into_vec still succeeds cleanly.
+  const rtNoBlocks = makeRuntime();
+  rtNoBlocks._blocks = null;
+  const v2 = rtNoBlocks.nstr_into_vec({ s: "ok", cap: 2 });
+  assert.equal(v2.len, 2);
+  assert.deepEqual(Array.from(v2.buf.inner.ptr.$b), [111, 107]);
+});
+
+test("read_byte/write_byte/read_byte_at/write_byte_at stay sound when _bv === null", () => {
+  const rt = makeRuntime();
+  rt._bv = null;
+
+  // 1. Plain byte arrays and Uint8Arrays
+  const u8 = new Uint8Array([10, 20, 250, 40]);
+  assert.equal(rt.read_byte({ $b: u8, $o: 2 }), 250);
+  rt.write_byte({ $b: u8, $o: 1 }, 99);
+  assert.equal(rt.read_byte_at(u8, 1), 99);
+  rt.write_byte_at(u8, 3, 77);
+  assert.equal(u8[3], 77);
+
+  // 2. In-place retyped wider scalar heap block (`_bv === null` retypes raw Array in-place!)
+  const raw = rt.alloc(16, 4);
+  const typed = rt.unscale_scalar(raw, 4, () => 0, "u32");
+  assert.equal(typed.$b, raw.$b, "with _bv === null, unscale_scalar retypes raw Array in-place");
+  typed.$b[0] = 0x12345678;
+  assert.equal(rt.read_byte({ $b: raw.$b, $o: 0 }), 0x78);
+  assert.equal(rt.read_byte({ $b: raw.$b, $o: 1 }), 0x56);
+  assert.equal(rt.read_byte({ $b: raw.$b, $o: 2 }), 0x34);
+  assert.equal(rt.read_byte({ $b: raw.$b, $o: 3 }), 0x12);
+  assert.equal(rt.read_byte_at(raw.$b, 0, true), 0x78);
+  rt.write_byte({ $b: raw.$b, $o: 1 }, 0xab);
+  assert.equal(typed.$b[0], 0x1234ab78);
+  rt.write_byte_at(raw.$b, 3, 0xfe);
+  assert.equal(typed.$b[0], 0xfe34ab78);
+  assert.equal(rt.read_byte({ $b: raw.$b, $o: 3 }, true), -2);
+
+  // 3. In-place retyped non-scalar heap block still refuses byte reads/writes.
+  const rawObj = rt.alloc(16, 8);
+  rt.unscale(rawObj, 8, () => ({ x: 0 }));
+  assert.throws(() => rt.read_byte(rawObj), /non-scalar/);
+  assert.throws(() => rt.write_byte(rawObj, 1), /non-scalar/);
+  assert.throws(() => rt.read_byte_at(rawObj.$b, 0), /non-scalar/);
+  assert.throws(() => rt.write_byte_at(rawObj.$b, 0, 1), /non-scalar/);
+});
+
+test("_bstr_units plain-Array scratch fast path and short bstr_bytes -> bstr_of source cache", () => {
+  for (const withBuffer of [true, false]) {
+    const rt = makeRuntime(withBuffer ? {} : { Buffer: undefined });
+    for (const len of [0, 1, 4, 16, 32, 33, 64, 512, 4096, 4097, 9000]) {
+      const off = 3;
+      const arr = new Array(off + len + 2);
+      const i8 = new Int8Array(off + len + 2);
+      let expected = "";
+      for (let i = 0; i < len; i++) {
+        const b = (i * 131 + 17) & 0xff;
+        arr[off + i] = b;
+        i8[off + i] = (b << 24) >> 24;
+        expected += String.fromCharCode(b);
+      }
+      assert.equal(rt._bstr_units(arr, off, len), expected, `Array len=${len} withBuffer=${withBuffer}`);
+      assert.equal(rt._bstr_units(i8, off, len), expected, `Int8Array len=${len} withBuffer=${withBuffer}`);
+    }
+  }
+
+  // Short (<= 64B) `bstr_bytes(s)` populates `_bstr_src` so `bstr_of` hits the zero-copy
+  // source cache without invoking `_bstr_units`.
+  const rt = makeRuntime();
+  let unitCalls = 0;
+  const origUnits = rt._bstr_units;
+  rt._bstr_units = (...args) => {
+    unitCalls += 1;
+    return origUnits(...args);
+  };
+  const s1 = "short_key_123";
+  const s2 = "another_short_value_\x80\xff_end";
+  const b1 = rt.bstr_bytes(s1);
+  const b2 = rt.bstr_bytes(s2);
+  // Latest short string hits `_bsrc_k`, earlier short string hits `_bstr_src` WeakMap.
+  assert.equal(rt.bstr_of(b2.$b, 0, b2.$l), s2);
+  assert.equal(rt.bstr_of(b1.$b, 0, b1.$l), s1);
+  assert.equal(rt.bstr_of(b1.$b, 6, 3), "key");
+  assert.equal(unitCalls, 0, "short bstr_of(bstr_bytes(s)) must hit _bstr_src without calling _bstr_units");
+});
+
+test("compact constant-table decoders: hex_u8, hex_u8_tuples, hex_u64, and av46_pairs", () => {
+  const rt = makeRuntime();
+
+  // 1. hex_u8(s)
+  assert.equal(Object.prototype.toString.call(rt.hex_u8("")), "[object Uint8Array]");
+  assert.equal(rt.hex_u8("").length, 0);
+  const bytes = rt.hex_u8("00010a0f107f80feffABcdEF");
+  assert.equal(Object.prototype.toString.call(bytes), "[object Uint8Array]");
+  assert.deepEqual(Array.from(bytes), [0, 1, 10, 15, 16, 127, 128, 254, 255, 0xab, 0xcd, 0xef]);
+
+  const toOuter2D = (arr) => Array.from(arr, (row) => Array.from(row));
+
+  // 2. hex_u8_tuples(s, k)
+  assert.deepEqual(toOuter2D(rt.hex_u8_tuples("", 2)), []);
+  assert.deepEqual(toOuter2D(rt.hex_u8_tuples("14305765", 0)), []);
+  assert.deepEqual(toOuter2D(rt.hex_u8_tuples("14305765", 2)), [[20, 48], [87, 101]]);
+  assert.deepEqual(toOuter2D(rt.hex_u8_tuples("010203fffe00", 3)), [[1, 2, 3], [255, 254, 0]]);
+  assert.deepEqual(toOuter2D(rt.hex_u8_tuples("00ff", 1)), [[0], [255]]);
+
+  // 3. hex_u64(s) (big-endian 16-hex-char chunks)
+  assert.deepEqual(Array.from(rt.hex_u64("")), []);
+  assert.deepEqual(
+    Array.from(rt.hex_u64("000000000000000000000000000000010123456789abcdefffffffffffffffff")),
+    [0n, 1n, 0x0123456789abcdefn, 0xffffffffffffffffn],
+  );
+
+  // 4. av46_pairs(s): reference encoder over the exact 92 printable ASCII chars (0x21..=0x7E \ {'"', '\\'})
+  const digitToChar = (d) => {
+    assert.ok(d >= 0 && d < 92);
+    const code = d === 0 ? 33 : d <= 57 ? d + 34 : d + 35;
+    assert.ok(code >= 33 && code <= 126 && code !== 34 && code !== 92);
+    return String.fromCharCode(code);
+  };
+  const encodeVarint46 = (v) => {
+    assert.ok(Number.isSafeInteger(v) && v >= 0);
+    const digits = [v % 46];
+    let q = Math.floor(v / 46);
+    while (q > 0) {
+      digits.push(46 + (q % 46));
+      q = Math.floor(q / 46);
+    }
+    digits.reverse();
+    return digits.map(digitToChar).join("");
+  };
+  const encodeAv46Pairs = (pairs) => {
+    let out = "";
+    let cur = 0;
+    for (const [lo, hi] of pairs) {
+      for (const target of [lo, hi]) {
+        const delta = target - cur;
+        cur = target;
+        const zz = delta >= 0 ? delta * 2 : -delta * 2 - 1;
+        out += encodeVarint46(zz);
+      }
+    }
+    return out;
+  };
+
+  assert.deepEqual(toOuter2D(rt.av46_pairs("")), []);
+  assert.deepEqual(toOuter2D(rt.av46_pairs(encodeAv46Pairs([[0, 0]]))), [[0, 0]]);
+
+  // Exercise every single one of the 92 alphabet characters (0..=45 terminal, 46..=91 continuation)
+  // around the `"` (34) and `\` (92) boundaries!
+  const allDigitPairs = [];
+  for (let d = 0; d < 46; d++) {
+    allDigitPairs.push([d, d * 46 + d]);
+  }
+  const encodedAll = encodeAv46Pairs(allDigitPairs);
+  assert.equal(encodedAll.includes('"'), false, 'av46 encoding must never contain `"`');
+  assert.equal(encodedAll.includes("\\"), false, "av46 encoding must never contain `\\`");
+  assert.deepEqual(toOuter2D(rt.av46_pairs(encodedAll)), allDigitPairs);
+
+  // Unicode-style sorted range table + negative deltas + full u32 range boundaries.
+  const complexPairs = [
+    [0x0041, 0x005a],
+    [0x0061, 0x007a],
+    [0x00aa, 0x00aa],
+    [0x00b5, 0x00b5],
+    [0x10000, 0x10ffff],
+    [100, 50],
+    [-123456, 987654],
+    [0, 0xffffffff],
+    [0xffffffff, 0],
+  ];
+  const encodedComplex = encodeAv46Pairs(complexPairs);
+  assert.equal(encodedComplex.includes('"'), false);
+  assert.equal(encodedComplex.includes("\\"), false);
+  assert.deepEqual(toOuter2D(rt.av46_pairs(encodedComplex)), complexPairs);
+});

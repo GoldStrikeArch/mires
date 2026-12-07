@@ -101,6 +101,12 @@ impl JsCx<'_> {
             return Ok(Some(self.hold_str_val(value, prelude)?));
         }
         if self.is_char_val(value)? {
+            if let Some(ch) = self.const_char_value(value) {
+                let mut buf = [0u8; 4];
+                return Ok(Some(jsast::string(crate::lower::bstr::byte_string(
+                    ch.encode_utf8(&mut buf),
+                ))));
+            }
             return Ok(Some(match self.expr_of(value)? {
                 Expr::Num(point)
                     if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(&point) =>
@@ -1039,21 +1045,24 @@ impl JsCx<'_> {
             None => self.expr_of(*n_v)?,
         };
         let const_pat: Option<(Expr, usize)> = match operation {
-            StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => match &n {
-                Expr::Num(point)
-                    if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(point) =>
-                {
-                    char::from_u32(*point as u32).map(|ch| {
-                        let mut buf = [0u8; 4];
-                        let utf8 = ch.encode_utf8(&mut buf);
-                        (
-                            jsast::string(crate::lower::bstr::byte_string(utf8)),
-                            utf8.len(),
-                        )
-                    })
-                }
-                _ => None,
-            },
+            StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => self
+                .const_char_value(*n_v)
+                .or_else(|| match &n {
+                    Expr::Num(point)
+                        if point.fract() == 0.0 && (0.0..=0x10_FFFF as f64).contains(point) =>
+                    {
+                        char::from_u32(*point as u32)
+                    }
+                    _ => None,
+                })
+                .map(|ch| {
+                    let mut buf = [0u8; 4];
+                    let utf8 = ch.encode_utf8(&mut buf);
+                    (
+                        jsast::string(crate::lower::bstr::byte_string(utf8)),
+                        utf8.len(),
+                    )
+                }),
             StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => match &n {
                 Expr::Str(lit) => Some((n.clone(), lit.chars().count())),
                 _ => None,
@@ -1219,9 +1228,9 @@ impl JsCx<'_> {
         None
     }
 
-    /// Phase 2C + v6: Lowers authenticated `core::char::methods::encode_utf8_raw*`,
-    /// `core::str::converts::from_utf8` / `run_utf8_validation`, and
-    /// `core::slice::<impl [u8]>::{starts_with,ends_with}` over `ByteStr` (`js-str=bytes`) views.
+    /// Phase 2C + v6: Lowers authenticated `core::str::converts::from_utf8` /
+    /// `run_utf8_validation`, and `core::slice::<impl [u8]>::{starts_with,ends_with}` over
+    /// `ByteStr` (`js-str=bytes`) views.
     pub(super) fn lower_bstr_slice_search(
         &mut self,
         op: &Op,
@@ -1231,9 +1240,6 @@ impl JsCx<'_> {
         let RCallee::Direct { item, link_name } = callee else {
             return Ok(None);
         };
-        if let Some(lowered) = self.try_lower_encode_utf8_raw(op, callee, args)? {
-            return Ok(Some(lowered));
-        }
         if let Some(lowered) = self.try_lower_str_from_utf8(op, *item, *link_name, args)? {
             return Ok(Some(lowered));
         }
@@ -1748,18 +1754,13 @@ impl JsCx<'_> {
 
     /// Recognizes a constant-char call to authenticated `core::char::methods::encode_utf8_raw*` /
     /// `encode_utf8` whose destination buffer is statically proven large enough for the encoded
-    /// UTF-8 bytes.
+    /// UTF-8 bytes (meaning the panic branch is unreachable and any `#[track_caller]` `$loc` is
+    /// dead).
     fn encode_utf8_const_call(&self, op: &Op) -> Option<(char, ValueId)> {
-        let OpKind::Call {
-            callee,
-            args,
-            track_caller,
-            ..
-        } = &op.kind
-        else {
+        let OpKind::Call { callee, args, .. } = &op.kind else {
             return None;
         };
-        if track_caller.is_tracked() || !self.is_core_encode_utf8_callee(callee) {
+        if !self.is_core_encode_utf8_callee(callee) {
             return None;
         }
         let RCallee::Direct { item, .. } = callee else {
@@ -2342,9 +2343,103 @@ impl JsCx<'_> {
         )
     }
 
+    /// True when `op` converts a mutable `&mut [u8]` / `&mut str` result of constant
+    /// `char::encode_utf8*` directly into an immutable `&str` (`BorrowView(&*m, mutable: false)`
+    /// or `Cast` to `&str`), which `emit.rs` folds directly into a constant JS byte-string literal
+    /// whenever the scratch buffer is otherwise dead.
+    fn is_folded_immutable_str_conversion(&self, op: &Op, src_val: ValueId) -> bool {
+        if !self.opts.is_optimized() || !self.bstr_enabled() || self.is_fat_str() {
+            return false;
+        }
+        let Some(res) = op.result else {
+            return false;
+        };
+        if !self.is_str_val(res).unwrap_or(false) {
+            return false;
+        }
+        match &op.kind {
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } => *src == src_val && matches!(path.as_slice(), [Proj::Deref]),
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype,
+                v: src,
+                ..
+            } => *src == src_val && !self.is_str_val(*src).unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Folds an immutable `&str` conversion (`BorrowView(&*m, mutable: false)` or `Cast` to `&str`)
+    /// from a constant-char `core::char::methods::encode_utf8*` call directly into a constant
+    /// byte-string literal (e.g. `"/"`) when its scratch buffer and mutable result are proven
+    /// never mutated or otherwise observed.
+    pub(in super::super) fn try_fold_const_encoded_str_materialization(
+        &self,
+        mut src: ValueId,
+        result_ty: TypeId,
+    ) -> Option<Expr> {
+        if !self.opts.is_optimized()
+            || !self.bstr_enabled()
+            || self.is_fat_str()
+            || !crate::lower::bstr::is_str_pointer(self.table, result_ty)
+        {
+            return None;
+        }
+        for _ in 0..16 {
+            let def = self.def_of(src)?;
+            match &def.kind {
+                OpKind::Copy(prev)
+                | OpKind::Move(prev)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: prev,
+                    ..
+                } => src = *prev,
+                OpKind::BorrowView {
+                    root: Root::Value(prev),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(prev),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => src = *prev,
+                OpKind::Call { .. } => {
+                    let (ch, dst_v) = self.encode_utf8_const_call(def)?;
+                    let scratch_dead = self
+                        .cell_of_encode_utf8_dst(dst_v)
+                        .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
+                        || self.is_dead_encode_utf8_scratch_val(dst_v);
+                    if !scratch_dead {
+                        return None;
+                    }
+                    let mut buf = [0u8; 4];
+                    return Some(jsast::string(crate::lower::bstr::byte_string(
+                        ch.encode_utf8(&mut buf),
+                    )));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     /// True iff `root_val` (an `encode_utf8_raw` result) is ONLY consumed by folded string
-    /// predicates through inlined forwarding ops, so the `encode_utf8_raw` call itself can be
-    /// completely elided without leaving any uninitialized local read.
+    /// predicates or folded immutable `&str` conversions through inlined forwarding ops, so the
+    /// `encode_utf8_raw` call itself can be completely elided without leaving any uninitialized
+    /// local read.
     fn all_uses_consumed_by_folded_str_pred_in(
         &self,
         graph: &EncodeUtf8UseGraph<'_>,
@@ -2358,7 +2453,11 @@ impl JsCx<'_> {
                 return false;
             }
             for &op in graph.op_uses.get(&v).into_iter().flatten() {
-                if Self::forwards_encoded_str(op, v) {
+                if self.is_folded_immutable_str_conversion(op, v)
+                    || self.is_folded_encoded_str_consumer(op, v)
+                {
+                    saw_consumer = true;
+                } else if Self::forwards_encoded_str(op, v) {
                     let Some(res) = op.result else {
                         return false;
                     };
@@ -2370,8 +2469,14 @@ impl JsCx<'_> {
                     if tracked.insert(res) {
                         worklist.push(res);
                     }
-                } else if self.is_folded_encoded_str_consumer(op, v) {
-                    saw_consumer = true;
+                } else if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    // No-op drop does not observe the buffer.
                 } else {
                     return false;
                 }
@@ -2410,6 +2515,14 @@ impl JsCx<'_> {
                         return false;
                     }
                     saw_folded_call = true;
+                } else if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    // No-op drop does not observe the buffer.
                 } else {
                     return false;
                 }
@@ -2419,7 +2532,8 @@ impl JsCx<'_> {
     }
 
     /// True iff `cell` is a `[u8; N]` scratch buffer whose only live uses are constant-char
-    /// `encode_utf8_raw*` calls whose results are all folded away by string predicates.
+    /// `encode_utf8_raw*` calls whose results are all folded away by string predicates or
+    /// immutable `&str` conversions.
     pub(in super::super) fn is_dead_encode_utf8_scratch_cell(&self, cell: CellId) -> bool {
         if !self.opts.is_optimized()
             || !self.bstr_enabled()
@@ -2462,6 +2576,11 @@ impl JsCx<'_> {
                         };
                         ptr_vals.push(res);
                     }
+                    OpKind::Drop {
+                        root: Root::Cell(c),
+                        glue: DropGlue::None,
+                        ..
+                    } if *c == cell => {}
                     OpKind::CellLoad(c)
                     | OpKind::BorrowView {
                         root: Root::Cell(c),
@@ -2537,7 +2656,7 @@ impl JsCx<'_> {
     ///   scratch `[u8; N]` cell is otherwise dead;
     /// - Otherwise inlines the 1..=4 constant UTF-8 byte writes directly without a bounds check
     ///   or helper call when the destination buffer is statically proven large enough.
-    fn try_lower_encode_utf8_raw(
+    pub(super) fn try_lower_encode_utf8_raw(
         &mut self,
         op: &Op,
         _callee: &RCallee,
@@ -4368,6 +4487,717 @@ mod tests {
         assert!(
             !js.contains(".endsWith(") && !js.contains("__rt.sfp(") && js.contains("charCodeAt("),
             "expected cross-block inlined encode_utf8 + single-pred block param to fold to charCodeAt:\n{js}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture testing constant char::encode_utf8 folding for opaque &str calls and mutation guard"
+    )]
+    fn folds_const_encode_utf8_immutable_str_reborrow_to_literal_for_opaque_call() {
+        use rcgjs_object::jir::types::IntWidth;
+
+        let mut interns = Interns::new();
+        let enc_sym = interns.intern_str("core$char$methods$encode_utf8$h0123456789abcdef");
+        let sink_sym = interns.intern_str("user$sink$h0123456789abcdef");
+        let mut_sym = interns.intern_str("user$mutate$h0123456789abcdef");
+
+        let unit_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let char_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let mut_str_ty = TypeId(6);
+        let arr4_ty = TypeId(7);
+        let mut_arr4_ty = TypeId(8);
+        let slice_u8_ty = TypeId(9);
+        let mut_slice_u8_ty = TypeId(10);
+
+        let ins = |interns: &mut Interns, id: TypeId, kind: TypeKind, bytes: u64| {
+            let is_indirect = matches!(kind, TypeKind::Array { .. });
+            let mut d = mk_desc(id.0, kind, bytes, is_indirect);
+            if is_indirect {
+                d.js.needs_clone = true;
+            }
+            if matches!(
+                d.kind,
+                TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }
+            ) {
+                d.js.byte_element = true;
+            }
+            if matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                } if pointee == str_ty || pointee == slice_u8_ty
+            ) {
+                d.js.pointer_form = Some(PointerForm::FatSlice);
+            } else if matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } if pointee == str_ty
+            ) || matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                } if pointee == arr4_ty
+            ) {
+                d.js.pointer_form = Some(PointerForm::Thin);
+            }
+            interns.types.insert(d);
+        };
+        ins(&mut interns, unit_ty, TypeKind::Tuple(Vec::new()), 0);
+        ins(
+            &mut interns,
+            u8_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        );
+        ins(&mut interns, char_ty, TypeKind::Char, 4);
+        ins(&mut interns, str_ty, TypeKind::Str, 0);
+        ins(
+            &mut interns,
+            ref_str_ty,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+        );
+        ins(
+            &mut interns,
+            mut_str_ty,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: true,
+            },
+            8,
+        );
+        ins(
+            &mut interns,
+            arr4_ty,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+        );
+        ins(
+            &mut interns,
+            mut_arr4_ty,
+            TypeKind::Reference {
+                pointee: arr4_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ins(&mut interns, slice_u8_ty, TypeKind::Slice(u8_ty), 0);
+        ins(
+            &mut interns,
+            mut_slice_u8_ty,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            8,
+        );
+
+        let enc_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            instantiation: 0,
+        };
+        let sink_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 12,
+            },
+            instantiation: 0,
+        };
+        let mut_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 13,
+            },
+            instantiation: 0,
+        };
+
+        let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            origin: OriginId(0),
+            kind,
+        };
+        let v = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+
+        // Case 1: `let mut buf = [0u8; 4]; let m = '/'.encode_utf8(&mut buf); sink(&*m)` -> `sink("/")`.
+        let func_ok = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::from(vec![CellDef {
+                ty: arr4_ty,
+                origin: OriginId(0),
+                boxed: false,
+            }]),
+            values: IndexVec::from(vec![
+                v(u8_ty),           // 0: 0u8
+                v(arr4_ty),         // 1: [0u8; 4]
+                v(char_ty),         // 2: '/'
+                v(mut_arr4_ty),     // 3: &mut buf
+                v(mut_slice_u8_ty), // 4: &mut buf[..]
+                v(mut_str_ty),      // 5: encode_utf8('/', &mut buf)
+                v(ref_str_ty),      // 6: &*v5
+                v(unit_ty),         // 7: sink(v6)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        Some(ValueId(0)),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                    ),
+                    mk_op(
+                        Some(ValueId(1)),
+                        OpKind::Repeat {
+                            v: ValueId(0),
+                            count: 4,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(b'/'),
+                            bytes: 4,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::BorrowView {
+                            root: Root::Cell(CellId(0)),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(3),
+                            from: mut_arr4_ty,
+                            to: mut_slice_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(5)),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: enc_item,
+                                link_name: enc_sym,
+                            },
+                            args: vec![ValueId(2), ValueId(4)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::BorrowView {
+                            root: Root::Value(ValueId(5)),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(7)),
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: sink_item,
+                                link_name: sink_sym,
+                            },
+                            args: vec![ValueId(6)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            enc_item,
+            mk_entry("core$char$methods$encode_utf8$h0123456789abcdef", 2, true),
+        );
+        items.insert(sink_item, mk_entry("user$sink$h0123456789abcdef", 1, false));
+        items.insert(
+            mut_item,
+            mk_entry("user$mutate$h0123456789abcdef", 1, false),
+        );
+
+        let js_ok = lower_test_func(&interns, &func_ok, &items);
+        assert!(
+            js_ok.contains("\"/\"")
+                && !js_ok.contains("encode_utf8")
+                && !js_ok.contains("new Array(4)")
+                && !js_ok.contains("bytes_str")
+                && !js_ok.contains("bstr_of"),
+            "expected dead scratch + encode_utf8 + bytes_str/bstr_of to fold directly to \"/\":\n{js_ok}"
+        );
+
+        // Case 2 (negative): mutating `v5` before `&*v5` MUST NOT fold to `"/"`.
+        let mut func_mut = func_ok;
+        func_mut.values.push(v(unit_ty)); // ValueId(8)
+        func_mut.blocks[RBlockId(0)].plain_ops.insert(
+            8,
+            mk_op(
+                Some(ValueId(8)),
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mut_item,
+                        link_name: mut_sym,
+                    },
+                    args: vec![ValueId(5)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+            ),
+        );
+        let js_mut = lower_test_func(&interns, &func_mut, &items);
+        assert!(
+            !js_mut.contains("user$sink$h0123456789abcdef(\"/\")")
+                && (js_mut.contains("bytes_str") || js_mut.contains("bstr_of")),
+            "mutated encode_utf8 result MUST NOT fold to constant string literal:\n{js_mut}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture verifying #[track_caller] const char::encode_utf8 folding and too-small buffer fail-closed guard"
+    )]
+    fn folds_tracked_const_encode_utf8_and_fails_closed_when_buffer_too_small() {
+        use rcgjs_object::jir::types::IntWidth;
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let arr4_ty = TypeId(2);
+        let mut_arr4_ty = TypeId(3);
+        let slice_u8_ty = TypeId(4);
+        let mut_slice_u8_ty = TypeId(5);
+        let str_ty = TypeId(6);
+        let mut_str_ty = TypeId(7);
+        let ref_str_ty = TypeId(8);
+        let char_ty = TypeId(9);
+        let unit_ty = TypeId(10);
+        let arr2_ty = TypeId(11);
+        let mut_arr2_ty = TypeId(12);
+
+        let enc_sym = interns.intern_str("core$char$methods$encode_utf8$h0123456789abcdef");
+        let sink_sym = interns.intern_str("user$sink$h0123456789abcdef");
+        let src_file = interns.intern_str("src/url.rs");
+        let site_fact = interns.intern_source_fact(rcgjs_object::jir::origin::SourceFact {
+            file: src_file,
+            line: 42,
+            col: 13,
+        });
+
+        let ins = |interns: &mut Interns, id: TypeId, kind: TypeKind, bytes: u64| {
+            let is_indirect = matches!(kind, TypeKind::Array { .. });
+            let mut d = mk_desc(id.0, kind, bytes, is_indirect);
+            if is_indirect {
+                d.js.needs_clone = true;
+            }
+            if matches!(
+                d.kind,
+                TypeKind::Integer {
+                    width: IntWidth::W8,
+                    ..
+                }
+            ) {
+                d.js.byte_element = true;
+            }
+            if matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                } if pointee == str_ty || pointee == slice_u8_ty
+            ) {
+                d.js.pointer_form = Some(PointerForm::FatSlice);
+            } else if matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                } if pointee == str_ty
+            ) || matches!(
+                d.kind,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                } if pointee == arr4_ty || pointee == arr2_ty
+            ) {
+                d.js.pointer_form = Some(PointerForm::Thin);
+            }
+            interns.types.insert(d);
+        };
+        ins(
+            &mut interns,
+            u8_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        );
+        ins(
+            &mut interns,
+            arr4_ty,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+        );
+        ins(
+            &mut interns,
+            arr2_ty,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 2,
+            },
+            2,
+        );
+        ins(
+            &mut interns,
+            mut_arr4_ty,
+            TypeKind::Reference {
+                pointee: arr4_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ins(
+            &mut interns,
+            mut_arr2_ty,
+            TypeKind::Reference {
+                pointee: arr2_ty,
+                mutable: true,
+            },
+            4,
+        );
+        ins(&mut interns, slice_u8_ty, TypeKind::Slice(u8_ty), 0);
+        ins(
+            &mut interns,
+            mut_slice_u8_ty,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            8,
+        );
+        ins(&mut interns, str_ty, TypeKind::Str, 0);
+        ins(
+            &mut interns,
+            mut_str_ty,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: true,
+            },
+            8,
+        );
+        ins(
+            &mut interns,
+            ref_str_ty,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+        );
+        ins(&mut interns, char_ty, TypeKind::Char, 4);
+        ins(&mut interns, unit_ty, TypeKind::Tuple(Vec::new()), 0);
+        let u32_ty = TypeId(13);
+        let loc_ty = TypeId(14);
+        let loc_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 0x10C,
+        };
+        let loc_path = interns.intern_str("core::panic::location::Location");
+        let loc_name = interns.intern_str("Location");
+        let file_name = interns.intern_str("file");
+        let line_name = interns.intern_str("line");
+        let col_name = interns.intern_str("column");
+        ins(
+            &mut interns,
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        );
+        let mut loc_desc = mk_desc(
+            loc_ty.0,
+            TypeKind::Adt {
+                def: loc_def,
+                args: Vec::new(),
+                kind: rcgjs_object::jir::types::AdtKind::Struct {
+                    name: loc_name,
+                    fields: vec![
+                        rcgjs_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Name(file_name),
+                            ty: ref_str_ty,
+                            offset: 0,
+                        },
+                        rcgjs_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Name(line_name),
+                            ty: u32_ty,
+                            offset: 8,
+                        },
+                        rcgjs_object::jir::types::FieldDescriptor {
+                            key: FieldKey::Name(col_name),
+                            ty: u32_ty,
+                            offset: 12,
+                        },
+                    ],
+                },
+                meta: rcgjs_object::jir::types::AdtMeta::default(),
+            },
+            16,
+            true,
+        );
+        loc_desc.name = Some(loc_path);
+        loc_desc.js.needs_clone = true;
+        interns.types.insert(loc_desc);
+
+        let enc_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 0xAA,
+            },
+            instantiation: 1,
+        };
+        let sink_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 0xBB,
+            },
+            instantiation: 1,
+        };
+
+        let mut items = host::ItemIndex::new();
+        let mut enc_entry = mk_entry("core$char$methods$encode_utf8$h0123456789abcdef", 3, true);
+        enc_entry.caller_location = true;
+        enc_entry.caller_location_def = Some(loc_def);
+        items.insert(enc_item, enc_entry);
+        items.insert(sink_item, mk_entry("user$sink$h0123456789abcdef", 1, false));
+
+        let v = |ty: TypeId| ValueDef {
+            ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        };
+        let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            origin: OriginId(0),
+            kind,
+        };
+
+        let build_func = |ch: char,
+                          buf_len: u64,
+                          arr_ty: TypeId,
+                          mut_arr_ty: TypeId,
+                          track_caller: CallerLocation,
+                          fn_is_track_caller: bool| {
+            Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 77,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: Vec::new(),
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        caller_location: fn_is_track_caller,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::from(vec![CellDef {
+                    ty: arr_ty,
+                    origin: OriginId(0),
+                    boxed: false,
+                }]),
+                values: IndexVec::from(vec![
+                    v(u8_ty),           // 0: 0u8
+                    v(arr_ty),          // 1: [0u8; buf_len]
+                    v(char_ty),         // 2: const ch
+                    v(mut_arr_ty),      // 3: &mut buf
+                    v(mut_slice_u8_ty), // 4: &mut buf[..]
+                    v(mut_str_ty),      // 5: encode_utf8(ch, &mut buf[..])
+                    v(ref_str_ty),      // 6: &*m
+                    v(unit_ty),         // 7: sink(&*m)
+                ]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        mk_op(None, OpKind::CellAlloc(CellId(0))),
+                        mk_op(
+                            Some(ValueId(0)),
+                            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                        ),
+                        mk_op(
+                            Some(ValueId(1)),
+                            OpKind::Repeat {
+                                v: ValueId(0),
+                                count: buf_len,
+                            },
+                        ),
+                        mk_op(
+                            None,
+                            OpKind::CellStore {
+                                cell: CellId(0),
+                                v: ValueId(1),
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(2)),
+                            OpKind::Const(ConstTree::Scalar {
+                                bits: u128::from(u32::from(ch)),
+                                bytes: 4,
+                            }),
+                        ),
+                        mk_op(
+                            Some(ValueId(3)),
+                            OpKind::BorrowView {
+                                root: Root::Cell(CellId(0)),
+                                path: Vec::new(),
+                                mutable: true,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(4)),
+                            OpKind::Cast {
+                                kind: CastKind::PointerCoercion,
+                                v: ValueId(3),
+                                from: mut_arr_ty,
+                                to: mut_slice_u8_ty,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(5)),
+                            OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: enc_item,
+                                    link_name: enc_sym,
+                                },
+                                args: vec![ValueId(2), ValueId(4)],
+                                track_caller,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(6)),
+                            OpKind::BorrowView {
+                                root: Root::Value(ValueId(5)),
+                                path: vec![Proj::Deref],
+                                mutable: false,
+                            },
+                        ),
+                        mk_op(
+                            Some(ValueId(7)),
+                            OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: sink_item,
+                                    link_name: sink_sym,
+                                },
+                                args: vec![ValueId(6)],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Ordinary,
+                            },
+                        ),
+                    ],
+                    term: RTerm::Return(None),
+                }]),
+            }
+        };
+
+        // 1. Tracked `CallerLocation::Site` with `[u8; 4]` folds cleanly to `"/"`.
+        let func_site = build_func(
+            '/',
+            4,
+            arr4_ty,
+            mut_arr4_ty,
+            CallerLocation::Site(site_fact),
+            false,
+        );
+        let js_site = lower_test_func(&interns, &func_site, &items);
+        assert!(
+            js_site.contains("\"/\"")
+                && !js_site.contains("encode_utf8")
+                && !js_site.contains("src/url.rs"),
+            "tracked CallerLocation::Site encode_utf8 on [u8; 4] must fold to \"/\":\n{js_site}"
+        );
+
+        // 2. Tracked `CallerLocation::Forward` inside a `#[track_caller]` fn also folds cleanly.
+        let func_fwd = build_func('/', 4, arr4_ty, mut_arr4_ty, CallerLocation::Forward, true);
+        let js_fwd = lower_test_func(&interns, &func_fwd, &items);
+        assert!(
+            js_fwd.contains("\"/\"") && !js_fwd.contains("encode_utf8"),
+            "tracked CallerLocation::Forward encode_utf8 on [u8; 4] must fold to \"/\":\n{js_fwd}"
+        );
+
+        // 3. Adversarial: `'€'` (3 UTF-8 bytes) into `[u8; 2]` MUST NOT fold so the runtime panic
+        //    and its `#[track_caller]` location are preserved verbatim.
+        let func_small = build_func(
+            '€',
+            2,
+            arr2_ty,
+            mut_arr2_ty,
+            CallerLocation::Site(site_fact),
+            false,
+        );
+        let js_small = lower_test_func(&interns, &func_small, &items);
+        assert!(
+            js_small.contains("encode_utf8") && js_small.contains("src/url.rs"),
+            "undersized buffer MUST fail closed and preserve tracked encode_utf8 panic location:\n{js_small}"
         );
     }
 }

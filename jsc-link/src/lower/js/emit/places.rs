@@ -1,0 +1,1159 @@
+//! Place, field, SoA projection, union punning, deref, slice-view, pointer-to-int,
+//! physical lane, `SetField`, and `StoreThrough` lowering helpers.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{CellId, Op, OpKind, Proj, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
+use mires_jsast::ptr;
+use rcgjs_object::jir::decline::OpClass;
+use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
+use rcgjs_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind};
+
+use super::super::call::Lowered;
+use super::super::place::JsPlace;
+use super::super::value;
+use super::super::{decline, shim_call, JsCx, Res};
+
+/// Whether every JIR projection in `path` keeps the reference on the root cell itself (matching
+/// `ssa/mod.rs::names_the_local`): only `Downcast` and transparent/ZST `Field` steps qualify.
+fn path_stays_on_root(
+    table: &rcgjs_object::jir::types::TypeTable,
+    start_ty: TypeId,
+    path: &[Proj],
+) -> bool {
+    let mut ty = start_ty;
+    let mut variant: Option<u32> = None;
+    for step in path {
+        match *step {
+            Proj::Downcast { variant: v } => variant = Some(v),
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let transparent = table
+                    .field(ty, variant, field)
+                    .is_some_and(|f| f.key == FieldKey::Transparent);
+                if !transparent && table.transparent_field(ty).is_none() && !table.is_zst(ty) {
+                    return false;
+                }
+                ty = field_ty;
+                variant = None;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+impl<'a> JsCx<'a> {
+    pub(super) fn try_ptr_to_int_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        let Some(result) = op.result else {
+            return Ok(None);
+        };
+        if self.ptr_to_int().skipped_aliases.contains(&result) {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(&root_plan) = self.ptr_to_int().roots.get(&result) {
+            return match root_plan {
+                super::super::ptr::PtrToIntRootPlan::Deferred(_) => Ok(Some(Vec::new())),
+                super::super::ptr::PtrToIntRootPlan::AlignMask {
+                    source,
+                    mask,
+                    eager_temp,
+                } => {
+                    if self.is_inline(result) {
+                        if !matches!(op.kind, OpKind::Intrinsic { .. }) {
+                            return Ok(Some(Vec::new()));
+                        }
+                        let expr = self.emit_ptr_align_mask_expr(source, mask)?;
+                        if eager_temp {
+                            let (bind, tmp) = self.temp(expr);
+                            self.cache_expr(result, tmp);
+                            return Ok(Some(vec![bind]));
+                        }
+                        self.cache_expr(result, expr);
+                        return Ok(Some(Vec::new()));
+                    }
+                    let expr = self.emit_ptr_align_mask_expr(source, mask)?;
+                    self.bind_scalar_result(result, Vec::new(), expr, false)
+                        .map(Some)
+                }
+            };
+        }
+        if let Some(&info) = self.ptr_to_int().addr_diffs.get(&result) {
+            if self.is_inline(result) {
+                if info.eager_temp {
+                    let expr = self.emit_addr_diff_expr(info)?;
+                    let (bind, tmp) = self.temp(expr);
+                    self.cache_expr(result, tmp);
+                    return Ok(Some(vec![bind]));
+                }
+                if matches!(op.kind, OpKind::Intrinsic { .. }) {
+                    let expr = self.emit_addr_diff_expr(info)?;
+                    self.cache_expr(result, expr);
+                    return Ok(Some(Vec::new()));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            let expr = self.emit_addr_diff_expr(info)?;
+            return self
+                .bind_scalar_result(result, Vec::new(), expr, false)
+                .map(Some);
+        }
+        if let Some(&info) = self.ptr_to_int().addr_zero_eqs.get(&result) {
+            if self.is_inline(result) {
+                if info.eager_temp {
+                    let expr = self.emit_addr_zero_eq_expr(info)?;
+                    let (bind, tmp) = self.temp(expr);
+                    self.cache_expr(result, tmp);
+                    return Ok(Some(vec![bind]));
+                }
+                return Ok(Some(Vec::new()));
+            }
+            let expr = self.emit_addr_zero_eq_expr(info)?;
+            return self
+                .bind_scalar_result(result, Vec::new(), expr, false)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn emit_ptr_align_mask_expr(
+        &mut self,
+        source: super::super::ptr::PtrToIntSource,
+        mask: u32,
+    ) -> Res<Expr> {
+        let ptr_expr = self.expr_of(source.ptr)?;
+        Ok(shim_call(
+            ShimHelper::PtrAlignMask,
+            vec![
+                ptr_expr,
+                jsast::num(source.stride as f64),
+                jsast::num(f64::from(mask)),
+            ],
+        ))
+    }
+
+    pub(super) fn emit_addr_diff_expr(
+        &mut self,
+        info: super::super::ptr::AddrDiffLowering,
+    ) -> Res<Expr> {
+        let lhs_ptr = self.expr_of(info.lhs_ptr)?;
+        let rhs_ptr = self.expr_of(info.rhs_ptr)?;
+        let mut args = vec![lhs_ptr, rhs_ptr];
+        if info.stride > 1 {
+            args.push(jsast::num(info.stride as f64));
+        }
+        let call = shim_call(ShimHelper::AddrDiff, args);
+        Ok(if info.signed {
+            value::simplify_i32_wrap(call)
+        } else {
+            call
+        })
+    }
+
+    pub(super) fn emit_addr_zero_eq_expr(
+        &mut self,
+        info: super::super::ptr::AddrZeroEqLowering,
+    ) -> Res<Expr> {
+        let ptr_expr = self.expr_of(info.ptr)?;
+        let (setup, dup_ptr) =
+            if info.const_u32 == 0 || super::super::ptr::is_duplicable_ptr(&ptr_expr) {
+                (None, ptr_expr)
+            } else {
+                self.reread(ptr_expr, &[])
+            };
+        let addr_call = shim_call(
+            ShimHelper::Addr,
+            vec![dup_ptr, jsast::num(info.stride as f64)],
+        );
+        let wrapped = if info.cmp_signed {
+            jsast::i32_wrap(addr_call)
+        } else {
+            jsast::u32_wrap(addr_call)
+        };
+        let const_expr = if info.cmp_signed {
+            jsast::num(f64::from(info.const_u32 as i32))
+        } else {
+            jsast::num(f64::from(info.const_u32))
+        };
+        let check = super::super::ptr::simplify_addr_zero_eq(&wrapped, &const_expr)
+            .unwrap_or_else(|| jsast::binary(BinOp::StrictEq, wrapped, const_expr));
+        let result = if info.negated {
+            jsast::not(check)
+        } else {
+            check
+        };
+        Ok(super::super::ptr::sequenced(setup, result))
+    }
+
+    pub(super) fn try_physical_lane_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+        let is_call_like = matches!(
+            op.kind,
+            OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
+        ) && !self.is_byte_view_intrinsic(op);
+        if let Some(result) = op
+            .result
+            .filter(|result| self.plan.physical_slices.contains(result))
+        {
+            if is_call_like {
+                let (mut prelude, value) = match self.lower_call_like(op)? {
+                    Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
+                        (prelude, value)
+                    }
+                    Lowered::Done(stmts) => return Ok(Some(stmts)),
+                    Lowered::Pair(..) => {
+                        return Err(decline(
+                            OpClass::Call,
+                            "physical slice call unexpectedly returned i64 pair",
+                        ));
+                    }
+                };
+                self.record_allocation_origin(result, &value);
+                prelude.extend(self.assign_physical_slice(result, value)?);
+                return Ok(Some(prelude));
+            }
+            let value = match &op.kind {
+                // A fat slice is a Copy value. Cloning its temporary JavaScript record would
+                // reintroduce precisely the allocation the lanes remove.
+                OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
+                _ => self.op_expr(op, result)?,
+            };
+            self.record_allocation_origin(result, &value);
+            return self.assign_physical_slice(result, value).map(Some);
+        }
+        if let Some(result) = op
+            .result
+            .filter(|result| self.plan.physical_slots.contains(result))
+        {
+            if let Some(bv) = self.byte_view(result) {
+                let off = match &op.kind {
+                    OpKind::Copy(source) | OpKind::Move(source) => {
+                        self.byte_view_off_expr(*source)?
+                    }
+                    _ => self.op_expr(op, result)?,
+                };
+                let value = mires_jsast::ptr::slot(self.byte_view_base_expr(bv, result)?, off);
+                self.record_allocation_origin(result, &value);
+                return self.assign_physical_slot(result, value).map(Some);
+            }
+            if is_call_like {
+                let (mut prelude, value) = match self.lower_call_like(op)? {
+                    Lowered::Value(prelude, value) | Lowered::Virtual(prelude, value) => {
+                        (prelude, value)
+                    }
+                    Lowered::Done(stmts) => return Ok(Some(stmts)),
+                    Lowered::Pair(..) => {
+                        return Err(decline(
+                            OpClass::Call,
+                            "physical slot call unexpectedly returned i64 pair",
+                        ));
+                    }
+                };
+                self.record_allocation_origin(result, &value);
+                prelude.extend(self.assign_physical_slot(result, value)?);
+                return Ok(Some(prelude));
+            }
+            let value = match &op.kind {
+                OpKind::Copy(source) | OpKind::Move(source) => self.expr_of(*source)?,
+                _ => self.op_expr(op, result)?,
+            };
+            self.record_allocation_origin(result, &value);
+            return self.assign_physical_slot(result, value).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Assigns the `buf`/`off`/`len` locals that physically carry one logical fat slice.
+    pub(super) fn assign_physical_slice(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+        let Some(name) = self.name_of(result) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!("physical slice {} has no name", result.0),
+            ));
+        };
+        let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF, ptr::LEN]);
+        let mut out = Vec::with_capacity(4);
+        if let Some(setup) = setup {
+            out.push(jsast::expr_stmt(setup));
+        }
+        for (suffix, lane) in [
+            ("$buf", ptr::slot_buf(value.clone())),
+            ("$off", ptr::slot_off(value.clone())),
+            ("$len", ptr::slot_len(value)),
+        ] {
+            out.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(format!("{name}{suffix}")),
+                lane,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Assigns the `buf`/`off` locals that physically carry one logical thin pointer.
+    pub(super) fn assign_physical_slot(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+        let Some(name) = self.name_of(result) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!("physical slot {} has no name", result.0),
+            ));
+        };
+        let (setup, value) = self.reread(value, &[ptr::BUF, ptr::OFF]);
+        let mut out = Vec::with_capacity(3);
+        if let Some(setup) = setup {
+            out.push(jsast::expr_stmt(setup));
+        }
+        for (suffix, lane) in [
+            ("$buf", ptr::slot_buf(value.clone())),
+            ("$off", ptr::slot_off(value)),
+        ] {
+            out.push(jsast::assign_stmt(
+                jsast::AssignTarget::ident(format!("{name}{suffix}")),
+                lane,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(super) fn emit_field_op(
+        &mut self,
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
+        let table = self.table;
+        if let Some(&pair) = self.carried_pairs.get(&base) {
+            return self.carried_pair_field(pair, base, field);
+        }
+        match self.special_value(base).cloned() {
+            Some(super::super::SpecialValueRepr::VirtualSentinel(vs)) => {
+                if table.is_zst(result_ty) {
+                    return Ok(jsast::undefined());
+                }
+                let resolved = self.resolve_virtual_sentinel(base);
+                let super::super::VirtualSentinelRep::Slot { val_var, err_var } =
+                    self.virtual_sentinel(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "virtual sentinel field read has no backing slot",
+                    ));
+                };
+                let vi = variant.unwrap_or(0);
+                if vi == vs.shape.ok_variant && vs.shape.ok_field.is_some_and(|(f, _)| f == field) {
+                    return Ok(jsast::id(val_var));
+                }
+                if vi == vs.shape.err_variant && vs.shape.err_field.is_some_and(|(f, _)| f == field)
+                {
+                    let Some(ev) = err_var else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual sentinel err payload slot missing",
+                        ));
+                    };
+                    return Ok(jsast::id(ev));
+                }
+                return Err(decline(
+                    OpClass::Place,
+                    format!("field {field} on variant {vi} of virtual sentinel result"),
+                ));
+            }
+            Some(super::super::SpecialValueRepr::VirtualNicheProduct(vnp)) => {
+                if table.is_zst(result_ty) {
+                    return Ok(jsast::undefined());
+                }
+                let resolved = self.resolve_virtual_niche_product(base);
+                let super::super::VirtualNicheProductRep::Slot { lane_vars } =
+                    self.virtual_niche_product(resolved).expect("checked").rep
+                else {
+                    return Err(decline(
+                        OpClass::Place,
+                        "virtual niche product field read has no backing slot",
+                    ));
+                };
+                let vi = variant.unwrap_or(0);
+                if vi == vnp.shape.some_variant && field == vnp.shape.some_field {
+                    let lanes = lane_vars.into_iter().map(jsast::id).collect();
+                    let Some(expr) = value::niche_payload_canonical_value(
+                        self.table,
+                        self.interns,
+                        &vnp.shape.payload,
+                        lanes,
+                        self.opts.is_optimized(),
+                    ) else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual niche product payload reconstruction failed",
+                        ));
+                    };
+                    return Ok(expr);
+                }
+                return Err(decline(
+                    OpClass::Place,
+                    format!("field {field} on variant {vi} of virtual niche product result"),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(info) = self.null_niche_i64_info(base) {
+            if table.is_zst(result_ty) {
+                return Ok(jsast::undefined());
+            }
+            if variant == Some(info.some_variant) && field == info.some_field {
+                let (lo, hi) = self.null_niche_pair_of(base)?;
+                return Ok(super::super::i64_pair::pack_bigint(info.signed, lo, hi));
+            }
+        }
+        let base_ty = self.ty_of(base)?;
+        if table.is_zst(result_ty)
+            && matches!(
+                table.enum_repr(table.peeled(base_ty)),
+                Some(
+                    EnumRepr::IntTag { fieldless: true }
+                        | EnumRepr::NullNiche { .. }
+                        | EnumRepr::SentinelNiche { .. }
+                )
+            )
+        {
+            return Ok(jsast::undefined());
+        }
+        let Some(descriptor) = table.field(base_ty, variant, field) else {
+            return Err(decline(
+                OpClass::Place,
+                format!("field {field} of a type with no such field"),
+            ));
+        };
+        if variant.is_none() && !table.is_zst(result_ty) {
+            if let Some(soa_expr) = self.try_emit_soa_field_proj(base, field, result, result_ty)? {
+                return Ok(soa_expr);
+            }
+            if let Some(punned) =
+                self.try_emit_union_field_pun(base, base_ty, field, descriptor.key, result_ty)?
+            {
+                return Ok(punned);
+            }
+        }
+        let base_expr = self.expr_of(base)?;
+        let expr = value::field_expr(self.interns, base_expr, descriptor.key);
+        if variant.is_none()
+            && self.is_smi_u32_field(base_ty, field)
+            && !self.is_strict_i32_u32(result)
+        {
+            Ok(jsast::u32_wrap(expr))
+        } else {
+            Ok(expr)
+        }
+    }
+
+    /// Directly reads a single SoA column or flattened sub-aggregate when `OpKind::Field`
+    /// projects through an inlined `OpKind::Deref` (and optional inlined `Field`/`Copy`/`Move`
+    /// chain) of an SoA pointer, avoiding full element materialization (`({ kind, span }).kind`).
+    fn try_emit_soa_field_proj(
+        &mut self,
+        base: ValueId,
+        field: u32,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        if self.soa.is_none() || self.table.is_zst(result_ty) {
+            return Ok(None);
+        }
+        let mut fields_rev = vec![field];
+        let mut cur = base;
+        let mut deref_ptr = None;
+        for _ in 0..8 {
+            if !self.is_inline(cur) {
+                return Ok(None);
+            }
+            let Some(def) = self.def_of(cur) else {
+                return Ok(None);
+            };
+            match &def.kind {
+                OpKind::Move(prev) | OpKind::Copy(prev) => cur = *prev,
+                OpKind::Field {
+                    base: prev,
+                    variant: None,
+                    field: prev_field,
+                } => {
+                    fields_rev.push(*prev_field);
+                    cur = *prev;
+                }
+                OpKind::Deref(ptr) => {
+                    deref_ptr = Some(*ptr);
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(ptr) = deref_ptr else {
+            return Ok(None);
+        };
+        if self.unboxed_map_key_cell(ptr).is_some() {
+            return Ok(None);
+        }
+        let (elem_ty, base_sub_path) = if let Some(sub) = self.state.soa_sub_ref(ptr) {
+            (sub.elem_ty, sub.sub_path.clone())
+        } else if let Ok(ptr_ty) = self.ty_of(ptr) {
+            let Some(pt) = value::pointee_of(self.table, ptr_ty) else {
+                return Ok(None);
+            };
+            if self.soa_layout(pt).is_none() {
+                return Ok(None);
+            }
+            (pt, Vec::new())
+        } else {
+            return Ok(None);
+        };
+        let Some(layout) = self.soa_layout(elem_ty) else {
+            return Ok(None);
+        };
+        let Some(mut cur_agg) = layout.aggregate_at(&base_sub_path) else {
+            return Ok(None);
+        };
+
+        // Pre-validate the entire projection chain before lowering `pointee_place(ptr)`.
+        enum Target {
+            Leaf(crate::plan::soa_vec::SoaColIdx),
+            Nested(Vec<u32>),
+        }
+        let mut full_sub_path = base_sub_path.clone();
+        let mut landed_leaf: Option<(crate::plan::soa_vec::SoaColIdx, TypeId)> = None;
+        for &fi in fields_rev.iter().rev() {
+            if let Some((_, ref mut leaf_ty)) = landed_leaf {
+                let Some(fdesc) = self.table.field(*leaf_ty, None, fi) else {
+                    return Ok(None);
+                };
+                if !matches!(fdesc.key, FieldKey::Transparent) || self.table.is_zst(fdesc.ty) {
+                    return Ok(None);
+                }
+                *leaf_ty = fdesc.ty;
+                continue;
+            }
+            let Some(child) = cur_agg.child(fi) else {
+                return Ok(None);
+            };
+            match &child.kind {
+                crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                    landed_leaf = Some((*col_idx, child.ty));
+                }
+                crate::plan::soa_vec::SoaChildKind::Nested(sub) => {
+                    full_sub_path.push(fi);
+                    cur_agg = sub;
+                }
+            }
+        }
+        let target = match landed_leaf {
+            Some((col_idx, _)) => Target::Leaf(col_idx),
+            None => Target::Nested(full_sub_path),
+        };
+
+        let walk = self.pointee_place(ptr)?;
+        let super::super::place::JsPlace::SoaElem {
+            buf,
+            off,
+            elem_ty: walk_elem,
+            sub_path: walk_sub,
+        } = walk.place
+        else {
+            return Ok(None);
+        };
+        if walk_elem != elem_ty || walk_sub != base_sub_path {
+            return Ok(None);
+        }
+
+        match target {
+            Target::Leaf(col_idx) => {
+                let col = &layout.fields[col_idx];
+                let raw = jsast::index(jsast::member(buf, col.col_name.clone()), off);
+                if col.scalar.is_bool() {
+                    Ok(Some(super::super::soa::decode_bool(raw)))
+                } else if col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32
+                    && !self.is_strict_i32_u32(result)
+                {
+                    Ok(Some(jsast::u32_wrap(raw)))
+                } else {
+                    Ok(Some(raw))
+                }
+            }
+            Target::Nested(sub_path) => {
+                let Some(sub_agg) = layout.aggregate_at(&sub_path) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.soa_read_agg(layout, sub_agg, buf, off)))
+            }
+        }
+    }
+
+    /// Reinterprets a read of an inactive field of a multi-field `union` (e.g.
+    /// `zerocopy::util::transmute_unchecked`'s `Transmute { src: ManuallyDrop::new(x) }.dst`)
+    /// by transmuting from the active field via [`Self::try_transmute`].
+    fn try_emit_union_field_pun(
+        &mut self,
+        base: ValueId,
+        base_ty: TypeId,
+        dst_field: u32,
+        dst_key: FieldKey,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let peeled_base = table.peeled(base_ty);
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Union {
+                fields: ufields, ..
+            },
+            ..
+        }) = table.get(peeled_base).map(|d| &d.kind)
+        else {
+            return Ok(None);
+        };
+        if ufields.len() <= 1 || matches!(dst_key, FieldKey::Transparent) {
+            return Ok(None);
+        }
+
+        // 1. Static fast path: trace `base` through `Copy`/`Move` to an `Aggregate` with a known
+        //    `active_field`. If the active field differs from `dst_field`, transmute directly
+        //    without allocating or reading an undefined property.
+        let mut cur = base;
+        let mut hops = 0usize;
+        let mut static_active: Option<(u32, Option<ValueId>, bool)> = None;
+        while hops < 8 {
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    cur = *v;
+                    hops += 1;
+                }
+                OpKind::Aggregate {
+                    active_field: Some(active),
+                    fields,
+                    ..
+                } => {
+                    let can_bypass_union = hops == 0 && self.is_inline(base);
+                    static_active = Some((*active, fields.first().copied(), can_bypass_union));
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let Some((active, active_val, can_bypass_union)) = static_active {
+            if active == dst_field {
+                return Ok(None);
+            }
+            let Some(src_desc) = ufields.get(active as usize) else {
+                return Ok(None);
+            };
+            if table.is_zst(src_desc.ty) {
+                return Ok(None);
+            }
+            if can_bypass_union {
+                let Some(val) = active_val else {
+                    return Ok(None);
+                };
+                let src_expr = self.expr_of(val)?;
+                if let Some(converted) =
+                    self.try_transmute(src_desc.ty, result_ty, src_expr.clone(), 0)?
+                {
+                    return Ok(Some(converted));
+                }
+                let union_obj = self.aggregate(base_ty, 0, Some(active), vec![src_expr], None)?;
+                return Ok(Some(value::field_expr(self.interns, union_obj, dst_key)));
+            }
+            let base_expr = self.expr_of(base)?;
+            let src_expr = value::field_expr(self.interns, base_expr.clone(), src_desc.key);
+            if let Some(converted) = self.try_transmute(src_desc.ty, result_ty, src_expr, 0)? {
+                return Ok(Some(converted));
+            }
+            return Ok(Some(value::field_expr(self.interns, base_expr, dst_key)));
+        }
+
+        // 2. Dynamic fallback: `base` came from a cell, parameter, or deref so its active field is
+        //    only known at runtime. If `u.<dst>` is `undefined`, check any other non-ZST union
+        //    field that can be losslessly transmuted to `result_ty`.
+        let other_fields: Vec<(FieldKey, TypeId)> = ufields
+            .iter()
+            .enumerate()
+            .filter(|&(idx, f)| {
+                idx != dst_field as usize
+                    && !table.is_zst(f.ty)
+                    && !matches!(f.key, FieldKey::Transparent)
+            })
+            .map(|(_, f)| (f.key, f.ty))
+            .collect();
+        if other_fields.is_empty() {
+            return Ok(None);
+        }
+        let base_expr = self.expr_of(base)?;
+        let (setup, u_ref) = self.reread(base_expr, &[]);
+        let dst_read = value::field_expr(self.interns, u_ref.clone(), dst_key);
+        let mut alternatives: Vec<(Expr, Expr)> = Vec::new();
+        for (other_key, other_ty) in other_fields {
+            let other_read = value::field_expr(self.interns, u_ref.clone(), other_key);
+            if let Some(converted) =
+                self.try_transmute(other_ty, result_ty, other_read.clone(), 0)?
+            {
+                alternatives.push((other_read, converted));
+            }
+        }
+        if alternatives.is_empty() {
+            return Ok(Some(super::super::ptr::sequenced(setup, dst_read)));
+        }
+        let mut fallback = dst_read.clone();
+        for (other_read, converted) in alternatives.into_iter().rev() {
+            fallback = jsast::cond(
+                jsast::binary(BinOp::StrictNe, other_read, jsast::undefined()),
+                converted,
+                fallback,
+            );
+        }
+        let expr = jsast::cond(
+            jsast::binary(BinOp::StrictNe, dst_read.clone(), jsast::undefined()),
+            dst_read,
+            fallback,
+        );
+        Ok(Some(super::super::ptr::sequenced(setup, expr)))
+    }
+
+    pub(super) fn emit_slice_view_op(
+        &mut self,
+        pointer: ValueId,
+        len: ValueId,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
+        let table = self.table;
+        let pointer_ty = self.ty_of(pointer)?;
+        let data = self.expr_of(pointer)?;
+        let len = self.expr_of(len)?;
+        let Some(pointee) = value::pointee_of(table, result_ty) else {
+            return Err(decline(OpClass::Rvalue, "SliceView at a non-pointer type"));
+        };
+        // A reference to an array: the array object is the buffer when the slice's element type
+        // matches the array's element type. The test is on the pointee as well as the form,
+        // because a thin form says only that the pointer is its pointee's reference form.
+        // `from_raw_parts` takes its data half as any thin pointer (`*const ()`,
+        // `*mut MaybeUninit<[T; N]>`, etc.); `build_fat` converts it from `pointer_ty` to the
+        // slice element pointer, as v1's `aggregate_raw_ptr` does.
+        let array_reference = table.pointer_form(pointer_ty) == Some(PointerForm::Thin)
+            && matches!(
+                (
+                    value::pointee_of(table, pointer_ty)
+                        .and_then(|pointee| value::kind(table, pointee)),
+                    value::kind(table, pointee),
+                ),
+                (
+                    Some(TypeKind::Array {
+                        element: arr_element,
+                        ..
+                    }),
+                    Some(TypeKind::Slice(slice_element)),
+                ) if table.peeled(*arr_element) == table.peeled(*slice_element)
+            );
+        if array_reference {
+            Ok(ptr::fat_slice(data, jsast::num(0), len))
+        } else if matches!(value::kind(table, pointee), Some(TypeKind::Dynamic { .. })) {
+            Ok(shim_call(ShimHelper::DynFromRaw, vec![data, len]))
+        } else {
+            self.build_fat_for_value(
+                Some(result),
+                Some(pointer),
+                pointee,
+                self.is_fat_str_ptr(result_ty),
+                Some(pointer_ty),
+                data,
+                len,
+            )
+        }
+    }
+
+    /// Resolves an immutable constant `&&str` (`ConstTree::Reference(ConstTree::Reference(ConstTree::Str(id)))`)
+    /// directly to its string text so `Deref` of `&"literal"` (from `<&str as PartialEq>::eq`) emits
+    /// the string literal directly instead of hoisting `const $ms$h... = ["literal"];` + `$ms$h...[0]`.
+    fn const_deref_str_text(&self, mut pointer: ValueId, result_ty: TypeId) -> Option<&str> {
+        if self.is_fat_str() || !crate::lower::bstr::is_str_pointer(self.table, result_ty) {
+            return None;
+        }
+        for _ in 0..8 {
+            let ty = self.ty_of(pointer).ok()?;
+            if !matches!(
+                value::kind(self.table, self.table.peeled(ty)),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) {
+                return None;
+            }
+            let def = self.def_of(pointer)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: rcgjs_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => pointer = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.is_empty() => pointer = *src,
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Reference(inner)) => {
+                    if let rcgjs_object::jir::semantic::ConstTree::Reference(inner2) =
+                        inner.as_ref()
+                    {
+                        if let rcgjs_object::jir::semantic::ConstTree::Str(id) = inner2.as_ref() {
+                            return self.interns.str(*id);
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    pub(super) fn emit_deref_op(&mut self, pointer: ValueId, result: ValueId) -> Res<Expr> {
+        if self.unboxed_map_key_cell(pointer).is_some() {
+            return self.expr_of(pointer);
+        }
+        if let Ok(result_ty) = self.ty_of(result) {
+            if let Some(text) = self.const_deref_str_text(pointer, result_ty) {
+                let text = text.to_owned();
+                return Ok(self.string_literal(&text));
+            }
+        }
+        let walk = self.pointee_place(pointer)?;
+        let expr = self.read_place(&walk.place);
+        if (walk.is_smi_u32() || self.is_smi_u32_ptr(pointer)) && !self.is_strict_i32_u32(result) {
+            Ok(jsast::u32_wrap(expr))
+        } else {
+            Ok(expr)
+        }
+    }
+
+    pub(super) fn emit_set_field_stmts(
+        &mut self,
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        v: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let table = self.table;
+        let base_ty = self.ty_of(base)?;
+        let Some(descriptor) = table.field(base_ty, variant, field) else {
+            return Err(decline(
+                OpClass::Place,
+                format!("field {field} of a type with no such field"),
+            ));
+        };
+        if table.is_zst(descriptor.ty)
+            && matches!(
+                table.enum_repr(table.peeled(base_ty)),
+                Some(
+                    EnumRepr::IntTag { fieldless: true }
+                        | EnumRepr::NullNiche { .. }
+                        | EnumRepr::SentinelNiche { .. }
+                )
+            )
+        {
+            let val = self.expr_of(v)?;
+            return Ok(if jsast::is_droppable(&val) {
+                Vec::new()
+            } else {
+                vec![jsast::expr_stmt(val)]
+            });
+        }
+        if table.is_zst(descriptor.ty) {
+            // Nothing to store; the value is a JS value with no effect to keep.
+            let _ = self.expr_of(v)?;
+            return Ok(Vec::new());
+        }
+        if matches!(descriptor.key, FieldKey::Transparent)
+            && self.is_i64_pair_value(base)
+            && self.is_i64_ty(descriptor.ty)
+        {
+            let Some(name) = self.name_of(base) else {
+                return Err(decline(
+                    OpClass::Place,
+                    "a write to a place whose expression is not assignable (an inlined value used as storage)",
+                ));
+            };
+            let (dst_lo, dst_hi) = super::super::i64_pair::pair_names(name);
+            let (src_lo, src_hi) = self.pair_of(v)?;
+            let mut stmts = Vec::new();
+            super::super::i64_pair::emit_assign_pair(
+                self,
+                &mut stmts,
+                &dst_lo,
+                &dst_hi,
+                (src_lo, src_hi),
+            );
+            return Ok(stmts);
+        }
+        let value = self.expr_of(v)?;
+        let value = if variant.is_none()
+            && self.is_smi_u32_field(base_ty, field)
+            && !self.is_strict_i32_u32(v)
+        {
+            JsCx::smi_i32_store(value)
+        } else {
+            value
+        };
+        let target = value::field_expr(self.interns, self.expr_of(base)?, descriptor.key);
+        self.write_place(JsPlace::Var(target), descriptor.ty, value)
+    }
+
+    pub(super) fn emit_store_through_stmts(
+        &mut self,
+        pointer: ValueId,
+        v: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        // The store-back idiom an in-place mutation leaves behind
+        // (`ssa.rs::set_discriminant`: `Deref` the view, mutate, store it back). Storing
+        // a value back where it was just read from is a no-op — for an object pointee
+        // the mutation already happened where the object lives, and for a scalar one the
+        // value is unchanged — and `__rt.overwrite` implements a whole-aggregate write by
+        // clearing the target first, so spelling it would *erase* the object.
+        if self.stores_back(pointer, v)
+            && (!self.is_soa_ptr(pointer) || !self.value_has_set_field(v))
+        {
+            return Ok(Vec::new());
+        }
+        let inline_whole_indirect_borrow = self.is_inline(pointer)
+            && matches!(
+                self.def_of(pointer),
+                Some(Op {
+                    kind: OpKind::BorrowView {
+                        root: Root::Value(_),
+                        path,
+                        ..
+                    },
+                    ..
+                }) if path.is_empty()
+            );
+        let walk = self.pointee_place(pointer)?;
+        let value = self.expr_of(v)?;
+        let value =
+            if (walk.is_smi_u32() || self.is_smi_u32_ptr(pointer)) && !self.is_strict_i32_u32(v) {
+                JsCx::smi_i32_store(value)
+            } else {
+                value
+            };
+        if inline_whole_indirect_borrow && self.table.is_indirect(walk.ty) {
+            if let super::super::place::JsPlace::Var(target) = walk.place {
+                return self.overwrite_indirect(walk.ty, target, value);
+            }
+        }
+        self.write_place(walk.place, walk.ty, value)
+    }
+
+    /// Whether the one use of an inlined pointer value reads the pointer record more than once.
+    ///
+    /// A `{ buf, off }` slot is dereferenced as `p.buf[p.off]` and a `{ ptr, meta }` fat pointer
+    /// as `p.ptr`/`p.meta`, so a *call* spelled there would run once per field. Such a value is
+    /// bound to a temporary at its definition instead, which is what v1's `ptr.rs::reread` does
+    /// for every pointer expression it repeats. Everything else — an argument, a field read, an
+    /// operand of an operator — spells its operand once and keeps the call inline.
+    pub(super) fn reads_pointer_twice(&self, v: ValueId) -> Res<bool> {
+        let v_ty = self.ty_of(v)?;
+        let repeatable = matches!(
+            self.table.pointer_form(v_ty),
+            Some(
+                PointerForm::Slot
+                    | PointerForm::FatSlice
+                    | PointerForm::FatDyn
+                    | PointerForm::FatTail
+            )
+        ) || self.is_fat_str_ptr(v_ty)
+            || self.is_soa_ptr(v);
+        if !repeatable {
+            return Ok(false);
+        }
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if !op.kind.uses().contains(&v) {
+                    continue;
+                }
+                return Ok(match &op.kind {
+                    OpKind::Deref(pointer) | OpKind::StoreThrough { ptr: pointer, .. } => {
+                        *pointer == v
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(root),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(root),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Value(root),
+                        ..
+                    } => *root == v,
+                    OpKind::SliceView { ptr: pointer, .. } => *pointer == v,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l,
+                        ..
+                    } => *l == v,
+                    _ => false,
+                });
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `v` is the value `Deref` of `pointer` produced, carried by renames and by copies
+    /// that alias rather than clone.
+    ///
+    /// A `Move`, and a `Copy` of a type that does not `needs_clone`, are the same JavaScript
+    /// value; a `Copy` that clones is a different object and a store of it is a real write.
+    fn stores_back(&self, pointer: ValueId, v: ValueId) -> bool {
+        let mut value = v;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(value) else {
+                return false;
+            };
+            match def.kind {
+                OpKind::Deref(source) => return source == pointer,
+                OpKind::Move(inner) => value = inner,
+                OpKind::Copy(inner) => {
+                    let Ok(ty) = self.ty_of(inner) else {
+                        return false;
+                    };
+                    if self.table.needs_clone(ty) {
+                        return false;
+                    }
+                    value = inner;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether an unboxed indirect cell holds a struct/tuple/array that is both bare-borrowed and
+    /// overwritten multiple times, so subsequent stores must overwrite the existing JS object in
+    /// place to keep synthetic addresses stable. Must match `ssa/mod.rs::identity_preserved_locals`
+    /// (which only clones moves of bare-borrowed locals, never field-only-borrowed locals).
+    pub(super) fn cell_preserves_identity(&self, cell: CellId, cell_ty: TypeId) -> bool {
+        if !self.table.is_indirect(cell_ty)
+            || self.table.is_zst(cell_ty)
+            || self.table.crosses_transparent_union(cell_ty)
+            || !matches!(
+                self.table.get(self.table.peeled(cell_ty)).map(|d| &d.kind),
+                Some(
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    } | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                )
+            )
+        {
+            return false;
+        }
+        let mut stores = 0usize;
+        let mut bare_borrowed = false;
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellStore { cell: c, .. } if *c == cell => stores += 1,
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        path,
+                        ..
+                    } if *c == cell && path_stays_on_root(self.table, cell_ty, path) => {
+                        bare_borrowed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stores > 1 && bare_borrowed
+    }
+
+    fn value_has_set_field(&self, v: ValueId) -> bool {
+        let mut target = v;
+        for _ in 0..8 {
+            if self.func.blocks.iter().any(|b| {
+                b.all_ops()
+                    .any(|op| matches!(op.kind, OpKind::SetField { base, .. } if base == target))
+            }) {
+                return true;
+            }
+            match self.def_of(target).map(|op| &op.kind) {
+                Some(OpKind::Move(inner) | OpKind::Copy(inner)) => target = *inner,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// The place a pointer value points at: the walked place itself for an inline synthetic view
+    /// (`plan.rs`, "Synthetic views": a `BorrowView` consumed by exactly one `Deref`/`StoreThrough`
+    /// is spelled as v1's read/write of the place, never as a pointer record), and the `Deref`
+    /// of the pointer expression otherwise.
+    pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::super::place::Walk> {
+        if let Some(binding) = self.state.soa_binding(pointer).cloned() {
+            let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
+                .ok_or_else(|| decline(OpClass::Place, "SoA view without pointee"))?;
+            let place = match binding {
+                super::super::SoaBinding::BoolElem(r) => super::super::place::JsPlace::SoaBool {
+                    buf: r.buf,
+                    col: r.col,
+                    off: r.off,
+                },
+                super::super::SoaBinding::SubField(r) => super::super::place::JsPlace::SoaElem {
+                    buf: r.buf,
+                    off: r.off,
+                    elem_ty: r.elem_ty,
+                    sub_path: r.sub_path,
+                },
+                super::super::SoaBinding::Elem(r) => super::super::place::JsPlace::SoaElem {
+                    buf: r.buf,
+                    off: r.off,
+                    elem_ty: ty,
+                    sub_path: Vec::new(),
+                },
+            };
+            return Ok(super::super::place::Walk {
+                place,
+                ty,
+                meta: super::super::place::PlaceMeta::Plain,
+            });
+        }
+        if self.is_inline(pointer) {
+            if let Some(Op {
+                kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+                ..
+            }) = self.def_of(pointer)
+            {
+                return self.walk_place(root, path);
+            }
+        }
+        if self.is_direct_ref_copy_cast(pointer) && !self.is_soa_ptr(pointer) {
+            let ty = self.ty_of(pointer)?;
+            if let Some(pointee) = value::pointee_of(self.table, ty) {
+                let expr = self.expr_of(pointer)?;
+                return Ok(super::super::place::Walk {
+                    place: super::super::place::JsPlace::Deref(expr),
+                    ty: pointee,
+                    meta: if super::super::place::is_object(self.table, pointee) {
+                        super::super::place::PlaceMeta::ObjectValue
+                    } else {
+                        super::super::place::PlaceMeta::Plain
+                    },
+                });
+            }
+        }
+        self.walk_place(&Root::Value(pointer), &[mires_jir_ssa::repr::Proj::Deref])
+    }
+}

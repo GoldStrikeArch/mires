@@ -823,6 +823,14 @@ define_runtime_registry! {
         Fmaf64 => ("fmaf64", PURE, true, arity!(3)),
 
         // -----------------------------------------------------------------------------------------
+        // Compact constant-table decoders (pure allocating, non-throwing)
+        // -----------------------------------------------------------------------------------------
+        HexU8 => ("hex_u8", ALLOC, true, arity!(1)),
+        HexU8Tuples => ("hex_u8_tuples", ALLOC, true, arity!(2)),
+        HexU64 => ("hex_u64", ALLOC, true, arity!(1)),
+        Av46Pairs => ("av46_pairs", ALLOC, true, arity!(1)),
+
+        // -----------------------------------------------------------------------------------------
         // Typed heap and NativeVec helpers (non-throwing)
         // -----------------------------------------------------------------------------------------
         TBoxNewTracked => ("t_box_new_tracked", WRITE_ALLOC, true, arity!(1)),
@@ -1724,6 +1732,21 @@ mod tests {
             "fmaf64",
         ] {
             assert!(is_pure_runtime_member(pure), "`{pure}` should be PURE");
+        }
+
+        for (helper, expected_arity) in [
+            (ShimHelper::HexU8, 1..=1),
+            (ShimHelper::HexU8Tuples, 2..=2),
+            (ShimHelper::HexU64, 1..=1),
+            (ShimHelper::Av46Pairs, 1..=1),
+        ] {
+            assert_eq!(helper.effects(), EffectMask::ALLOCATES);
+            assert!(!helper.effects().may_throw());
+            assert!(!helper.effects().writes_heap());
+            assert!(!helper.effects().reads_heap());
+            assert!(helper.is_repr_opaque());
+            assert_eq!(helper.arity(), Some(expected_arity));
+            assert!(is_non_throwing_sysroot_member(helper.js_name()));
         }
     }
 }

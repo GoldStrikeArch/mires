@@ -1592,14 +1592,8 @@ impl<'a> Builder<'a> {
                     let Some(pointee) = self.table.pointee(cur_ty) else {
                         return Err(decline(OpClass::Place, "deref of a non-pointer type"));
                     };
-                    let next_is_element = matches!(
-                        place.projection.get(index + 1),
-                        Some(
-                            Projection::Index(_)
-                                | Projection::ConstantIndex { .. }
-                                | Projection::Subslice { .. }
-                        )
-                    );
+                    let next_is_element =
+                        self.deref_reaches_element(pointee, &place.projection[index + 1..]);
                     if self.is_sized(pointee) && !next_is_element {
                         let base = cur.expect("a pointer value");
                         cur = Some(self.op(OpKind::Deref(base), pointee));
@@ -1648,6 +1642,44 @@ impl<'a> Builder<'a> {
             view_ty,
         );
         Ok(self.op(OpKind::Deref(view), place.ty))
+    }
+
+    /// True when the projections immediately following `Projection::Deref` peel zero or more
+    /// transparent non-ZST single-field wrappers directly into an element/subslice projection
+    /// (`Index`, `ConstantIndex`, or `Subslice`). Keeping `Proj::Deref` inside the `BorrowView`
+    /// avoids emitting a whole-array `OpKind::Deref` before indexing.
+    fn deref_reaches_element(&self, mut ty: TypeId, rest: &[Projection]) -> bool {
+        let mut variant: Option<u32> = None;
+        for proj in rest {
+            match proj {
+                Projection::Index(_)
+                | Projection::ConstantIndex { .. }
+                | Projection::Subslice { .. } => return true,
+                Projection::OpaqueCast(next_ty) | Projection::UnwrapUnsafeBinder(next_ty) => {
+                    ty = *next_ty;
+                    variant = None;
+                }
+                Projection::Downcast { variant: v } => {
+                    if self.table.transparent_field(ty).is_none() {
+                        return false;
+                    }
+                    variant = Some(*v);
+                }
+                Projection::Field { field, ty: next_ty } => {
+                    let is_transparent =
+                        self.table.field(ty, variant, *field).is_some_and(|f| {
+                            f.key == rcgjs_object::jir::types::FieldKey::Transparent
+                        }) && !self.table.is_zst(*next_ty);
+                    if !is_transparent {
+                        return false;
+                    }
+                    ty = *next_ty;
+                    variant = None;
+                }
+                Projection::Deref => return false,
+            }
+        }
+        false
     }
 
     /// Writes `value` to a place.
@@ -3106,6 +3138,287 @@ mod ssa_demotion_tests {
         assert!(
             has_move,
             "non-offending locals must retain OpKind::Move when UseAfterMove demotes only offending local"
+        );
+    }
+
+    fn transparent_deref_fixture_interns() -> (
+        rcgjs_object::jir::interns::Interns,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+        TypeId,
+    ) {
+        use rcgjs_object::jir::semantic::DefinitionId;
+        use rcgjs_object::jir::types::{
+            AdtKind, AdtMeta, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, LayoutFacts,
+            PointerForm, TransparentField, TypeDescriptor, TypeKind,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = rcgjs_object::jir::interns::Interns::new();
+        let (u64_ty, arr_ty, wrap_ty, ptr_wrap_ty, pair_ty, ptr_pair_ty, ref_u64_ty) = (
+            TypeId(1),
+            TypeId(2),
+            TypeId(3),
+            TypeId(4),
+            TypeId(5),
+            TypeId(6),
+            TypeId(7),
+        );
+        let wrap_name = interns.intern_str("SharedSeed");
+        let seeds_name = interns.intern_str("seeds");
+        let pair_name = interns.intern_str("TwoFields");
+        let tag_name = interns.intern_str("tag");
+        let mk_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            unsized_tail: None,
+            peeled: id,
+            enum_repr: None,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let mut u64_js = mk_js(u64_ty);
+        u64_js.int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W64,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u64_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W64,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: u64_js,
+        });
+
+        let mut arr_js = mk_js(arr_ty);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: arr_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: u64_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: arr_js,
+        });
+
+        let mut wrap_js = mk_js(arr_ty);
+        wrap_js.is_indirect = true;
+        wrap_js.needs_clone = true;
+        wrap_js.transparent = Some(TransparentField {
+            field: 0,
+            ty: arr_ty,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: wrap_ty,
+            name: Some(wrap_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 201,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: wrap_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: arr_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: wrap_js,
+        });
+
+        let mut pair_js = mk_js(pair_ty);
+        pair_js.is_indirect = true;
+        pair_js.needs_clone = true;
+        interns.types.insert(TypeDescriptor {
+            id: pair_ty,
+            name: Some(pair_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: pair_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(seeds_name),
+                            ty: arr_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(tag_name),
+                            ty: u64_ty,
+                            offset: 32,
+                        },
+                    ],
+                },
+                meta: AdtMeta::default(),
+            },
+            layout: LayoutFacts::sized(40, NonZeroU64::new(8).unwrap()),
+            js: pair_js,
+        });
+
+        let mut insert_ptr = |id: TypeId, kind: TypeKind| {
+            let mut js = mk_js(id);
+            js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js,
+            });
+        };
+        insert_ptr(
+            ptr_wrap_ty,
+            TypeKind::RawPointer {
+                pointee: wrap_ty,
+                mutable: false,
+            },
+        );
+        insert_ptr(
+            ptr_pair_ty,
+            TypeKind::RawPointer {
+                pointee: pair_ty,
+                mutable: false,
+            },
+        );
+        insert_ptr(
+            ref_u64_ty,
+            TypeKind::Reference {
+                pointee: u64_ty,
+                mutable: false,
+            },
+        );
+        (interns, u64_ty, arr_ty, wrap_ty, ptr_wrap_ty, ptr_pair_ty)
+    }
+
+    #[test]
+    fn read_place_peels_transparent_field_between_deref_and_constant_index() {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::semantic::{
+            AbiSignature, BasicBlock, Body, BodySemantic, DefinitionId, ItemId, Local, LocalId,
+            Operand, OperandKind, Place, Projection, Rvalue, Signature, Statement, StatementKind,
+            Terminator,
+        };
+
+        let (interns, u64_ty, arr_ty, wrap_ty, ptr_wrap_ty, ptr_pair_ty) =
+            transparent_deref_fixture_interns();
+        let pair_ty = TypeId(5);
+
+        let build_case = |param_ty: TypeId, hash: u64| {
+            let locals = IndexVec::from(vec![
+                Local {
+                    ty: u64_ty,
+                    role: LocalRole::Return,
+                },
+                Local {
+                    ty: param_ty,
+                    role: LocalRole::Argument,
+                },
+            ]);
+            let blocks = IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: u64_ty,
+                        },
+                        value: Rvalue::Use(Operand {
+                            ty: u64_ty,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: 0,
+                                        ty: arr_ty,
+                                    },
+                                    Projection::ConstantIndex {
+                                        offset: 2,
+                                        min_length: 4,
+                                        from_end: false,
+                                    },
+                                ],
+                                ty: u64_ty,
+                            }),
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]);
+            let body = Body::Function(rcgjs_object::jir::semantic::FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                locals,
+                blocks,
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![param_ty],
+                    result: u64_ty,
+                },
+            });
+            build_with(&body, None, &interns.types, &interns, false).expect("build SSA")
+        };
+
+        // Transparent wrapper: [Deref, Field(0), ConstantIndex(2)] stays in one BorrowView without
+        // emitting a whole-array OpKind::Deref of `wrap_ty`.
+        let func_wrap = build_case(ptr_wrap_ty, 301);
+        let ops_wrap: Vec<_> = func_wrap.blocks[RBlockId(0)].all_ops().collect();
+        assert!(
+            !ops_wrap.iter().any(|op| matches!(op.kind, OpKind::Deref(_))
+                && op.result.is_some_and(|r| func_wrap.values[r].ty == wrap_ty)),
+            "transparent wrapper must not emit whole-array Deref: {ops_wrap:?}"
+        );
+        assert!(
+            ops_wrap.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::BorrowView { path, .. }
+                    if matches!(
+                        path.as_slice(),
+                        [Proj::Deref, Proj::Field { field: 0, .. }, Proj::ConstantIndex { offset: 2, .. }]
+                    )
+            )),
+            "expected BorrowView([Deref, Field(0), ConstantIndex(2)]): {ops_wrap:?}"
+        );
+
+        // Non-transparent multi-field struct: keeps eager Deref of `pair_ty`.
+        let func_pair = build_case(ptr_pair_ty, 302);
+        let ops_pair: Vec<_> = func_pair.blocks[RBlockId(0)].all_ops().collect();
+        assert!(
+            ops_pair.iter().any(|op| matches!(op.kind, OpKind::Deref(_))
+                && op.result.is_some_and(|r| func_pair.values[r].ty == pair_ty)),
+            "non-transparent struct must keep eager Deref: {ops_pair:?}"
         );
     }
 }

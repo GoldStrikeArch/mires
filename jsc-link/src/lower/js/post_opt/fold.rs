@@ -551,8 +551,60 @@ fn is_full_tail_slice_end(end: &Expr, recv: &str, start: &Expr) -> bool {
 /// Folds `Math.imul(c1, c2)` -> exact i32 product, `Math.imul(x, 0)` / `Math.imul(0, x)` -> `0`
 /// when `x` is side-effect-free, `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`,
 /// `Math.imul(x, -1)` / `Math.imul(-1, x)` -> `-x | 0`, `"lit".charCodeAt(k)` -> constant UTF-16
-/// code unit, and `d.slice(k, k + (d.length - k >>> 0) >>> 0)` -> `d.slice(k)`.
+/// code unit, `d.slice(k, k + (d.length - k >>> 0) >>> 0)` -> `d.slice(k)`,
+/// `__rt.resolve_addr(const < 4096[, pure])` -> `const`, and nested 2-arg
+/// `__rt.{sfp,slice_from_parts}(__rt.{sfp,slice_from_parts}(p, inner_len), outer_len)` ->
+/// `__rt.{sfp,slice_from_parts}(p, outer_len)` when pure and semantically identical.
 fn fold_call(callee: &Expr, args: &[ArgOrElem]) -> Option<Expr> {
+    if let Some(helper) = rt_shim_member(callee) {
+        match (helper, args) {
+            (ShimHelper::ResolveAddr, [ArgOrElem::Value(addr)]) => {
+                if matches!(addr, Expr::Num(n) if (0.0..4096.0).contains(n)) {
+                    return Some(addr.clone());
+                }
+                if let Some(u) = exact_u32(addr).filter(|&u| u < 4096) {
+                    return Some(Expr::Num(f64::from(u)));
+                }
+            }
+            (ShimHelper::ResolveAddr, [ArgOrElem::Value(addr), ArgOrElem::Value(size)])
+                if !expr_has_side_effect(size) =>
+            {
+                if matches!(addr, Expr::Num(n) if (0.0..4096.0).contains(n)) {
+                    return Some(addr.clone());
+                }
+                if let Some(u) = exact_u32(addr).filter(|&u| u < 4096) {
+                    return Some(Expr::Num(f64::from(u)));
+                }
+            }
+            (
+                ShimHelper::SliceFromParts | ShimHelper::Sfp,
+                [ArgOrElem::Value(Expr::Call(inner_callee, inner_args)), ArgOrElem::Value(outer_len)],
+            ) if matches!(
+                rt_shim_member(inner_callee),
+                Some(ShimHelper::SliceFromParts | ShimHelper::Sfp)
+            ) =>
+            {
+                if let [ArgOrElem::Value(inner_p), ArgOrElem::Value(inner_len)] =
+                    inner_args.as_slice()
+                {
+                    let safe = !expr_has_side_effect(inner_len)
+                        && (inner_len == outer_len
+                            || (is_pos_zero(inner_len) && !matches!(inner_p, Expr::Undefined))
+                            || exact_u32(outer_len).is_some_and(|n| n > 0));
+                    if safe {
+                        return Some(Expr::Call(
+                            Box::new(callee.clone()),
+                            vec![
+                                ArgOrElem::Value(inner_p.clone()),
+                                ArgOrElem::Value(outer_len.clone()),
+                            ],
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     if let Expr::Member(recv, method) = callee {
         if method == "charCodeAt" {
             if let [ArgOrElem::Value(arg0)] = args {
@@ -1360,5 +1412,94 @@ mod tests {
             jsast::method_call(jsast::id("d"), "slice", vec![jsast::id("k"), tail_end]);
         assert!(fold_expr(&mut tail_slice));
         assert_eq!(jsast::expr_to_string(&tail_slice), "d.slice(k)");
+    }
+
+    #[test]
+    fn folds_resolve_addr_below_4096_and_nested_slice_from_parts() {
+        let rt_call = |helper: ShimHelper, args: Vec<Expr>| {
+            jsast::call(jsast::member(jsast::id("__rt"), helper.name()), args)
+        };
+
+        // 1. `__rt.resolve_addr(const < 4096, size)` -> `const`.
+        let mut dangling = rt_call(
+            ShimHelper::ResolveAddr,
+            vec![Expr::Num(8.0), Expr::Num(8.0)],
+        );
+        assert!(fold_expr(&mut dangling));
+        assert_eq!(dangling, Expr::Num(8.0));
+
+        let mut zero = rt_call(
+            ShimHelper::ResolveAddr,
+            vec![Expr::Num(0.0), Expr::Num(4.0)],
+        );
+        assert!(fold_expr(&mut zero));
+        assert_eq!(zero, Expr::Num(0.0));
+
+        // 2. Boundary: `>= 4096` and side-effecting size MUST NOT fold.
+        let mut live = rt_call(
+            ShimHelper::ResolveAddr,
+            vec![Expr::Num(4096.0), Expr::Num(4.0)],
+        );
+        assert!(!fold_expr(&mut live));
+        assert!(jsast::expr_to_string(&live).contains("resolve_addr"));
+
+        let mut side_sz = rt_call(
+            ShimHelper::ResolveAddr,
+            vec![Expr::Num(4.0), jsast::call(jsast::id("side"), Vec::new())],
+        );
+        assert!(!fold_expr(&mut side_sz));
+
+        // 3. Nested 2-arg `slice_from_parts(slice_from_parts(p, n), n)` -> `slice_from_parts(p, n)`.
+        let mut nested_same = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("n")],
+                ),
+                jsast::id("n"),
+            ],
+        );
+        assert!(fold_expr(&mut nested_same));
+        assert_eq!(
+            jsast::expr_to_string(&nested_same),
+            "__rt.slice_from_parts(p, n)"
+        );
+
+        // 4. Nested `sfp(sfp(p, m), 4)` (positive const outer len) -> `sfp(p, 4)`.
+        let mut nested_pos = rt_call(
+            ShimHelper::Sfp,
+            vec![
+                rt_call(ShimHelper::Sfp, vec![jsast::id("p"), jsast::id("m")]),
+                Expr::Num(4.0),
+            ],
+        );
+        assert!(fold_expr(&mut nested_pos));
+        assert_eq!(jsast::expr_to_string(&nested_pos), "__rt.sfp(p, 4)");
+
+        // 5. Soundness: 3-arg byte `slice_from_parts` and `inner_len > 0` with `outer_len = 0` must NOT fold.
+        let mut nested_byte = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), jsast::id("n"), Expr::Num(1.0)],
+                ),
+                jsast::id("n"),
+            ],
+        );
+        assert!(!fold_expr(&mut nested_byte));
+
+        let mut nested_zero_outer = rt_call(
+            ShimHelper::SliceFromParts,
+            vec![
+                rt_call(
+                    ShimHelper::SliceFromParts,
+                    vec![jsast::id("p"), Expr::Num(4.0)],
+                ),
+                Expr::Num(0.0),
+            ],
+        );
+        assert!(!fold_expr(&mut nested_zero_outer));
     }
 }

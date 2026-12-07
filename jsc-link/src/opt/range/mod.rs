@@ -38,7 +38,8 @@ use crate::analysis::effects::Summaries as EffectsSummaries;
 use crate::analysis::heap::{global_vec_elem_ty, is_vec_len_field};
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm, Root, ValueId,
+    BlockTarget, CellId, Dominators, Func, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm,
+    Root, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, GlobalReference, ItemId,
@@ -47,17 +48,21 @@ use crate::jir::semantic::{
 use crate::jir::types::{IntRepr, TypeKind};
 use crate::jir::TypeTable;
 
-use super::cfg::{mask, Cfg};
-use super::witness::{ArenaIndexSource, CmpOp, LocalVecRoot, Witness};
+use super::cfg::{mask, mask_bits, sign_extend, Cfg};
+use super::witness::{
+    ArenaIndexSource, BoundsFact, CmpOp, IntBytes, LocalVecRoot, ScalarBits, SentinelGuard,
+    SubOffset, Witness,
+};
 use gvn::LenOrigin;
 use iv::Iv;
+use siv::SIv;
 
 /// What the narrow range pass proved in one function.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RangeStats {
     /// Bounds-check asserts removed.
     pub asserts_removed: u32,
-    /// Slice-prefix comparisons folded from `len - len % chunk` facts.
+    /// Comparisons and switches folded from aligned-prefix and interval facts.
     pub comparisons_folded: u32,
 }
 
@@ -223,91 +228,221 @@ fn run_impl(
     effects: Option<&EffectsSummaries>,
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
-    let any = func.blocks.iter().any(|block| {
-        block.all_ops().any(|op| {
-            matches!(
-                op.kind,
+    let mut any_bounds_assert = false;
+    let mut any_int_cmp = false;
+    let mut any_int_switch = false;
+    let mut has_signed_cmp_or_switch = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
                 OpKind::Assert {
                     expected: true,
                     msg: RAssertMessage::BoundsCheck { .. },
                     ..
+                } => any_bounds_assert = true,
+                OpKind::Binary { op, ty, .. } if CmpOp::from_binary(*op).is_some() => {
+                    if let Some((signed, _)) = table.int_info(*ty) {
+                        any_int_cmp = true;
+                        has_signed_cmp_or_switch |= signed;
+                    }
                 }
-            )
-        })
-    });
-    let aligned_candidate = {
-        let mut remainder = false;
-        let mut subtract = false;
-        let mut compare = false;
-        for op in func.blocks.iter().flat_map(|block| block.all_ops()) {
-            match &op.kind {
-                OpKind::Binary {
-                    op: BinaryOp::Rem, ..
-                } => remainder = true,
-                OpKind::Binary {
-                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                    ..
-                } => subtract = true,
-                OpKind::Binary {
-                    op: BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge,
-                    ..
-                } => compare = true,
                 _ => {}
             }
         }
-        remainder && subtract && compare
-    };
-    if !any && !aligned_candidate {
+        if let RTerm::Switch {
+            scrut_ty, cases, ..
+        } = &block.term
+        {
+            if !cases.is_empty() {
+                if let Some((signed, _)) = table.int_info(*scrut_ty) {
+                    any_int_switch = true;
+                    has_signed_cmp_or_switch |= signed;
+                }
+            }
+        }
+    }
+    if !any_bounds_assert && !any_int_cmp && !any_int_switch {
         return RangeStats::default();
     }
     let mut analysis = Analysis::of(func, table, interns, arena_facts, effects);
     let mut stats = RangeStats::default();
 
-    // A fixed-size chunk prefix is the largest multiple of `chunk` no greater than the slice
-    // length. MIR spells the subslice legality as ordinary comparison branches rather than
-    // `Assert`, so fold just those comparisons here and let the trailing DCE remove their dead
-    // panic blocks and formatting dependencies.
-    let mut folded = Vec::new();
-    for (block_id, block) in func.blocks.iter_enumerated() {
+    // Phase 1: Prove and schedule `BoundsCheck` assert deletions first, before folding comparisons
+    // or switches, so bounds witnesses observe the exact pre-fold `Lt(idx, len)` assert conditions
+    // and survive re-verification strictly from non-deleted asserts and branch edges.
+    let (deleted, verified_witnesses) = if any_bounds_assert {
+        let ctx = RangeInputs {
+            func,
+            table,
+            interns,
+            arena_facts,
+            effects,
+        };
+        prove_bounds_deletions(&mut analysis, ctx)
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
+
+    // Collect values and blocks referenced by `BoundsRemoved` witnesses so Phase 2 never rewrites
+    // a guard op or disconnects a block needed by `witness::check_all`.
+    let protected = ProtectedBoundsInfo::collect(&verified_witnesses, func, table, &analysis);
+    let deleted_only_assert_conds = collect_deleted_only_assert_conds(func, &deleted);
+
+    // Phase 2: Fold aligned-prefix comparisons, interval/peel-decided integer comparisons,
+    // boolean `Not` over folded comparisons, and statically-decided `RTerm::Switch` terminators
+    // using facts strictly from surviving (non-deleted) asserts and branch edges.
+    let signed =
+        has_signed_cmp_or_switch.then(|| SignedAnalysis::of(func, table, &analysis, &deleted));
+    let mut folded_ops: Vec<(RBlockId, usize, bool)> = Vec::new();
+    let mut op_witnesses: Vec<Witness> = Vec::new();
+    let mut folded_bools: BTreeMap<ValueId, bool> = BTreeMap::new();
+    let mut folded_switches: Vec<(RBlockId, BlockTarget, Witness, bool)> = Vec::new();
+
+    for &block_id in &analysis.doms.rpo {
+        let block = &func.blocks[block_id];
         for (index, op) in block.plain_ops.iter().enumerate() {
-            let Some(result) = op.result else { continue };
-            let Some((left, right, cmp_op, value)) =
-                analysis.aligned_prefix_comparison(func, table, &op.kind)
-            else {
+            if deleted.contains(&OpSite {
+                block: block_id,
+                index,
+            }) {
+                continue;
+            }
+            let Some(result) = op.result else {
                 continue;
             };
-            folded.push((block_id, index, result, value));
-            witnesses.push(Witness::AlignedPrefix {
-                left,
-                right,
-                op: cmp_op,
-                result: value,
-            });
+            if protected.is_value_protected(result, analysis.canon(result))
+                || deleted_only_assert_conds.contains(&result)
+            {
+                continue;
+            }
+            if let Some((left, right, cmp_op, value)) =
+                analysis.aligned_prefix_comparison(func, table, &op.kind)
+            {
+                folded_ops.push((block_id, index, value));
+                folded_bools.insert(result, value);
+                op_witnesses.push(Witness::AlignedPrefix {
+                    left,
+                    right,
+                    op: cmp_op,
+                    result: value,
+                });
+                continue;
+            }
+            if let Some((value, maybe_witness)) = analysis.interval_comparison(
+                func,
+                table,
+                signed.as_ref(),
+                block_id,
+                index,
+                &deleted,
+                &op.kind,
+            ) {
+                folded_ops.push((block_id, index, value));
+                folded_bools.insert(result, value);
+                if let Some(w) = maybe_witness {
+                    op_witnesses.push(w);
+                }
+                continue;
+            }
+            if let OpKind::Unary {
+                op: UnaryOp::Not,
+                v,
+                ty,
+            } = &op.kind
+            {
+                if is_bool_ty(table, *ty) {
+                    if let Some(inner) = resolve_folded_bool(func, &analysis, &folded_bools, *v) {
+                        let value = !inner;
+                        folded_ops.push((block_id, index, value));
+                        folded_bools.insert(result, value);
+                    }
+                }
+            }
+        }
+
+        if let RTerm::Switch {
+            scrut,
+            scrut_ty,
+            cases,
+            default,
+        } = &block.term
+        {
+            if !protected.switch_touches_guard(cases, default) {
+                if let Some((taken, witness, from_folded_bool)) = analysis.try_fold_switch(
+                    func,
+                    table,
+                    signed.as_ref(),
+                    block_id,
+                    &deleted,
+                    &folded_bools,
+                    *scrut,
+                    *scrut_ty,
+                    cases,
+                    default,
+                ) {
+                    folded_switches.push((block_id, taken, witness, from_folded_bool));
+                }
+            }
         }
     }
-    for (block, index, _result, value) in folded {
+
+    for &(block, index, value) in &folded_ops {
         func.blocks[block].plain_ops[index].kind = OpKind::Const(ConstTree::Scalar {
             bits: u128::from(value),
             bytes: 1,
         });
         stats.comparisons_folded += 1;
     }
+    witnesses.extend(op_witnesses);
 
-    if !any {
-        return stats;
+    if !folded_switches.is_empty() {
+        if verified_witnesses.is_empty() {
+            for (block, taken, witness, from_folded_bool) in folded_switches {
+                func.blocks[block].term = RTerm::Goto(taken);
+                witnesses.push(witness);
+                if !from_folded_bool {
+                    stats.comparisons_folded += 1;
+                }
+            }
+        } else {
+            let mut saved_terms: Vec<(RBlockId, RTerm)> = Vec::with_capacity(folded_switches.len());
+            for (block, taken, _, _) in &folded_switches {
+                let prev =
+                    std::mem::replace(&mut func.blocks[*block].term, RTerm::Goto(taken.clone()));
+                saved_terms.push((*block, prev));
+            }
+            if protected.cfg_still_valid(func) {
+                for (_, _, witness, from_folded_bool) in folded_switches {
+                    witnesses.push(witness);
+                    if !from_folded_bool {
+                        stats.comparisons_folded += 1;
+                    }
+                }
+            } else {
+                for (block, prev) in saved_terms {
+                    func.blocks[block].term = prev;
+                }
+            }
+        }
     }
 
-    let ctx = RangeInputs {
-        func,
-        table,
-        interns,
-        arena_facts,
-        effects,
-    };
+    if !deleted.is_empty() {
+        witnesses.extend(verified_witnesses);
+        apply_bounds_deletions(func, &deleted);
+        stats.asserts_removed = deleted.len() as u32;
+    }
+    stats
+}
+
+fn prove_bounds_deletions(
+    analysis: &mut Analysis,
+    ctx: RangeInputs<'_>,
+) -> (BTreeSet<OpSite>, Vec<Witness>) {
     let mut deleted: BTreeSet<OpSite> = BTreeSet::new();
+    let mut verified_witnesses: Vec<Witness> = Vec::new();
     let mut candidates: Vec<(OpSite, ValueId)> = Vec::new();
     for &block in &analysis.doms.rpo {
-        for (index, op) in func.blocks[block].all_ops().enumerate() {
+        for (index, op) in ctx.func.blocks[block].all_ops().enumerate() {
             let OpKind::Assert {
                 cond,
                 expected: true,
@@ -325,13 +460,12 @@ fn run_impl(
         }
     }
     if deleted.is_empty() {
-        return stats;
+        return (deleted, verified_witnesses);
     }
-
-    // Re-verify every scheduled bounds-check deletion against facts and intervals derived strictly
-    // from surviving (non-deleted) asserts and branch edges so a deleted `BoundsCheck` assert can
-    // never circularly justify itself (or another deletion) through loop-interval widening.
-    let mut verified_witnesses: Vec<Witness> = Vec::new();
+    // Re-verify every scheduled bounds-check deletion against facts and intervals derived
+    // strictly from surviving (non-deleted) asserts and branch edges so a deleted
+    // `BoundsCheck` assert can never circularly justify itself (or another deletion)
+    // through loop-interval widening.
     loop {
         analysis.recompute_facts_without(ctx, &deleted);
         let mut kept: BTreeSet<OpSite> = BTreeSet::new();
@@ -355,11 +489,14 @@ fn run_impl(
         }
         deleted = kept;
         if deleted.is_empty() {
-            return stats;
+            analysis.recompute_facts_without(ctx, &deleted);
+            break;
         }
     }
-    witnesses.extend(verified_witnesses);
+    (deleted, verified_witnesses)
+}
 
+fn apply_bounds_deletions(func: &mut Func, deleted: &BTreeSet<OpSite>) {
     for (block_id, block) in func.blocks.iter_enumerated_mut() {
         let lo_site = OpSite {
             block: block_id,
@@ -395,8 +532,233 @@ fn run_impl(
             }
         }
     }
-    stats.asserts_removed = deleted.len() as u32;
-    stats
+}
+
+/// Values, blocks, and guard sites referenced by emitted `BoundsRemoved` witnesses that Phase 2
+/// must keep intact so `witness::check_all` succeeds.
+struct ProtectedBoundsInfo {
+    values: BTreeSet<ValueId>,
+    guard_blocks: BTreeSet<RBlockId>,
+    blocks: BTreeSet<RBlockId>,
+    downward_headers: BTreeSet<RBlockId>,
+    dominance_pairs: Vec<(RBlockId, RBlockId)>,
+}
+
+impl ProtectedBoundsInfo {
+    fn collect(witnesses: &[Witness], func: &Func, table: &TypeTable, analysis: &Analysis) -> Self {
+        let mut info = Self {
+            values: BTreeSet::new(),
+            guard_blocks: BTreeSet::new(),
+            blocks: BTreeSet::new(),
+            downward_headers: BTreeSet::new(),
+            dominance_pairs: Vec::new(),
+        };
+        let mut protect_val = |mut v: ValueId| {
+            for _ in 0..8 {
+                info.values.insert(v);
+                info.values.insert(analysis.canon(v));
+                match analysis.def_kind(func, v) {
+                    Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                    Some(OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: src,
+                        from,
+                        to,
+                    }) if matches!(
+                        (table.int_info(*from), table.int_info(*to)),
+                        (Some((sa, a)), Some((sb, b))) if sa == sb && a == b
+                    ) =>
+                    {
+                        v = *src;
+                    }
+                    _ => break,
+                }
+            }
+        };
+        for w in witnesses {
+            let Witness::BoundsRemoved {
+                block,
+                index,
+                length,
+                fact,
+            } = w
+            else {
+                continue;
+            };
+            info.blocks.insert(*block);
+            protect_val(*index);
+            protect_val(*length);
+            match fact {
+                BoundsFact::Numeric(_) => {}
+                BoundsFact::Dominating { guard, .. } => {
+                    info.guard_blocks.insert(guard.block);
+                    info.blocks.insert(guard.block);
+                    info.dominance_pairs.push((guard.block, *block));
+                    protect_val(guard.cond);
+                }
+                BoundsFact::DownwardLoop {
+                    header,
+                    param,
+                    guard,
+                    ..
+                } => {
+                    info.downward_headers.insert(*header);
+                    info.blocks.insert(*header);
+                    info.guard_blocks.insert(guard.block);
+                    info.blocks.insert(guard.block);
+                    info.dominance_pairs.push((*header, *block));
+                    info.dominance_pairs.push((guard.block, *block));
+                    protect_val(*param);
+                    protect_val(guard.cond);
+                }
+                BoundsFact::Bitmask {
+                    and_val,
+                    mask_val,
+                    len_val,
+                    nonzero_guard,
+                } => {
+                    protect_val(*and_val);
+                    protect_val(*mask_val);
+                    protect_val(*len_val);
+                    if let Some(guard) = nonzero_guard {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+                BoundsFact::MonotoneArena { sentinel, .. } => {
+                    if let Some(SentinelGuard { guard, .. }) = sentinel {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+                BoundsFact::LocalBoundedVec {
+                    load_val,
+                    sub_offset,
+                    ..
+                } => {
+                    protect_val(*load_val);
+                    if let SubOffset::Guarded { guard, .. } = sub_offset {
+                        info.guard_blocks.insert(guard.block);
+                        info.blocks.insert(guard.block);
+                        info.dominance_pairs.push((guard.block, *block));
+                        protect_val(guard.cond);
+                    }
+                }
+            }
+        }
+        info
+    }
+
+    fn is_value_protected(&self, v: ValueId, canon: ValueId) -> bool {
+        self.values.contains(&v) || self.values.contains(&canon)
+    }
+
+    fn switch_touches_guard(&self, cases: &[SwitchCase], default: &BlockTarget) -> bool {
+        if self.guard_blocks.is_empty() {
+            return false;
+        }
+        self.guard_blocks.contains(&default.block)
+            || cases
+                .iter()
+                .any(|case| self.guard_blocks.contains(&case.target.block))
+    }
+
+    fn cfg_still_valid(&self, func: &Func) -> bool {
+        let cfg = Cfg::of(func);
+        for &b in &self.blocks {
+            if !cfg.doms.rpo.contains(&b) {
+                return false;
+            }
+        }
+        for &(dom, sub) in &self.dominance_pairs {
+            if !cfg.doms.dominates(dom, sub) {
+                return false;
+            }
+        }
+        for &header in &self.downward_headers {
+            let preds = &cfg.preds[header];
+            let has_back = preds.iter().any(|&p| cfg.doms.dominates(header, p));
+            let has_entry = preds.iter().any(|&p| !cfg.doms.dominates(header, p));
+            if !has_back || !has_entry {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Returns the set of comparison values whose ONLY uses in `func` were `BoundsCheck` asserts
+/// scheduled in `deleted`.
+fn collect_deleted_only_assert_conds(func: &Func, deleted: &BTreeSet<OpSite>) -> BTreeSet<ValueId> {
+    if deleted.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut conds: BTreeSet<ValueId> = BTreeSet::new();
+    for &site in deleted {
+        if let Some(op) = func.blocks[site.block].op(site.index) {
+            if let OpKind::Assert { cond, .. } = &op.kind {
+                conds.insert(*cond);
+            }
+        }
+    }
+    if conds.is_empty() {
+        return conds;
+    }
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (index, op) in block.all_ops().enumerate() {
+            if deleted.contains(&OpSite {
+                block: block_id,
+                index,
+            }) {
+                continue;
+            }
+            op.kind.for_each_use(|v| {
+                conds.remove(&v);
+            });
+        }
+        block.term.for_each_use(|v| {
+            conds.remove(&v);
+        });
+    }
+    conds
+}
+
+fn is_bool_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Bool)
+    )
+}
+
+fn scrut_byte_width(table: &TypeTable, ty: TypeId) -> Option<IntBytes> {
+    match table.get(table.peeled(ty)).map(|d| &d.kind)? {
+        TypeKind::Bool => Some(IntBytes::B1),
+        TypeKind::Char => Some(IntBytes::B4),
+        TypeKind::Integer { width, .. } => IntBytes::from_bits(width.bits()),
+        _ => None,
+    }
+}
+
+fn resolve_folded_bool(
+    func: &Func,
+    analysis: &Analysis,
+    folded_bools: &BTreeMap<ValueId, bool>,
+    mut v: ValueId,
+) -> Option<bool> {
+    for _ in 0..8 {
+        if let Some(&b) = folded_bools.get(&v) {
+            return Some(b);
+        }
+        match analysis.def_kind(func, v) {
+            Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+            _ => return None,
+        }
+    }
+    folded_bools.get(&v).copied()
 }
 
 /// Private module enforcing the `lo <= hi` invariant on [`Iv`].
@@ -505,6 +867,186 @@ mod iv {
             Self {
                 lo: self.lo >> shift,
                 hi: self.hi >> shift,
+            }
+        }
+    }
+}
+
+/// Private module enforcing the `lo <= hi` invariant on [`SIv`].
+mod siv {
+    /// An inclusive signed interval `[lo, hi]` with `lo <= hi` enforced by construction.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct SIv {
+        lo: i128,
+        hi: i128,
+    }
+
+    impl SIv {
+        pub(super) const fn try_new(lo: i128, hi: i128) -> Option<Self> {
+            if lo <= hi {
+                Some(Self { lo, hi })
+            } else {
+                None
+            }
+        }
+
+        pub(super) const fn point(value: i128) -> Self {
+            Self {
+                lo: value,
+                hi: value,
+            }
+        }
+
+        pub(super) const fn full(min: i128, max: i128) -> Self {
+            Self { lo: min, hi: max }
+        }
+
+        pub(super) const fn lo(self) -> i128 {
+            self.lo
+        }
+
+        pub(super) const fn hi(self) -> i128 {
+            self.hi
+        }
+
+        pub(super) fn join(self, other: Self) -> Self {
+            Self {
+                lo: self.lo.min(other.lo),
+                hi: self.hi.max(other.hi),
+            }
+        }
+
+        pub(super) fn clamp_hi(self, cap: i128) -> Self {
+            let hi = self.hi.min(cap);
+            Self {
+                lo: self.lo.min(hi),
+                hi,
+            }
+        }
+
+        pub(super) fn raise_lo(self, floor: i128) -> Self {
+            if floor > self.lo && floor <= self.hi {
+                Self {
+                    lo: floor,
+                    hi: self.hi,
+                }
+            } else {
+                self
+            }
+        }
+
+        pub(super) fn widen_hi(self, new_hi: i128) -> Self {
+            Self {
+                lo: self.lo,
+                hi: self.hi.max(new_hi),
+            }
+        }
+
+        pub(super) fn widen_lo(self, new_lo: i128) -> Self {
+            Self {
+                lo: self.lo.min(new_lo),
+                hi: self.hi,
+            }
+        }
+
+        pub(super) fn exclude_endpoint(self, c: i128) -> (Self, bool) {
+            let mut lo = self.lo;
+            let mut hi = self.hi;
+            let mut tightened = false;
+            if lo == c && lo < hi {
+                lo += 1;
+                tightened = true;
+            }
+            if hi == c && lo < hi {
+                hi -= 1;
+                tightened = true;
+            }
+            (Self { lo, hi }, tightened)
+        }
+    }
+}
+
+/// The `(min, max)` bounds of a two's-complement signed integer of `bits` bits.
+fn signed_bounds(bits: u32) -> (i128, i128) {
+    if bits >= 128 {
+        (i128::MIN, i128::MAX)
+    } else if bits == 0 {
+        (0, 0)
+    } else {
+        let half = 1i128 << (bits - 1);
+        (-half, half - 1)
+    }
+}
+
+/// Evaluates `cmp_op` over an exact total ordering.
+const fn eval_cmp_ord(op: CmpOp, ord: std::cmp::Ordering) -> bool {
+    match op {
+        CmpOp::Eq => ord.is_eq(),
+        CmpOp::Ne => ord.is_ne(),
+        CmpOp::Lt => ord.is_lt(),
+        CmpOp::Le => ord.is_le(),
+        CmpOp::Gt => ord.is_gt(),
+        CmpOp::Ge => ord.is_ge(),
+    }
+}
+
+/// Evaluates `cmp_op` when every `(x, y) in [a_lo, a_hi] x [b_lo, b_hi]` yields the same boolean.
+fn eval_interval_cmp<T: Ord + Copy>(op: CmpOp, a: (T, T), b: (T, T)) -> Option<bool> {
+    let (a_lo, a_hi) = a;
+    let (b_lo, b_hi) = b;
+    match op {
+        CmpOp::Lt => {
+            if a_hi < b_lo {
+                Some(true)
+            } else if a_lo >= b_hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Le => {
+            if a_hi <= b_lo {
+                Some(true)
+            } else if a_lo > b_hi {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Gt => {
+            if a_lo > b_hi {
+                Some(true)
+            } else if a_hi <= b_lo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Ge => {
+            if a_lo >= b_hi {
+                Some(true)
+            } else if a_hi < b_lo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Eq => {
+            if a_lo == a_hi && b_lo == b_hi && a_lo == b_lo {
+                Some(true)
+            } else if a_hi < b_lo || b_hi < a_lo {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        CmpOp::Ne => {
+            if a_hi < b_lo || b_hi < a_lo {
+                Some(true)
+            } else if a_lo == a_hi && b_lo == b_hi && a_lo == b_lo {
+                Some(false)
+            } else {
+                None
             }
         }
     }
@@ -655,6 +1197,8 @@ struct Analysis {
     canon: IndexVec<ValueId, ValueId>,
     /// The defining op per value.
     defs: IndexVec<ValueId, Option<OpSite>>,
+    /// The defining block per value (`RBlockId(0)` for entry params).
+    def_blocks: IndexVec<ValueId, RBlockId>,
     /// The interval per value; `None` for non-unsigned-integer values and unreachable code.
     intervals: IndexVec<ValueId, Option<Iv>>,
     /// The unsigned bit width per value.
@@ -699,13 +1243,18 @@ impl Analysis {
         let doms = Dominators::of(func);
 
         let mut defs: IndexVec<ValueId, Option<OpSite>> = IndexVec::from_elem(None, n);
+        let mut def_blocks: IndexVec<ValueId, RBlockId> = IndexVec::from_elem(RBlockId(0), n);
         for (block_id, block) in func.blocks.iter_enumerated() {
+            for &param in &block.params {
+                def_blocks[param] = block_id;
+            }
             for (index, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     defs[result] = Some(OpSite {
                         block: block_id,
                         index,
                     });
+                    def_blocks[result] = block_id;
                 }
             }
         }
@@ -741,6 +1290,7 @@ impl Analysis {
             doms,
             canon: IndexVec::from_fn(n, |v| v),
             defs,
+            def_blocks,
             intervals: IndexVec::from_elem(None, n),
             widths,
             facts: Vec::new(),
@@ -830,6 +1380,23 @@ impl Analysis {
 
     fn interval(&self, v: ValueId) -> Option<Iv> {
         self.intervals[self.canon(v)]
+    }
+
+    /// Dominance-safe interval lookup at `block`: only combines `self.intervals[self.canon(v)]`
+    /// when `self.canon(v)`'s defining block dominates `block`, preventing sibling-branch facts
+    /// from leaking through non-dominating value-numbering representatives.
+    fn interval_at(&self, v: ValueId, block: RBlockId) -> Option<Iv> {
+        let c = self.canon(v);
+        if c != v && self.doms.dominates(self.def_blocks[c], block) {
+            match (self.intervals[v], self.intervals[c]) {
+                (Some(a), Some(b)) => {
+                    Iv::try_new(a.lo().max(b.lo()), a.hi().min(b.hi())).or(Some(b))
+                }
+                (a, b) => b.or(a),
+            }
+        } else {
+            self.intervals[v]
+        }
     }
 
     fn exact_len_origin(&self, v: ValueId) -> Option<LenOrigin> {
@@ -1242,9 +1809,13 @@ impl Analysis {
                         let Some(_bits) = self.widths[param] else {
                             continue;
                         };
-                        let Some((contribution, cap)) =
-                            self.refine(ctx, *arg, &term_facts[block], &term_ne_facts[block])
-                        else {
+                        let Some((contribution, cap)) = self.refine(
+                            ctx,
+                            block,
+                            *arg,
+                            &term_facts[block],
+                            &term_ne_facts[block],
+                        ) else {
                             continue;
                         };
                         pending
@@ -1389,9 +1960,76 @@ impl Analysis {
         Some(iv)
     }
 
+    /// Dominance-safe counterpart of [`Self::interval_under`] at `block`.
+    fn interval_under_in(
+        &self,
+        v: ValueId,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+    ) -> Option<Iv> {
+        let mut iv = self.interval_at(v, block)?;
+        let canon = self.canon(v);
+        for &index in facts {
+            let fact = &self.facts[index];
+            if matches!(fact.x, Bound::Value(x) if self.canon(x) == canon) {
+                let bound_hi = match fact.y {
+                    Bound::Value(y) => self.interval_at(y, block).map(Iv::hi),
+                    Bound::Const(c) => Some(c),
+                };
+                if let Some(bound_hi) = bound_hi {
+                    if fact.rel == Rel::Lt && bound_hi == 0 {
+                        continue;
+                    }
+                    let cap = match fact.rel {
+                        Rel::Le => bound_hi,
+                        Rel::Lt => bound_hi - 1,
+                    };
+                    iv = iv.clamp_hi(cap);
+                }
+            }
+            if matches!(fact.y, Bound::Value(y) if self.canon(y) == canon) {
+                let bound_lo = match fact.x {
+                    Bound::Value(x) => self.interval_at(x, block).map(Iv::lo),
+                    Bound::Const(c) => Some(c),
+                };
+                if let Some(bound_lo) = bound_lo {
+                    let floor = match fact.rel {
+                        Rel::Le => Some(bound_lo),
+                        Rel::Lt => bound_lo.checked_add(1),
+                    };
+                    if let Some(floor) = floor {
+                        iv = iv.raise_lo(floor);
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut tightened = false;
+            for &ni in ne_facts {
+                let nf = &self.ne_facts[ni];
+                if self.canon(nf.v) != canon {
+                    continue;
+                }
+                let (next_iv, did_tighten) = iv.exclude_endpoint(nf.c);
+                iv = next_iv;
+                tightened |= did_tighten;
+            }
+            if !tightened {
+                break;
+            }
+        }
+        Some(iv)
+    }
+
     /// Interval of `v` refined by the facts that hold on entry to `block`.
     fn interval_in(&self, v: ValueId, block: RBlockId) -> Option<Iv> {
-        self.interval_under(v, &self.entry_facts[block], &self.entry_ne_facts[block])
+        self.interval_under_in(
+            v,
+            block,
+            &self.entry_facts[block],
+            &self.entry_ne_facts[block],
+        )
     }
 
     /// The contribution of `arg` over an edge whose source block's terminator sees `facts`:
@@ -1401,13 +2039,14 @@ impl Analysis {
     fn refine(
         &self,
         ctx: RangeInputs<'_>,
+        block: RBlockId,
         arg: ValueId,
         facts: &[usize],
         ne_facts: &[usize],
     ) -> Option<(Iv, Option<u128>)> {
         let func = ctx.func;
         let table = ctx.table;
-        let mut iv = self.interval_under(arg, facts, ne_facts)?;
+        let mut iv = self.interval_under_in(arg, block, facts, ne_facts)?;
         let mut cap: Option<u128> = None;
         for &index in facts {
             let fact = &self.facts[index];
@@ -1419,7 +2058,7 @@ impl Analysis {
             }
             let bound_hi = match fact.y {
                 Bound::Value(y) => {
-                    let Some(bound) = self.interval(y) else {
+                    let Some(bound) = self.interval_at(y, block) else {
                         continue;
                     };
                     bound.hi()
@@ -1478,7 +2117,7 @@ impl Analysis {
                             continue;
                         }
                         let bound_hi = match fact.y {
-                            Bound::Value(y) => self.interval(y).map(Iv::hi),
+                            Bound::Value(y) => self.interval_at(y, block).map(Iv::hi),
                             Bound::Const(c) => Some(c),
                         };
                         let Some(bound_hi) = bound_hi else { continue };
@@ -1496,7 +2135,7 @@ impl Analysis {
                             cap = Some(cap.map_or(stepped_cap, |c| c.min(stepped_cap)));
                         }
                     }
-                    if let Some(base_iv) = self.interval_under(base, facts, ne_facts) {
+                    if let Some(base_iv) = self.interval_under_in(base, block, facts, ne_facts) {
                         if let Some(sum_hi) = base_iv.hi().checked_add(k).filter(|&s| s <= max) {
                             let sum_lo = base_iv.lo() + k;
                             iv = iv.intersect_upper_with_floor(sum_lo, sum_hi);
@@ -1520,7 +2159,7 @@ impl Analysis {
                     Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
                 );
                 if is_one {
-                    if let Some(base_iv) = self.interval_under(*base, facts, ne_facts) {
+                    if let Some(base_iv) = self.interval_under_in(*base, block, facts, ne_facts) {
                         if base_iv.hi() <= (max >> 1) {
                             let doubled_hi = base_iv.hi() << 1;
                             let doubled_lo = base_iv.lo() << 1;
@@ -1576,7 +2215,7 @@ impl Analysis {
                 op: UnaryOp::PtrMetadata,
                 v,
                 ..
-            } => Some(self.metadata_interval(ctx, *v, bits)),
+            } => Some(self.metadata_interval(ctx, block, *v, bits)),
             OpKind::Binary { op, l, r, ty } => {
                 if !matches!(table.int_info(*ty), Some((false, w)) if w == bits) {
                     return top;
@@ -1777,6 +2416,45 @@ impl Analysis {
         }
         let (l_iv, r_iv) = (self.interval_in(l, block)?, self.interval_in(r, block)?);
         let mut out = binary_transfer(op, l_iv, r_iv, max);
+        // Same-base non-wrapping cancellation for subtraction:
+        // - `(base + c1) - (base + c2)` -> point `c1 - c2` when `c1 >= c2` and no step wraps.
+        // - `(r + x) - r` -> `interval_in(x, block)` when `r + x` provably cannot wrap.
+        if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+            let (l_base, l_off) = self.peel_dom(func, table, block, l);
+            let (r_base, r_off) = self.peel_dom(func, table, block, r);
+            if l_base == r_base {
+                if let Some(diff) = l_off.checked_sub(r_off) {
+                    if let Ok(u) = u128::try_from(diff) {
+                        if u <= max {
+                            return Some(Iv::point(u));
+                        }
+                    }
+                }
+            }
+            if let Some(OpKind::Binary {
+                op: BinaryOp::Add | BinaryOp::AddUnchecked,
+                l: al,
+                r: ar,
+                ty: aty,
+            }) = self.def_kind(func, l)
+            {
+                if table.int_info(*aty) == Some((false, bits)) {
+                    if let (Some(al_iv), Some(ar_iv)) =
+                        (self.interval_in(*al, block), self.interval_in(*ar, block))
+                    {
+                        if al_iv.hi().checked_add(ar_iv.hi()).is_some_and(|s| s <= max) {
+                            let rc = self.canon(r);
+                            if self.canon(*al) == rc {
+                                return Some(ar_iv);
+                            }
+                            if self.canon(*ar) == rc {
+                                return Some(al_iv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Relational non-underflowing subtraction under a dominating `r <= l` / `r < l` guard.
         if self.mode.is_smi()
             && matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked)
@@ -2182,13 +2860,20 @@ impl Analysis {
     }
 
     /// The exact/bounded length exposed by a slice view or subslice.
-    fn metadata_interval(&self, ctx: RangeInputs<'_>, pointer: ValueId, bits: u32) -> Iv {
-        self.metadata_interval_at(ctx, pointer, bits, 0)
+    fn metadata_interval(
+        &self,
+        ctx: RangeInputs<'_>,
+        block: RBlockId,
+        pointer: ValueId,
+        bits: u32,
+    ) -> Iv {
+        self.metadata_interval_at(ctx, block, pointer, bits, 0)
     }
 
     fn metadata_interval_at(
         &self,
         ctx: RangeInputs<'_>,
+        block: RBlockId,
         pointer: ValueId,
         bits: u32,
         depth: u8,
@@ -2239,7 +2924,7 @@ impl Analysis {
                 Some(OpKind::SliceView { len, .. })
                     if is_slice_pointer(table, ptr_ty) && self.widths[*len] == Some(bits) =>
                 {
-                    let Some(interval) = self.interval(*len) else {
+                    let Some(interval) = self.interval_at(*len, block) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
                     return interval.saturating_sub(trim);
@@ -2249,7 +2934,7 @@ impl Analysis {
                         && is_slice_pointer(table, *ty)
                         && self.widths[fields[1]] == Some(bits) =>
                 {
-                    let Some(interval) = self.interval(fields[1]) else {
+                    let Some(interval) = self.interval_at(fields[1], block) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
                     return interval.saturating_sub(trim);
@@ -2260,7 +2945,7 @@ impl Analysis {
                         && self.widths[args[1]] == Some(bits)
                         && interns.is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
                 {
-                    let Some(interval) = self.interval(args[1]) else {
+                    let Some(interval) = self.interval_at(args[1], block) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
                     return interval.saturating_sub(trim);
@@ -2288,7 +2973,7 @@ impl Analysis {
                     && self.widths[args[1]] == Some(bits)
                     && interns.is_none_or(|i| i.str(*member) == Some("slice_from_parts")) =>
                 {
-                    let Some(interval) = self.interval(args[1]) else {
+                    let Some(interval) = self.interval_at(args[1], block) else {
                         return self.metadata_bound(func, table, pointer, bits);
                     };
                     return interval.saturating_sub(trim);
@@ -2397,7 +3082,8 @@ impl Analysis {
                     pointer = self.canon(*source);
                 }
                 None if depth < 2 && is_slice_pointer(table, ptr_ty) => {
-                    if let Some(iv) = self.metadata_param_interval(ctx, pointer, bits, trim, depth)
+                    if let Some(iv) =
+                        self.metadata_param_interval(ctx, block, pointer, bits, trim, depth)
                     {
                         return iv;
                     }
@@ -2442,6 +3128,7 @@ impl Analysis {
     fn metadata_param_interval(
         &self,
         ctx: RangeInputs<'_>,
+        _block: RBlockId,
         pointer: ValueId,
         bits: u32,
         trim: u128,
@@ -2459,7 +3146,7 @@ impl Analysis {
                     continue;
                 }
                 let &arg = args.get(pos)?;
-                let iv = self.metadata_interval_at(ctx, arg, bits, depth + 1);
+                let iv = self.metadata_interval_at(ctx, pred, arg, bits, depth + 1);
                 joined = Some(match joined {
                     None => iv,
                     Some(prev) => prev.join(iv),
@@ -2534,6 +3221,438 @@ impl Analysis {
             }
         }
         (at, offset)
+    }
+
+    /// Dominance-safe counterpart of [`Self::peel`] using explicit `facts` and `ne_facts` at
+    /// `block`: only inspects values whose defining blocks dominate `block`, and peels `Copy`,
+    /// `Move`, same-width unsigned `IntToInt`, and provably non-wrapping `+ k` / `- k` steps.
+    fn peel_dom_under(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        block: RBlockId,
+        v: ValueId,
+        facts: &[usize],
+        ne_facts: &[usize],
+    ) -> (ValueId, i128) {
+        let mut at = v;
+        let mut offset = 0i128;
+        for _ in 0..8 {
+            if self.defs[at].is_none() {
+                let c = self.canon(at);
+                if c != at && self.doms.dominates(self.def_blocks[c], block) {
+                    at = c;
+                }
+            }
+            let Some(kind) = self.def_kind(func, at) else {
+                break;
+            };
+            match kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    at = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    to,
+                } if matches!(
+                    (table.int_info(*from), table.int_info(*to)),
+                    (Some((false, fb)), Some((false, tb))) if fb == tb
+                ) =>
+                {
+                    at = *src;
+                }
+                OpKind::Binary { op, l, r, ty } => {
+                    let Some((false, bits)) = table.int_info(*ty) else {
+                        break;
+                    };
+                    let max = width_max(bits);
+                    let point_of = |side: ValueId| -> Option<u128> {
+                        if let Some(OpKind::Const(ConstTree::Scalar { bits: value, bytes })) =
+                            self.def_kind(func, self.canon(side))
+                        {
+                            return Some(mask(*value, *bytes).min(max));
+                        }
+                        self.interval_under_in(side, block, facts, ne_facts)
+                            .and_then(|iv| (iv.lo() == iv.hi()).then_some(iv.lo()))
+                    };
+                    match op {
+                        BinaryOp::Add | BinaryOp::AddUnchecked => {
+                            let (base, k) = match (point_of(*l), point_of(*r)) {
+                                (None, Some(k)) => (*l, k),
+                                (Some(k), None) => (*r, k),
+                                _ => break,
+                            };
+                            let Some(iv) = self.interval_under_in(base, block, facts, ne_facts)
+                            else {
+                                break;
+                            };
+                            let Some(sum) = iv.hi().checked_add(k) else {
+                                break;
+                            };
+                            if sum > max {
+                                break;
+                            }
+                            let Ok(k_i) = i128::try_from(k) else { break };
+                            let Some(total) = offset.checked_add(k_i) else {
+                                break;
+                            };
+                            offset = total;
+                            at = base;
+                        }
+                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
+                            let Some(k) = point_of(*r) else { break };
+                            if point_of(*l).is_some() {
+                                break;
+                            }
+                            let Some(iv) = self.interval_under_in(*l, block, facts, ne_facts)
+                            else {
+                                break;
+                            };
+                            if iv.lo() < k {
+                                break;
+                            }
+                            let Ok(k_i) = i128::try_from(k) else { break };
+                            let Some(total) = offset.checked_sub(k_i) else {
+                                break;
+                            };
+                            offset = total;
+                            at = *l;
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        (self.canon(at), offset)
+    }
+
+    fn peel_dom(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        block: RBlockId,
+        v: ValueId,
+    ) -> (ValueId, i128) {
+        self.peel_dom_under(
+            func,
+            table,
+            block,
+            v,
+            &self.entry_facts[block],
+            &self.entry_ne_facts[block],
+        )
+    }
+
+    /// Collects surviving fact and disequality indices holding just before `op_index` in `block`
+    /// (`op_index == usize::MAX` collects all surviving facts holding at `block`'s terminator).
+    fn active_facts_at(
+        &self,
+        block: RBlockId,
+        op_index: usize,
+        deleted: &BTreeSet<OpSite>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let active_facts: Vec<usize> = self.entry_facts[block]
+            .iter()
+            .copied()
+            .filter(|&i| match self.facts[i].site {
+                Site::Assert {
+                    block: fb,
+                    index: fi,
+                    ..
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
+                Site::Edge { .. } => true,
+            })
+            .chain(self.facts.iter().enumerate().filter_map(|(i, fact)| {
+                matches!(
+                    fact.site,
+                    Site::Assert { block: fb, index: fi, .. }
+                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                )
+                .then_some(i)
+            }))
+            .collect();
+        let active_ne: Vec<usize> = self.entry_ne_facts[block]
+            .iter()
+            .copied()
+            .filter(|&i| match self.ne_facts[i].site {
+                Site::Assert {
+                    block: fb,
+                    index: fi,
+                    ..
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
+                Site::Edge { .. } => true,
+            })
+            .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
+                matches!(
+                    nf.site,
+                    Site::Assert { block: fb, index: fi, .. }
+                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                )
+                .then_some(i)
+            }))
+            .collect();
+        (active_facts, active_ne)
+    }
+
+    /// Evaluates an integer comparison `OpKind::Binary { op: Lt | Le | Gt | Ge | Eq | Ne, l, r, ty }`
+    /// when proven operand intervals or non-wrapping same-base relations decide the outcome for
+    /// every reachable runtime value.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "evaluates one comparison op against both unsigned and optional signed interval analyses"
+    )]
+    fn interval_comparison(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        signed: Option<&SignedAnalysis>,
+        block: RBlockId,
+        op_index: usize,
+        deleted: &BTreeSet<OpSite>,
+        kind: &OpKind,
+    ) -> Option<(bool, Option<Witness>)> {
+        let &OpKind::Binary { op, l, r, ty } = kind else {
+            return None;
+        };
+        let cmp_op = CmpOp::from_binary(op)?;
+        let (is_signed, bits) = table.int_info(ty)?;
+        // Operand signedness and bit-width must match the comparison type exactly.
+        if table.int_info(func.values[l].ty) != Some((is_signed, bits))
+            || table.int_info(func.values[r].ty) != Some((is_signed, bits))
+        {
+            return None;
+        }
+        if is_signed {
+            let sa = signed?;
+            return sa.interval_comparison(
+                func, table, self, block, op_index, deleted, cmp_op, l, r, ty, bits,
+            );
+        }
+
+        let (active_facts, active_ne) = self.active_facts_at(block, op_index, deleted);
+        let l_iv = self.interval_under_in(l, block, &active_facts, &active_ne)?;
+        let r_iv = self.interval_under_in(r, block, &active_facts, &active_ne)?;
+
+        // 1. Direct interval comparison (all pairs `(x, y) in Iv(l) x Iv(r)` agree).
+        if let Some(result) =
+            eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
+        {
+            let witness = if l_iv.lo() == l_iv.hi() && r_iv.lo() == r_iv.hi() {
+                IntBytes::from_bits(bits).map(|bytes| Witness::ConstFold {
+                    op: cmp_op,
+                    ty,
+                    l: ScalarBits {
+                        bits: l_iv.lo(),
+                        bytes,
+                    },
+                    r: ScalarBits {
+                        bits: r_iv.lo(),
+                        bytes,
+                    },
+                    result,
+                })
+            } else {
+                None
+            };
+            return Some((result, witness));
+        }
+
+        // 2. Disequality fact `v != c` against a singleton interval.
+        if matches!(cmp_op, CmpOp::Eq | CmpOp::Ne) {
+            let check_ne = |var: ValueId, pt: u128| {
+                let vc = self.canon(var);
+                active_ne
+                    .iter()
+                    .any(|&ni| self.canon(self.ne_facts[ni].v) == vc && self.ne_facts[ni].c == pt)
+            };
+            let proven_ne = (r_iv.lo() == r_iv.hi() && check_ne(l, r_iv.lo()))
+                || (l_iv.lo() == l_iv.hi() && check_ne(r, l_iv.lo()));
+            if proven_ne {
+                return Some((cmp_op == CmpOp::Ne, None));
+            }
+        }
+
+        // 3. Same-base non-wrapping offset peeling (e.g. `g = d + 8; g < d` -> `false`).
+        let (l_base, l_off) = self.peel_dom_under(func, table, block, l, &active_facts, &active_ne);
+        let (r_base, r_off) = self.peel_dom_under(func, table, block, r, &active_facts, &active_ne);
+        if l_base == r_base {
+            return Some((eval_cmp_ord(cmp_op, l_off.cmp(&r_off)), None));
+        }
+
+        // 4. Non-wrapping `(base + delta) op base` or `(base - delta) op base` (and symmetric).
+        let max = width_max(bits);
+        if let Some(res) = self.nonwrapping_rel_cmp(
+            func,
+            table,
+            block,
+            &active_facts,
+            &active_ne,
+            cmp_op,
+            l,
+            r,
+            bits,
+            max,
+        ) {
+            return Some((res, None));
+        }
+        let flipped = flip_cmp(cmp_op);
+        if let Some(res) = self.nonwrapping_rel_cmp(
+            func,
+            table,
+            block,
+            &active_facts,
+            &active_ne,
+            flipped,
+            r,
+            l,
+            bits,
+            max,
+        ) {
+            return Some((res, None));
+        }
+
+        None
+    }
+
+    /// Checks whether `lhs` is a non-wrapping `rhs + delta` or non-underflowing `rhs - delta`
+    /// whose `delta` interval decides `lhs cmp_op rhs`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "relational comparison helper sharing active facts and operand bounds"
+    )]
+    fn nonwrapping_rel_cmp(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+        cmp_op: CmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        bits: u32,
+        max: u128,
+    ) -> Option<bool> {
+        let OpKind::Binary { op, l, r, ty } = self.def_kind(func, lhs)? else {
+            return None;
+        };
+        if table.int_info(*ty) != Some((false, bits)) {
+            return None;
+        }
+        let rc = self.canon(rhs);
+        match op {
+            BinaryOp::Add | BinaryOp::AddUnchecked => {
+                let (a_iv, b_iv) = (
+                    self.interval_under_in(*l, block, facts, ne_facts)?,
+                    self.interval_under_in(*r, block, facts, ne_facts)?,
+                );
+                if a_iv.hi().checked_add(b_iv.hi()).is_none_or(|s| s > max) {
+                    return None;
+                }
+                let delta = if self.canon(*l) == rc {
+                    b_iv
+                } else if self.canon(*r) == rc {
+                    a_iv
+                } else {
+                    return None;
+                };
+                // `(rhs + delta) op rhs` <=> `delta op 0`.
+                eval_interval_cmp(cmp_op, (delta.lo(), delta.hi()), (0, 0))
+            }
+            BinaryOp::Sub | BinaryOp::SubUnchecked => {
+                if self.canon(*l) != rc {
+                    return None;
+                }
+                let (a_iv, b_iv) = (
+                    self.interval_under_in(*l, block, facts, ne_facts)?,
+                    self.interval_under_in(*r, block, facts, ne_facts)?,
+                );
+                if a_iv.lo() < b_iv.hi() {
+                    return None;
+                }
+                // `(rhs - delta) op rhs` <=> `0 op delta`.
+                eval_interval_cmp(cmp_op, (0, 0), (b_iv.lo(), b_iv.hi()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Tries to fold an `RTerm::Switch` whose scrutinee is a folded boolean comparison or has a
+    /// proven interval selecting a unique target arm (including proving all cases out of range).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "evaluates one Switch terminator against folded bools and unsigned/signed intervals"
+    )]
+    fn try_fold_switch(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        signed: Option<&SignedAnalysis>,
+        block: RBlockId,
+        deleted: &BTreeSet<OpSite>,
+        folded_bools: &BTreeMap<ValueId, bool>,
+        scrut: ValueId,
+        scrut_ty: TypeId,
+        cases: &[SwitchCase],
+        default: &BlockTarget,
+    ) -> Option<(BlockTarget, Witness, bool)> {
+        let bytes = scrut_byte_width(table, scrut_ty)?;
+        let raw_bytes = bytes.as_u8();
+        let make_witness = |sample_bits: u128, taken: &BlockTarget| Witness::BranchFold {
+            scrut: sample_bits,
+            bytes,
+            cases: cases
+                .iter()
+                .map(|case| (case.value, case.target.block))
+                .collect(),
+            default: default.block,
+            taken: taken.block,
+        };
+
+        // 1. Folded boolean comparison (or `Not` thereof).
+        if is_bool_ty(table, scrut_ty) {
+            if let Some(b) = resolve_folded_bool(func, self, folded_bools, scrut) {
+                let bits = u128::from(b);
+                let masked = mask(bits, raw_bytes);
+                let taken = cases
+                    .iter()
+                    .find(|case| mask(case.value, raw_bytes) == masked)
+                    .map(|case| case.target.clone())
+                    .unwrap_or_else(|| default.clone());
+                let witness = make_witness(bits, &taken);
+                return Some((taken, witness, true));
+            }
+        }
+
+        // 2. Integer interval unique-target / out-of-range switch folding.
+        let (is_signed, bits) = table.int_info(scrut_ty)?;
+        if table.int_info(func.values[scrut].ty) != Some((is_signed, bits)) {
+            return None;
+        }
+        if !is_signed {
+            let (term_facts, term_ne_facts) = self.active_facts_at(block, usize::MAX, deleted);
+            let iv = self.interval_under_in(scrut, block, &term_facts, &term_ne_facts)?;
+            let (taken, sample_bits) =
+                unique_unsigned_switch_target(iv, bits, raw_bytes, cases, default)?;
+            let witness = make_witness(sample_bits, &taken);
+            Some((taken, witness, false))
+        } else {
+            let sa = signed?;
+            let siv = sa.interval_at_term(self, block, deleted, scrut)?;
+            let (taken, sample_bits) =
+                unique_signed_switch_target(siv, bits, raw_bytes, cases, default)?;
+            let witness = make_witness(sample_bits, &taken);
+            Some((taken, witness, false))
+        }
     }
 
     /// Infers downward-monotone loop parameters: a loop header param `p` whose non-backedge
@@ -2829,4 +3948,1083 @@ fn bitand_transfer(left: Option<Iv>, right: Option<Iv>, max: u128) -> Iv {
     let left = left.unwrap_or_else(|| Iv::full(max));
     let right = right.unwrap_or_else(|| Iv::full(max));
     Iv::full(left.hi().min(right.hi()))
+}
+
+const fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+/// Returns `(taken, sample_bits)` iff every unsigned value in `[iv.lo(), iv.hi()]` selects the
+/// exact same [`BlockTarget`] (`block` and `args`) in `Switch(cases, default)`.
+fn unique_unsigned_switch_target(
+    iv: Iv,
+    bits: u32,
+    raw_bytes: u8,
+    cases: &[SwitchCase],
+    default: &BlockTarget,
+) -> Option<(BlockTarget, u128)> {
+    let lo = iv.lo();
+    let hi = iv.hi();
+    if lo == hi {
+        let masked = mask_bits(mask(lo, raw_bytes), bits);
+        let taken = cases
+            .iter()
+            .find(|case| mask_bits(mask(case.value, raw_bytes), bits) == masked)
+            .map(|case| case.target.clone())
+            .unwrap_or_else(|| default.clone());
+        return Some((taken, masked));
+    }
+    let mut seen: BTreeSet<u128> = BTreeSet::new();
+    let mut covered: u128 = 0;
+    let mut unique: Option<&BlockTarget> = None;
+    for case in cases {
+        let val = mask_bits(mask(case.value, raw_bytes), bits);
+        if !seen.insert(val) {
+            continue;
+        }
+        if val >= lo && val <= hi {
+            covered += 1;
+            match unique {
+                None => unique = Some(&case.target),
+                Some(prev) if prev == &case.target => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let default_reachable = (hi - lo) >= covered;
+    if default_reachable {
+        match unique {
+            None => unique = Some(default),
+            Some(prev) if prev == default => {}
+            Some(_) => return None,
+        }
+    }
+    let taken = unique?.clone();
+    Some((taken, mask_bits(mask(lo, raw_bytes), bits)))
+}
+
+/// Returns `(taken, sample_bits)` iff every signed value in `[siv.lo(), siv.hi()]` selects the
+/// exact same [`BlockTarget`] (`block` and `args`) in `Switch(cases, default)`.
+fn unique_signed_switch_target(
+    siv: SIv,
+    bits: u32,
+    raw_bytes: u8,
+    cases: &[SwitchCase],
+    default: &BlockTarget,
+) -> Option<(BlockTarget, u128)> {
+    let lo = siv.lo();
+    let hi = siv.hi();
+    if lo == hi {
+        let sample = mask(lo as u128, raw_bytes);
+        let taken = cases
+            .iter()
+            .find(|case| mask(case.value, raw_bytes) == sample)
+            .map(|case| case.target.clone())
+            .unwrap_or_else(|| default.clone());
+        return Some((taken, sample));
+    }
+    let mut seen: BTreeSet<u128> = BTreeSet::new();
+    let mut covered: u128 = 0;
+    let mut unique: Option<&BlockTarget> = None;
+    for case in cases {
+        let raw = mask(case.value, raw_bytes);
+        if !seen.insert(raw) {
+            continue;
+        }
+        let sval = sign_extend(mask_bits(raw, bits), bits);
+        if sval >= lo && sval <= hi {
+            covered += 1;
+            match unique {
+                None => unique = Some(&case.target),
+                Some(prev) if prev == &case.target => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    let default_reachable = hi.abs_diff(lo) >= covered;
+    if default_reachable {
+        match unique {
+            None => unique = Some(default),
+            Some(prev) if prev == default => {}
+            Some(_) => return None,
+        }
+    }
+    let taken = unique?.clone();
+    Some((taken, mask(lo as u128, raw_bytes)))
+}
+
+/// One side of a signed comparison fact.
+#[derive(Clone, Copy, Debug)]
+enum SBound {
+    Value(ValueId),
+    Const(i128),
+}
+
+/// One known-true signed comparison `x rel y`.
+#[derive(Clone, Copy, Debug)]
+struct SFact {
+    x: SBound,
+    rel: Rel,
+    y: SBound,
+    site: Site,
+}
+
+/// One known-true signed disequality `v != c`.
+#[derive(Clone, Copy, Debug)]
+struct SNeFact {
+    v: ValueId,
+    c: i128,
+    site: Site,
+}
+
+/// Lightweight signed integer interval analysis computed lazily only when a function contains
+/// signed integer comparisons or signed integer switches.
+struct SignedAnalysis {
+    intervals: IndexVec<ValueId, Option<SIv>>,
+    widths: IndexVec<ValueId, Option<u32>>,
+    facts: Vec<SFact>,
+    entry_facts: IndexVec<RBlockId, Vec<usize>>,
+    ne_facts: Vec<SNeFact>,
+    entry_ne_facts: IndexVec<RBlockId, Vec<usize>>,
+}
+
+impl SignedAnalysis {
+    fn of(
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        excluded_asserts: &BTreeSet<OpSite>,
+    ) -> Self {
+        let n = func.values.len();
+        let n_blocks = func.blocks.len();
+        let widths: IndexVec<ValueId, Option<u32>> = func
+            .values
+            .iter()
+            .map(|def| match table.int_info(def.ty) {
+                Some((true, bits)) => Some(bits),
+                _ => None,
+            })
+            .collect();
+        let mut sa = Self {
+            intervals: IndexVec::from_elem(None, n),
+            widths,
+            facts: Vec::new(),
+            entry_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+            ne_facts: Vec::new(),
+            entry_ne_facts: IndexVec::from_elem(Vec::new(), n_blocks),
+        };
+        sa.collect_facts(func, table, unsigned, excluded_asserts);
+        sa.scope_facts(unsigned);
+        sa.compute_intervals(func, table, unsigned);
+        sa
+    }
+
+    fn collect_facts(
+        &mut self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        excluded_asserts: &BTreeSet<OpSite>,
+    ) {
+        let mut facts = Vec::new();
+        let mut ne_facts = Vec::new();
+        let const_val = |v: ValueId| -> Option<i128> {
+            let cv = unsigned.canon(v);
+            let bits = self.widths[cv]?;
+            match unsigned.def_kind(func, cv) {
+                Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) => {
+                    Some(sign_extend(mask_bits(mask(*raw, *bytes), bits), bits))
+                }
+                _ => None,
+            }
+        };
+        let normalize = |cond: ValueId,
+                         positive: bool,
+                         site: Site,
+                         facts: &mut Vec<SFact>,
+                         ne_facts: &mut Vec<SNeFact>| {
+            let Some(OpKind::Binary { op, l, r, ty }) =
+                unsigned.def_kind(func, unsigned.canon(cond))
+            else {
+                return;
+            };
+            let Some((true, bits)) = table.int_info(*ty) else {
+                return;
+            };
+            if table.int_info(func.values[*l].ty) != Some((true, bits))
+                || table.int_info(func.values[*r].ty) != Some((true, bits))
+            {
+                return;
+            }
+            let mut push = |x: ValueId, rel: Rel, y: ValueId| {
+                facts.push(SFact {
+                    x: SBound::Value(x),
+                    rel,
+                    y: SBound::Value(y),
+                    site,
+                });
+            };
+            match (op, positive) {
+                (BinaryOp::Lt, true) => push(*l, Rel::Lt, *r),
+                (BinaryOp::Lt, false) => push(*r, Rel::Le, *l),
+                (BinaryOp::Le, true) => push(*l, Rel::Le, *r),
+                (BinaryOp::Le, false) => push(*r, Rel::Lt, *l),
+                (BinaryOp::Gt, true) => push(*r, Rel::Lt, *l),
+                (BinaryOp::Gt, false) => push(*l, Rel::Le, *r),
+                (BinaryOp::Ge, true) => push(*r, Rel::Le, *l),
+                (BinaryOp::Ge, false) => push(*l, Rel::Lt, *r),
+                (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => {
+                    push(*l, Rel::Le, *r);
+                    push(*r, Rel::Le, *l);
+                }
+                (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => {
+                    if let Some(c) = const_val(*r) {
+                        ne_facts.push(SNeFact { v: *l, c, site });
+                    } else if let Some(c) = const_val(*l) {
+                        ne_facts.push(SNeFact { v: *r, c, site });
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        for (block_id, block) in func.blocks.iter_enumerated() {
+            for (index, op) in block.all_ops().enumerate() {
+                if excluded_asserts.contains(&OpSite {
+                    block: block_id,
+                    index,
+                }) {
+                    continue;
+                }
+                if let OpKind::Assert { cond, expected, .. } = &op.kind {
+                    normalize(
+                        *cond,
+                        *expected,
+                        Site::Assert {
+                            block: block_id,
+                            index,
+                            cond: *cond,
+                        },
+                        &mut facts,
+                        &mut ne_facts,
+                    );
+                }
+            }
+        }
+
+        for (block_id, _block) in func.blocks.iter_enumerated().skip(1) {
+            let [pred] = unsigned.preds[block_id].as_slice() else {
+                continue;
+            };
+            let RTerm::Switch {
+                scrut,
+                scrut_ty,
+                cases,
+                default,
+            } = &func.blocks[*pred].term
+            else {
+                continue;
+            };
+            let mut entering: Vec<Option<u128>> = cases
+                .iter()
+                .filter(|case| case.target.block == block_id)
+                .map(|case| Some(case.value))
+                .collect();
+            if default.block == block_id {
+                entering.push(None);
+            }
+            let site = Site::Edge {
+                target: block_id,
+                cond: *scrut,
+            };
+            if let Some((true, bits)) = table.int_info(*scrut_ty) {
+                if table.int_info(func.values[*scrut].ty) == Some((true, bits)) {
+                    match entering.as_slice() {
+                        [Some(c)] => {
+                            let sval = sign_extend(mask_bits(*c, bits), bits);
+                            facts.push(SFact {
+                                x: SBound::Const(sval),
+                                rel: Rel::Le,
+                                y: SBound::Value(*scrut),
+                                site,
+                            });
+                            facts.push(SFact {
+                                x: SBound::Value(*scrut),
+                                rel: Rel::Le,
+                                y: SBound::Const(sval),
+                                site,
+                            });
+                        }
+                        [None] => {
+                            for case in cases {
+                                let sval = sign_extend(mask_bits(case.value, bits), bits);
+                                ne_facts.push(SNeFact {
+                                    v: *scrut,
+                                    c: sval,
+                                    site,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !is_bool_ty(table, *scrut_ty) {
+                continue;
+            }
+            let positive = match entering.as_slice() {
+                [Some(0)] => false,
+                [Some(1)] => true,
+                [None] if cases.iter().all(|case| case.value == 0) => true,
+                _ => continue,
+            };
+            normalize(*scrut, positive, site, &mut facts, &mut ne_facts);
+        }
+
+        self.facts = facts;
+        self.ne_facts = ne_facts;
+    }
+
+    fn scope_facts(&mut self, unsigned: &Analysis) {
+        let mut by_edge: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut by_assert: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        for (i, fact) in self.facts.iter().enumerate() {
+            match fact.site {
+                Site::Edge { target, .. } => by_edge.entry(target).or_default().push(i),
+                Site::Assert { block, .. } => by_assert.entry(block).or_default().push(i),
+            }
+        }
+        let mut ne_by_edge: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        let mut ne_by_assert: BTreeMap<RBlockId, Vec<usize>> = BTreeMap::new();
+        for (i, fact) in self.ne_facts.iter().enumerate() {
+            match fact.site {
+                Site::Edge { target, .. } => ne_by_edge.entry(target).or_default().push(i),
+                Site::Assert { block, .. } => ne_by_assert.entry(block).or_default().push(i),
+            }
+        }
+        for &block in &unsigned.doms.rpo {
+            let mut list = match unsigned.doms.idom[block] {
+                Some(idom) if idom != block => {
+                    let mut inherited = self.entry_facts[idom].clone();
+                    if let Some(asserts) = by_assert.get(&idom) {
+                        inherited.extend_from_slice(asserts);
+                    }
+                    inherited
+                }
+                _ => Vec::new(),
+            };
+            if let Some(edges) = by_edge.get(&block) {
+                list.extend_from_slice(edges);
+            }
+            self.entry_facts[block] = list;
+
+            let mut ne_list = match unsigned.doms.idom[block] {
+                Some(idom) if idom != block => {
+                    let mut inherited = self.entry_ne_facts[idom].clone();
+                    if let Some(asserts) = ne_by_assert.get(&idom) {
+                        inherited.extend_from_slice(asserts);
+                    }
+                    inherited
+                }
+                _ => Vec::new(),
+            };
+            if let Some(edges) = ne_by_edge.get(&block) {
+                ne_list.extend_from_slice(edges);
+            }
+            self.entry_ne_facts[block] = ne_list;
+        }
+    }
+
+    fn active_facts_at(
+        &self,
+        block: RBlockId,
+        op_index: usize,
+        deleted: &BTreeSet<OpSite>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let active_facts: Vec<usize> = self.entry_facts[block]
+            .iter()
+            .copied()
+            .filter(|&i| match self.facts[i].site {
+                Site::Assert {
+                    block: fb,
+                    index: fi,
+                    ..
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
+                Site::Edge { .. } => true,
+            })
+            .chain(self.facts.iter().enumerate().filter_map(|(i, fact)| {
+                matches!(
+                    fact.site,
+                    Site::Assert { block: fb, index: fi, .. }
+                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                )
+                .then_some(i)
+            }))
+            .collect();
+        let active_ne: Vec<usize> = self.entry_ne_facts[block]
+            .iter()
+            .copied()
+            .filter(|&i| match self.ne_facts[i].site {
+                Site::Assert {
+                    block: fb,
+                    index: fi,
+                    ..
+                } => !deleted.contains(&OpSite {
+                    block: fb,
+                    index: fi,
+                }),
+                Site::Edge { .. } => true,
+            })
+            .chain(self.ne_facts.iter().enumerate().filter_map(|(i, nf)| {
+                matches!(
+                    nf.site,
+                    Site::Assert { block: fb, index: fi, .. }
+                        if fb == block && fi < op_index && !deleted.contains(&OpSite { block: fb, index: fi })
+                )
+                .then_some(i)
+            }))
+            .collect();
+        (active_facts, active_ne)
+    }
+
+    fn interval_at(&self, unsigned: &Analysis, v: ValueId, block: RBlockId) -> Option<SIv> {
+        let c = unsigned.canon(v);
+        if c != v && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
+            match (self.intervals[v], self.intervals[c]) {
+                (Some(a), Some(b)) => {
+                    SIv::try_new(a.lo().max(b.lo()), a.hi().min(b.hi())).or(Some(b))
+                }
+                (a, b) => b.or(a),
+            }
+        } else {
+            self.intervals[v]
+        }
+    }
+
+    fn interval_under_in(
+        &self,
+        unsigned: &Analysis,
+        v: ValueId,
+        block: RBlockId,
+        facts: &[usize],
+        ne_facts: &[usize],
+    ) -> Option<SIv> {
+        let mut iv = self.interval_at(unsigned, v, block)?;
+        let canon = unsigned.canon(v);
+        for &index in facts {
+            let fact = &self.facts[index];
+            if matches!(fact.x, SBound::Value(x) if unsigned.canon(x) == canon) {
+                let bound_hi = match fact.y {
+                    SBound::Value(y) => self.interval_at(unsigned, y, block).map(SIv::hi),
+                    SBound::Const(c) => Some(c),
+                };
+                if let Some(bound_hi) = bound_hi {
+                    let cap = match fact.rel {
+                        Rel::Le => Some(bound_hi),
+                        Rel::Lt => bound_hi.checked_sub(1),
+                    };
+                    if let Some(cap) = cap {
+                        iv = iv.clamp_hi(cap);
+                    }
+                }
+            }
+            if matches!(fact.y, SBound::Value(y) if unsigned.canon(y) == canon) {
+                let bound_lo = match fact.x {
+                    SBound::Value(x) => self.interval_at(unsigned, x, block).map(SIv::lo),
+                    SBound::Const(c) => Some(c),
+                };
+                if let Some(bound_lo) = bound_lo {
+                    let floor = match fact.rel {
+                        Rel::Le => Some(bound_lo),
+                        Rel::Lt => bound_lo.checked_add(1),
+                    };
+                    if let Some(floor) = floor {
+                        iv = iv.raise_lo(floor);
+                    }
+                }
+            }
+        }
+        for _ in 0..4 {
+            let mut tightened = false;
+            for &ni in ne_facts {
+                let nf = &self.ne_facts[ni];
+                if unsigned.canon(nf.v) != canon {
+                    continue;
+                }
+                let (next_iv, did_tighten) = iv.exclude_endpoint(nf.c);
+                iv = next_iv;
+                tightened |= did_tighten;
+            }
+            if !tightened {
+                break;
+            }
+        }
+        Some(iv)
+    }
+
+    fn interval_in(&self, unsigned: &Analysis, v: ValueId, block: RBlockId) -> Option<SIv> {
+        self.interval_under_in(
+            unsigned,
+            v,
+            block,
+            &self.entry_facts[block],
+            &self.entry_ne_facts[block],
+        )
+    }
+
+    fn interval_at_term(
+        &self,
+        unsigned: &Analysis,
+        block: RBlockId,
+        deleted: &BTreeSet<OpSite>,
+        v: ValueId,
+    ) -> Option<SIv> {
+        let (facts, ne_facts) = self.active_facts_at(block, usize::MAX, deleted);
+        self.interval_under_in(unsigned, v, block, &facts, &ne_facts)
+    }
+
+    fn compute_intervals(&mut self, func: &Func, table: &TypeTable, unsigned: &Analysis) {
+        const WIDEN: usize = 3;
+        const CAP: usize = 24;
+
+        for &param in &func.blocks[RBlockId(0)].params {
+            if let Some(bits) = self.widths[param] {
+                let (smin, smax) = signed_bounds(bits);
+                self.intervals[param] = Some(SIv::full(smin, smax));
+            }
+        }
+        let empty = BTreeSet::new();
+        let term_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                self.active_facts_at(b, usize::MAX, &empty).0
+            });
+        let term_ne_facts: IndexVec<RBlockId, Vec<usize>> =
+            IndexVec::from_fn(func.blocks.len(), |b| {
+                self.active_facts_at(b, usize::MAX, &empty).1
+            });
+
+        let mut stable = false;
+        for round in 0..CAP {
+            let mut changed = false;
+
+            let mut pending: BTreeMap<ValueId, SIv> = BTreeMap::new();
+            for &block in &unsigned.doms.rpo {
+                for (target, args) in func.blocks[block].term.edges() {
+                    if target.0 == 0 {
+                        continue;
+                    }
+                    let params = &func.blocks[target].params;
+                    for (position, arg) in args.iter().enumerate() {
+                        let Some(&param) = params.get(position) else {
+                            continue;
+                        };
+                        if self.widths[param].is_none() {
+                            continue;
+                        }
+                        let Some(contribution) = self.interval_under_in(
+                            unsigned,
+                            *arg,
+                            block,
+                            &term_facts[block],
+                            &term_ne_facts[block],
+                        ) else {
+                            continue;
+                        };
+                        pending
+                            .entry(param)
+                            .and_modify(|iv| *iv = iv.join(contribution))
+                            .or_insert(contribution);
+                    }
+                }
+            }
+            for (param, joined) in pending {
+                let slot = &mut self.intervals[param];
+                let mut next = match *slot {
+                    Some(old) => old.join(joined),
+                    None => joined,
+                };
+                if round >= WIDEN {
+                    let bits = self.widths[param].expect("joined params are signed");
+                    let (smin, smax) = signed_bounds(bits);
+                    if slot.is_some_and(|old| old.hi() < next.hi()) {
+                        next = next.widen_hi(smax);
+                    }
+                    if slot.is_some_and(|old| next.lo() < old.lo()) {
+                        next = next.widen_lo(smin);
+                    }
+                }
+                if *slot != Some(next) {
+                    *slot = Some(next);
+                    changed = true;
+                }
+            }
+
+            for &block in &unsigned.doms.rpo {
+                for op in func.blocks[block].all_ops() {
+                    let Some(result) = op.result else {
+                        continue;
+                    };
+                    let Some(bits) = self.widths[result] else {
+                        continue;
+                    };
+                    let next = self.transfer(func, table, unsigned, block, &op.kind, bits);
+                    let slot = &mut self.intervals[result];
+                    if *slot != next {
+                        *slot = next;
+                        changed = true;
+                    }
+                }
+            }
+
+            if !changed {
+                stable = true;
+                break;
+            }
+        }
+
+        if !stable {
+            for block in func.blocks.iter().skip(1) {
+                for &param in &block.params {
+                    if let Some(bits) = self.widths[param] {
+                        let (smin, smax) = signed_bounds(bits);
+                        self.intervals[param] = Some(SIv::full(smin, smax));
+                    }
+                }
+            }
+            for &block in &unsigned.doms.rpo {
+                for op in func.blocks[block].all_ops() {
+                    let Some(result) = op.result else {
+                        continue;
+                    };
+                    let Some(bits) = self.widths[result] else {
+                        continue;
+                    };
+                    self.intervals[result] =
+                        self.transfer(func, table, unsigned, block, &op.kind, bits);
+                }
+            }
+        }
+    }
+
+    fn transfer(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        block: RBlockId,
+        kind: &OpKind,
+        bits: u32,
+    ) -> Option<SIv> {
+        let (smin, smax) = signed_bounds(bits);
+        let top = Some(SIv::full(smin, smax));
+        match kind {
+            OpKind::Const(ConstTree::Scalar { bits: raw, bytes }) => Some(SIv::point(sign_extend(
+                mask_bits(mask(*raw, *bytes), bits),
+                bits,
+            ))),
+            OpKind::Copy(v) | OpKind::Move(v) => match self.widths[*v] {
+                Some(w) if w == bits => self.interval_in(unsigned, *v, block),
+                _ => top,
+            },
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v,
+                from,
+                ..
+            } => {
+                if is_bool_ty(table, *from) {
+                    return SIv::try_new(0, 1.min(smax)).or(top);
+                }
+                match table.int_info(*from) {
+                    Some((false, _)) => {
+                        let uiv = unsigned.interval_in(*v, block)?;
+                        let lo = i128::try_from(uiv.lo()).ok()?;
+                        let hi = i128::try_from(uiv.hi()).ok()?;
+                        if hi <= smax {
+                            SIv::try_new(lo, hi).or(top)
+                        } else {
+                            top
+                        }
+                    }
+                    Some((true, _)) => {
+                        let siv = self.interval_in(unsigned, *v, block)?;
+                        if siv.lo() >= smin && siv.hi() <= smax {
+                            Some(siv)
+                        } else {
+                            top
+                        }
+                    }
+                    None => top,
+                }
+            }
+            OpKind::Binary { op, l, r, ty } => {
+                if table.int_info(*ty) != Some((true, bits)) {
+                    return top;
+                }
+                self.transfer_signed_binary(
+                    func, table, unsigned, block, *op, *l, *r, bits, smin, smax,
+                )
+            }
+            _ => top,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "signed binary interval transfer mirrors unsigned transfer_unsigned_binary"
+    )]
+    fn transfer_signed_binary(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        block: RBlockId,
+        op: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        bits: u32,
+        smin: i128,
+        smax: i128,
+    ) -> Option<SIv> {
+        let top = Some(SIv::full(smin, smax));
+        if op == BinaryOp::BitAnd {
+            return Some(bitand_signed_transfer(
+                self.interval_in(unsigned, l, block),
+                self.interval_in(unsigned, r, block),
+                smin,
+                smax,
+            ));
+        }
+        if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
+            if let Some(OpKind::Const(ConstTree::Scalar {
+                bits: shift_raw,
+                bytes,
+            })) = unsigned.def_kind(func, unsigned.canon(r))
+            {
+                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                let l_iv = self
+                    .interval_in(unsigned, l, block)
+                    .unwrap_or_else(|| SIv::full(smin, smax));
+                return SIv::try_new(l_iv.lo() >> shift, l_iv.hi() >> shift).or(top);
+            }
+            return top;
+        }
+        if matches!(op, BinaryOp::Shl | BinaryOp::ShlUnchecked) {
+            if let Some(OpKind::Const(ConstTree::Scalar {
+                bits: shift_raw,
+                bytes,
+            })) = unsigned.def_kind(func, unsigned.canon(r))
+            {
+                let shift = (mask(*shift_raw, *bytes) as u32) & (bits - 1);
+                let l_iv = self.interval_in(unsigned, l, block)?;
+                if shift == 0 {
+                    return Some(l_iv);
+                }
+                if l_iv.lo() >= 0 && l_iv.hi() <= (smax >> shift) {
+                    return SIv::try_new(l_iv.lo() << shift, l_iv.hi() << shift).or(top);
+                }
+            }
+            return top;
+        }
+        let l_iv = self.interval_in(unsigned, l, block)?;
+        let r_iv = self.interval_in(unsigned, r, block)?;
+        if matches!(op, BinaryOp::Sub | BinaryOp::SubUnchecked) {
+            let (l_base, l_off) = self.peel_signed_under(
+                func,
+                table,
+                unsigned,
+                block,
+                l,
+                &self.entry_facts[block],
+                &self.entry_ne_facts[block],
+            );
+            let (r_base, r_off) = self.peel_signed_under(
+                func,
+                table,
+                unsigned,
+                block,
+                r,
+                &self.entry_facts[block],
+                &self.entry_ne_facts[block],
+            );
+            if l_base == r_base {
+                if let Some(diff) = l_off.checked_sub(r_off) {
+                    if diff >= smin && diff <= smax {
+                        return Some(SIv::point(diff));
+                    }
+                }
+            }
+        }
+        Some(signed_binary_transfer(op, l_iv, r_iv, smin, smax))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "signed offset peeling shares analysis state and active block facts"
+    )]
+    fn peel_signed_under(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        block: RBlockId,
+        v: ValueId,
+        facts: &[usize],
+        ne_facts: &[usize],
+    ) -> (ValueId, i128) {
+        let mut at = v;
+        let mut offset = 0i128;
+        for _ in 0..8 {
+            if unsigned.defs[at].is_none() {
+                let c = unsigned.canon(at);
+                if c != at && unsigned.doms.dominates(unsigned.def_blocks[c], block) {
+                    at = c;
+                }
+            }
+            let Some(kind) = unsigned.def_kind(func, at) else {
+                break;
+            };
+            match kind {
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    at = *src;
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: src,
+                    from,
+                    to,
+                } if matches!(
+                    (table.int_info(*from), table.int_info(*to)),
+                    (Some((true, fb)), Some((true, tb))) if fb == tb
+                ) =>
+                {
+                    at = *src;
+                }
+                OpKind::Binary { op, l, r, ty } => {
+                    let Some((true, bits)) = table.int_info(*ty) else {
+                        break;
+                    };
+                    let (smin, smax) = signed_bounds(bits);
+                    let point_of = |side: ValueId| -> Option<i128> {
+                        if let Some(OpKind::Const(ConstTree::Scalar { bits: raw, bytes })) =
+                            unsigned.def_kind(func, unsigned.canon(side))
+                        {
+                            return Some(sign_extend(mask_bits(mask(*raw, *bytes), bits), bits));
+                        }
+                        self.interval_under_in(unsigned, side, block, facts, ne_facts)
+                            .and_then(|iv| (iv.lo() == iv.hi()).then_some(iv.lo()))
+                    };
+                    match op {
+                        BinaryOp::Add | BinaryOp::AddUnchecked => {
+                            let (base, k) = match (point_of(*l), point_of(*r)) {
+                                (None, Some(k)) => (*l, k),
+                                (Some(k), None) => (*r, k),
+                                _ => break,
+                            };
+                            let Some(iv) =
+                                self.interval_under_in(unsigned, base, block, facts, ne_facts)
+                            else {
+                                break;
+                            };
+                            let (Some(lo), Some(hi)) =
+                                (iv.lo().checked_add(k), iv.hi().checked_add(k))
+                            else {
+                                break;
+                            };
+                            if lo < smin || hi > smax {
+                                break;
+                            }
+                            let Some(total) = offset.checked_add(k) else {
+                                break;
+                            };
+                            offset = total;
+                            at = base;
+                        }
+                        BinaryOp::Sub | BinaryOp::SubUnchecked => {
+                            let Some(k) = point_of(*r) else { break };
+                            if point_of(*l).is_some() {
+                                break;
+                            }
+                            let Some(iv) =
+                                self.interval_under_in(unsigned, *l, block, facts, ne_facts)
+                            else {
+                                break;
+                            };
+                            let (Some(lo), Some(hi)) =
+                                (iv.lo().checked_sub(k), iv.hi().checked_sub(k))
+                            else {
+                                break;
+                            };
+                            if lo < smin || hi > smax {
+                                break;
+                            }
+                            let Some(total) = offset.checked_sub(k) else {
+                                break;
+                            };
+                            offset = total;
+                            at = *l;
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        (unsigned.canon(at), offset)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "evaluates one signed integer comparison using proven signed intervals and peels"
+    )]
+    fn interval_comparison(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        unsigned: &Analysis,
+        block: RBlockId,
+        op_index: usize,
+        deleted: &BTreeSet<OpSite>,
+        cmp_op: CmpOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+        bits: u32,
+    ) -> Option<(bool, Option<Witness>)> {
+        let (active_facts, active_ne) = self.active_facts_at(block, op_index, deleted);
+        let l_iv = self.interval_under_in(unsigned, l, block, &active_facts, &active_ne)?;
+        let r_iv = self.interval_under_in(unsigned, r, block, &active_facts, &active_ne)?;
+        if let Some(result) =
+            eval_interval_cmp(cmp_op, (l_iv.lo(), l_iv.hi()), (r_iv.lo(), r_iv.hi()))
+        {
+            let witness = if l_iv.lo() == l_iv.hi() && r_iv.lo() == r_iv.hi() {
+                IntBytes::from_bits(bits).map(|bytes| Witness::ConstFold {
+                    op: cmp_op,
+                    ty,
+                    l: ScalarBits {
+                        bits: mask_bits(l_iv.lo() as u128, bits),
+                        bytes,
+                    },
+                    r: ScalarBits {
+                        bits: mask_bits(r_iv.lo() as u128, bits),
+                        bytes,
+                    },
+                    result,
+                })
+            } else {
+                None
+            };
+            return Some((result, witness));
+        }
+        if matches!(cmp_op, CmpOp::Eq | CmpOp::Ne) {
+            let check_ne = |var: ValueId, pt: i128| {
+                let vc = unsigned.canon(var);
+                active_ne.iter().any(|&ni| {
+                    unsigned.canon(self.ne_facts[ni].v) == vc && self.ne_facts[ni].c == pt
+                })
+            };
+            let proven_ne = (r_iv.lo() == r_iv.hi() && check_ne(l, r_iv.lo()))
+                || (l_iv.lo() == l_iv.hi() && check_ne(r, l_iv.lo()));
+            if proven_ne {
+                return Some((cmp_op == CmpOp::Ne, None));
+            }
+        }
+        let (l_base, l_off) =
+            self.peel_signed_under(func, table, unsigned, block, l, &active_facts, &active_ne);
+        let (r_base, r_off) =
+            self.peel_signed_under(func, table, unsigned, block, r, &active_facts, &active_ne);
+        if l_base == r_base {
+            return Some((eval_cmp_ord(cmp_op, l_off.cmp(&r_off)), None));
+        }
+        None
+    }
+}
+
+fn bitand_signed_transfer(left: Option<SIv>, right: Option<SIv>, smin: i128, smax: i128) -> SIv {
+    let full = SIv::full(smin, smax);
+    match (left, right) {
+        (Some(l), Some(r)) if l.lo() >= 0 && r.lo() >= 0 => {
+            SIv::try_new(0, l.hi().min(r.hi())).unwrap_or(full)
+        }
+        (Some(l), _) if l.lo() >= 0 => SIv::try_new(0, l.hi()).unwrap_or(full),
+        (_, Some(r)) if r.lo() >= 0 => SIv::try_new(0, r.hi()).unwrap_or(full),
+        _ => full,
+    }
+}
+
+fn signed_binary_transfer(op: BinaryOp, l: SIv, r: SIv, smin: i128, smax: i128) -> SIv {
+    let full = SIv::full(smin, smax);
+    let in_bounds = |lo: i128, hi: i128| {
+        if lo >= smin && hi <= smax {
+            SIv::try_new(lo, hi).unwrap_or(full)
+        } else {
+            full
+        }
+    };
+    match op {
+        BinaryOp::Add | BinaryOp::AddUnchecked => {
+            match (l.lo().checked_add(r.lo()), l.hi().checked_add(r.hi())) {
+                (Some(lo), Some(hi)) => in_bounds(lo, hi),
+                _ => full,
+            }
+        }
+        BinaryOp::Sub | BinaryOp::SubUnchecked => {
+            match (l.lo().checked_sub(r.hi()), l.hi().checked_sub(r.lo())) {
+                (Some(lo), Some(hi)) => in_bounds(lo, hi),
+                _ => full,
+            }
+        }
+        BinaryOp::Mul | BinaryOp::MulUnchecked => {
+            let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                l.lo().checked_mul(r.lo()),
+                l.lo().checked_mul(r.hi()),
+                l.hi().checked_mul(r.lo()),
+                l.hi().checked_mul(r.hi()),
+            ) else {
+                return full;
+            };
+            let lo = p0.min(p1).min(p2).min(p3);
+            let hi = p0.max(p1).max(p2).max(p3);
+            in_bounds(lo, hi)
+        }
+        BinaryOp::Div => {
+            if r.lo() > 0 {
+                let lo = if l.lo() >= 0 {
+                    l.lo() / r.hi()
+                } else {
+                    l.lo() / r.lo()
+                };
+                let hi = if l.hi() >= 0 {
+                    l.hi() / r.lo()
+                } else {
+                    l.hi() / r.hi()
+                };
+                in_bounds(lo, hi)
+            } else {
+                full
+            }
+        }
+        BinaryOp::Rem => {
+            if r.lo() > 0 {
+                let bound = r.hi() - 1;
+                let lo = if l.lo() >= 0 { 0 } else { l.lo().max(-bound) };
+                let hi = if l.hi() <= 0 { 0 } else { l.hi().min(bound) };
+                in_bounds(lo, hi)
+            } else {
+                full
+            }
+        }
+        BinaryOp::BitAnd => bitand_signed_transfer(Some(l), Some(r), smin, smax),
+        _ => full,
+    }
 }

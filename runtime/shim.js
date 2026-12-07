@@ -1045,6 +1045,7 @@ globalThis.__rt.addr_diff = (a, b, es) => {
 // says so rather than an address that wraps to null.
 globalThis.__rt._live_addrs = null;
 globalThis.__rt._need_live_addrs = false;
+let _has_resolve_addr = false;
 
 // resolve_addr(addr, elemSize): lazy reverse lookup from a live minted synthetic address back to
 // its owning buffer slot. Stays O(1) when `_live_addrs === null` (zero cost when no addresses
@@ -1052,6 +1053,7 @@ globalThis.__rt._need_live_addrs = false;
 // never resolves freed heap blocks or collected buffers.
 globalThis.__rt.resolve_addr = (() => {
   globalThis.__rt._need_live_addrs = true;
+  _has_resolve_addr = true;
   return (addr, elemSize) => {
     if (typeof addr !== "number" || globalThis.__rt._live_addrs === null || addr < 4096 || (addr >>> 0) !== addr) {
       return addr;
@@ -1272,31 +1274,36 @@ globalThis.__rt._addr_mint = (key, es) => {
     _has_minted_addrs = true;
     globalThis.__rt._addrHeap.set(key, span > 4096 ? -span : k);
   } else if (globalThis.__rt._addrGone !== undefined) {
-    // Register non-heap buffers up to 262,144/turn (and all >4KiB spans) so
-    // ordinary and 100k-allocation turns reclaim 100% of synthetic addresses on
-    // GC while multi-million-iteration tight synchronous loops stay bounded in
-    // WeakCell memory until the turn yields.
-    if (span > 4096 || _addr_turn_regs < 262144) {
+    // When `resolve_addr` is inactive, defer FinalizationRegistry registration
+    // for small (<=4KiB) non-heap objects until `_addrNext` crosses the 1 GiB
+    // high-water threshold, eliminating per-allocation FR overhead while still
+    // reclaiming 100% of addresses well before 4 GiB (and registering all >4KiB
+    // spans or live-address-tracked buffers immediately, capped at 262,144/turn).
+    const needReclaim =
+      span > 4096 ||
+      globalThis.__rt._addrNext > 0x40000000 ||
+      (_has_resolve_addr && globalThis.__rt._need_live_addrs);
+    if (needReclaim && (span > 4096 || _addr_turn_regs < 262144)) {
       _addr_turn_regs += 1;
       globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
       registered = true;
-    }
-    if (!_addr_reset_queued) {
-      _addr_reset_queued = true;
-      const reset = () => {
-        _addr_turn_regs = 0;
-        _addr_turn_id += 1;
-        _addr_reset_queued = false;
-      };
-      if (typeof setTimeout === "function") {
-        const t = setTimeout(reset, 0);
-        if (t && typeof t.unref === "function") t.unref();
-      } else if (typeof Promise === "function") {
-        Promise.resolve().then(reset);
+      if (!_addr_reset_queued) {
+        _addr_reset_queued = true;
+        const reset = () => {
+          _addr_turn_regs = 0;
+          _addr_turn_id += 1;
+          _addr_reset_queued = false;
+        };
+        if (typeof setTimeout === "function") {
+          const t = setTimeout(reset, 0);
+          if (t && typeof t.unref === "function") t.unref();
+        } else if (typeof Promise === "function") {
+          Promise.resolve().then(reset);
+        }
       }
     }
   }
-  if (globalThis.__rt._need_live_addrs) {
+  if (_has_resolve_addr && globalThis.__rt._need_live_addrs) {
     if (globalThis.__rt._live_addrs === null) {
       globalThis.__rt._live_addrs = { byBase: new Map(), large: new Map(), nhPruneAt: 1024, lastPruneTurn: -1 };
     }
@@ -4284,8 +4291,9 @@ globalThis.__rt._prep_copy = (p, otherSc, otherCl, count) => {
   return { p, cl: undefined, ns: false };
 };
 
-// Slow-path raw byte read/write over retyped `raw` arrays, scaled non-scalar
-// pointers, and freed heap blocks (no eager Proxy required).
+// Slow-path raw byte read/write over retyped `raw` arrays (both separate-array
+// and in-place `_bv === null` retypes), scaled non-scalar pointers, and freed
+// heap blocks (no eager Proxy required).
 globalThis.__rt._bv_read = (buf, off, sc, signed) => {
   if (sc !== undefined) {
     throw __rt.abort_error(new Error(
@@ -4293,26 +4301,31 @@ globalThis.__rt._bv_read = (buf, off, sc, signed) => {
     ));
   }
   const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
-  if (block !== undefined && block.typed !== undefined && buf !== block.typed && block.hdr === undefined) {
-    if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(buf) && block.cl === undefined))) {
-      const b = block.typed[off];
-      if (b === undefined) return undefined;
-      return signed ? (b << 24) >> 24 : (b & 255);
+  if (block !== undefined && block.hdr === undefined) {
+    const storage = block.typed !== undefined
+      ? (buf !== block.typed ? block.typed : undefined)
+      : (block.es > 1 ? buf : undefined);
+    if (storage !== undefined) {
+      if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
+        const b = storage[off];
+        if (b === undefined) return undefined;
+        return signed ? (b << 24) >> 24 : (b & 255);
+      }
+      if (block.sk === undefined) {
+        throw __rt.abort_error(new Error(
+          "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+        ));
+      }
+      const cap = storage.length * block.es;
+      if (off < 0 || off >= cap) {
+        throw __rt.abort_error(new Error(
+          "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+        ));
+      }
+      const parts = globalThis.__rt._scalar_parts(block.sk);
+      const elem = Math.floor(off / block.es);
+      return globalThis.__rt._byte_load(storage, elem, off - elem * block.es, parts, signed);
     }
-    if (block.sk === undefined) {
-      throw __rt.abort_error(new Error(
-        "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
-      ));
-    }
-    const cap = block.typed.length * block.es;
-    if (off < 0 || off >= cap) {
-      throw __rt.abort_error(new Error(
-        "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
-      ));
-    }
-    const parts = globalThis.__rt._scalar_parts(block.sk);
-    const elem = Math.floor(off / block.es);
-    return globalThis.__rt._byte_load(block.typed, elem, off - elem * block.es, parts, signed);
   }
   return buf[off];
 };
@@ -4324,26 +4337,31 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
     ));
   }
   const block = buf !== null && buf !== undefined ? globalThis.__rt._heap_block(buf) : undefined;
-  if (block !== undefined && block.typed !== undefined && buf !== block.typed && block.hdr === undefined) {
-    if (block.es === 1 && (block.typed instanceof Uint8Array || block.typed instanceof Int8Array || (Array.isArray(block.typed) && Array.isArray(buf) && block.cl === undefined))) {
-      block.typed[off] = value;
+  if (block !== undefined && block.hdr === undefined) {
+    const storage = block.typed !== undefined
+      ? (buf !== block.typed ? block.typed : undefined)
+      : (block.es > 1 ? buf : undefined);
+    if (storage !== undefined) {
+      if (block.es === 1 && (storage instanceof Uint8Array || storage instanceof Int8Array || (Array.isArray(storage) && Array.isArray(buf) && block.cl === undefined))) {
+        storage[off] = value;
+        return;
+      }
+      if (block.sk === undefined) {
+        throw __rt.abort_error(new Error(
+          "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
+        ));
+      }
+      const cap = storage.length * block.es;
+      if (off < 0 || off >= cap) {
+        throw __rt.abort_error(new Error(
+          "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
+        ));
+      }
+      const parts = globalThis.__rt._scalar_parts(block.sk);
+      const elem = Math.floor(off / block.es);
+      globalThis.__rt._byte_store(storage, elem, off - elem * block.es, parts, value);
       return;
     }
-    if (block.sk === undefined) {
-      throw __rt.abort_error(new Error(
-        "rustc_codegen_js: cannot view " + block.es + "-byte non-scalar elements as a byte slice",
-      ));
-    }
-    const cap = block.typed.length * block.es;
-    if (off < 0 || off >= cap) {
-      throw __rt.abort_error(new Error(
-        "rustc_codegen_js: byte index " + off + " is out of bounds of " + cap + "-byte scalar storage",
-      ));
-    }
-    const parts = globalThis.__rt._scalar_parts(block.sk);
-    const elem = Math.floor(off / block.es);
-    globalThis.__rt._byte_store(block.typed, elem, off - elem * block.es, parts, value);
-    return;
   }
   if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
   globalThis.__rt._set_prop(buf, off, value);
@@ -4432,7 +4450,7 @@ globalThis.__rt._bv_enable = (() => {
         }
         let buf = p.$b;
         if (bv.signed !== signed) {
-          buf = bv.dag !== undefined
+          buf = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
             ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
             : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
         }
@@ -4487,7 +4505,7 @@ globalThis.__rt._bv_enable = (() => {
         }
         if (bv.signed !== signed) {
           return {
-            $b: bv.dag !== undefined
+            $b: globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
               ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
               : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps),
             $o: p.$o,
@@ -4680,12 +4698,12 @@ globalThis.__rt._bv_enable = (() => {
       }
       if (lu.buf !== ru.buf || lu.key !== ru.key) {
         if (a.$f !== undefined && !lu.inBytes && a.$w === undefined && a.$b !== null && typeof a.$b === "object" &&
-            ru.key === undefined && !ru.inBytes && ru.off === 0 && globalThis.__rt._boxed.has(ru.buf) &&
+            ru.key === undefined && !ru.inBytes && ru.off === 0 && _has_boxed && globalThis.__rt._boxed.has(ru.buf) &&
             Object.prototype.hasOwnProperty.call(a.$b, a.$o) && a.$b[a.$o] === ru.buf[0]) {
           return true;
         }
         if (b.$f !== undefined && !ru.inBytes && b.$w === undefined && b.$b !== null && typeof b.$b === "object" &&
-            lu.key === undefined && !lu.inBytes && lu.off === 0 && globalThis.__rt._boxed.has(lu.buf) &&
+            lu.key === undefined && !lu.inBytes && lu.off === 0 && _has_boxed && globalThis.__rt._boxed.has(lu.buf) &&
             Object.prototype.hasOwnProperty.call(b.$b, b.$o) && b.$b[b.$o] === lu.buf[0]) {
           return true;
         }
@@ -4857,7 +4875,7 @@ globalThis.__rt._bv_enable = (() => {
       if (bv !== undefined) {
         if (size === 1) {
           if (bv.signed !== signed) {
-            const view = bv.dag !== undefined
+            const view = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
               ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
               : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
             return p.$pv !== undefined ? { $b: view, $o: p.$o, $pv: p.$pv, $po: p.$po } : { $b: view, $o: p.$o };
@@ -4989,10 +5007,12 @@ globalThis.__rt._bv_enable = (() => {
 })();
 
 globalThis.__rt.read_byte = (p, signed) => {
-  globalThis.__rt._bv_enable;
   if (p.$s === undefined && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
-    const v = p.$b[p.$o];
-    if (v !== undefined) return v;
+    const blk = globalThis.__rt._blk_get(p.$b);
+    if (blk === undefined || blk.es === 1) {
+      const v = p.$b[p.$o];
+      if (v !== undefined) return v;
+    }
   }
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
@@ -5005,12 +5025,13 @@ globalThis.__rt.read_byte = (p, signed) => {
 };
 
 globalThis.__rt.write_byte = (p, value) => {
-  globalThis.__rt._bv_enable;
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
     const blk = globalThis.__rt._blk_get(p.$b);
-    if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
-    globalThis.__rt._set_prop(p.$b, p.$o, value);
-    return;
+    if (blk === undefined || blk.es === 1) {
+      if (blk !== undefined && blk.fresh) blk.fresh = false;
+      globalThis.__rt._set_prop(p.$b, p.$o, value);
+      return;
+    }
   }
   if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
     const hit = globalThis.__rt._resolve_fm(p, 1);
@@ -5023,21 +5044,24 @@ globalThis.__rt.write_byte = (p, value) => {
 };
 
 globalThis.__rt.read_byte_at = (buf, off, signed) => {
-  globalThis.__rt._bv_enable;
   if (buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
-    const v = buf[off];
-    if (v !== undefined) return v;
+    const blk = globalThis.__rt._blk_get(buf);
+    if (blk === undefined || blk.es === 1) {
+      const v = buf[off];
+      if (v !== undefined) return v;
+    }
   }
   return globalThis.__rt._bv_read(buf, off, undefined, !!signed);
 };
 
 globalThis.__rt.write_byte_at = (buf, off, value) => {
-  globalThis.__rt._bv_enable;
   if (buf.length !== 0 && buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
     const blk = globalThis.__rt._blk_get(buf);
-    if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
-    globalThis.__rt._set_prop(buf, off, value);
-    return;
+    if (blk === undefined || blk.es === 1) {
+      if (blk !== undefined && blk.fresh) blk.fresh = false;
+      globalThis.__rt._set_prop(buf, off, value);
+      return;
+    }
   }
   globalThis.__rt._bv_write(buf, off, undefined, value);
 };
@@ -5089,7 +5113,7 @@ globalThis.__rt.byte_sign = (p, signed) => {
     if (_has_byte_views) {
       const bv = globalThis.__rt._byte_view_of.get(p.$b);
       if (bv !== undefined && bv.signed !== signed) {
-        const view = bv.dag !== undefined
+        const view = globalThis.__rt._pod_byte_views !== null && bv.dag !== undefined
           ? globalThis.__rt._pod_byte_view(bv.buf, bv.size, bv.dag, signed, bv.key)
           : globalThis.__rt._byte_view(bv.buf, bv.size, bv.kind, signed, bv.key, bv.pr, bv.ps);
         if (p.$l !== undefined) return { $b: view, $o: p.$o, $l: p.$l };
@@ -8067,12 +8091,26 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
     for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
     return _bstr_u8_16(_bstr_u_buf, 0, 16) + _bstr_u8_16(_bstr_u_buf, 16, len - 16);
   }
+  if (_bstr_u_chunk === null) {
+    _bstr_u_chunk = new Uint8Array(4096);
+    if (_bstr_u8_to_latin1 !== null) {
+      _bstr_u_chunk_b = Buffer.from(_bstr_u_chunk.buffer, 0, 4096);
+    }
+  }
+  const chunk = _bstr_u_chunk;
+  if (len <= 4096) {
+    for (let i = 0; i < len; i++) chunk[i] = buf[off + i];
+    return _bstr_u_chunk_b !== null
+      ? _bstr_u_chunk_b.toString("latin1", 0, len)
+      : String.fromCharCode.apply(null, chunk.subarray(0, len));
+  }
   let out = "";
   for (let at = 0; at < len; at += 4096) {
-    const end = Math.min(len, at + 4096);
-    const codes = new Array(end - at);
-    for (let i = at; i < end; i++) codes[i - at] = buf[off + i] & 0xff;
-    out += String.fromCharCode.apply(null, codes);
+    const n = len - at < 4096 ? len - at : 4096;
+    for (let i = 0; i < n; i++) chunk[i] = buf[off + at + i];
+    out += _bstr_u_chunk_b !== null
+      ? _bstr_u_chunk_b.toString("latin1", 0, n)
+      : String.fromCharCode.apply(null, chunk.subarray(0, n));
   }
   return out;
 };
@@ -8097,6 +8135,8 @@ function _bstr_u8_16(b, o, n) {
   }
 }
 const _bstr_u_buf = new Uint8Array(32);
+let _bstr_u_chunk = null;
+let _bstr_u_chunk_b = null;
 const _bstr_u8_to_latin1 =
   typeof Buffer === "function" && typeof Buffer.from === "function"
     ? (buf, off, len) => Buffer.from(buf.buffer, buf.byteOffset + off, len).toString("latin1")
@@ -8509,6 +8549,9 @@ globalThis.__rt.bstr_bytes = (s) => {
   }
   if (globalThis.__rt._str_memo_tag !== null) bytes[globalThis.__rt._str_memo_tag] = true;
   record = { $b: bytes, $o: 0, $l: n };
+  (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+  _bsrc_k = bytes;
+  _bsrc_v = s;
   _bstr_memo_put(memo.map, s, record, n);
   _bshort_set(s, record);
   if (globalThis.__rt._bsub_prop === null) {
@@ -12030,6 +12073,21 @@ globalThis.__rt.nstr_into_vec = (s) => {
   }
   const buf = new Uint8Array(cap);
   for (let i = 0; i < len; i++) buf[i] = str.charCodeAt(i);
+  if (globalThis.__rt._blocks !== null) {
+    globalThis.__rt._blocks.set(buf, {
+      bytes: cap,
+      es: 1,
+      fresh: false,
+      zeroed: false,
+      sk: "u8",
+      ind1: false,
+      cl: undefined,
+      typed: undefined,
+      raw: undefined,
+      split: undefined,
+      hdr: undefined,
+    });
+  }
   return {
     buf: {
       inner: { ptr: { $b: buf, $o: 0 }, cap: cap, alloc: undefined },
@@ -13032,4 +13090,91 @@ globalThis.__rt.fmaf64 = (a, b, c) => {
     return (res * pow2(eab + 1022)) * 2.2250738585072014e-308;
   }
   return (rto(hi, lo) * pow2(eab + 1022)) * 2.2250738585072014e-308;
+};
+
+// ---------------------------------------------------------------------------
+// Compact constant-table decoders.
+//
+// Pure, self-contained decoders used to compact immutable constant arrays
+// (`[u8; N]`, `[[u8; k]; N]`, `[u64; N]`, and `[(lo, hi); N]` range tables).
+// ---------------------------------------------------------------------------
+
+// Decodes an even-length hex string into a Uint8Array (`[u8; N]`).
+globalThis.__rt.hex_u8 = (s) => {
+  const n = s.length >>> 1;
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = s.charCodeAt(i * 2);
+    const b = s.charCodeAt(i * 2 + 1);
+    out[i] = (((a & 15) + (a > 57 ? 9 : 0)) << 4) | ((b & 15) + (b > 57 ? 9 : 0));
+  }
+  return out;
+};
+
+// Decodes a hex string into an Array of `k`-byte Arrays (`[[u8; k]; N]`),
+// e.g. `hex_u8_tuples("14305765", 2)` -> `[[20, 48], [87, 101]]`.
+globalThis.__rt.hex_u8_tuples = (s, k) => {
+  if (k <= 0) return [];
+  const stride = k * 2;
+  const n = (s.length / stride) | 0;
+  const out = new Array(n);
+  for (let i = 0, p = 0; i < n; i++) {
+    const row = new Array(k);
+    for (let j = 0; j < k; j++, p += 2) {
+      const a = s.charCodeAt(p);
+      const b = s.charCodeAt(p + 1);
+      row[j] = (((a & 15) + (a > 57 ? 9 : 0)) << 4) | ((b & 15) + (b > 57 ? 9 : 0));
+    }
+    out[i] = row;
+  }
+  return out;
+};
+
+// Decodes concatenated 16-hex-char big-endian unsigned 64-bit chunks into an
+// Array<BigInt> (`[u64; N]`), where each 16-char slice parses as
+// `BigInt("0x" + slice)` (e.g. `"0000000000000001"` -> `1n`).
+globalThis.__rt.hex_u64 = (s) => {
+  const n = s.length >>> 4;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    out[i] = BigInt("0x" + s.slice(i * 16, i * 16 + 16));
+  }
+  return out;
+};
+
+// Decodes a 1-byte-aligned printable ASCII-varint-46 string into
+// `Array<[number, number]>` (`[[lo, hi], ...]`).
+//
+// Alphabet: the 92 printable ASCII chars in 0x21..=0x7E excluding `"` (0x22)
+// and `\` (0x5C), mapped contiguously to 0..=91:
+//   0..=45  -> terminal base-46 digit `d`
+//   46..=91 -> continuation base-46 digit `d - 46` (MSB-first / big-endian)
+// Each decoded unsigned varint `v` is zigzag-decoded to a signed integer delta
+// (`v % 2 === 1 ? -(v + 1) / 2 : v / 2`) and accumulated sequentially across
+// `(lo, hi)` pairs starting from `cur = 0`: `lo = cur += d_lo; hi = cur += d_hi`.
+globalThis.__rt.av46_pairs = (s) => {
+  const out = [];
+  const n = s.length;
+  let i = 0;
+  let cur = 0;
+  const next = () => {
+    let v = 0;
+    while (i < n) {
+      let d = s.charCodeAt(i++) - 33;
+      if (d > 1) d--;
+      if (d > 58) d--;
+      if (d < 46) {
+        v = v * 46 + d;
+        break;
+      }
+      v = v * 46 + (d - 46);
+    }
+    return v % 2 === 1 ? -(v + 1) / 2 : v / 2;
+  };
+  while (i < n) {
+    const lo = (cur += next());
+    const hi = (cur += next());
+    out.push([lo, hi]);
+  }
+  return out;
 };

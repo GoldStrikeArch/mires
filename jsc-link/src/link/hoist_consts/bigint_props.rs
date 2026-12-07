@@ -607,17 +607,24 @@ impl BigIntPropScanner<'_> {
                         self.scanner.exclude_prop_and_base(k);
                         self.visit_expr(obj);
                     }
-                    Expr::Arrow(_, body) => {
-                        let empty = BTreeMap::new();
-                        let mut inner = S {
-                            scanner: self.scanner,
-                            temp_props: &empty,
-                        };
-                        match body {
-                            ArrowBody::Expr(b) => inner.visit_expr(b),
-                            ArrowBody::Block(stmts) => inner.visit_stmts(stmts),
+                    Expr::Arrow(params, body) => match body {
+                        ArrowBody::Expr(b) => {
+                            let empty = BTreeMap::new();
+                            S {
+                                scanner: self.scanner,
+                                temp_props: &empty,
+                            }
+                            .visit_expr(b);
                         }
-                    }
+                        ArrowBody::Block(stmts) => {
+                            let inner_temps = collect_fn_unpack_temps(params, stmts);
+                            S {
+                                scanner: self.scanner,
+                                temp_props: &inner_temps,
+                            }
+                            .visit_stmts(stmts);
+                        }
+                    },
                     _ => walk_expr(self, expr),
                 }
             }
@@ -848,8 +855,12 @@ impl VisitMut for BigIntPropRewriter<'_> {
             Expr::Arrow(_, ArrowBody::Expr(b)) => {
                 self.with_temp_props(BTreeMap::new(), |this| this.visit_expr_mut(b));
             }
-            Expr::Arrow(_, ArrowBody::Block(stmts)) => {
-                self.with_temp_props(BTreeMap::new(), |this| this.visit_block_mut(stmts));
+            Expr::Arrow(params, ArrowBody::Block(stmts)) => {
+                let inner_temps = collect_fn_unpack_temps(params, stmts)
+                    .into_iter()
+                    .filter(|(_, p)| self.split_props.contains(p))
+                    .collect();
+                self.with_temp_props(inner_temps, |this| this.visit_block_mut(stmts));
             }
             _ => jsast::walk_expr_mut(self, expr),
         }

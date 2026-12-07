@@ -1,6 +1,6 @@
 //! Loop-invariant property hoisting (LICM across cold diverging calls).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use jsc_runtime::rt_helper::ShimHelper;
@@ -8,6 +8,8 @@ use mires_jsast::jsast::{
     self, ArgOrElem, ArrowBody, AssignTarget, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
 };
 use mires_jsast::ptr::PtrProp;
+
+use crate::item::JsName;
 
 use super::super::ast_util::{
     alloc_fresh_local, any_local_expr_in_stmts, collect_written_idents_expr,
@@ -66,7 +68,12 @@ impl LicmState {
         }
     }
 
-    fn record_unconditional_expr(&mut self, expr: &Expr, local_names: &HashSet<String>) {
+    fn record_unconditional_expr(
+        &mut self,
+        expr: &Expr,
+        local_names: &HashSet<String>,
+        readonly_callees: Option<&BTreeSet<JsName>>,
+    ) {
         let mut bases = HashSet::new();
         UncondPropVisitor {
             bases: &mut bases,
@@ -79,7 +86,7 @@ impl LicmState {
             }
             self.non_null.insert(b);
         }
-        if expr_has_mutating_call(expr, local_names) {
+        if expr_has_mutating_call(expr, local_names, readonly_callees) {
             self.invalidate_calls();
         }
         let mut prop_w = HashSet::new();
@@ -93,6 +100,7 @@ impl LicmState {
         &mut self,
         lhs: &AssignTarget,
         local_names: &HashSet<String>,
+        readonly_callees: Option<&BTreeSet<JsName>>,
     ) {
         let mut bases = HashSet::new();
         UncondPropVisitor {
@@ -107,7 +115,7 @@ impl LicmState {
             self.non_null.insert(b);
         }
         let check_sub = |sub: &Expr, st: &mut Self| {
-            if expr_has_mutating_call(sub, local_names) {
+            if expr_has_mutating_call(sub, local_names, readonly_callees) {
                 st.invalidate_calls();
             }
             let mut prop_w = HashSet::new();
@@ -132,6 +140,7 @@ struct HoistPropsCx<'a> {
     extra_decls: &'a mut Vec<(String, Option<Expr>)>,
     escaped_locals: &'a mut HashSet<String>,
     immutable_slices: &'a HashSet<String>,
+    readonly_callees: Option<&'a BTreeSet<JsName>>,
     fn_ident_reads: HashMap<String, usize>,
     fn_has_raw: bool,
 }
@@ -153,6 +162,23 @@ pub(in super::super) fn hoist_loop_invariant_props(
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
 ) {
+    let active_readonly = super::super::active_readonly_callees();
+    hoist_loop_invariant_props_with_readonly(
+        stmts,
+        local_names,
+        extra_decls,
+        immutable_slices,
+        active_readonly.as_deref(),
+    );
+}
+
+pub(super) fn hoist_loop_invariant_props_with_readonly(
+    stmts: &mut Vec<Stmt>,
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    immutable_slices: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) {
     if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return;
     }
@@ -168,6 +194,7 @@ pub(in super::super) fn hoist_loop_invariant_props(
         extra_decls,
         escaped_locals: &mut escaped_locals,
         immutable_slices,
+        readonly_callees,
         fn_ident_reads,
         fn_has_raw,
     };
@@ -221,9 +248,10 @@ fn record_binding_init(
     init: Option<&Expr>,
     state: &mut LicmState,
     local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
 ) {
     if let Some(rhs) = init {
-        state.record_unconditional_expr(rhs, local_names);
+        state.record_unconditional_expr(rhs, local_names, readonly_callees);
         let alias = static_prop_access(rhs).and_then(|(base, prop)| match base {
             Expr::Ident(b) => Some((b.clone(), prop.to_owned())),
             _ => None,
@@ -243,15 +271,20 @@ fn record_binding_init(
     }
 }
 
-fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSet<String>) {
+fn step_expr_licm_state(
+    expr: &Expr,
+    state: &mut LicmState,
+    local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) {
     match expr {
         Expr::Seq(items) => {
             for item in items {
-                step_expr_licm_state(item, state, local_names);
+                step_expr_licm_state(item, state, local_names, readonly_callees);
             }
         }
         Expr::Assign(lhs, rhs) => {
-            state.record_unconditional_expr(rhs, local_names);
+            state.record_unconditional_expr(rhs, local_names, readonly_callees);
             if let AssignTarget::Ident(dst) = lhs {
                 let dst_clone = dst.clone();
                 let alias = static_prop_access(rhs.as_ref()).and_then(|(base, prop)| match base {
@@ -269,7 +302,7 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSe
                     }
                 }
             } else {
-                state.record_unconditional_assign_target(lhs, local_names);
+                state.record_unconditional_assign_target(lhs, local_names, readonly_callees);
                 let mut written = HashSet::new();
                 match lhs {
                     AssignTarget::Ident(_) => unreachable!(),
@@ -295,7 +328,7 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState, local_names: &HashSe
             }
         }
         other => {
-            state.record_unconditional_expr(other, local_names);
+            state.record_unconditional_expr(other, local_names, readonly_callees);
             let mut written = HashSet::new();
             collect_written_idents_expr(other, &mut written);
             for w in written {
@@ -325,28 +358,37 @@ fn join_licm_states(a: &LicmState, b: &LicmState) -> LicmState {
     }
 }
 
-fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState, local_names: &HashSet<String>) {
+fn update_licm_state_stmts(
+    stmts: &[Stmt],
+    state: &mut LicmState,
+    local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-                step_expr_licm_state(e, state, local_names);
+                step_expr_licm_state(e, state, local_names, readonly_callees);
             }
-            Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state, local_names),
-            Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state, local_names),
+            Stmt::Let(n, init) => {
+                record_binding_init(n, init.as_ref(), state, local_names, readonly_callees);
+            }
+            Stmt::Const(n, rhs) => {
+                record_binding_init(n, Some(rhs), state, local_names, readonly_callees);
+            }
             Stmt::Lets(decls) => {
                 for (n, init) in decls {
-                    record_binding_init(n, init.as_ref(), state, local_names);
+                    record_binding_init(n, init.as_ref(), state, local_names, readonly_callees);
                 }
             }
-            Stmt::Block(b) => update_licm_state_stmts(b, state, local_names),
+            Stmt::Block(b) => update_licm_state_stmts(b, state, local_names, readonly_callees),
             Stmt::If(cond, a, b) => {
-                state.record_unconditional_expr(cond, local_names);
+                state.record_unconditional_expr(cond, local_names, readonly_callees);
                 let mut a_st = state.clone();
-                update_licm_state_stmts(a, &mut a_st, local_names);
+                update_licm_state_stmts(a, &mut a_st, local_names, readonly_callees);
                 let a_div = stmts_definitely_diverge(a);
                 if let Some(eb) = b {
                     let mut b_st = state.clone();
-                    update_licm_state_stmts(eb, &mut b_st, local_names);
+                    update_licm_state_stmts(eb, &mut b_st, local_names, readonly_callees);
                     let b_div = stmts_definitely_diverge(eb);
                     if b_div && !a_div {
                         *state = a_st;
@@ -368,8 +410,12 @@ fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState, local_names: &
                     WriteScanMode::NON_DIVERGING,
                 );
                 collect_any_prop_name_writes_stmts(std::slice::from_ref(other), &mut prop_w);
-                let has_call =
-                    stmts_have_mutating_call(std::slice::from_ref(other), local_names, false);
+                let has_call = stmts_have_mutating_call(
+                    std::slice::from_ref(other),
+                    local_names,
+                    readonly_callees,
+                    false,
+                );
                 state.invalidate_effects(written, prop_w, has_call);
             }
         }
@@ -383,7 +429,7 @@ fn hoist_props_if(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) {
-    state.record_unconditional_expr(cond, cx.local_names);
+    state.record_unconditional_expr(cond, cx.local_names, cx.readonly_callees);
     let mut a_st = state.clone();
     if stmts_have_loop(a) {
         hoist_props_in_block(a, cx, &mut a_st);
@@ -392,10 +438,15 @@ fn hoist_props_if(
             .iter()
             .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
         {
-            update_licm_state_stmts(&a[last_lp + 1..], &mut a_st, cx.local_names);
+            update_licm_state_stmts(
+                &a[last_lp + 1..],
+                &mut a_st,
+                cx.local_names,
+                cx.readonly_callees,
+            );
         }
     } else {
-        update_licm_state_stmts(a, &mut a_st, cx.local_names);
+        update_licm_state_stmts(a, &mut a_st, cx.local_names, cx.readonly_callees);
     }
     let a_div = stmts_definitely_diverge(a);
 
@@ -407,10 +458,15 @@ fn hoist_props_if(
                 .iter()
                 .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
             {
-                update_licm_state_stmts(&eb[last_lp + 1..], &mut b_st, cx.local_names);
+                update_licm_state_stmts(
+                    &eb[last_lp + 1..],
+                    &mut b_st,
+                    cx.local_names,
+                    cx.readonly_callees,
+                );
             }
         } else {
-            update_licm_state_stmts(eb, &mut b_st, cx.local_names);
+            update_licm_state_stmts(eb, &mut b_st, cx.local_names, cx.readonly_callees);
         }
         let b_div = stmts_definitely_diverge(eb);
         if b_div && !a_div {
@@ -431,7 +487,7 @@ fn hoist_props_switch(
     cx: &mut HoistPropsCx<'_>,
     state: &mut LicmState,
 ) {
-    state.record_unconditional_expr(disc, cx.local_names);
+    state.record_unconditional_expr(disc, cx.local_names, cx.readonly_callees);
     let mut written = HashSet::new();
     let mut prop_w = HashSet::new();
     let mut has_call = false;
@@ -442,7 +498,7 @@ fn hoist_props_switch(
         }
         collect_written_idents_stmts_with(c.body(), &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(c.body(), &mut prop_w);
-        has_call |= stmts_have_mutating_call(c.body(), cx.local_names, false);
+        has_call |= stmts_have_mutating_call(c.body(), cx.local_names, cx.readonly_callees, false);
     }
     state.invalidate_effects(written, prop_w, has_call);
 }
@@ -474,7 +530,8 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 let mut prop_w = HashSet::new();
                 collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
                 collect_any_prop_name_writes_stmts(b, &mut prop_w);
-                let has_call = stmts_have_mutating_call(b, cx.local_names, false);
+                let has_call =
+                    stmts_have_mutating_call(b, cx.local_names, cx.readonly_callees, false);
                 if stmts_have_loop(b) {
                     let mut b_st = state.clone();
                     hoist_props_in_block(b, cx, &mut b_st);
@@ -494,13 +551,17 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
             }
         },
         Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-            step_expr_licm_state(e, state, cx.local_names);
+            step_expr_licm_state(e, state, cx.local_names, cx.readonly_callees);
         }
-        Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state, cx.local_names),
-        Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state, cx.local_names),
+        Stmt::Let(n, init) => {
+            record_binding_init(n, init.as_ref(), state, cx.local_names, cx.readonly_callees);
+        }
+        Stmt::Const(n, rhs) => {
+            record_binding_init(n, Some(rhs), state, cx.local_names, cx.readonly_callees);
+        }
         Stmt::Lets(decls) => {
             for (n, init) in decls {
-                record_binding_init(n, init.as_ref(), state, cx.local_names);
+                record_binding_init(n, init.as_ref(), state, cx.local_names, cx.readonly_callees);
             }
         }
         _ => {}
@@ -511,6 +572,7 @@ fn analyze_loop_hoist_candidates(
     stmts: &[Stmt],
     loop_idx: usize,
     local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
     state: &LicmState,
 ) -> LoopHoistAnalysis {
     let mut assigned_in_loop = HashSet::new();
@@ -535,8 +597,8 @@ fn analyze_loop_hoist_candidates(
         lp.cond.is_some_and(expr_has_non_panic_call) || stmts_have_non_panic_call(lp.body);
     let has_mutating_call = lp
         .cond
-        .is_some_and(|c| expr_has_mutating_call(c, local_names))
-        || stmts_have_mutating_call(lp.body, local_names, true);
+        .is_some_and(|c| expr_has_mutating_call(c, local_names, readonly_callees))
+        || stmts_have_mutating_call(lp.body, local_names, readonly_callees, true);
 
     let mut loop_non_null = state.non_null.clone();
     // Any object unconditionally dereferenced on loop entry (e.g. `while (g < a.len)` or
@@ -820,7 +882,8 @@ fn hoist_loop_props(
     // unpackings (`__rt.unwindow` / `raw_array_to_ref`) BEFORE recursing so they are hoisted ONCE
     // out of the outermost invariant loop instead of inside an outer loop.
     if has_nested {
-        let mut pre_analysis = analyze_loop_hoist_candidates(stmts, i, cx.local_names, state);
+        let mut pre_analysis =
+            analyze_loop_hoist_candidates(stmts, i, cx.local_names, cx.readonly_callees, state);
         if !pre_analysis.has_mutating_call {
             let prev_nn = pre_analysis.loop_non_null.clone();
             hoist_loop_field_props(
@@ -852,15 +915,16 @@ fn hoist_loop_props(
         let has_call = lp
             .cond
             .as_deref()
-            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names))
-            || stmts_have_mutating_call(lp.body, cx.local_names, true);
+            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names, cx.readonly_callees))
+            || stmts_have_mutating_call(lp.body, cx.local_names, cx.readonly_callees, true);
         let mut inner_st = state.clone();
         inner_st.non_null.extend(extra_inner_non_null);
         inner_st.invalidate_effects(written, prop_w, has_call);
         hoist_props_in_block(lp.body, cx, &mut inner_st);
     }
 
-    let mut analysis = analyze_loop_hoist_candidates(stmts, i, cx.local_names, state);
+    let mut analysis =
+        analyze_loop_hoist_candidates(stmts, i, cx.local_names, cx.readonly_callees, state);
     hoist_loop_field_props(
         &mut stmts[i],
         &mut analysis,
@@ -878,8 +942,8 @@ fn hoist_loop_props(
 
     let post_has_mutating_call = stmts[i + spliced].as_loop().is_some_and(|lp| {
         lp.cond
-            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names))
-            || stmts_have_mutating_call(lp.body, cx.local_names, false)
+            .is_some_and(|c| expr_has_mutating_call(c, cx.local_names, cx.readonly_callees))
+            || stmts_have_mutating_call(lp.body, cx.local_names, cx.readonly_callees, false)
     });
     state.invalidate_effects(
         analysis.assigned_in_loop,
@@ -1521,7 +1585,9 @@ fn collect_iter0_non_null_stmts(
     for s in stmts {
         match s {
             Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Let(_, Some(e)) => {
-                if !expr_has_mutating_call(e, local_names) {
+                // Pass `None` for `readonly_callees`: a read-only user call may still unwind or
+                // abort on iteration 0 before subsequent statements dereference later objects.
+                if !expr_has_mutating_call(e, local_names, None) {
                     collect_unconditional_prop_bases_expr(e, out);
                 } else {
                     collect_first_eval_prop_bases_expr(e, local_names, out);
@@ -1533,13 +1599,15 @@ fn collect_iter0_non_null_stmts(
                     return false;
                 }
             }
-            Stmt::If(cond, then_b, None) if !expr_has_mutating_call(cond, local_names) => {
+            Stmt::If(cond, then_b, None) if !expr_has_mutating_call(cond, local_names, None) => {
                 collect_unconditional_prop_bases_expr(cond, out);
                 if !stmts_definitely_diverge(then_b) {
                     return false;
                 }
             }
-            Stmt::If(cond, then_b, Some(else_b)) if !expr_has_mutating_call(cond, local_names) => {
+            Stmt::If(cond, then_b, Some(else_b))
+                if !expr_has_mutating_call(cond, local_names, None) =>
+            {
                 collect_unconditional_prop_bases_expr(cond, out);
                 if stmts_definitely_diverge(else_b) {
                     if !collect_iter0_non_null_stmts(then_b, local_names, out) {
@@ -2117,6 +2185,7 @@ fn replace_ident_in_expr(expr: &mut Expr, from: &str, to: &str) {
 
 struct MutatingCallFinder<'a> {
     local_names: &'a HashSet<String>,
+    readonly_callees: Option<&'a BTreeSet<JsName>>,
     skip_diverging: bool,
 }
 
@@ -2187,10 +2256,19 @@ impl TryVisit for MutatingCallFinder<'_> {
                                 && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
                                 && !self.local_names.contains("Array"))
                 );
+                let is_readonly_user = matches!(
+                    callee.as_ref(),
+                    Expr::Ident(name)
+                        if !self.local_names.contains(name)
+                            && self
+                                .readonly_callees
+                                .is_some_and(|ro| ro.contains(name.as_str()))
+                );
                 if !is_pure_math_callee(callee)
                     && !is_pure_char_callee(callee)
                     && !is_readonly_rt
                     && !is_pure_array_check
+                    && !is_readonly_user
                 {
                     return ControlFlow::Break(());
                 }
@@ -2207,9 +2285,14 @@ impl TryVisit for MutatingCallFinder<'_> {
     }
 }
 
-fn expr_has_mutating_call(expr: &Expr, local_names: &HashSet<String>) -> bool {
+fn expr_has_mutating_call(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
+) -> bool {
     MutatingCallFinder {
         local_names,
+        readonly_callees,
         skip_diverging: true,
     }
     .visit_expr(expr)
@@ -2219,10 +2302,12 @@ fn expr_has_mutating_call(expr: &Expr, local_names: &HashSet<String>) -> bool {
 fn stmts_have_mutating_call(
     stmts: &[Stmt],
     local_names: &HashSet<String>,
+    readonly_callees: Option<&BTreeSet<JsName>>,
     skip_diverging: bool,
 ) -> bool {
     MutatingCallFinder {
         local_names,
+        readonly_callees,
         skip_diverging,
     }
     .visit_stmts(stmts)

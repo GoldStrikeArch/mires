@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 use rcgjs_object::ident::write_js_string;
 use rcgjs_object::item::{ItemKind, JsItem, JsName, Linkage, Zombie};
@@ -1392,18 +1392,136 @@ fn starts_with_word(text: &str, word: &str) -> bool {
     }
 }
 
+/// Fixed-capacity stack buffer for formatting finite `f64` literals without heap allocation.
+struct StackBuf<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("ASCII numeric formatting")
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let src = s.as_bytes();
+        if self.len + src.len() > N {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.len..self.len + src.len()].copy_from_slice(src);
+        self.len += src.len();
+        Ok(())
+    }
+}
+
+fn decimal_i32_len(v: i32) -> i32 {
+    let mut n = v.unsigned_abs();
+    let mut len = if v < 0 { 2 } else { 1 };
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// Writes a finite, strictly positive `f64` using the shortest exact IEEE-754 round-trip
+/// JavaScript numeric literal (plain decimal vs integer-mantissa scientific notation
+/// `<digits>e<exp>`).
+fn write_positive_finite_number(out: &mut String, abs: f64) {
+    let start = out.len();
+    let mut exp_buf = StackBuf::<32>::new();
+    if write!(exp_buf, "{abs:e}").is_err() {
+        let _ = write!(out, "{abs}");
+        return;
+    }
+    let Some((mantissa, exp_str)) = exp_buf.as_str().split_once('e') else {
+        out.push_str(exp_buf.as_str());
+        return;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        out.push_str(exp_buf.as_str());
+        return;
+    };
+
+    // Strip any decimal point from the shortest-round-trip mantissa to obtain the minimal
+    // integer significand `digits` and power-of-10 scale `pow10` (`abs == digits * 10^pow10`).
+    let mut digits_buf = StackBuf::<32>::new();
+    let pow10 = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => {
+            let _ = digits_buf.write_str(int_part);
+            let _ = digits_buf.write_str(frac_part);
+            exp - frac_part.len() as i32
+        }
+        None => {
+            let _ = digits_buf.write_str(mantissa);
+            exp
+        }
+    };
+    let digits = digits_buf.as_str();
+    let k = digits.len() as i32;
+
+    // Exact byte lengths of plain decimal vs `<digits>e<pow10>`.
+    let plain_len = if pow10 >= 0 {
+        k + pow10
+    } else if -pow10 < k {
+        k + 1
+    } else {
+        2 - pow10
+    };
+    let sci_len = k + 1 + decimal_i32_len(pow10);
+
+    if pow10 != 0 && sci_len < plain_len {
+        out.push_str(digits);
+        out.push('e');
+        let _ = write!(out, "{pow10}");
+    } else if pow10 >= 0 {
+        out.push_str(digits);
+        for _ in 0..pow10 {
+            out.push('0');
+        }
+    } else if -pow10 < k {
+        let split = (k + pow10) as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else {
+        out.push_str("0.");
+        for _ in 0..(-pow10 - k) {
+            out.push('0');
+        }
+        out.push_str(digits);
+    }
+
+    debug_assert_eq!(
+        out[start..].parse::<f64>().map(f64::to_bits),
+        Ok(abs.to_bits()),
+        "formatted f64 `{}` must round-trip bit-exactly to {abs:?}",
+        &out[start..]
+    );
+}
+
 /// Writes a number as a JavaScript literal.
 fn write_number(out: &mut String, n: f64) {
     if n.is_nan() {
         out.push_str("NaN");
     } else if n.is_infinite() {
         out.push_str(if n > 0.0 { "Infinity" } else { "-Infinity" });
-    } else if n == 0.0 && n.is_sign_negative() {
-        out.push_str("-0");
+    } else if n == 0.0 {
+        out.push_str(if n.is_sign_negative() { "-0" } else { "0" });
     } else {
-        // The `Display` impl for `f64` is the shortest form that round trips, and it never
-        // uses exponent notation, so it is always a valid JavaScript literal.
-        let _ = write!(out, "{n}");
+        if n.is_sign_negative() {
+            out.push('-');
+        }
+        write_positive_finite_number(out, n.abs());
     }
 }
 
@@ -1411,6 +1529,83 @@ fn write_number(out: &mut String, n: f64) {
 mod str_repr_tests {
     use super::*;
     use crate::jsast;
+
+    #[test]
+    fn write_number_uses_shortest_exact_scientific_notation() {
+        let fmt_num = |n: f64| {
+            let mut s = String::new();
+            write_number(&mut s, n);
+            s
+        };
+
+        assert_eq!(fmt_num(0.0), "0");
+        assert_eq!(fmt_num(-0.0), "-0");
+        assert_eq!(fmt_num(f64::NAN), "NaN");
+        assert_eq!(fmt_num(f64::INFINITY), "Infinity");
+        assert_eq!(fmt_num(f64::NEG_INFINITY), "-Infinity");
+
+        // Plain forms win or tie when scientific notation is not strictly shorter.
+        assert_eq!(fmt_num(1.0), "1");
+        assert_eq!(fmt_num(42.0), "42");
+        assert_eq!(fmt_num(100.0), "100");
+        assert_eq!(fmt_num(0.5), "0.5");
+        assert_eq!(fmt_num(0.01), "0.01");
+        assert_eq!(fmt_num(0.1 + 0.2), "0.30000000000000004");
+
+        // Strictly shorter scientific notation for trailing/leading zero runs.
+        assert_eq!(fmt_num(1_000.0), "1e3");
+        assert_eq!(fmt_num(10_000.0), "1e4");
+        assert_eq!(fmt_num(1_000_000.0), "1e6");
+        assert_eq!(fmt_num(1_230_000.0), "123e4");
+        assert_eq!(fmt_num(1e21), "1e21");
+        assert_eq!(fmt_num(1e308), "1e308");
+        assert_eq!(fmt_num(-1e100), "-1e100");
+        assert_eq!(fmt_num(0.001), "1e-3");
+        assert_eq!(fmt_num(0.0001), "1e-4");
+        assert_eq!(fmt_num(1.5e-5), "15e-6");
+        assert_eq!(fmt_num(f64::from_bits(1)), "5e-324");
+        assert_eq!(fmt_num(f64::MAX), "17976931348623157e292");
+        assert_eq!(fmt_num(f64::MIN_POSITIVE), "22250738585072014e-324");
+
+        // Exact IEEE-754 bit-for-bit round-trip across every decimal power of 10 and edge floats.
+        for exp in -324..=308 {
+            let v: f64 = format!("1e{exp}").parse().unwrap();
+            for x in [v, -v] {
+                let s = fmt_num(x);
+                assert_eq!(
+                    s.parse::<f64>().unwrap().to_bits(),
+                    x.to_bits(),
+                    "round-trip mismatch for 1e{exp}: `{s}`"
+                );
+                assert!(
+                    s.len() <= format!("{x}").len(),
+                    "expected `{s}` to be no longer than Display for 1e{exp}"
+                );
+            }
+        }
+        for bits in [
+            0u64,
+            1,
+            2,
+            0x000f_ffff_ffff_ffff,
+            0x0010_0000_0000_0000,
+            0x3fe0_0000_0000_0000,
+            0x3ff0_0000_0000_0001,
+            0x433f_ffff_ffff_ffff,
+            0x7fef_ffff_ffff_ffff,
+        ] {
+            for sign in [0u64, 1u64 << 63] {
+                let x = f64::from_bits(bits | sign);
+                let s = fmt_num(x);
+                assert_eq!(
+                    s.parse::<f64>().unwrap().to_bits(),
+                    x.to_bits(),
+                    "round-trip mismatch for bits {:#018x}: `{s}`",
+                    bits | sign
+                );
+            }
+        }
+    }
 
     #[test]
     fn explicit_str_repr_controls_latin1_escaping() {

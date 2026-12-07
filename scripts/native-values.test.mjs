@@ -776,12 +776,18 @@ test("ordinary Vec/Box allocs stay Proxy-free and minimal-shim excludes byte-vie
   }
   assert.match(plain.source, /const \$rt__bv = null;/);
 
-  // Programs that reach wide byte views pull `_bv_enable` and the lazy byte-view helpers.
-  for (const trigger of ["scale_scalar", "byte_sign", "read_byte", "write_byte"]) {
+  // Programs that create wide byte views pull `_bv_enable` and the lazy byte-view helpers,
+  // while raw byte reads/writes handle plain and retyped buffers directly without `_bv_enable`.
+  for (const trigger of ["scale_scalar", "byte_sign", "pod_byte_view", "pod_unbyte_view"]) {
     const withBv = minimalShim([], shimSource, { module: true, direct: ["alloc", trigger] });
     assert.equal(withBv.names.includes("_bv_enable"), true, `${trigger} must pull _bv_enable`);
     assert.equal(withBv.names.includes("_byte_view"), true, `${trigger} must pull _byte_view`);
     assert.match(withBv.source, /let \$rt__bv = null;/);
+  }
+  for (const reader of ["read_byte", "write_byte", "read_byte_at", "write_byte_at"]) {
+    const noBv = minimalShim([], shimSource, { module: true, direct: ["alloc", reader] });
+    assert.equal(noBv.names.includes("_bv_enable"), false, `${reader} must NOT pull _bv_enable`);
+    assert.equal(noBv.names.includes("_byte_view"), false, `${reader} must NOT pull _byte_view`);
   }
 });
 

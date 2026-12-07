@@ -1235,3 +1235,235 @@ fn hoists_nested_window_slot_fields_and_aliases_across_cold_call_before_outer_lo
         "overwritten alias T must NOT hoist window op:\n{so}"
     );
 }
+
+#[test]
+fn hoists_outer_loop_window_ops_across_readonly_callee_and_blocks_mutating_or_shadowed() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use crate::item::JsName;
+    use crate::lower::js::ReadonlyCalleesGuard;
+
+    let mk_unw = |tmp: &str, ptr_expr: Expr, idx: Expr| {
+        jsast::index(
+            jsast::seq(vec![
+                jsast::assign(
+                    jsast::AssignTarget::ident(tmp),
+                    call_rt(ShimHelper::Unwindow, vec![ptr_expr]),
+                ),
+                jsast::member(jsast::id(tmp), "$b"),
+            ]),
+            jsast::binary(BinOp::Add, jsast::member(jsast::id(tmp), "$o"), idx),
+        )
+    };
+
+    let build_outer_loop_decl = |callee_name: &str, arg_expr: Expr, shadow_callee: bool| {
+        let mut params = vec!["a".to_owned(), "n".to_owned()];
+        if shadow_callee {
+            params.push(callee_name.to_owned());
+        }
+        Stmt::FunctionDecl {
+            name: "flate2_outer".to_owned(),
+            params,
+            body: vec![
+                jsast::lets(vec![
+                    ("g".to_owned(), Some(Expr::Num(0.0))),
+                    ("k".to_owned(), None),
+                    ("h".to_owned(), None),
+                    ("d".to_owned(), None),
+                    ("q".to_owned(), None),
+                    ("r".to_owned(), None),
+                    ("acc".to_owned(), Some(Expr::Num(0.0))),
+                ]),
+                // Establish `a` and `a.b` non-null before the outer loop.
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("h"),
+                    jsast::member(jsast::id("a"), "b"),
+                ),
+                jsast::assign_stmt(
+                    jsast::AssignTarget::ident("d"),
+                    jsast::member(jsast::id("h"), "dict"),
+                ),
+                // Outer loop containing a user call plus an inner loop reading `a.b.dict` and
+                // `a.b.next` through `__rt.unwindow(...)`.
+                Stmt::While(
+                    jsast::binary(BinOp::Lt, jsast::id("g"), jsast::id("n")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("acc"),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::id("acc"),
+                                jsast::call(jsast::id(callee_name), vec![jsast::id("a"), arg_expr]),
+                            ),
+                        ),
+                        jsast::assign_stmt(jsast::AssignTarget::ident("k"), Expr::Num(0.0)),
+                        Stmt::While(
+                            jsast::binary(BinOp::Lt, jsast::id("k"), Expr::Num(4.0)),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("acc"),
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::id("acc"),
+                                        mk_unw(
+                                            "q",
+                                            jsast::member(
+                                                jsast::member(jsast::id("a"), "b"),
+                                                "dict",
+                                            ),
+                                            jsast::id("k"),
+                                        ),
+                                    ),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("acc"),
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::id("acc"),
+                                        mk_unw(
+                                            "r",
+                                            jsast::member(
+                                                jsast::member(jsast::id("a"), "b"),
+                                                "next",
+                                            ),
+                                            jsast::id("k"),
+                                        ),
+                                    ),
+                                ),
+                                jsast::assign_stmt(
+                                    jsast::AssignTarget::ident("k"),
+                                    jsast::binary(BinOp::Add, jsast::id("k"), Expr::Num(1.0)),
+                                ),
+                            ],
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident("g"),
+                            jsast::binary(BinOp::Add, jsast::id("g"), Expr::Num(1.0)),
+                        ),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("acc"))),
+            ],
+        }
+    };
+
+    let readonly = Arc::new(BTreeSet::from([JsName::new("flate2$read_dict".to_owned())]));
+
+    // 1. Positive (via `ReadonlyCalleesGuard` + `hoist_loop_invariant_props`): read-only call in
+    //    outer loop unlocks hoisting `a.b`, `dict`, `next`, and `$hw_`/`$hb_`/`$ho_` BEFORE the
+    //    outer `while (g < n)`!
+    let mut ro_decl = build_outer_loop_decl("flate2$read_dict", jsast::id("g"), false);
+    {
+        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
+        run_licm(&mut ro_decl, &HashSet::new());
+    }
+    let ro_js = jsast::stmt_to_string(&ro_decl);
+    let outer_while_pos = ro_js
+        .find("while (g < n)")
+        .expect("outer while loop present");
+    let hw_pos = ro_js
+        .find("$hw_0 =")
+        .expect("expected hoisted window check $hw_0");
+    assert!(
+        hw_pos < outer_while_pos && ro_js.contains("$hw_1 =") && ro_js.contains("$hb_0 ="),
+        "expected outer-loop window hoisting before `while (g < n)` across read-only call:\n{ro_js}"
+    );
+
+    // 2. Adversarial: mutating / unknown callee MUST NOT hoist out of the outer loop.
+    let mut mut_decl = build_outer_loop_decl("flate2$write_dict", jsast::id("g"), false);
+    {
+        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
+        run_licm(&mut mut_decl, &HashSet::new());
+    }
+    let mut_js = jsast::stmt_to_string(&mut_decl);
+    let mut_outer_pos = mut_js
+        .find("while (g < n)")
+        .expect("outer while loop present");
+    let before_outer = &mut_js[..mut_outer_pos];
+    assert!(
+        !before_outer.contains("$hw_0 =") && !before_outer.contains("$hw_1 ="),
+        "mutating/unknown callee MUST NOT hoist window ops before outer loop:\n{mut_js}"
+    );
+
+    // 3. Adversarial: read-only callee with a mutating argument expression MUST NOT hoist out of
+    //    the outer loop.
+    let mut mut_arg_decl = build_outer_loop_decl(
+        "flate2$read_dict",
+        jsast::call(jsast::id("side_effect"), vec![jsast::id("g")]),
+        false,
+    );
+    {
+        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
+        run_licm(&mut mut_arg_decl, &HashSet::new());
+    }
+    let mut_arg_js = jsast::stmt_to_string(&mut_arg_decl);
+    let mut_arg_outer_pos = mut_arg_js
+        .find("while (g < n)")
+        .expect("outer while loop present");
+    assert!(
+        !&mut_arg_js[..mut_arg_outer_pos].contains("$hw_0 =")
+            && !&mut_arg_js[..mut_arg_outer_pos].contains("$hw_1 ="),
+        "mutating argument to read-only callee MUST block outer-loop hoisting:\n{mut_arg_js}"
+    );
+
+    // 4. Adversarial: local parameter shadowing the read-only global callee name MUST NOT hoist.
+    let mut shadow_decl = build_outer_loop_decl("flate2$read_dict", jsast::id("g"), true);
+    {
+        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
+        run_licm(&mut shadow_decl, &HashSet::new());
+    }
+    let shadow_js = jsast::stmt_to_string(&shadow_decl);
+    let shadow_outer_pos = shadow_js
+        .find("while (g < n)")
+        .expect("outer while loop present");
+    assert!(
+        !&shadow_js[..shadow_outer_pos].contains("$hw_0 =")
+            && !&shadow_js[..shadow_outer_pos].contains("$hw_1 ="),
+        "shadowed local callee name MUST NOT be treated as global read-only callee:\n{shadow_js}"
+    );
+
+    // 5. Adversarial: read-only callee (which may panic/unwind!) appearing BEFORE `y.f` on
+    //    iteration 0 MUST NOT mark `y` as unconditionally `loop_non_null` before the loop.
+    let mut iter0_decl = Stmt::FunctionDecl {
+        name: "iter0_ro_panic".to_owned(),
+        params: vec!["x".to_owned(), "y".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), Some(Expr::Num(0.0))),
+                ("s".to_owned(), Some(Expr::Num(0.0))),
+            ]),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), Expr::Num(4.0)),
+                vec![
+                    Stmt::ExprStmt(jsast::call(
+                        jsast::id("flate2$read_dict"),
+                        vec![jsast::id("x")],
+                    )),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("s"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::member(jsast::id("y"), "f"),
+                            jsast::member(jsast::id("y"), "f"),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("i"),
+                        jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("s"))),
+        ],
+    };
+    {
+        let _guard = ReadonlyCalleesGuard::enter(Some(Arc::clone(&readonly)));
+        run_licm(&mut iter0_decl, &HashSet::new());
+    }
+    let iter0_js = jsast::stmt_to_string(&iter0_decl);
+    assert!(
+        !iter0_js.contains("$hp_0 = y.f"),
+        "potentially-panicking read-only call before y.f MUST NOT hoist unchecked y.f before loop:\n{iter0_js}"
+    );
+}

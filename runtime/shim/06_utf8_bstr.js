@@ -1,0 +1,1822 @@
+// The `str` hybrid. A `&str` is a JavaScript string, and its byte view is
+// produced on demand by the helpers below. The wrappers construct their native
+// codec on first use, so importing a package never needs browser codecs.
+globalThis.__rt._encoder = {
+  value: null,
+  encode(value) {
+    if (typeof TextEncoder === "function") {
+      return (this.value || (this.value = new TextEncoder())).encode(value);
+    }
+    const buf = new Uint8Array(3 * value.length);
+    const len = this.into(value, buf);
+    return buf.subarray(0, len);
+  },
+  // encodeInto: the bytes written into `target`, which the caller sized to hold
+  // all of them (three bytes per UTF-16 code unit is always enough). An engine
+  // whose encoder predates `encodeInto` encodes and copies.
+  into(value, target) {
+    if (typeof TextEncoder === "function") {
+      const encoder = this.value || (this.value = new TextEncoder());
+      if (typeof encoder.encodeInto === "function") return encoder.encodeInto(value, target).written;
+      const bytes = encoder.encode(value);
+      target.set(bytes);
+      return bytes.length;
+    }
+    let out = 0;
+    const n = value.length;
+    for (let i = 0; i < n; i++) {
+      const c = value.charCodeAt(i);
+      if (c < 0x80) {
+        target[out++] = c;
+      } else if (c < 0x800) {
+        target[out++] = 0xc0 | (c >> 6);
+        target[out++] = 0x80 | (c & 0x3f);
+      } else if ((c & 0xfc00) === 0xd800 && i + 1 < n && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        const cp = 0x10000 + (((c & 0x3ff) << 10) | (value.charCodeAt(++i) & 0x3ff));
+        target[out++] = 0xf0 | (cp >> 18);
+        target[out++] = 0x80 | ((cp >> 12) & 0x3f);
+        target[out++] = 0x80 | ((cp >> 6) & 0x3f);
+        target[out++] = 0x80 | (cp & 0x3f);
+      } else if ((c & 0xf800) === 0xd800) {
+        target[out++] = 0xef;
+        target[out++] = 0xbf;
+        target[out++] = 0xbd;
+      } else {
+        target[out++] = 0xe0 | (c >> 12);
+        target[out++] = 0x80 | ((c >> 6) & 0x3f);
+        target[out++] = 0x80 | (c & 0x3f);
+      }
+    }
+    return out;
+  },
+};
+globalThis.__rt._decoder = {
+  value: null,
+  decode(value) {
+    if (typeof TextDecoder === "function") {
+      return (this.value || (this.value = new TextDecoder("utf-8", { ignoreBOM: true }))).decode(value);
+    }
+    let out = "";
+    const codes = [];
+    for (let i = 0, n = value.length; i < n;) {
+      const b0 = value[i++];
+      if (b0 < 0x80) {
+        codes.push(b0);
+      } else {
+        let cp = 0xfffd;
+        const b1 = i < n ? value[i] : -1;
+        if (b0 >= 0xc2 && b0 <= 0xdf && (b1 & 0xc0) === 0x80) {
+          i++;
+          cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+        } else if (
+          b0 >= 0xe0 && b0 <= 0xef &&
+          b1 >= (b0 === 0xe0 ? 0xa0 : 0x80) && b1 <= (b0 === 0xed ? 0x9f : 0xbf)
+        ) {
+          i++;
+          const b2 = i < n ? value[i] : -1;
+          if ((b2 & 0xc0) === 0x80) {
+            i++;
+            cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+          }
+        } else if (
+          b0 >= 0xf0 && b0 <= 0xf4 &&
+          b1 >= (b0 === 0xf0 ? 0x90 : 0x80) && b1 <= (b0 === 0xf4 ? 0x8f : 0xbf)
+        ) {
+          i++;
+          const b2 = i < n ? value[i] : -1;
+          if ((b2 & 0xc0) === 0x80) {
+            i++;
+            const b3 = i < n ? value[i] : -1;
+            if ((b3 & 0xc0) === 0x80) {
+              i++;
+              cp = (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
+              codes.push(0xd800 | (cp >> 10));
+              cp = 0xdc00 | (cp & 0x3ff);
+            }
+          }
+        }
+        codes.push(cp);
+      }
+      if (codes.length >= 4096) {
+        out += String.fromCharCode.apply(null, codes);
+        codes.length = 0;
+      }
+    }
+    if (codes.length > 0) out += String.fromCharCode.apply(null, codes);
+    return out;
+  },
+};
+
+// _utf8(s): the UTF-8 bytes of a JavaScript string as a fresh plain array,
+// exactly the bytes `TextEncoder` produces -- a lone surrogate is U+FFFD.
+//
+// A short ASCII string is built straight from its code units: a call into the
+// native encoder costs more than the whole loop. Anything else is encoded
+// natively and copied element by element into an array allocated at its final
+// length, which is an order of magnitude cheaper than handing the typed array to
+// `Array.prototype.slice` or `Array.from`. Strings of up to 4096 code units are
+// encoded into one reused 12 KiB scratch buffer, so they allocate only the
+// result; a longer one allocates a transient `Uint8Array`.
+globalThis.__rt._utf8_scratch = null;
+globalThis.__rt._utf8 = (s) => {
+  const n = s.length;
+  if (n <= 48) {
+    const bytes = new Array(n);
+    let i = 0;
+    for (; i < n; i++) {
+      const c = s.charCodeAt(i);
+      if (c > 0x7f) break;
+      bytes[i] = c;
+    }
+    if (i === n) return bytes;
+  }
+  let source;
+  let len;
+  if (n <= 4096) {
+    source = globalThis.__rt._utf8_scratch ||
+      (globalThis.__rt._utf8_scratch = new Uint8Array(3 * 4096));
+    len = globalThis.__rt._encoder.into(s, source);
+  } else {
+    source = globalThis.__rt._encoder.encode(s);
+    len = source.length;
+  }
+  const bytes = new Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = source[i];
+  return bytes;
+};
+
+// The byte-view memo: string -> the `{ buf, off: 0, len }` record `str_bytes`
+// returned for it.
+//
+// A `&str` sliced out of a longer one is encoded again on every slice, because
+// `&s[a..b]` is `s.as_bytes()` plus a decode: a parser walking a document asks
+// for the document's bytes once per token. The memo makes that one encode per
+// operation instead of one per token, which is the difference between linear
+// and quadratic. Its lifetime is the operation and its size is bounded:
+//
+//   * it is emptied when the JavaScript stack unwinds -- the first insertion
+//     queues a microtask that clears it, so no entry outlives the synchronous
+//     run of Rust code (an export, a callback, one poll of a future) that made
+//     it. Without `queueMicrotask` only the bound below applies;
+//   * it holds at most `budget` (4 MiB) of encoded bytes; the insertion that
+//     would exceed it empties it first;
+//   * a string longer than `budget / 4` is held apart from that budget, and at
+//     most the two most recent such strings are, so one large document that
+//     every slice re-reads is not evicted by its own slices.
+//
+// Strings are immutable, so an entry can never be stale: a `String` that is
+// mutated derefs to a different JavaScript string. Two equal strings share one
+// record, which is as good as two everywhere but pointer identity -- and
+// CONTRACT.md documents identity across independent calls as not guaranteed.
+// The record and its buffer are never handed to an owner that mutates them:
+// the converters that build an owned `String` from a host string copy.
+globalThis.__rt._str_memo = { map: new Map(), bytes: 0, huge: [], armed: false, budget: 4194304 };
+
+globalThis.__rt._str_memo_clear = () => {
+  const memo = globalThis.__rt._str_memo;
+  memo.map.clear();
+  memo.bytes = 0;
+  memo.huge.length = 0;
+  memo.armed = false;
+  _sub_reset();
+};
+
+function _arm_str_memo() {
+  const memo = globalThis.__rt._str_memo;
+  if (!memo.armed) {
+    memo.armed = true;
+    if (typeof queueMicrotask === "function") queueMicrotask(globalThis.__rt._str_memo_clear);
+  }
+}
+
+// str_bytes(s): the UTF-8 bytes of a JavaScript string as `{ buf, off, len }`,
+// which is `str::as_bytes` and `str::as_ptr`.
+//
+// `buf` is a plain JavaScript array, not the `Uint8Array` the encoder returns,
+// because that is what every other `[u8]` in the emitted program is: a slice
+// built from a Rust array literal is a plain array, and the two have to be the
+// same kind of thing for `__rt.copy`, `__rt.overwrite` and a bare `p.buf[p.off]`
+// write to work on both.
+//
+// A repeated call within one operation returns the *same* record (see the memo
+// above), so `s.as_bytes().as_ptr() == s.as_bytes().as_ptr()` holds in the
+// shapes a program actually writes and a byte slice compared with itself takes
+// the fast path. Correctness never depends on it.
+globalThis.__rt.str_bytes = (s) => {
+  if (s !== "") {
+    if (s === _sub_k0) return _sub_v0;
+    if (s === _sub_k1) return _sub_v1;
+    if (s === _sub_k2) return _sub_v2;
+    if (s === _sub_k3) return _sub_v3;
+  }
+  const memo = globalThis.__rt._str_memo;
+  let record = memo.map.get(s);
+  if (record !== undefined) return record;
+  const bytes = globalThis.__rt._utf8(s);
+  record = { $b: bytes, $o: 0, $l: bytes.length };
+  (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+  if (bytes.length === s.length) {
+    (_ascii_src || (_ascii_src = new WeakMap())).set(bytes, s);
+  }
+  if (_sub_arm === undefined) _sub_arm = _arm_str_memo;
+  _arm_str_memo();
+  if (bytes.length > memo.budget / 4) {
+    if (memo.huge.length === 2) {
+      memo.map.delete(memo.huge.shift());
+      _sub_reset();
+    }
+    memo.huge.push(s);
+  } else {
+    if (memo.bytes + bytes.length > memo.budget) {
+      const huge = memo.huge.map((key) => memo.map.get(key));
+      memo.map.clear();
+      memo.huge.forEach((key, i) => memo.map.set(key, huge[i]));
+      memo.bytes = 0;
+      _sub_reset();
+    }
+    memo.bytes += bytes.length;
+  }
+  memo.map.set(s, record);
+  return record;
+};
+
+// str_bytes_mut(s): `str::as_bytes_mut` and `as_mut_ptr` -- the same bytes as
+// `str_bytes`, in a fresh record that is never memoized. A `&mut str` has no
+// mutable JavaScript form (a write through it is lost; CONTRACT.md), and the
+// `&mut str` a `String` derefs to is a decoded copy, so the one thing this owes
+// is containment: the write must not land in the view an equal string shares.
+globalThis.__rt.str_bytes_mut = (s) => {
+  const bytes = globalThis.__rt._utf8(s);
+  return { $b: bytes, $o: 0, $l: bytes.length };
+};
+
+globalThis.__rt._str_memo_bufs = null;
+globalThis.__rt._str_memo_tag = Symbol("rustc_codegen_js.str_memo");
+
+// detach_str_memo(p): when a `*const str` backed by a memoized `&str` byte view
+// (`str_bytes`, `bstr_bytes`, `bstr_utf8_bytes`) crosses a const->mut boundary
+// (`*const str as *mut str`, `&mut *p_const`, `NonNull::from(&str).as_mut()`),
+// detach a fresh copy so writes cannot corrupt `_str_memo` / `_bstr_memo` for
+// unrelated uses of the same string. Live heap blocks (`Box<str>`, `String`),
+// stack arrays, and already-detached buffers are never in `_str_memo_bufs` and
+// pass through unchanged.
+globalThis.__rt.detach_str_memo = (p) => {
+  if (
+    typeof p === "object" &&
+    p !== null &&
+    p.$b != null &&
+    ((globalThis.__rt._str_memo_bufs !== null && globalThis.__rt._str_memo_bufs.has(p.$b)) ||
+      p.$b[globalThis.__rt._str_memo_tag] === true)
+  ) {
+    return {
+      $b: p.$b.slice(p.$o, p.$o + p.$l),
+      $o: 0,
+      $l: p.$l,
+    };
+  }
+  return p;
+};
+
+// str_len(s): the UTF-8 byte length of a JavaScript string, which is the
+// metadata of a `&str` and `str::len`.
+//
+// Nothing is encoded: a code unit below 0x80 is one byte, below 0x800 two, a
+// surrogate pair four, and any other unit three -- including a lone surrogate,
+// which the encoder replaces with the three-byte U+FFFD. A string long enough
+// for the scan to cost more than a lookup is answered from the byte-view memo
+// when an earlier `str_bytes` already has it, which keeps a length asked once
+// per token of a long document from costing a scan each time.
+globalThis.__rt.str_len = (s) => {
+  const n = s.length;
+  if (n > 16) {
+    if (s === _sub_k0) return _sub_v0.$l;
+    if (s === _sub_k1) return _sub_v1.$l;
+    if (s === _sub_k2) return _sub_v2.$l;
+    if (s === _sub_k3) return _sub_v3.$l;
+  }
+  const map = globalThis.__rt._str_memo.map;
+  if (n > 64 && map.size !== 0) {
+    const record = map.get(s);
+    if (record !== undefined) return record.$l;
+  }
+  let len = n;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) continue;
+    if (c < 0x800) {
+      len += 1;
+    } else if ((c & 0xfc00) === 0xd800 && i + 1 < n && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      len += 2;
+      i++;
+    } else {
+      len += 2;
+    }
+  }
+  return len;
+};
+
+// bytes_str(buf, off, len): decodes the `len` UTF-8 bytes at `buf[off]` back
+// into a JavaScript string, which is `str::from_utf8_unchecked` and a raw
+// pointer whose pointee is `str`.
+//
+// The bytes are a plain array (see str_bytes), which the decoder does not take,
+// so they are copied into a `Uint8Array` first; a typed array that arrived from
+// somewhere else is viewed directly. The copy is also what reads an `i8`
+// element as its byte: a store into a `Uint8Array` wraps a negative number.
+//
+// The ASCII fast path is what a `String` built out of `alloc` actually hits:
+// every byte below 0x80 is its own code point, so the string is assembled
+// directly and neither the copy nor the decoder runs. `String.fromCharCode`
+// takes a bounded run of arguments, so the loop chunks; above the chunk size,
+// or at the first byte that is not ASCII (a negative `i8` included), the
+// decoder takes over.
+globalThis.__rt._ASCII_CHUNK = 4096;
+let _ascii_src;
+let _sub_k0 = "";
+let _sub_v0;
+let _sub_k1 = "";
+let _sub_v1;
+let _sub_k2 = "";
+let _sub_v2;
+let _sub_k3 = "";
+let _sub_v3;
+let _sub_i = 0;
+let _sub_arm;
+function _sub_reset() {
+  _sub_k0 = _sub_k1 = _sub_k2 = _sub_k3 = "";
+  _sub_v0 = _sub_v1 = _sub_v2 = _sub_v3 = undefined;
+}
+globalThis.__rt.bytes_str = (buf, off, len) => {
+  // A zero length `str` reads nothing, and the buffer it names may not exist at
+  // all: `let none: [u8; 0] = []` is a zero sized place, whose JavaScript value
+  // is `undefined`.
+  if (len === 0) return "";
+  if (_ascii_src !== undefined && typeof buf === "object" && buf !== null) {
+    const src = _ascii_src.get(buf);
+    if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
+      if (off === 0 && len === src.length) return src;
+      const sub = src.slice(off, off + len);
+      if (_sub_arm !== undefined) _sub_arm();
+      const slot = { $b: buf, $o: off, $l: len };
+      if (_sub_i === 0) {
+        _sub_k0 = sub;
+        _sub_v0 = slot;
+      } else if (_sub_i === 1) {
+        _sub_k1 = sub;
+        _sub_v1 = slot;
+      } else if (_sub_i === 2) {
+        _sub_k2 = sub;
+        _sub_v2 = slot;
+      } else {
+        _sub_k3 = sub;
+        _sub_v3 = slot;
+      }
+      _sub_i = (_sub_i + 1) & 3;
+      return sub;
+    }
+  }
+  const typed = buf instanceof Uint8Array;
+  if (len <= globalThis.__rt._ASCII_CHUNK) {
+    let i = 0;
+    while (i < len && (buf[off + i] & 0x80) === 0) i++;
+    if (i === len) {
+      return String.fromCharCode.apply(
+        null,
+        typed ? buf.subarray(off, off + len)
+          : (off === 0 && len === buf.length && Array.isArray(buf)
+            ? buf : Array.prototype.slice.call(buf, off, off + len)),
+      );
+    }
+  }
+  let bytes;
+  if (typed) {
+    bytes = buf.subarray(off, off + len);
+  } else {
+    bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) bytes[i] = buf[off + i];
+  }
+  return globalThis.__rt._decoder.decode(bytes);
+};
+
+// ---------------------------------------------------------------------------
+// Byte strings (`-Cllvm-args=js-str=bytes`, experimental)
+// ---------------------------------------------------------------------------
+//
+// Under the link-time switch `js-str=bytes` a Rust `str` is a *byte string*: a
+// JavaScript string whose code unit `i` is byte `i` of the UTF-8 text, so every
+// unit is below 256, `length` is the Rust length and a byte offset is an index
+// (js_of_ocaml holds OCaml strings the same way). A program linked that way
+// never calls the UTF-16 helpers above; it calls these. Only two of them are
+// codecs, and they run where Rust text meets the host: `bstr_in` (host text
+// becoming a Rust `str`) and `bstr_out` (Rust text reaching the host). Every
+// other conversion is a copy of code units.
+
+// _bstr_units(buf, off, len): the byte string of `len` bytes at `buf[off]`, a
+// plain array or a typed array. An `i8` element is read as its byte.
+// `String.fromCharCode` takes a bounded run of arguments, so long runs chunk.
+globalThis.__rt._bstr_units = (buf, off, len) => {
+  if (len <= 0) return "";
+  if (buf instanceof Uint8Array) {
+    if (len <= 16) return _bstr_u8_16(buf, off, len);
+    if (len <= 32) {
+      return _bstr_u8_16(buf, off, 16) + _bstr_u8_16(buf, off + 16, len - 16);
+    }
+    if (_bstr_u8_to_latin1 !== null) {
+      return _bstr_u8_to_latin1(buf, off, len);
+    }
+    let out = "";
+    for (let at = 0; at < len; at += 4096) {
+      const end = Math.min(len, at + 4096);
+      out += String.fromCharCode.apply(null, buf.subarray(off + at, off + end));
+    }
+    return out;
+  }
+  if (len === 1) return String.fromCharCode(buf[off] & 0xff);
+  if (len === 2) return String.fromCharCode(buf[off] & 0xff, buf[off + 1] & 0xff);
+  if (len === 3) {
+    return String.fromCharCode(buf[off] & 0xff, buf[off + 1] & 0xff, buf[off + 2] & 0xff);
+  }
+  if (len === 4) {
+    return String.fromCharCode(
+      buf[off] & 0xff,
+      buf[off + 1] & 0xff,
+      buf[off + 2] & 0xff,
+      buf[off + 3] & 0xff,
+    );
+  }
+  if (len <= 16) {
+    for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
+    return _bstr_u8_16(_bstr_u_buf, 0, len);
+  }
+  if (len <= 32) {
+    for (let i = 0; i < len; i++) _bstr_u_buf[i] = buf[off + i] & 0xff;
+    return _bstr_u8_16(_bstr_u_buf, 0, 16) + _bstr_u8_16(_bstr_u_buf, 16, len - 16);
+  }
+  if (_bstr_u_chunk === null) {
+    _bstr_u_chunk = new Uint8Array(4096);
+    if (_bstr_u8_to_latin1 !== null) {
+      _bstr_u_chunk_b = Buffer.from(_bstr_u_chunk.buffer, 0, 4096);
+    }
+  }
+  const chunk = _bstr_u_chunk;
+  if (len <= 4096) {
+    for (let i = 0; i < len; i++) chunk[i] = buf[off + i];
+    return _bstr_u_chunk_b !== null
+      ? _bstr_u_chunk_b.toString("latin1", 0, len)
+      : String.fromCharCode.apply(null, chunk.subarray(0, len));
+  }
+  let out = "";
+  for (let at = 0; at < len; at += 4096) {
+    const n = len - at < 4096 ? len - at : 4096;
+    for (let i = 0; i < n; i++) chunk[i] = buf[off + at + i];
+    out += _bstr_u_chunk_b !== null
+      ? _bstr_u_chunk_b.toString("latin1", 0, n)
+      : String.fromCharCode.apply(null, chunk.subarray(0, n));
+  }
+  return out;
+};
+function _bstr_u8_16(b, o, n) {
+  switch (n) {
+    case 1: return String.fromCharCode(b[o]);
+    case 2: return String.fromCharCode(b[o], b[o + 1]);
+    case 3: return String.fromCharCode(b[o], b[o + 1], b[o + 2]);
+    case 4: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]);
+    case 5: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4]);
+    case 6: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5]);
+    case 7: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6]);
+    case 8: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+    case 9: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8]);
+    case 10: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9]);
+    case 11: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10]);
+    case 12: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11]);
+    case 13: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12]);
+    case 14: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13]);
+    case 15: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14]);
+    default: return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11], b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
+  }
+}
+const _bstr_u_buf = new Uint8Array(32);
+let _bstr_u_chunk = null;
+let _bstr_u_chunk_b = null;
+const _bstr_u8_to_latin1 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (buf, off, len) => Buffer.from(buf.buffer, buf.byteOffset + off, len).toString("latin1")
+    : null;
+
+// bstr_in(s): host text as the byte string of its UTF-8 bytes -- exactly the
+// bytes `TextEncoder` writes, so a lone surrogate is U+FFFD (EF BF BD). ASCII
+// text is its own byte string and comes back as is.
+globalThis.__rt.bstr_in = (s) => {
+  if (globalThis.__rt._bstr_is_ascii(s)) return s;
+  if (s.length > 32 && _bstr_utf8_to_latin1 !== null) {
+    return _bstr_utf8_to_latin1(s);
+  }
+  const bytes = globalThis.__rt._encoder.encode(s);
+  return globalThis.__rt._bstr_units(bytes, 0, bytes.length);
+};
+const _bstr_utf8_to_latin1 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => Buffer.from(s, "utf8").toString("latin1")
+    : null;
+
+// _bstr_is_ascii(s): fast ASCII predicate. Strings <= 128 code units run a
+// branchless 4-way unrolled bitwise-OR loop over `charCodeAt` (every UTF-16
+// code unit lies in 0..=0xFFFF, so bit 31 is never set and `o < 128` iff every
+// unit is <= 0x7F), avoiding JIT->RegExp C++ transitions; longer strings use
+// `Buffer.byteLength(s, "utf8") === s.length` when `Buffer` is available
+// (exact for all UTF-16 including lone surrogates) or the engine's regexp scan.
+globalThis.__rt._bstr_is_ascii = (s) => {
+  const n = s.length;
+  if (n <= 128) {
+    let o = 0;
+    let i = 0;
+    const n4 = n & ~3;
+    for (; i < n4; i += 4) {
+      o |= s.charCodeAt(i) | s.charCodeAt(i + 1) | s.charCodeAt(i + 2) | s.charCodeAt(i + 3);
+    }
+    for (; i < n; i++) o |= s.charCodeAt(i);
+    return o < 128;
+  }
+  return _bstr_is_ascii_buf !== null ? _bstr_is_ascii_buf(s) : !_bstr_wide.test(s);
+};
+const _bstr_wide = /[^\x00-\x7f]/;
+const _bstr_is_ascii_buf =
+  typeof Buffer === "function" && typeof Buffer.byteLength === "function"
+    ? (s) => Buffer.byteLength(s, "utf8") === s.length
+    : null;
+
+globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
+  if (len <= 128) {
+    let o = 0;
+    let i = off;
+    const end = off + len;
+    const end4 = off + (len & ~3);
+    for (; i < end4; i += 4) {
+      o |= s.charCodeAt(i) | s.charCodeAt(i + 1) | s.charCodeAt(i + 2) | s.charCodeAt(i + 3);
+    }
+    for (; i < end; i++) o |= s.charCodeAt(i);
+    return o < 128;
+  }
+  const sub = off === 0 && len === s.length ? s : s.slice(off, off + len);
+  return _bstr_is_ascii_buf !== null ? _bstr_is_ascii_buf(sub) : !_bstr_wide.test(sub);
+};
+
+globalThis.__rt.bstr_cmp_range = (a, ao, b, bo, n) => {
+  for (let i = 0; i < n; i++) {
+    const d = a.charCodeAt(ao + i) - b.charCodeAt(bo + i);
+    if (d !== 0) return d;
+  }
+  return 0;
+};
+
+globalThis.__rt.bstr_eq_arr = (s, so, arr, n) => {
+  for (let i = 0; i < n; i++) {
+    if (s.charCodeAt(so + i) !== arr[i]) return false;
+  }
+  return true;
+};
+
+globalThis.__rt.bstr_cmp_ptr = (s, so, p, n) => {
+  if (n === 0) return 0;
+  if (typeof p === "object" && p !== null && p.$s === undefined) {
+    const pb = p.$b, po = p.$o;
+    if (typeof po === "number" && typeof pb === "object" && pb !== null
+        && po >= 0 && po + n <= pb.length
+        && (!_has_views || pb[globalThis.__rt._view_sym] === undefined)) {
+      if (pb instanceof Uint8Array) {
+        const blk = globalThis.__rt._blk_get(pb);
+        if (blk === undefined
+            ? ((!_has_freed_ta || pb[globalThis.__rt._freed] !== true) && (!_has_retyped || pb[globalThis.__rt._retyped] !== true))
+            : (blk.es === 1 && (blk.typed === undefined || blk.typed === pb))) {
+          for (let i = 0; i < n; i++) {
+            const d = s.charCodeAt(so + i) - pb[po + i];
+            if (d !== 0) return d;
+          }
+          return 0;
+        }
+      } else if (Array.isArray(pb)) {
+        const blk = globalThis.__rt._blk_get(pb);
+        if (blk === undefined || (blk.es === 1 && blk.typed === undefined)) {
+          for (let i = 0; i < n; i++) {
+            const d = s.charCodeAt(so + i) - pb[po + i];
+            if (d !== 0) return d;
+          }
+          return 0;
+        }
+      }
+    }
+  }
+  const bv = globalThis.__rt.bstr_bytes(s);
+  return globalThis.__rt.compare_bytes({ $b: bv.$b, $o: bv.$o + so }, p, n);
+};
+
+globalThis.__rt.ptr_cmp_bstr = (p, s, so, n) => {
+  const r = globalThis.__rt.bstr_cmp_ptr(s, so, p, n);
+  return r === 0 ? 0 : -r;
+};
+
+globalThis.__rt.bstr_copy_to = (s, so, dst, n) => {
+  if (n === 0) return;
+  if (typeof dst === "object" && dst !== null && dst.$s === undefined) {
+    const db = dst.$b, doff = dst.$o;
+    if (typeof doff === "number" && typeof db === "object" && db !== null
+        && doff >= 0 && doff + n <= db.length
+        && (!_has_views || db[globalThis.__rt._view_sym] === undefined)) {
+      if (db instanceof Uint8Array) {
+        const blk = globalThis.__rt._blk_get(db);
+        if (blk === undefined
+            ? ((!_has_freed_ta || db[globalThis.__rt._freed] !== true) && (!_has_retyped || db[globalThis.__rt._retyped] !== true))
+            : (blk.es === 1 && (blk.typed === undefined || blk.typed === db))) {
+          if (blk !== undefined && blk.fresh) blk.fresh = false;
+          for (let i = 0; i < n; i++) db[doff + i] = s.charCodeAt(so + i);
+          return;
+        }
+      } else if (Array.isArray(db) && !(_has_boxed && db.length === 1 && globalThis.__rt._boxed.has(db))) {
+        const blk = globalThis.__rt._blk_get(db);
+        if (blk === undefined || (blk.es === 1 && blk.typed === undefined)) {
+          if (blk !== undefined && blk.fresh) blk.fresh = false;
+          for (let i = 0; i < n; i++) db[doff + i] = s.charCodeAt(so + i);
+          return;
+        }
+      }
+    }
+  }
+  const bv = globalThis.__rt.bstr_bytes(s);
+  globalThis.__rt.copy_nonoverlapping(dst, { $b: bv.$b, $o: bv.$o + so }, n);
+};
+
+// bytes_is_ascii(s): `<[u8]>::is_ascii` on a `{ buf, off, len }` byte slice, one byte at a time
+// (`js-str=bytes`), where `core` reads a JavaScript array a word at a time through scalar views.
+// A byte is tested the way `core`'s own byte loop tests it, `b < 128`.
+globalThis.__rt.bytes_is_ascii = (s) => {
+  const buf = s.$b;
+  for (let i = s.$o, end = s.$o + s.$l; i < end; i++) if (!(buf[i] < 128)) return false;
+  return true;
+};
+
+// bstr_out(s): a byte string as the host text it encodes. A byte string is
+// always well-formed UTF-8 (Rust's invariant), so ASCII text comes back as is;
+// non-ASCII strings <= 48 bytes decode in pure JS (zero Uint8Array /
+// TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
+// strings allocate a fresh Uint8Array.
+globalThis.__rt.bstr_out = (s) => {
+  if (globalThis.__rt._bstr_is_ascii(s)) return s;
+  const n = s.length;
+  if (n <= 48) {
+    let out = "";
+    let i = 0;
+    while (i < n) {
+      const start = i;
+      while (i < n && s.charCodeAt(i) < 0x80) i++;
+      if (i > start) out += s.slice(start, i);
+      if (i >= n) break;
+      const b0 = s.charCodeAt(i);
+      if (b0 < 0xe0) {
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (s.charCodeAt(i + 1) & 0x3f));
+        i += 2;
+      } else if (b0 < 0xf0) {
+        out += String.fromCharCode(
+          ((b0 & 0x0f) << 12) | ((s.charCodeAt(i + 1) & 0x3f) << 6) | (s.charCodeAt(i + 2) & 0x3f),
+        );
+        i += 3;
+      } else {
+        const cp =
+          (((b0 & 0x07) << 18) |
+            ((s.charCodeAt(i + 1) & 0x3f) << 12) |
+            ((s.charCodeAt(i + 2) & 0x3f) << 6) |
+            (s.charCodeAt(i + 3) & 0x3f)) -
+          0x10000;
+        out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        i += 4;
+      }
+    }
+    return out;
+  }
+  if (_bstr_latin1_to_utf8 !== null) {
+    return _bstr_latin1_to_utf8(s);
+  }
+  const bytes =
+    n <= 1024
+      ? (_bstr_out_buf || (_bstr_out_buf = new Uint8Array(1024))).subarray(0, n)
+      : new Uint8Array(n);
+  for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
+  return globalThis.__rt._decoder.decode(bytes);
+};
+const _bstr_latin1_to_utf8 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => Buffer.from(s, "latin1").toString("utf8")
+    : null;
+let _bstr_out_buf;
+
+// bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
+globalThis.__rt.bstr_char = (c) => {
+  if (c < 0x80) return String.fromCharCode(c);
+  if (c < 0x800) return String.fromCharCode(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+  if (c < 0x10000) {
+    return String.fromCharCode(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+  }
+  return String.fromCharCode(
+    0xf0 | (c >> 18),
+    0x80 | ((c >> 12) & 0x3f),
+    0x80 | ((c >> 6) & 0x3f),
+    0x80 | (c & 0x3f),
+  );
+};
+
+// The byte-view memo of `bstr_bytes`: the same contract and bounds as the
+// UTF-16 memo above (`_str_memo`), over byte strings. A view's buffer is the
+// string's code units, so `_bstr_src` maps every memoized buffer back to its
+// string and `bstr_of` over any range of it is a `slice`; the four-entry
+// `_bsub_*` cache maps such a slice back to its view, so asking for the bytes of
+// a slice just made copies nothing.
+globalThis.__rt._bstr_memo = { map: new Map(), utf8: new Map(), bytes: 0, huge: [], armed: false, budget: 4194304 };
+let _bstr_src;
+let _bsrc_k;
+let _bsrc_v;
+let _bsrc_miss;
+let _bsub_arm;
+let _bsub_clear;
+function _arm_bstr_memo() {
+  const memo = globalThis.__rt._bstr_memo;
+  if (!memo.armed) {
+    memo.armed = true;
+    if (typeof queueMicrotask === "function") queueMicrotask(globalThis.__rt._bstr_memo_clear);
+  }
+}
+function _bstr_memo_put(map, key, record, n) {
+  const memo = globalThis.__rt._bstr_memo;
+  if (!memo.armed) {
+    if (_bsub_arm === undefined) _bsub_arm = _arm_bstr_memo;
+    _arm_bstr_memo();
+  }
+  if (n > memo.budget / 4) {
+    if (memo.huge.length === 2) {
+      const evicted = memo.huge.shift();
+      evicted.map.delete(evicted.key);
+      if (_bsub_clear !== undefined) _bsub_clear();
+    }
+    memo.huge.push({ map, key });
+  } else {
+    if (memo.bytes + n > memo.budget) {
+      const kept = memo.huge.map((e) => ({ map: e.map, key: e.key, val: e.map.get(e.key) }));
+      memo.map.clear();
+      memo.utf8.clear();
+      for (let i = 0; i < kept.length; i++) kept[i].map.set(kept[i].key, kept[i].val);
+      memo.bytes = 0;
+      if (_bsub_clear !== undefined) _bsub_clear();
+    }
+    memo.bytes += n;
+  }
+  map.set(key, record);
+}
+
+globalThis.__rt._bstr_memo_clear = () => {
+  const memo = globalThis.__rt._bstr_memo;
+  memo.map.clear();
+  memo.utf8.clear();
+  memo.bytes = 0;
+  memo.huge.length = 0;
+  memo.armed = false;
+  _bsrc_k = _bsrc_v = _bsrc_miss = undefined;
+  if (_bsub_clear !== undefined) _bsub_clear();
+};
+
+// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
+// 4-slot child ring) and 8-entry short subslice/short-string ring caches outside
+// `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
+globalThis.__rt._bstr_sub_reset = () => {
+  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
+  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = undefined;
+  _bsub_i = 0;
+  _bshort_k0 = _bshort_k1 = _bshort_k2 = _bshort_k3 = "";
+  _bshort_k4 = _bshort_k5 = _bshort_k6 = _bshort_k7 = "";
+  _bshort_v0 = _bshort_v1 = _bshort_v2 = _bshort_v3 = undefined;
+  _bshort_v4 = _bshort_v5 = _bshort_v6 = _bshort_v7 = undefined;
+  _bshort_i = 0;
+  if (globalThis.__rt._bstr_memo.map.size === 0) globalThis.__rt._bsub_prop = null;
+};
+let _bsub_k0 = "";
+let _bsub_v0;
+let _bsub_k1 = "";
+let _bsub_v1;
+let _bsub_k2 = "";
+let _bsub_v2;
+let _bsub_k3 = "";
+let _bsub_v3;
+let _bsub_k4 = "";
+let _bsub_v4;
+let _bsub_i = 0;
+let _bshort_k0 = "";
+let _bshort_v0;
+let _bshort_k1 = "";
+let _bshort_v1;
+let _bshort_k2 = "";
+let _bshort_v2;
+let _bshort_k3 = "";
+let _bshort_v3;
+let _bshort_k4 = "";
+let _bshort_v4;
+let _bshort_k5 = "";
+let _bshort_v5;
+let _bshort_k6 = "";
+let _bshort_v6;
+let _bshort_k7 = "";
+let _bshort_v7;
+let _bshort_i = 0;
+function _bshort_set(k, v) {
+  if (_bshort_i === 0) { _bshort_k0 = k; _bshort_v0 = v; }
+  else if (_bshort_i === 1) { _bshort_k1 = k; _bshort_v1 = v; }
+  else if (_bshort_i === 2) { _bshort_k2 = k; _bshort_v2 = v; }
+  else if (_bshort_i === 3) { _bshort_k3 = k; _bshort_v3 = v; }
+  else if (_bshort_i === 4) { _bshort_k4 = k; _bshort_v4 = v; }
+  else if (_bshort_i === 5) { _bshort_k5 = k; _bshort_v5 = v; }
+  else if (_bshort_i === 6) { _bshort_k6 = k; _bshort_v6 = v; }
+  else { _bshort_k7 = k; _bshort_v7 = v; }
+  _bshort_i = (_bshort_i + 1) & 7;
+}
+function _bshort_put(k, v) {
+  if (k === _bshort_k0) { _bshort_v0 = v; return; }
+  if (k === _bshort_k1) { _bshort_v1 = v; return; }
+  if (k === _bshort_k2) { _bshort_v2 = v; return; }
+  if (k === _bshort_k3) { _bshort_v3 = v; return; }
+  if (k === _bshort_k4) { _bshort_v4 = v; return; }
+  if (k === _bshort_k5) { _bshort_v5 = v; return; }
+  if (k === _bshort_k6) { _bshort_v6 = v; return; }
+  if (k === _bshort_k7) { _bshort_v7 = v; return; }
+  _bshort_set(k, v);
+}
+function _bsub_set(k, v, child) {
+  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length === _bsub_k0.length)) {
+    if (_bsub_k0 !== "") {
+      _bsub_k4 = _bsub_k3; _bsub_v4 = _bsub_v3;
+      _bsub_k3 = _bsub_k2; _bsub_v3 = _bsub_v2;
+      _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
+      _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
+    }
+    _bsub_k0 = k; _bsub_v0 = v;
+    return;
+  }
+  if (_bsub_i === 0) { _bsub_k1 = k; _bsub_v1 = v; }
+  else if (_bsub_i === 1) { _bsub_k2 = k; _bsub_v2 = v; }
+  else if (_bsub_i === 2) { _bsub_k3 = k; _bsub_v3 = v; }
+  else { _bsub_k4 = k; _bsub_v4 = v; }
+  _bsub_i = (_bsub_i + 1) & 3;
+}
+function _bsub_put(k, v, child) {
+  if (k === _bsub_k0) { _bsub_v0 = v; return; }
+  if (k === _bsub_k1) { _bsub_v1 = v; return; }
+  if (k === _bsub_k2) { _bsub_v2 = v; return; }
+  if (k === _bsub_k3) { _bsub_v3 = v; return; }
+  if (k === _bsub_k4) { _bsub_v4 = v; return; }
+  _bsub_set(k, v, child);
+}
+
+// bstr_bytes(s): `str::as_bytes` of a byte string, `{ buf, off, len }` over a
+// `Uint8Array` of its code units, memoized for the operation like `str_bytes`.
+//
+// Empty strings share `_bstr_empty`; short strings (`1..=64` bytes) hit the
+// dedicated 8-entry `_bshort_*` ring (populated by `bstr_bytes`, `bstr_of`, and
+// `_bstr_sub_propagate`) without evicting longer parent slices in `_bsub_*`.
+globalThis.__rt.bstr_bytes = (s) => {
+  const n = s.length;
+  if (n === 0) return _bstr_empty;
+  if (n > 64) return _bstr_bytes_long(s, n);
+  if (_bshort_k0 !== "") {
+    if (s === _bshort_k0) return _bshort_v0;
+    if (s === _bshort_k1) return _bshort_v1;
+    if (s === _bshort_k2) return _bshort_v2;
+    if (s === _bshort_k3) return _bshort_v3;
+    if (s === _bshort_k4) return _bshort_v4;
+    if (s === _bshort_k5) return _bshort_v5;
+    if (s === _bshort_k6) return _bshort_v6;
+    if (s === _bshort_k7) return _bshort_v7;
+  }
+  const memo = globalThis.__rt._bstr_memo;
+  let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
+  if (record !== undefined) {
+    _bshort_set(s, record);
+    if (globalThis.__rt._bsub_prop === null) {
+      _bsub_clear = globalThis.__rt._bstr_sub_reset;
+      globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+    }
+    return record;
+  }
+  let bytes;
+  if (n >= 48 && _bstr_buf_from !== null) {
+    bytes = _bstr_buf_from(s);
+  } else {
+    bytes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
+  }
+  if (globalThis.__rt._str_memo_tag !== null) bytes[globalThis.__rt._str_memo_tag] = true;
+  record = { $b: bytes, $o: 0, $l: n };
+  (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+  _bsrc_k = bytes;
+  _bsrc_v = s;
+  _bstr_memo_put(memo.map, s, record, n);
+  _bshort_set(s, record);
+  if (globalThis.__rt._bsub_prop === null) {
+    _bsub_clear = globalThis.__rt._bstr_sub_reset;
+    globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+  }
+  return record;
+};
+function _bstr_bytes_long(s, n) {
+  if (_bsub_k0 !== "") {
+    if (s === _bsub_k0) return _bsub_v0;
+    if (s === _bsub_k1) return _bsub_v1;
+    if (s === _bsub_k2) return _bsub_v2;
+    if (s === _bsub_k3) return _bsub_v3;
+    if (s === _bsub_k4) return _bsub_v4;
+  }
+  const memo = globalThis.__rt._bstr_memo;
+  let record = memo.map.size !== 0 ? memo.map.get(s) : undefined;
+  if (record !== undefined) {
+    _bsub_set(s, record, true);
+    if (globalThis.__rt._bsub_prop === null) {
+      _bsub_clear = globalThis.__rt._bstr_sub_reset;
+      globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+    }
+    return record;
+  }
+  let bytes;
+  if (_bstr_buf_from !== null) {
+    bytes = _bstr_buf_from(s);
+  } else {
+    bytes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
+  }
+  record = { $b: bytes, $o: 0, $l: n };
+  if (globalThis.__rt._str_memo_tag !== null) {
+    (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+  }
+  (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+  _bsrc_k = bytes;
+  _bsrc_v = s;
+  _bstr_memo_put(memo.map, s, record, n);
+  _bsub_set(s, record, false);
+  if (globalThis.__rt._bsub_prop === null) {
+    _bsub_clear = globalThis.__rt._bstr_sub_reset;
+    globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+  }
+  return record;
+}
+const _bstr_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
+const _bstr_buf_from =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => {
+        const b = Buffer.from(s, "latin1");
+        return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      }
+    : null;
+
+function _bstr_sub_propagate(s, start, sub) {
+  let parent;
+  if (s.length <= 64) {
+    if (_bshort_k0 === "") return;
+    if (s === _bshort_k0) parent = _bshort_v0;
+    else if (s === _bshort_k1) parent = _bshort_v1;
+    else if (s === _bshort_k2) parent = _bshort_v2;
+    else if (s === _bshort_k3) parent = _bshort_v3;
+    else if (s === _bshort_k4) parent = _bshort_v4;
+    else if (s === _bshort_k5) parent = _bshort_v5;
+    else if (s === _bshort_k6) parent = _bshort_v6;
+    else if (s === _bshort_k7) parent = _bshort_v7;
+    else return;
+  } else {
+    if (_bsub_k0 !== "") {
+      if (s === _bsub_k0) parent = _bsub_v0;
+      else if (s === _bsub_k1) parent = _bsub_v1;
+      else if (s === _bsub_k2) parent = _bsub_v2;
+      else if (s === _bsub_k3) parent = _bsub_v3;
+      else if (s === _bsub_k4) parent = _bsub_v4;
+    }
+    if (parent === undefined) {
+      const map = globalThis.__rt._bstr_memo.map;
+      if (map.size === 0) return;
+      parent = map.get(s);
+    }
+  }
+  if (parent === undefined) return;
+  if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
+  if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
+  const slot = { $b: parent.$b, $o: parent.$o + start, $l: sub.length };
+  if (sub.length <= 64) {
+    _bshort_put(sub, slot);
+  } else {
+    _bsub_put(sub, slot, true);
+  }
+}
+
+// bstr_bytes_const(s): read-only static byte-string view with bounded memoization
+// (tagged with `_str_memo_tag` so `detach_str_memo` still isolates any `*mut str` cast).
+globalThis.__rt.bstr_bytes_const = (s) => {
+  const n = s.length;
+  if (n === 0) return _bconst_empty;
+  if (s === _bconst_k) return _bconst_v;
+  let rec = _bconst_map !== null ? _bconst_map.get(s) : undefined;
+  if (rec === undefined) {
+    let bytes;
+    if (n >= 48 && typeof Buffer === "function" && typeof Buffer.from === "function") {
+      const b = Buffer.from(s, "latin1");
+      bytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    } else {
+      bytes = new Uint8Array(n);
+      for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
+    }
+    if (globalThis.__rt._str_memo_tag !== null) bytes[globalThis.__rt._str_memo_tag] = true;
+    rec = { $b: bytes, $o: 0, $l: n };
+    if (_bconst_map === null) _bconst_map = new Map();
+    if (_bconst_map.size < 512) _bconst_map.set(s, rec);
+  }
+  _bconst_k = s;
+  _bconst_v = rec;
+  return rec;
+};
+const _bconst_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
+let _bconst_map = null;
+let _bconst_k = "";
+let _bconst_v;
+
+// bstr_utf8_bytes(s): `{ buf, off, len }` of host UTF-16 string `s` encoded as
+// UTF-8 in a single pass, fusing `bstr_bytes(bstr_in(s))`. ASCII fills a plain
+// array in one charCodeAt scan; on the first non-ASCII code unit it switches to
+// `TextEncoder`. Only pure-ASCII arrays are registered in `_bstr_src`, and keys
+// live in `memo.utf8` so host strings never collide with Rust byte strings.
+globalThis.__rt.bstr_utf8_bytes = (s) => {
+  if (typeof s !== "string") {
+    throw new TypeError("expected a string for str, got " + typeof s);
+  }
+  const n = s.length;
+  if (n <= 64) {
+    const bytes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const code = s.charCodeAt(i);
+      if (code > 127) {
+        const enc = globalThis.__rt._encoder.encode(s);
+        return { $b: enc, $o: 0, $l: enc.length };
+      }
+      bytes[i] = code;
+    }
+    return { $b: bytes, $o: 0, $l: n };
+  }
+  const memo = globalThis.__rt._bstr_memo;
+  let record = memo.utf8.get(s);
+  if (record !== undefined) return record;
+  let bytes = new Uint8Array(n);
+  let ascii = true;
+  for (let i = 0; i < n; i++) {
+    const code = s.charCodeAt(i);
+    if (code > 127) {
+      ascii = false;
+      bytes = globalThis.__rt._encoder.encode(s);
+      break;
+    }
+    bytes[i] = code;
+  }
+  record = { $b: bytes, $o: 0, $l: bytes.length };
+  if (globalThis.__rt._str_memo_tag !== null) {
+    (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
+  }
+  if (ascii) {
+    (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
+    _bsrc_k = bytes;
+    _bsrc_v = s;
+  }
+  _bstr_memo_put(memo.utf8, s, record, bytes.length);
+  return record;
+};
+
+// bstr_bytes_mut(s): `as_bytes_mut`/`as_mut_ptr` -- the same bytes in a fresh,
+// unmemoized record, for the containment `str_bytes_mut` documents.
+globalThis.__rt.bstr_bytes_mut = (s) => {
+  const n = s.length;
+  const bytes = new Uint8Array(n);
+  for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
+  return { $b: bytes, $o: 0, $l: n };
+};
+
+// bstr_of(buf, off, len): `len` bytes at `buf[off]` as a byte string -- what
+// `from_utf8_unchecked` and a raw `str` pointer are. No decoding: a byte is a
+// code unit. A range of a memoized view is a slice of the string it came from.
+globalThis.__rt.bstr_of = (buf, off, len) => {
+  // A zero length `str` reads nothing; its buffer may not exist at all.
+  if (len === 0) return "";
+  if (_bstr_src !== undefined && typeof buf === "object" && buf !== null) {
+    let src;
+    if (buf === _bsrc_k) {
+      src = _bsrc_v;
+    } else if (buf !== _bsrc_miss) {
+      src = _bstr_src.get(buf);
+      if (src !== undefined) {
+        _bsrc_k = buf;
+        _bsrc_v = src;
+      } else {
+        _bsrc_miss = buf;
+      }
+    }
+    if (src !== undefined && off >= 0 && len >= 0 && off + len <= src.length) {
+      if (off === 0 && len === src.length) return src;
+      const sub = src.slice(off, off + len);
+      if (!globalThis.__rt._bstr_memo.armed && _bsub_arm !== undefined) _bsub_arm();
+      if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
+      const slot = { $b: buf, $o: off, $l: len };
+      if (len <= 64) {
+        _bshort_put(sub, slot);
+      } else {
+        _bsub_put(sub, slot, true);
+      }
+      return sub;
+    }
+  }
+  return globalThis.__rt._bstr_units(buf, off, len);
+};
+
+// bstr_boundary(text, index): whether `index` is a char boundary of the byte
+// string `text`: 0..=len, and not the index of a continuation byte.
+globalThis.__rt.bstr_boundary = (text, index) =>
+  Number.isInteger(index) && index >= 0 && index <= text.length &&
+  (index === text.length || (text.charCodeAt(index) & 0xc0) !== 0x80);
+
+// Set lazily by `bstr_bytes` so `bstr_get*` does not pull `_bstr_memo` or
+// `_bstr_sub_propagate` when a bundle never calls `bstr_bytes`.
+globalThis.__rt._bsub_prop = null;
+
+// bstr_get*, shared `str::get` / `&s[a..b]` slice-and-boundary helpers: return
+// the substring when valid, or `undefined` otherwise.
+globalThis.__rt.bstr_get = (s, start, end) => {
+  const len = s.length;
+  if (
+    start >= 0 &&
+    start <= end &&
+    end <= len &&
+    (start === len || (s.charCodeAt(start) & 0xc0) !== 0x80) &&
+    (end === len || (s.charCodeAt(end) & 0xc0) !== 0x80)
+  ) {
+    if (start === 0 && end === len) return s;
+    const sub = s.slice(start, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
+  return undefined;
+};
+
+globalThis.__rt.bstr_get_from = (s, start) => {
+  if (start === 0) return s;
+  const len = s.length;
+  if (start > 0 && start <= len && (start === len || (s.charCodeAt(start) & 0xc0) !== 0x80)) {
+    const sub = s.slice(start);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
+  return undefined;
+};
+
+globalThis.__rt.bstr_get_to = (s, end) => {
+  const len = s.length;
+  if (end === len) return s;
+  if (end >= 0 && end < len && (s.charCodeAt(end) & 0xc0) !== 0x80) {
+    const sub = s.slice(0, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, 0, sub);
+    return sub;
+  }
+  return undefined;
+};
+
+// bstr_sub*, outlined `&s[a..b]` / `&s[a..]` / `&s[..b]` helpers: preserve
+// exact char-boundary checks and delegate invalid slices either to linked
+// `core::str::slice_error_fail` (4 args with caller location) or to a fallback
+// thunk when `loc === undefined`.
+globalThis.__rt.bstr_sub = (s, start, end, fail, loc) => {
+  const len = s.length;
+  if (fail === undefined) {
+    if (start === 0 && end === len) return s;
+    const sub = s.slice(start, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
+  if (
+    start >= 0 &&
+    start <= end &&
+    end <= len &&
+    (start === len || (s.charCodeAt(start) & 0xc0) !== 0x80) &&
+    (end === len || (s.charCodeAt(end) & 0xc0) !== 0x80)
+  ) {
+    if (start === 0 && end === len) return s;
+    const sub = s.slice(start, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
+  return loc === undefined ? fail() : fail(s, start, end, loc);
+};
+
+globalThis.__rt.bstr_sub_from = (s, start, fail, loc) => {
+  if (start === 0) return s;
+  const len = s.length;
+  if (start > 0 && start <= len && (start === len || (s.charCodeAt(start) & 0xc0) !== 0x80)) {
+    const sub = s.slice(start);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
+  return loc === undefined ? fail() : fail(s, start, len, loc);
+};
+
+globalThis.__rt.bstr_sub_to = (s, end, fail, loc) => {
+  const len = s.length;
+  if (end === len) return s;
+  if (end >= 0 && end < len && (s.charCodeAt(end) & 0xc0) !== 0x80) {
+    const sub = s.slice(0, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, 0, sub);
+    return sub;
+  }
+  return loc === undefined ? fail() : fail(s, 0, end, loc);
+};
+
+// bstr_trim_start(s), bstr_trim_end(s), bstr_trim(s): exact Rust `str::trim*`
+// matching Unicode `White_Space` over a byte string.
+globalThis.__rt.bstr_trim_start = (s) => s.slice(_bstr_ws_start(s));
+function _bstr_ws_start(s) {
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    const b0 = s.charCodeAt(i);
+    if (b0 === 0x20 || (b0 >= 0x09 && b0 <= 0x0d)) {
+      i += 1;
+    } else if (b0 === 0xc2) {
+      const b1 = s.charCodeAt(i + 1);
+      if (b1 === 0x85 || b1 === 0xa0) i += 2;
+      else break;
+    } else if (b0 === 0xe1) {
+      if (s.charCodeAt(i + 1) === 0x9a && s.charCodeAt(i + 2) === 0x80) i += 3;
+      else break;
+    } else if (b0 === 0xe2) {
+      const b1 = s.charCodeAt(i + 1);
+      const b2 = s.charCodeAt(i + 2);
+      if (
+        (b1 === 0x80 && ((b2 >= 0x80 && b2 <= 0x8a) || b2 === 0xa8 || b2 === 0xa9 || b2 === 0xaf)) ||
+        (b1 === 0x81 && b2 === 0x9f)
+      ) {
+        i += 3;
+      } else {
+        break;
+      }
+    } else if (b0 === 0xe3) {
+      if (s.charCodeAt(i + 1) === 0x80 && s.charCodeAt(i + 2) === 0x80) i += 3;
+      else break;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+globalThis.__rt.bstr_trim_end = (s) => s.slice(0, _bstr_ws_end(s, 0));
+function _bstr_ws_end(s, min) {
+  let j = s.length;
+  while (j > min) {
+    const b = s.charCodeAt(j - 1);
+    if (b === 0x20 || (b >= 0x09 && b <= 0x0d)) {
+      j -= 1;
+    } else if ((b & 0xc0) === 0x80) {
+      if (j - 2 >= min && s.charCodeAt(j - 2) === 0xc2 && (b === 0x85 || b === 0xa0)) {
+        j -= 2;
+      } else if (j - 3 >= min) {
+        const b0 = s.charCodeAt(j - 3);
+        const b1 = s.charCodeAt(j - 2);
+        if (b0 === 0xe1 && b1 === 0x9a && b === 0x80) {
+          j -= 3;
+        } else if (
+          b0 === 0xe2 &&
+          ((b1 === 0x80 && ((b >= 0x80 && b <= 0x8a) || b === 0xa8 || b === 0xa9 || b === 0xaf)) ||
+            (b1 === 0x81 && b === 0x9f))
+        ) {
+          j -= 3;
+        } else if (b0 === 0xe3 && b1 === 0x80 && b === 0x80) {
+          j -= 3;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    } else {
+      break;
+    }
+  }
+  return j;
+}
+
+globalThis.__rt.bstr_trim = (s) => {
+  const start = _bstr_ws_start(s);
+  return s.slice(start, _bstr_ws_end(s, start));
+};
+
+globalThis.__rt._bstr_out_ref = new WeakMap();
+globalThis.__rt._bstr_in_ref = new WeakMap();
+globalThis.__rt._bstr_unwrap_rust = new WeakMap();
+globalThis.__rt._bstr_unwrap_js = new WeakMap();
+
+globalThis.__rt._bstr_spec_key = (() => {
+  const fnIds = new WeakMap();
+  let nextId = 1;
+  const childKey = (c) => {
+    if (c === "s" || c === "u") return c;
+    if (c === null) return "n";
+    if (c === undefined) return "_";
+    if (Array.isArray(c)) {
+      let s = "f(";
+      for (let i = 0; i < c.length; i++) {
+        const fn = c[i];
+        let id = 0;
+        if (typeof fn === "function" || (typeof fn === "object" && fn !== null)) {
+          id = fnIds.get(fn);
+          if (id === undefined) {
+            id = nextId++;
+            fnIds.set(fn, id);
+          }
+        }
+        if (i > 0) s += ",";
+        s += id;
+      }
+      return s + ")";
+    }
+    return specKey(c);
+  };
+  const mapKey = (obj) => {
+    const keys = Object.keys(obj).sort();
+    let s = "{";
+    for (let i = 0; i < keys.length; i++) {
+      if (i > 0) s += ",";
+      const k = keys[i];
+      s += JSON.stringify(k) + ":" + childKey(obj[k]);
+    }
+    return s + "}";
+  };
+  const specKey = (spec) => {
+    const k = spec.k;
+    if (k === "o") return "o" + mapKey(spec.f);
+    if (k === "e") {
+      const tags = Object.keys(spec.v).sort();
+      let s = "e{";
+      for (let i = 0; i < tags.length; i++) {
+        if (i > 0) s += ",";
+        const t = tags[i];
+        s += JSON.stringify(t) + ":" + mapKey(spec.v[t]);
+      }
+      return s + "}";
+    }
+    if (k === "a" || k === "slice" || k === "slot") return k + "(" + childKey(spec.c) + ")";
+    return k + "(" + childKey(spec.h) + "," + childKey(spec.c) + ")";
+  };
+  return specKey;
+})();
+
+globalThis.__rt.bstr_str_in = (s) => {
+  if (typeof s !== "string") {
+    throw new TypeError(`expected a string for \`str\`, got ${typeof s}`);
+  }
+  return globalThis.__rt.bstr_in(s);
+};
+
+// Fat-slice `&str` (`{ $b, $o, $l }`) host-boundary conversions (when selective
+// `&str` provenance analysis promotes `&str` to fat slices).
+globalThis.__rt.fstr_out = (s) => globalThis.__rt.bytes_str(s.$b, s.$o, s.$l);
+
+globalThis.__rt.fstr_str_in = (s) => {
+  if (typeof s !== "string") {
+    throw new TypeError(`expected a string for \`str\`, got ${typeof s}`);
+  }
+  return globalThis.__rt.str_bytes(s);
+};
+
+globalThis.__rt._bstr_has = Object.prototype.hasOwnProperty;
+
+globalThis.__rt._bstr_is_idx = (p) => {
+  if (typeof p !== "string" || p.length === 0) return false;
+  const c = p.charCodeAt(0);
+  if (c < 48 || c > 57) return false;
+  const n = p >>> 0;
+  return n < 4294967295 && String(n) === p;
+};
+
+globalThis.__rt._bstr_conv = (spec, val, out, allowUndef) => {
+  if (spec === "s" || spec === "u") {
+    if (val === undefined && (out || allowUndef || spec === "u")) return undefined;
+    return out ? globalThis.__rt.bstr_out(val) : globalThis.__rt.bstr_str_in(val);
+  }
+  if (val === undefined) return undefined;
+  return (out ? spec[0] : spec[1])(val);
+};
+
+globalThis.__rt._bstr_wrap = (value, spec, out) => {
+  if (value === null || typeof value !== "object") return value;
+  const unwrap = out ? globalThis.__rt._bstr_unwrap_js : globalThis.__rt._bstr_unwrap_rust;
+  if (unwrap.has(value)) return unwrap.get(value);
+  const cache = out ? globalThis.__rt._bstr_out_ref : globalThis.__rt._bstr_in_ref;
+  const specKey = globalThis.__rt._bstr_spec_key(spec);
+  let perObj = cache.get(value);
+  if (perObj !== undefined) {
+    const hit = perObj.get(specKey);
+    if (hit !== undefined) return hit;
+  }
+  const rev = out ? globalThis.__rt._bstr_unwrap_rust : globalThis.__rt._bstr_unwrap_js;
+  const has = globalThis.__rt._bstr_has;
+  const isIdx = globalThis.__rt._bstr_is_idx;
+  const conv = globalThis.__rt._bstr_conv;
+  const makeMembrane = (real, readVal, writeVal) => {
+    const isArr = Array.isArray(real);
+    const shadow = isArr ? [] : Object.create(Object.getPrototypeOf(real));
+    const findPropDesc = (obj, prop) => {
+      let cur = obj;
+      while (cur !== null && cur !== undefined) {
+        const d = Reflect.getOwnPropertyDescriptor(cur, prop);
+        if (d !== undefined) return { owner: cur, desc: d };
+        cur = Object.getPrototypeOf(cur);
+      }
+      return undefined;
+    };
+    const wrapAccDesc = (prop, desc) => {
+      const outDesc = { ...desc };
+      if ("get" in desc) {
+        const g = desc.get;
+        outDesc.get = g ? function () { return writeVal(real, prop, g.call(proxy)); } : undefined;
+      }
+      if ("set" in desc) {
+        const s = desc.set;
+        outDesc.set = s ? function (raw) { s.call(proxy, readVal(real, prop, raw)); } : undefined;
+      }
+      return outDesc;
+    };
+    const proxy = new Proxy(shadow, {
+      get(st, prop, recv) {
+        const stDesc = Reflect.getOwnPropertyDescriptor(st, prop);
+        if (stDesc !== undefined) {
+          if (!("value" in stDesc)) {
+            return stDesc.get ? stDesc.get.call(recv) : undefined;
+          }
+          if (!stDesc.configurable && !stDesc.writable) {
+            return stDesc.value;
+          }
+        }
+        const raw = Reflect.get(real, prop, real);
+        return readVal(real, prop, raw);
+      },
+      set(st, prop, val, recv) {
+        const stDesc = Reflect.getOwnPropertyDescriptor(st, prop);
+        if (stDesc !== undefined) {
+          if ("value" in stDesc) {
+            if (!stDesc.writable) return false;
+          } else {
+            if (!stDesc.set) return false;
+            stDesc.set.call(recv, val);
+            return true;
+          }
+        } else {
+          const found = findPropDesc(real, prop);
+          if (found !== undefined) {
+            if ("value" in found.desc) {
+              if (!found.desc.writable) return false;
+            } else {
+              if (!found.desc.set) return false;
+              const isOwnReal = found.owner === real;
+              const setterArg = isOwnReal ? writeVal(real, prop, val) : val;
+              found.desc.set.call(recv === proxy && isOwnReal ? real : recv, setterArg);
+              return true;
+            }
+          } else if (recv === proxy && !Reflect.isExtensible(st)) {
+            return false;
+          }
+        }
+        if (recv !== proxy) {
+          if (recv === null || (typeof recv !== "object" && typeof recv !== "function")) return false;
+          const rDesc = Reflect.getOwnPropertyDescriptor(recv, prop);
+          if (rDesc !== undefined) {
+            if (!("value" in rDesc) || !rDesc.writable) return false;
+            return Reflect.defineProperty(recv, prop, { value: val });
+          }
+          if (!Reflect.isExtensible(recv)) return false;
+          return Reflect.defineProperty(recv, prop, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+        const next = writeVal(real, prop, val);
+        if (!Reflect.set(real, prop, next, real)) return false;
+        if (isArr && prop === "length") {
+          const lenDesc = Reflect.getOwnPropertyDescriptor(st, "length");
+          if (lenDesc && lenDesc.writable) Reflect.defineProperty(st, "length", { value: real.length });
+        } else if (stDesc !== undefined && "value" in stDesc) {
+          Reflect.defineProperty(st, prop, { value: val });
+        }
+        return true;
+      },
+      has(st, prop) {
+        return Reflect.has(st, prop) || Reflect.has(real, prop);
+      },
+      ownKeys(st) {
+        if (!Reflect.isExtensible(st)) return Reflect.ownKeys(st);
+        if (isArr) {
+          const lenDesc = Reflect.getOwnPropertyDescriptor(st, "length");
+          if (lenDesc && lenDesc.writable && st.length !== real.length) {
+            Reflect.defineProperty(st, "length", { value: real.length });
+          }
+        }
+        const keys = Reflect.ownKeys(real);
+        const stKeys = Reflect.ownKeys(st);
+        for (let i = 0; i < stKeys.length; i++) {
+          if (!Reflect.getOwnPropertyDescriptor(real, stKeys[i])) keys.push(stKeys[i]);
+        }
+        return keys;
+      },
+      getOwnPropertyDescriptor(st, prop) {
+        const stDesc = Reflect.getOwnPropertyDescriptor(st, prop);
+        if (stDesc !== undefined) {
+          if (!stDesc.configurable && "value" in stDesc && !stDesc.writable) return stDesc;
+          if (isArr && prop === "length") {
+            const realLen = real.length;
+            if (stDesc.writable && stDesc.value !== realLen) Reflect.defineProperty(st, "length", { value: realLen });
+            return Reflect.getOwnPropertyDescriptor(st, "length");
+          }
+          const liveDesc = Reflect.getOwnPropertyDescriptor(real, prop);
+          if (liveDesc === undefined) return stDesc;
+          if ("value" in stDesc) {
+            return {
+              value: "value" in liveDesc ? readVal(real, prop, liveDesc.value) : stDesc.value,
+              writable: stDesc.writable,
+              enumerable: stDesc.enumerable,
+              configurable: stDesc.configurable,
+            };
+          }
+          return stDesc;
+        }
+        if (!Reflect.isExtensible(st)) return undefined;
+        let desc = Reflect.getOwnPropertyDescriptor(real, prop);
+        if (desc === undefined) return undefined;
+        if ("value" in desc) {
+          desc = { ...desc, value: readVal(real, prop, desc.value) };
+        }
+        if (!desc.configurable) {
+          if (!desc.writable && "value" in desc && Reflect.isExtensible(st)) {
+            Reflect.defineProperty(st, prop, desc);
+            return Reflect.getOwnPropertyDescriptor(st, prop);
+          }
+          return { ...desc, configurable: true };
+        }
+        return desc;
+      },
+      defineProperty(st, prop, desc) {
+        const stDesc = Reflect.getOwnPropertyDescriptor(st, prop);
+        if (!Reflect.isExtensible(st) && stDesc === undefined) return false;
+        if (isArr && prop === "length") {
+          if (stDesc && !stDesc.writable) return Reflect.defineProperty(st, "length", desc);
+          if (stDesc && stDesc.writable) Reflect.defineProperty(st, "length", { value: real.length });
+          if (!Reflect.defineProperty(real, "length", desc)) return false;
+          return Reflect.defineProperty(st, "length", desc);
+        }
+        const hasVal = "value" in desc;
+        const hasAcc = "get" in desc || "set" in desc;
+        if (hasVal && hasAcc) {
+          return Reflect.defineProperty(st, prop, desc);
+        }
+        if (stDesc !== undefined && !stDesc.configurable) {
+          if ("value" in stDesc && !stDesc.writable) {
+            return Reflect.defineProperty(st, prop, desc);
+          }
+          if (desc.configurable === true) return false;
+          if ("enumerable" in desc && desc.enumerable !== stDesc.enumerable) return false;
+          if ("value" in stDesc ? hasAcc : hasVal) return false;
+          if (!("value" in stDesc)) {
+            return Reflect.defineProperty(st, prop, desc);
+          }
+          const realDesc = Reflect.getOwnPropertyDescriptor(real, prop);
+          if (hasVal) {
+            const next = writeVal(real, prop, desc.value);
+            const realArg = { ...desc, value: next };
+            if (realArg.configurable === false && (!realDesc || realDesc.configurable !== false)) {
+              delete realArg.configurable;
+            }
+            if (realArg.writable === false && (!realDesc || realDesc.writable !== false)) {
+              delete realArg.writable;
+            }
+            if (!Reflect.defineProperty(real, prop, realArg)) return false;
+          }
+          if (!hasVal && !hasAcc && realDesc !== undefined && "value" in realDesc) {
+            Reflect.defineProperty(st, prop, { value: readVal(real, prop, realDesc.value) });
+          }
+          return Reflect.defineProperty(st, prop, desc);
+        }
+        const rawVal = hasVal ? writeVal(real, prop, desc.value) : undefined;
+        const realDesc = Reflect.getOwnPropertyDescriptor(real, prop);
+        const realArg = hasVal
+          ? { ...desc, value: rawVal }
+          : (hasAcc ? wrapAccDesc(prop, desc) : { ...desc });
+        if (realDesc === undefined) {
+          if (realArg.configurable === undefined || realArg.configurable === false) realArg.configurable = true;
+          if (hasVal && (realArg.writable === undefined || realArg.writable === false)) realArg.writable = true;
+          if (realArg.enumerable === undefined) realArg.enumerable = false;
+        } else {
+          if (realArg.configurable === false && realDesc.configurable !== false) delete realArg.configurable;
+          if (realArg.writable === false && realDesc.writable !== false) delete realArg.writable;
+        }
+        if (!Reflect.defineProperty(real, prop, realArg)) return false;
+        const locksSt =
+          hasAcc ||
+          desc.configurable === false ||
+          desc.writable === false ||
+          (realDesc === undefined && desc.configurable !== true && hasVal);
+        if (stDesc !== undefined || !Reflect.isExtensible(st) || locksSt) {
+          if (stDesc === undefined) {
+            if (realDesc !== undefined) {
+              const base = "value" in realDesc
+                ? { ...realDesc, value: readVal(real, prop, realDesc.value) }
+                : { ...realDesc };
+              Reflect.defineProperty(st, prop, base);
+            } else if (!hasVal && !hasAcc) {
+              Reflect.defineProperty(st, prop, { enumerable: false, writable: true, configurable: true });
+            }
+          } else if ("value" in stDesc && !hasVal && !hasAcc && realDesc !== undefined && "value" in realDesc) {
+            Reflect.defineProperty(st, prop, { value: readVal(real, prop, realDesc.value) });
+          }
+          return Reflect.defineProperty(st, prop, desc);
+        }
+        return true;
+      },
+      deleteProperty(st, prop) {
+        const stDesc = Reflect.getOwnPropertyDescriptor(st, prop);
+        if (stDesc !== undefined && !stDesc.configurable) return false;
+        if (!Reflect.deleteProperty(real, prop)) return false;
+        if (stDesc !== undefined) Reflect.deleteProperty(st, prop);
+        return true;
+      },
+      preventExtensions(st) {
+        if (isArr) {
+          const lenDesc = Reflect.getOwnPropertyDescriptor(st, "length");
+          if (lenDesc && lenDesc.writable) Reflect.defineProperty(st, "length", { value: real.length });
+        }
+        const keys = Reflect.ownKeys(real);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (isArr && key === "length") continue;
+          const stDesc = Reflect.getOwnPropertyDescriptor(st, key);
+          if (stDesc !== undefined) {
+            if (!stDesc.configurable || !("value" in stDesc)) continue;
+            const liveDesc = Reflect.getOwnPropertyDescriptor(real, key);
+            if (liveDesc !== undefined && "value" in liveDesc) {
+              Reflect.defineProperty(st, key, { value: readVal(real, key, liveDesc.value) });
+            }
+            continue;
+          }
+          let desc = Reflect.getOwnPropertyDescriptor(real, key);
+          if (desc === undefined) continue;
+          if ("value" in desc) {
+            desc = { ...desc, value: readVal(real, key, desc.value) };
+          }
+          Reflect.defineProperty(st, key, desc);
+        }
+        return Reflect.preventExtensions(st);
+      },
+      isExtensible(st) {
+        return Reflect.isExtensible(st);
+      },
+    });
+    return proxy;
+  };
+  const k = spec.k;
+  let proxy;
+  if (k === "tbuf") {
+    const hdr = spec.h;
+    const elem = spec.c;
+    proxy = makeMembrane(
+      value,
+      (_t, prop, raw) => {
+        if (!isIdx(prop)) return raw;
+        const c = prop === "0" ? hdr : elem;
+        return c ? conv(c, raw, out, true) : raw;
+      },
+      (_t, prop, val) => {
+        if (!isIdx(prop)) return val;
+        const c = prop === "0" ? hdr : elem;
+        return c ? conv(c, val, !out, false) : val;
+      },
+    );
+  } else if (k === "tail") {
+    const tailPtrSpec = { k: "tailptr", h: spec.h, c: spec.c };
+    proxy = makeMembrane(
+      value,
+      (_t, prop, raw) => (prop === "$p" && raw !== null && typeof raw === "object"
+        ? globalThis.__rt._bstr_wrap(raw, tailPtrSpec, out)
+        : raw),
+      (_t, _prop, val) => val,
+    );
+  } else if (k === "tailptr") {
+    const tbufSpec = { k: "tbuf", h: spec.h, c: spec.c };
+    proxy = makeMembrane(
+      value,
+      (_t, prop, raw) => {
+        if (prop === "$b" && raw !== null && typeof raw === "object") {
+          if (globalThis.__rt._bv !== null) raw = globalThis.__rt._bv.unwrap_buf(raw);
+          if (Array.isArray(raw)) {
+            if (Object.isFrozen(raw) && raw.length === 0) return raw;
+            return globalThis.__rt._bstr_wrap(raw, tbufSpec, out);
+          }
+        }
+        return raw;
+      },
+      (_t, _prop, val) => val,
+    );
+  } else if (k === "slice") {
+    const elem = spec.c;
+    proxy = makeMembrane(
+      value,
+      (_t, prop, raw) => {
+        if (prop === "$b" && raw !== null && typeof raw === "object") {
+          if (globalThis.__rt._bv !== null) raw = globalThis.__rt._bv.unwrap_buf(raw);
+          if (Array.isArray(raw) && Object.isFrozen(raw) && raw.length === 0) return raw;
+          return globalThis.__rt._bstr_wrap(raw, { k: "a", c: elem }, out);
+        }
+        return raw;
+      },
+      (_t, _prop, val) => val,
+    );
+  } else if (k === "slot") {
+    const elem = spec.c;
+    const arrSpecKey = globalThis.__rt._bstr_spec_key({ k: "a", c: elem });
+    let partialCache;
+    proxy = makeMembrane(
+      value,
+      (t, prop, raw) => {
+        if (prop === "$b" && raw !== null && typeof raw === "object") {
+          if (globalThis.__rt._bv !== null) raw = globalThis.__rt._bv.unwrap_buf(raw);
+          if (unwrap.has(raw)) return unwrap.get(raw);
+          if (Array.isArray(raw) && Object.isFrozen(raw) && raw.length === 0) return raw;
+          const rawMap = cache.get(raw);
+          const existing = rawMap !== undefined ? rawMap.get(arrSpecKey) : undefined;
+          if (existing !== undefined) return existing;
+          const key = t.$o;
+          if (partialCache !== undefined && partialCache[0] === raw && partialCache[1] === key) {
+            return partialCache[2];
+          }
+          const slotKey = String(key);
+          const p = makeMembrane(
+            raw,
+            (_bt, bprop, braw) => (bprop === slotKey && elem ? conv(elem, braw, out, out) : braw),
+            (_bt, bprop, bval) => (bprop === slotKey && elem ? conv(elem, bval, !out, false) : bval),
+          );
+          rev.set(p, raw);
+          partialCache = [raw, key, p];
+          return p;
+        }
+        return raw;
+      },
+      (_t, _prop, val) => val,
+    );
+  } else {
+    const fieldsFor = (t) => {
+      if (k === "e") {
+        const tag = t.TAG;
+        return typeof tag === "string" && has.call(spec.v, tag) ? spec.v[tag] : null;
+      }
+      return k === "o" ? spec.f : null;
+    };
+    proxy = makeMembrane(
+      value,
+      (t, prop, raw) => {
+        if (k === "a") {
+          return isIdx(prop) && spec.c ? conv(spec.c, raw, out, true) : raw;
+        }
+        if (typeof prop === "string") {
+          const fields = fieldsFor(t);
+          if (fields !== null && has.call(fields, prop)) {
+            return conv(fields[prop], raw, out, out);
+          }
+        }
+        return raw;
+      },
+      (t, prop, val) => {
+        if (k === "a") {
+          return isIdx(prop) && spec.c ? conv(spec.c, val, !out, false) : val;
+        }
+        if (typeof prop === "string") {
+          const fields = fieldsFor(t);
+          if (fields !== null && has.call(fields, prop)) {
+            return conv(fields[prop], val, !out, false);
+          }
+        }
+        return val;
+      },
+    );
+  }
+  if (perObj === undefined) {
+    perObj = new Map();
+    cache.set(value, perObj);
+  }
+  perObj.set(specKey, proxy);
+  rev.set(proxy, value);
+  return proxy;
+};
+
+globalThis.__rt.bstr_ref = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, true);
+globalThis.__rt.bstr_ref_in = (value, spec) => globalThis.__rt._bstr_wrap(value, spec, false);
+

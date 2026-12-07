@@ -358,22 +358,72 @@ impl JsCx<'_> {
                     ]);
                     return Ok(Some(Lowered::Value(setup, obj)));
                 }
-                let inner = jsast::member(jsast::member(v, "buf"), "inner");
-                let ptr = jsast::member(inner.clone(), "ptr");
-                let s_expr = jsast::cond(
-                    jsast::binary(jsast::BinOp::StrictEq, len.clone(), jsast::num(0)),
-                    jsast::string(""),
+                let (b_inner, inner) =
+                    self.temp(jsast::member(jsast::member(v.clone(), "buf"), "inner"));
+                setup.push(b_inner);
+                let (b_len, len) = self.temp(jsast::member(v, "len"));
+                setup.push(b_len);
+                let (b_s, s_name) = self.temp_var(jsast::string(""));
+                let s_id = jsast::id(s_name.clone());
+                setup.push(b_s);
+                let (b_p, p_name) = self.temp_var(jsast::member(inner.clone(), "ptr"));
+                let p_id = jsast::id(p_name.clone());
+                let mut branch = vec![b_p];
+                if self.has_int_to_ptr() {
+                    let resolve_num = jsast::if_else(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::type_of(p_id.clone()),
+                            jsast::string("number"),
+                        ),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(p_name.clone()),
+                            shim_call(ShimHelper::ResolveAddr, vec![p_id.clone(), jsast::num(1)]),
+                        )],
+                        vec![jsast::if_(
+                            jsast::binary(
+                                jsast::BinOp::StrictEq,
+                                jsast::type_of(jsast::member(p_id.clone(), mires_jsast::ptr::BUF)),
+                                jsast::string("number"),
+                            ),
+                            vec![jsast::assign_stmt(
+                                jsast::AssignTarget::ident(p_name),
+                                shim_call(
+                                    ShimHelper::ResolveAddr,
+                                    vec![
+                                        jsast::binary(
+                                            jsast::BinOp::UShr,
+                                            jsast::binary(
+                                                jsast::BinOp::Add,
+                                                jsast::member(p_id.clone(), mires_jsast::ptr::BUF),
+                                                jsast::member(p_id.clone(), mires_jsast::ptr::OFF),
+                                            ),
+                                            jsast::num(0),
+                                        ),
+                                        jsast::num(1),
+                                    ],
+                                ),
+                            )],
+                        )],
+                    );
+                    branch.push(resolve_num);
+                }
+                branch.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(s_name),
                     shim_call(
                         ShimHelper::BstrOf,
                         vec![
-                            jsast::member(ptr.clone(), mires_jsast::ptr::BUF),
-                            jsast::member(ptr, mires_jsast::ptr::OFF),
-                            len,
+                            jsast::member(p_id.clone(), mires_jsast::ptr::BUF),
+                            jsast::member(p_id, mires_jsast::ptr::OFF),
+                            len.clone(),
                         ],
                     ),
-                );
-                let obj =
-                    jsast::object_of(vec![("s", s_expr), ("cap", jsast::member(inner, "cap"))]);
+                ));
+                setup.push(jsast::if_(
+                    jsast::binary(jsast::BinOp::StrictNe, len, jsast::num(0)),
+                    branch,
+                ));
+                let obj = jsast::object_of(vec![("s", s_id), ("cap", jsast::member(inner, "cap"))]);
                 Ok(Some(Lowered::Value(setup, obj)))
             }
             StandardOperation::NativeStrIntoBytes => {
@@ -456,5 +506,339 @@ impl JsCx<'_> {
             }
             _ => unreachable!("matched in lower_native_string_call"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mires_jir_ssa::repr::{
+        Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef, ValueId,
+    };
+    use mires_jsast::jsast;
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{ItemSummary, JsName};
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId, Signature,
+        StandardOperation,
+    };
+    use rcgjs_object::jir::types::{
+        AdtKind, AdtMeta, AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntWidth,
+        JsFacts, LayoutFacts, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{Opts, Profile};
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, width } => Some(IntFacts { signed, width }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn lower_native_str_conv(
+        op_kind: StandardOperation,
+        native_vec_enabled: bool,
+        non_rc_raw_alloc_reachable: bool,
+    ) -> String {
+        lower_native_str_conv_with_int_to_ptr(
+            op_kind,
+            native_vec_enabled,
+            non_rc_raw_alloc_reachable,
+            true,
+        )
+    }
+
+    fn lower_native_str_conv_with_int_to_ptr(
+        op_kind: StandardOperation,
+        native_vec_enabled: bool,
+        non_rc_raw_alloc_reachable: bool,
+        has_int_to_ptr: bool,
+    ) -> String {
+        let mut interns = Interns::new();
+        let sym = interns.intern_str("alloc$string$hook$h1");
+        let len_key = interns.intern_str("len");
+        let s_name = interns.intern_str("String");
+        let v_name = interns.intern_str("Vec");
+
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let vec_u8_ty = TypeId(3);
+        let string_ty = TypeId(4);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut vec_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 10,
+                },
+                args: vec![u8_ty],
+                kind: AdtKind::Struct {
+                    name: v_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(len_key),
+                        ty: usize_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        vec_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::Vec;
+        vec_desc.adt_meta_mut().unwrap().allocator = AllocatorIdentity::Global;
+        interns.types.insert(vec_desc);
+
+        let mut str_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(len_key),
+                        ty: vec_u8_ty,
+                        offset: 0,
+                    }],
+                },
+                meta: AdtMeta::default(),
+            },
+            12,
+            true,
+        );
+        str_desc.adt_meta_mut().unwrap().candidate = RepresentationCandidate::String;
+        interns.types.insert(str_desc);
+
+        let (arg_ty, ret_ty) = match op_kind {
+            StandardOperation::NativeStrFromVec => (vec_u8_ty, string_ty),
+            StandardOperation::NativeStrIntoBytes => (string_ty, vec_u8_ty),
+            _ => unreachable!(),
+        };
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 1,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![arg_ty],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: arg_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: ret_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 99,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: sym,
+                        },
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(op_kind),
+                    },
+                }],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+
+        let heap = HeapPlan {
+            typed_heap_enabled: !non_rc_raw_alloc_reachable,
+            native_string_enabled: true,
+            native_vec_enabled,
+            raw_alloc_reachable: non_rc_raw_alloc_reachable,
+            non_rc_raw_alloc_reachable,
+            any_boxed: false,
+            all_non_adt_boxed: false,
+            all_adts_boxed: false,
+            all_zst_fields_observed: false,
+            ..HeapPlan::default()
+        };
+
+        let body = Body::Function(FnBody {
+            item: func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_nstr"), None);
+        let js_name = JsName::new("test_nstr".to_owned());
+        let opts = Opts::from_link(crate::opts::LinkOpts {
+            optimizer: crate::opts::OptimizerConfig::on(),
+            profile: Some(Profile::ReleaseSpeed),
+            ..crate::opts::LinkOpts::default()
+        });
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            phase: crate::lower::LoweringPhase::CostTrial { abi: None },
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: Some(&heap),
+            nested_clone: NestedClone::default(),
+            str_repr: crate::lower::StrWireRepr::from_opts(&opts),
+            track_panic_unwind: false,
+        };
+        let verified = func
+            .clone()
+            .into_verified_carriers::<crate::jir::repr::AnyStage>(
+                input.table,
+                crate::opt::observed_carriers(&func),
+            )
+            .expect("valid test func");
+        jsast::stmt_to_string(
+            &crate::lower::lower_func_with_pass_plans(
+                &input,
+                &verified,
+                crate::lower::LowerPassPlans {
+                    has_int_to_ptr,
+                    ..crate::lower::LowerPassPlans::default()
+                },
+            )
+            .expect("lower")
+            .decl,
+        )
+    }
+
+    #[test]
+    fn native_str_from_vec_resolves_numeric_raw_ptrs_under_non_native_vec_and_uses_fast_path_under_native_vec(
+    ) {
+        let js_raw = lower_native_str_conv(StandardOperation::NativeStrFromVec, false, true);
+        assert!(
+            js_raw.contains("__rt.resolve_addr("),
+            "NativeStrFromVec without native_vec must resolve numeric raw pointers via __rt.resolve_addr: {js_raw}"
+        );
+        assert!(
+            js_raw.contains("typeof ") && js_raw.contains("\"number\""),
+            "NativeStrFromVec must guard numeric pointer resolution with typeof === \"number\": {js_raw}"
+        );
+        assert!(
+            js_raw.contains("__rt.bstr_of("),
+            "NativeStrFromVec must decode Uint8Array/Array backing via __rt.bstr_of: {js_raw}"
+        );
+
+        let js_nvec = lower_native_str_conv(StandardOperation::NativeStrFromVec, true, false);
+        assert!(
+            !js_nvec.contains("__rt.resolve_addr("),
+            "NativeStrFromVec under native_vec_enabled must stay on the flat v.buf fast path: {js_nvec}"
+        );
+        assert!(
+            js_nvec.contains("__rt.bstr_of("),
+            "NativeStrFromVec under native_vec_enabled must still use __rt.bstr_of: {js_nvec}"
+        );
+
+        let js_into_raw = lower_native_str_conv(StandardOperation::NativeStrIntoBytes, false, true);
+        assert!(
+            js_into_raw.contains("__rt.nstr_into_vec("),
+            "NativeStrIntoBytes without native_vec must route through __rt.nstr_into_vec: {js_into_raw}"
+        );
+        let js_into_nvec =
+            lower_native_str_conv(StandardOperation::NativeStrIntoBytes, true, false);
+        assert!(
+            js_into_nvec.contains("__rt.nstr_into_nvec("),
+            "NativeStrIntoBytes with native_vec must route through __rt.nstr_into_nvec: {js_into_nvec}"
+        );
+
+        let js_raw_no_i2p = lower_native_str_conv_with_int_to_ptr(
+            StandardOperation::NativeStrFromVec,
+            false,
+            true,
+            false,
+        );
+        assert!(
+            !js_raw_no_i2p.contains("__rt.resolve_addr("),
+            "NativeStrFromVec without int-to-ptr must elide __rt.resolve_addr so _live_addrs stays prunable: {js_raw_no_i2p}"
+        );
+        assert!(
+            js_raw_no_i2p.contains("__rt.bstr_of("),
+            "NativeStrFromVec without int-to-ptr must still decode via __rt.bstr_of: {js_raw_no_i2p}"
+        );
     }
 }

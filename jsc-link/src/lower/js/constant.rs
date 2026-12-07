@@ -24,6 +24,11 @@ use super::{decline, shim_call, JsCx, Res};
 /// (`constant.rs:44`).
 pub const HOIST_STRING_BYTES: usize = 32;
 
+/// Canonical prefix of hoisted immutable `u8` backing arrays emitted by
+/// [`JsCx::maybe_hoist_memory_slot`], distinguishing proven Rust `[u8]` buffers from other
+/// scalar backing arrays (`$ms$h*`) for link-time byte-slice pooling and `Uint8Array` compaction.
+pub(crate) const U8_MEMORY_SLOT_PREFIX: &str = "$msb$h";
+
 /// v1 `naming.rs::hash64`: FNV-1a over the key of a synthetic item.
 pub fn hash64(bytes: &str) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -799,6 +804,29 @@ impl<'a> JsCx<'a> {
         pointee: TypeId,
         value: Expr,
     ) -> Expr {
+        if !const_tree_pure_for_hoist(inner) {
+            return value;
+        }
+        self.maybe_hoist_const_container(ty, pointee, value)
+    }
+
+    /// Hoists the backing array of a pure immutable constant slice of indirect elements (e.g.
+    /// `&'static [(char, char)]`, `&'static [(&str, &[(char, char)])]`) to a shared module-level
+    /// `const $cr$h<hash>` binding, matching [`Self::maybe_hoist_const_ref`].
+    fn maybe_hoist_const_slice_buf(
+        &mut self,
+        elements: &[ConstTree],
+        ty: TypeId,
+        pointee: TypeId,
+        value: Expr,
+    ) -> Expr {
+        if !elements.iter().all(const_tree_pure_for_hoist) {
+            return value;
+        }
+        self.maybe_hoist_const_container(ty, pointee, value)
+    }
+
+    fn maybe_hoist_const_container(&mut self, ty: TypeId, pointee: TypeId, value: Expr) -> Expr {
         if self.items.is_empty() {
             return value;
         }
@@ -816,11 +844,7 @@ impl<'a> JsCx<'a> {
             &value,
             Expr::Array(elems) if !elems.is_empty()
         );
-        if !is_immut_ptr
-            || !is_nonempty_container
-            || !const_tree_pure_for_hoist(inner)
-            || !expr_hoistable_const_ref(&value, true)
-        {
+        if !is_immut_ptr || !is_nonempty_container || !expr_hoistable_const_ref(&value, true) {
             return value;
         }
         let key = format!(
@@ -960,7 +984,8 @@ impl<'a> JsCx<'a> {
 
     /// Hoists a pure immutable backing array of a constant memory slot or slice (e.g.
     /// `hashbrown`'s `EMPTY_CTRL` `[255, 255, 255, 255]` or `slice::from_ref(VALUE)`) to a shared
-    /// module-level `const $ms$h<hash>` binding so repeated uses preserve pointer identity
+    /// module-level `const $msb$h<hash>` (for proven Rust `u8` elements) or `const $ms$h<hash>`
+    /// (for all other scalar element types) binding so repeated uses preserve pointer identity
     /// (`ptr::eq`) and avoid per-call allocation. Keyed by element size plus expression text so
     /// distinct-width primitive arrays never alias each other's backing buffer.
     fn maybe_hoist_memory_slot(
@@ -976,19 +1001,17 @@ impl<'a> JsCx<'a> {
             return value;
         }
         let peeled_elem = self.table.peeled(elem_ty);
+        let is_u8 = matches!(
+            value::kind(self.table, peeled_elem),
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            })
+        );
         // Under `fat_str`, share the backing `$fs$h...$b` buffer between `&'static str` literals
         // and CTFE-folded `*const u8` / `&[u8]` / `&[u8; N]` byte constants with identical UTF-8
         // bytes (e.g. `const STR: &str = "hello"; STR as *const str as *const u8`).
-        if self.is_fat_str()
-            && !elements.is_empty()
-            && matches!(
-                value::kind(self.table, peeled_elem),
-                Some(TypeKind::Integer {
-                    signed: false,
-                    width: IntWidth::W8,
-                })
-            )
-        {
+        if self.is_fat_str() && !elements.is_empty() && is_u8 {
             let mut bytes = Vec::with_capacity(elements.len());
             let mut all_bytes = true;
             for el in elements {
@@ -1014,7 +1037,8 @@ impl<'a> JsCx<'a> {
             .and_then(|d| d.layout.size())
             .unwrap_or(0);
         let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
-        let name = hoisted_name("$ms", &key);
+        let prefix = if is_u8 { "$msb" } else { "$ms" };
+        let name = hoisted_name(prefix, &key);
         self.state
             .hoisted_consts
             .entry(rcgjs_object::item::JsName::new(name.clone()))
@@ -1051,8 +1075,12 @@ impl<'a> JsCx<'a> {
             )
         );
         let array = jsast::array(items);
-        let buf = if is_immut && !elements.is_empty() && !table.is_indirect(element) {
-            self.maybe_hoist_memory_slot(elements, element, array)
+        let buf = if is_immut && !elements.is_empty() {
+            if !table.is_indirect(element) {
+                self.maybe_hoist_memory_slot(elements, element, array)
+            } else {
+                self.maybe_hoist_const_slice_buf(elements, ty, pointee, array)
+            }
         } else {
             array
         };
@@ -1594,3 +1622,484 @@ fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
 /// The tag key, re-exported for the constant tests.
 #[allow(dead_code, reason = "re-exported for constant lowering tests")]
 pub const TAG_KEY: &str = TAG;
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{AbiSignature, Signature};
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{IntFacts, JsFacts, LayoutFacts, TypeDescriptor};
+    use rcgjs_object::jir::ItemId;
+    use rcgjs_object::opts::Opts;
+
+    use super::*;
+    use crate::lower::js::{host, ProgramPlans};
+    use crate::lower::plan::Plan;
+
+    fn mk_desc(
+        id: TypeId,
+        kind: TypeKind,
+        layout: LayoutFacts,
+        is_indirect: bool,
+        int: Option<IntFacts>,
+    ) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout,
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    struct SliceFixtureTypes {
+        unit: TypeId,
+        ref_slice_pair: TypeId,
+        mut_slice_pair: TypeId,
+        raw_mut_slice_pair: TypeId,
+        ref_slice_named: TypeId,
+        ref_slice_pair_ref: TypeId,
+    }
+
+    fn build_slice_fixture_interns() -> (Interns, SliceFixtureTypes) {
+        let mut interns = Interns::default();
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_pair = TypeId(3);
+        let t_slice_pair = TypeId(4);
+        let t_ref_slice_pair = TypeId(5);
+        let t_mut_slice_pair = TypeId(6);
+        let t_raw_mut_slice_pair = TypeId(7);
+        let t_str = TypeId(8);
+        let t_ref_str = TypeId(9);
+        let t_named_entry = TypeId(10);
+        let t_slice_named = TypeId(11);
+        let t_ref_slice_named = TypeId(12);
+        let t_ref_u32 = TypeId(13);
+        let t_pair_with_ref = TypeId(14);
+        let t_slice_pair_ref = TypeId(15);
+        let t_ref_slice_pair_ref = TypeId(16);
+
+        let sized = |sz: u64, al: u64| LayoutFacts::sized(sz, NonZeroU64::new(al).unwrap());
+        let unsized_ = |al: u64| LayoutFacts::unsized_layout(0, NonZeroU64::new(al).unwrap());
+        let ref_to = |pointee: TypeId, mutable: bool| TypeKind::Reference { pointee, mutable };
+
+        let u32_int = Some(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        let defs = [
+            (
+                t_unit,
+                TypeKind::Tuple(Vec::new()),
+                sized(0, 1),
+                false,
+                None,
+            ),
+            (
+                t_u32,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                sized(4, 4),
+                false,
+                u32_int,
+            ),
+            (
+                t_pair,
+                TypeKind::Tuple(vec![t_u32, t_u32]),
+                sized(8, 4),
+                true,
+                None,
+            ),
+            (
+                t_slice_pair,
+                TypeKind::Slice(t_pair),
+                unsized_(4),
+                true,
+                None,
+            ),
+            (
+                t_ref_slice_pair,
+                ref_to(t_slice_pair, false),
+                sized(8, 4),
+                false,
+                None,
+            ),
+            (
+                t_mut_slice_pair,
+                ref_to(t_slice_pair, true),
+                sized(8, 4),
+                false,
+                None,
+            ),
+            (
+                t_raw_mut_slice_pair,
+                TypeKind::RawPointer {
+                    pointee: t_slice_pair,
+                    mutable: true,
+                },
+                sized(8, 4),
+                false,
+                None,
+            ),
+            (t_str, TypeKind::Str, unsized_(1), true, None),
+            (t_ref_str, ref_to(t_str, false), sized(8, 4), false, None),
+            (
+                t_named_entry,
+                TypeKind::Tuple(vec![t_ref_str, t_ref_slice_pair]),
+                sized(16, 4),
+                true,
+                None,
+            ),
+            (
+                t_slice_named,
+                TypeKind::Slice(t_named_entry),
+                unsized_(4),
+                true,
+                None,
+            ),
+            (
+                t_ref_slice_named,
+                ref_to(t_slice_named, false),
+                sized(8, 4),
+                false,
+                None,
+            ),
+            (t_ref_u32, ref_to(t_u32, false), sized(4, 4), false, None),
+            (
+                t_pair_with_ref,
+                TypeKind::Tuple(vec![t_ref_u32, t_u32]),
+                sized(8, 4),
+                true,
+                None,
+            ),
+            (
+                t_slice_pair_ref,
+                TypeKind::Slice(t_pair_with_ref),
+                unsized_(4),
+                true,
+                None,
+            ),
+            (
+                t_ref_slice_pair_ref,
+                ref_to(t_slice_pair_ref, false),
+                sized(8, 4),
+                false,
+                None,
+            ),
+        ];
+        for (id, kind, layout, is_indirect, int) in defs {
+            interns.intern_type(mk_desc(id, kind, layout, is_indirect, int));
+        }
+        (
+            interns,
+            SliceFixtureTypes {
+                unit: t_unit,
+                ref_slice_pair: t_ref_slice_pair,
+                mut_slice_pair: t_mut_slice_pair,
+                raw_mut_slice_pair: t_raw_mut_slice_pair,
+                ref_slice_named: t_ref_slice_named,
+                ref_slice_pair_ref: t_ref_slice_pair_ref,
+            },
+        )
+    }
+
+    #[test]
+    fn hoists_immutable_indirect_element_slices_and_rejects_mutable_empty_and_impure() {
+        let (mut interns, tys) = build_slice_fixture_interns();
+        let label_id = interns.intern_str("Greek");
+        let static_link = interns.intern_str("STATIC_CELL");
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        };
+        let func = Func {
+            item: item_id,
+            sig: Signature {
+                arguments: Vec::new(),
+                result: tys.unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+            cells: IndexVec::new(),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            item_id,
+            host::ItemEntry {
+                name: "test_fn".to_owned(),
+                params: Some(0),
+                result: Some(tys.unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                ..ProgramPlans::default()
+            },
+        );
+
+        let pairs = ConstTree::Slice(vec![
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar { bits: 65, bytes: 4 },
+                ConstTree::Scalar { bits: 90, bytes: 4 },
+            ]),
+            ConstTree::Aggregate(vec![
+                ConstTree::Scalar { bits: 97, bytes: 4 },
+                ConstTree::Scalar {
+                    bits: 122,
+                    bytes: 4,
+                },
+            ]),
+        ]);
+
+        // 1. Immutable `&'static [(u32, u32)]` hoists its backing array to a shared `$cr$h*` const.
+        let immut_expr = cx.const_expr(&pairs, tys.ref_slice_pair).unwrap();
+        let immut_js = jsast::expr_to_string(&immut_expr);
+        assert!(
+            immut_js.starts_with("{ $b: $cr$h") && immut_js.ends_with(", $o: 0, $l: 2 }"),
+            "immutable indirect slice must hoist backing array: {immut_js}"
+        );
+        // Repeated use produces the exact same hoisted `$cr$h*` binding.
+        let immut_expr_2 = cx.const_expr(&pairs, tys.ref_slice_pair).unwrap();
+        assert_eq!(jsast::expr_to_string(&immut_expr_2), immut_js);
+        assert_eq!(cx.state.hoisted_consts.len(), 1);
+        let hoisted_pairs_val =
+            jsast::expr_to_string(cx.state.hoisted_consts.values().next().unwrap());
+        assert_eq!(hoisted_pairs_val, "[[65, 90], [97, 122]]");
+
+        // 2. Nested `&'static [(&str, &[(u32, u32)])]` hoists both inner and outer backing arrays.
+        let nested = ConstTree::Slice(vec![ConstTree::Aggregate(vec![
+            ConstTree::Str(label_id),
+            pairs.clone(),
+        ])]);
+        let nested_expr = cx.const_expr(&nested, tys.ref_slice_named).unwrap();
+        let nested_js = jsast::expr_to_string(&nested_expr);
+        assert!(
+            nested_js.starts_with("{ $b: $cr$h") && nested_js.ends_with(", $o: 0, $l: 1 }"),
+            "nested immutable indirect slice must hoist: {nested_js}"
+        );
+        assert_eq!(
+            cx.state.hoisted_consts.len(),
+            2,
+            "expected inner + outer hoisted consts"
+        );
+
+        let before_neg = cx.state.hoisted_consts.len();
+
+        // 3. Mutable `&mut [(u32, u32)]` and `*mut [(u32, u32)]` MUST NOT hoist.
+        let mut_expr = cx.const_expr(&pairs, tys.mut_slice_pair).unwrap();
+        let mut_js = jsast::expr_to_string(&mut_expr);
+        assert_eq!(mut_js, "{ $b: [[65, 90], [97, 122]], $o: 0, $l: 2 }");
+        let raw_mut_expr = cx.const_expr(&pairs, tys.raw_mut_slice_pair).unwrap();
+        let raw_mut_js = jsast::expr_to_string(&raw_mut_expr);
+        assert_eq!(raw_mut_js, "{ $b: [[65, 90], [97, 122]], $o: 0, $l: 2 }");
+
+        // 4. Empty `&[(u32, u32)]` MUST NOT hoist.
+        let empty_expr = cx
+            .const_expr(&ConstTree::Slice(Vec::new()), tys.ref_slice_pair)
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&empty_expr),
+            "{ $b: [], $o: 0, $l: 0 }"
+        );
+
+        // 5. Slice referencing a `static` MUST NOT hoist (`const_tree_pure_for_hoist == false`).
+        let static_ref_slice = ConstTree::Slice(vec![ConstTree::Aggregate(vec![
+            ConstTree::Global {
+                target: GlobalReference::Static(StaticRef {
+                    definition: item_id.definition,
+                    link_name: static_link,
+                }),
+                offset: 0,
+            },
+            ConstTree::Scalar { bits: 7, bytes: 4 },
+        ])]);
+        let static_expr = cx
+            .const_expr(&static_ref_slice, tys.ref_slice_pair_ref)
+            .unwrap();
+        let static_js = jsast::expr_to_string(&static_expr);
+        assert!(
+            static_js.contains("STATIC_CELL") && !static_js.contains("$cr$h"),
+            "slice referencing static must NOT hoist: {static_js}"
+        );
+        assert_eq!(
+            cx.state.hoisted_consts.len(),
+            before_neg,
+            "mutable, empty, and static-referencing slices must not add hoisted consts"
+        );
+    }
+
+    #[test]
+    fn memory_slot_tags_proven_u8_slices_distinct_from_u32_slices() {
+        let (mut interns, tys) = build_slice_fixture_interns();
+        let sized = |s: u64, a: u64| LayoutFacts::sized(s, NonZeroU64::new(a).unwrap());
+        let unsized_ = |a: u64| LayoutFacts::unsized_layout(0, NonZeroU64::new(a).unwrap());
+        let ref_to = |pointee: TypeId| TypeKind::Reference {
+            pointee,
+            mutable: false,
+        };
+        let t_u8 = TypeId(101);
+        let t_slice_u8 = TypeId(102);
+        let t_ref_slice_u8 = TypeId(103);
+        let t_u32 = TypeId(2);
+        let t_slice_u32 = TypeId(104);
+        let t_ref_slice_u32 = TypeId(105);
+        interns.intern_type(mk_desc(
+            t_u8,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            sized(1, 1),
+            false,
+            Some(IntFacts {
+                signed: false,
+                width: IntWidth::W8,
+            }),
+        ));
+        interns.intern_type(mk_desc(
+            t_slice_u8,
+            TypeKind::Slice(t_u8),
+            unsized_(1),
+            true,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            t_ref_slice_u8,
+            ref_to(t_slice_u8),
+            sized(8, 4),
+            false,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            t_slice_u32,
+            TypeKind::Slice(t_u32),
+            unsized_(4),
+            true,
+            None,
+        ));
+        interns.intern_type(mk_desc(
+            t_ref_slice_u32,
+            ref_to(t_slice_u32),
+            sized(8, 4),
+            false,
+            None,
+        ));
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            instantiation: 1,
+        };
+        let func = Func {
+            item: item_id,
+            sig: Signature {
+                arguments: Vec::new(),
+                result: tys.unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+            cells: IndexVec::new(),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            item_id,
+            host::ItemEntry {
+                name: "test_fn".to_owned(),
+                params: Some(0),
+                result: Some(tys.unit),
+                arguments: Vec::new(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                items: &items,
+                ..ProgramPlans::default()
+            },
+        );
+
+        let bytes_tree = ConstTree::Slice(vec![
+            ConstTree::Scalar { bits: 65, bytes: 1 },
+            ConstTree::Scalar { bits: 66, bytes: 1 },
+        ]);
+        let u32s_tree = ConstTree::Slice(vec![
+            ConstTree::Scalar { bits: 65, bytes: 4 },
+            ConstTree::Scalar { bits: 66, bytes: 4 },
+        ]);
+
+        let u8_js = jsast::expr_to_string(&cx.const_expr(&bytes_tree, t_ref_slice_u8).unwrap());
+        let u32_js = jsast::expr_to_string(&cx.const_expr(&u32s_tree, t_ref_slice_u32).unwrap());
+        assert!(
+            u8_js.starts_with(&format!("{{ $b: {U8_MEMORY_SLOT_PREFIX}")),
+            "expected u8 slice backing array to carry `$msb$h` prefix: {u8_js}"
+        );
+        assert!(
+            u32_js.starts_with("{ $b: $ms$h"),
+            "expected u32 slice backing array to keep `$ms$h` prefix: {u32_js}"
+        );
+    }
+}

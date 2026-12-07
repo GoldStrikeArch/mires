@@ -1,0 +1,785 @@
+//! Closed byte-string view (`js-str=bytes`) lowering for slices, thin pointers,
+//! derefs, indexing, subslices, and byte-view intrinsics.
+
+use jsc_runtime::rt_helper::ShimHelper;
+use mires_jir_ssa::repr::{Op, OpKind, Root, ValueId};
+use mires_jsast::jsast::{self, BinOp, Expr};
+use rcgjs_object::jir::decline::OpClass;
+use rcgjs_object::jir::semantic::{BinaryOp, TypeId};
+use rcgjs_object::jir::types::{AdtKind, IntWidth, TypeKind};
+
+use super::super::value;
+use super::super::{decline, shim_call, JsCx, Res};
+
+impl<'a> JsCx<'a> {
+    pub(super) fn is_byte_view_intrinsic(&self, op: &Op) -> bool {
+        if !self.bstr_enabled() {
+            return false;
+        }
+        let OpKind::Intrinsic { name, args, .. } = &op.kind else {
+            return false;
+        };
+        let Some(result) = op.result else {
+            return false;
+        };
+        let name_s = self.interns.str(*name).unwrap_or("");
+        match name_s {
+            "ptr_metadata" | "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
+                args.first().is_some_and(|v| self.byte_view(*v).is_some())
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                args.len() == 2
+                    && self
+                        .byte_view(args[0])
+                        .is_some_and(super::super::ByteView::is_thin_ptr)
+                    && self
+                        .byte_view(args[1])
+                        .is_some_and(super::super::ByteView::is_thin_ptr)
+            }
+            "compare_bytes" => {
+                args.len() == 3
+                    && (self.byte_view(args[0]).is_some() || self.byte_view(args[1]).is_some())
+            }
+            "raw_eq" => {
+                args.len() == 2
+                    && (self.byte_view(args[0]).is_some() || self.byte_view(args[1]).is_some())
+            }
+            "transmute" | "transmute_unchecked" => {
+                self.byte_view(result).is_some()
+                    || (args.len() == 1
+                        && self.byte_view(args[0]).is_some()
+                        && self.ty_of(result).ok().is_some_and(|ty| {
+                            super::super::byte_view_analysis::is_immutable_str_ref_pub(
+                                self.table, ty,
+                            )
+                        }))
+            }
+            "offset" | "arith_offset" | "slice_get_unchecked" => self.byte_view(result).is_some(),
+            _ => false,
+        }
+    }
+
+    fn member_or_field(expr: Expr, field: &str) -> Expr {
+        if let Expr::Object(entries) = &expr {
+            if let Some((_, value)) = entries.iter().find(|(k, _)| k == field) {
+                return value.clone();
+            }
+        }
+        jsast::member(expr, field)
+    }
+
+    fn is_unsigned_u32_val(&self, v: ValueId) -> bool {
+        self.ty_of(v).ok().is_some_and(|ty| {
+            matches!(
+                value::kind(self.table, self.table.peeled(ty)),
+                Some(TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32,
+                })
+            )
+        })
+    }
+
+    fn is_already_u32_expr(e: &Expr) -> bool {
+        match e {
+            Expr::Num(n) => n.is_finite() && *n >= 0.0 && *n <= 4294967295.0 && n.fract() == 0.0,
+            Expr::Binary(BinOp::UShr, _, _) => true,
+            _ => false,
+        }
+    }
+
+    fn unsigned_add(a: Expr, b: Expr) -> Expr {
+        if matches!(a, Expr::Num(n) if n == 0.0) {
+            if Self::is_already_u32_expr(&b) {
+                return b;
+            }
+            return jsast::binary(BinOp::UShr, b, jsast::num(0));
+        }
+        if matches!(b, Expr::Num(n) if n == 0.0) && Self::is_already_u32_expr(&a) {
+            return a;
+        }
+        jsast::binary(BinOp::UShr, jsast::binary(BinOp::Add, a, b), jsast::num(0))
+    }
+
+    fn unsigned_add_val(&mut self, a: Expr, b_val: ValueId) -> Res<Expr> {
+        let b = self.expr_of(b_val)?;
+        if matches!(a, Expr::Num(n) if n == 0.0)
+            && (self.is_unsigned_u32_val(b_val) || Self::is_already_u32_expr(&b))
+        {
+            return Ok(b);
+        }
+        Ok(Self::unsigned_add(a, b))
+    }
+
+    fn unsigned_sub(a: Expr, b: Expr) -> Expr {
+        jsast::binary(BinOp::UShr, jsast::binary(BinOp::Sub, a, b), jsast::num(0))
+    }
+
+    fn byte_view_base_value_expr(&mut self, base: super::super::ByteViewBase) -> Res<Expr> {
+        let expr = self.expr_of(base.value)?;
+        if base.is_string_obj {
+            return Ok(jsast::member(expr, "text"));
+        }
+        if self
+            .byte_view(base.value)
+            .is_some_and(|base_bv| matches!(base_bv, super::super::ByteView::VarSlice { .. }))
+        {
+            return Ok(Self::member_or_field(expr, mires_jsast::ptr::BUF));
+        }
+        Ok(expr)
+    }
+
+    pub(in crate::lower::js) fn byte_view_base_expr(
+        &mut self,
+        bv: super::super::ByteView,
+        v: ValueId,
+    ) -> Res<Expr> {
+        match bv {
+            super::super::ByteView::FullSlice { base: Some(base) }
+            | super::super::ByteView::VarSlice { base: Some(base) } => {
+                self.byte_view_base_value_expr(base)
+            }
+            super::super::ByteView::FullSlice { base: None } => self.expr_of(v),
+            super::super::ByteView::VarSlice { base: None } => Ok(Self::member_or_field(
+                self.expr_of(v)?,
+                mires_jsast::ptr::BUF,
+            )),
+            super::super::ByteView::ThinPtr { source } => match source {
+                super::super::ThinPtrSource::Base(base)
+                | super::super::ThinPtrSource::BaseAndSlice { base, .. } => {
+                    self.byte_view_base_value_expr(base)
+                }
+                super::super::ThinPtrSource::BorrowSlice(slice_id) => {
+                    if let Some(sbv) = self.byte_view(slice_id) {
+                        self.byte_view_base_expr(sbv, slice_id)
+                    } else {
+                        self.expr_of(slice_id)
+                    }
+                }
+            },
+        }
+    }
+
+    pub(in crate::lower::js) fn byte_view_off_expr(&mut self, v: ValueId) -> Res<Expr> {
+        let Some(bv) = self.byte_view(v) else {
+            return Ok(jsast::num(0));
+        };
+        match bv {
+            super::super::ByteView::FullSlice { .. } => Ok(jsast::num(0)),
+            super::super::ByteView::VarSlice { .. } => Ok(Self::member_or_field(
+                self.expr_of(v)?,
+                mires_jsast::ptr::OFF,
+            )),
+            super::super::ByteView::ThinPtr { .. } => {
+                if self.plan.physical_slots.contains(&v) {
+                    Ok(Self::member_or_field(
+                        self.expr_of(v)?,
+                        mires_jsast::ptr::OFF,
+                    ))
+                } else {
+                    self.expr_of(v)
+                }
+            }
+        }
+    }
+
+    pub(in crate::lower::js) fn byte_view_len_expr(&mut self, v: ValueId) -> Res<Expr> {
+        let Some(bv) = self.byte_view(v) else {
+            return Ok(jsast::member(self.expr_of(v)?, "length"));
+        };
+        match bv {
+            super::super::ByteView::FullSlice { .. } => {
+                if self.plan.physical_slices.contains(&v) {
+                    Ok(Self::member_or_field(
+                        self.expr_of(v)?,
+                        mires_jsast::ptr::LEN,
+                    ))
+                } else {
+                    Ok(jsast::member(self.expr_of(v)?, "length"))
+                }
+            }
+            super::super::ByteView::VarSlice { .. } => Ok(Self::member_or_field(
+                self.expr_of(v)?,
+                mires_jsast::ptr::LEN,
+            )),
+            super::super::ByteView::ThinPtr { .. } => Ok(jsast::num(0)),
+        }
+    }
+
+    pub(in crate::lower::js) fn byte_view_to_str_expr(&mut self, src: ValueId) -> Res<Expr> {
+        let Some(bv) = self.byte_view(src) else {
+            return self.expr_of(src);
+        };
+        match bv {
+            super::super::ByteView::FullSlice { .. } => self.expr_of(src),
+            super::super::ByteView::VarSlice { .. } => {
+                let base = self.byte_view_base_expr(bv, src)?;
+                let off = self.byte_view_off_expr(src)?;
+                let len = self.byte_view_len_expr(src)?;
+                let end = if matches!(off, Expr::Num(n) if n == 0.0) {
+                    len
+                } else {
+                    Self::unsigned_add(off.clone(), len)
+                };
+                Ok(jsast::method_call(base, "slice", vec![off, end]))
+            }
+            super::super::ByteView::ThinPtr { .. } => Err(decline(
+                OpClass::Place,
+                "`js-str=bytes`: thin pointer cannot convert directly to &str".to_owned(),
+            )),
+        }
+    }
+
+    fn byte_view_deref_expr(&mut self, bv: super::super::ByteView, ptr: ValueId) -> Res<Expr> {
+        let base = if let Some(slice_id) = bv.borrow_slice() {
+            if self
+                .byte_view(slice_id)
+                .is_some_and(|s| matches!(s, super::super::ByteView::FullSlice { .. }))
+            {
+                self.expr_of(slice_id)?
+            } else {
+                self.byte_view_base_expr(bv, ptr)?
+            }
+        } else {
+            self.byte_view_base_expr(bv, ptr)?
+        };
+        let off = self.byte_view_off_expr(ptr)?;
+        Ok(jsast::method_call(base, "charCodeAt", vec![off]))
+    }
+
+    pub(super) fn byte_view_op_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
+        if !self.bstr_enabled() {
+            return Ok(None);
+        }
+        if let Some(expr) = self.byte_view_consumer_expr(op, result)? {
+            return Ok(Some(expr));
+        }
+        let Some(res_bv) = self.byte_view(result) else {
+            return Ok(None);
+        };
+        self.byte_view_producer_expr(op, res_bv, result)
+    }
+
+    fn byte_view_consumer_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
+        use mires_jir_ssa::repr::Proj;
+        use rcgjs_object::jir::semantic::{BinaryOp, UnaryOp};
+        match &op.kind {
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v,
+                ..
+            } if self.byte_view(*v).is_some() => Ok(Some(self.byte_view_len_expr(*v)?)),
+            OpKind::Deref(ptr) => {
+                let Some(bv) = self.byte_view(*ptr) else {
+                    return Ok(None);
+                };
+                Ok(Some(self.byte_view_deref_expr(bv, *ptr)?))
+            }
+            OpKind::Binary {
+                op:
+                    bin @ (BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge),
+                l,
+                r,
+                ..
+            } if self
+                .byte_view(*l)
+                .is_some_and(super::super::ByteView::is_thin_ptr)
+                && self
+                    .byte_view(*r)
+                    .is_some_and(super::super::ByteView::is_thin_ptr) =>
+            {
+                let js_op = match bin {
+                    BinaryOp::Eq => BinOp::StrictEq,
+                    BinaryOp::Ne => BinOp::StrictNe,
+                    BinaryOp::Lt => BinOp::Lt,
+                    BinaryOp::Le => BinOp::Le,
+                    BinaryOp::Gt => BinOp::Gt,
+                    BinaryOp::Ge => BinOp::Ge,
+                    _ => unreachable!(),
+                };
+                Ok(Some(jsast::binary(
+                    js_op,
+                    self.byte_view_off_expr(*l)?,
+                    self.byte_view_off_expr(*r)?,
+                )))
+            }
+            OpKind::Intrinsic {
+                name, types, args, ..
+            } => self.byte_view_intrinsic_consumer_expr(result, *name, types, args),
+            OpKind::Cast {
+                kind:
+                    rcgjs_object::jir::semantic::CastKind::Transmute
+                    | rcgjs_object::jir::semantic::CastKind::PtrToPtr
+                    | rcgjs_object::jir::semantic::CastKind::PointerCoercion,
+                v: src,
+                to,
+                ..
+            } if self.byte_view(*src).is_some()
+                && super::super::byte_view_analysis::is_immutable_str_ref_pub(self.table, *to) =>
+            {
+                Ok(Some(self.byte_view_to_str_expr(*src)?))
+            }
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref]
+                && self.byte_view(*src).is_some()
+                && self.ty_of(result).ok().is_some_and(|ty| {
+                    super::super::byte_view_analysis::is_immutable_str_ref_pub(self.table, ty)
+                }) =>
+            {
+                Ok(Some(self.byte_view_to_str_expr(*src)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn byte_view_intrinsic_consumer_expr(
+        &mut self,
+        result: ValueId,
+        name: rcgjs_object::jir::interns::StrId,
+        types: &[TypeId],
+        args: &[ValueId],
+    ) -> Res<Option<Expr>> {
+        let name_s = self.interns.str(name).unwrap_or("");
+        match name_s {
+            "ptr_metadata" if args.first().is_some_and(|v| self.byte_view(*v).is_some()) => {
+                Ok(Some(self.byte_view_len_expr(args[0])?))
+            }
+            "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
+                let Some((&ptr, bv)) = args
+                    .first()
+                    .and_then(|v| self.byte_view(*v).map(|bv| (v, bv)))
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(self.byte_view_deref_expr(bv, ptr)?))
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned"
+                if args.len() == 2
+                    && self
+                        .byte_view(args[0])
+                        .is_some_and(super::super::ByteView::is_thin_ptr)
+                    && self
+                        .byte_view(args[1])
+                        .is_some_and(super::super::ByteView::is_thin_ptr) =>
+            {
+                let diff = jsast::binary(
+                    BinOp::Sub,
+                    self.byte_view_off_expr(args[0])?,
+                    self.byte_view_off_expr(args[1])?,
+                );
+                let masked = if name_s == "ptr_offset_from" {
+                    jsast::binary(BinOp::BitOr, diff, jsast::num(0))
+                } else {
+                    jsast::binary(BinOp::UShr, diff, jsast::num(0))
+                };
+                Ok(Some(masked))
+            }
+            "compare_bytes"
+                if args.len() == 3
+                    && (self.byte_view(args[0]).is_some() || self.byte_view(args[1]).is_some()) =>
+            {
+                let count = self.expr_of(args[2])?;
+                Ok(Some(
+                    match (self.byte_view(args[0]), self.byte_view(args[1])) {
+                        (Some(bv0), Some(bv1)) => {
+                            let b0 = self.byte_view_base_expr(bv0, args[0])?;
+                            let o0 = self.byte_view_off_expr(args[0])?;
+                            let b1 = self.byte_view_base_expr(bv1, args[1])?;
+                            let o1 = self.byte_view_off_expr(args[1])?;
+                            shim_call(ShimHelper::BstrCmpRange, vec![b0, o0, b1, o1, count])
+                        }
+                        (Some(bv0), None) => {
+                            let b0 = self.byte_view_base_expr(bv0, args[0])?;
+                            let o0 = self.byte_view_off_expr(args[0])?;
+                            let p1 = self.expr_of(args[1])?;
+                            shim_call(ShimHelper::BstrCmpPtr, vec![b0, o0, p1, count])
+                        }
+                        (None, Some(bv1)) => {
+                            let p0 = self.expr_of(args[0])?;
+                            let b1 = self.byte_view_base_expr(bv1, args[1])?;
+                            let o1 = self.byte_view_off_expr(args[1])?;
+                            shim_call(ShimHelper::PtrCmpBstr, vec![p0, b1, o1, count])
+                        }
+                        (None, None) => unreachable!(),
+                    },
+                ))
+            }
+            "raw_eq"
+                if args.len() == 2
+                    && (self.byte_view(args[0]).is_some() || self.byte_view(args[1]).is_some()) =>
+            {
+                let arr_len = types
+                    .first()
+                    .and_then(|t| value::kind(self.table, self.table.peeled(*t)))
+                    .and_then(|k| match k {
+                        TypeKind::Array { length, .. } => Some(*length),
+                        _ => None,
+                    });
+                let Some(len) = arr_len else {
+                    return Ok(None);
+                };
+                let n = jsast::num(len as f64);
+                Ok(Some(
+                    match (self.byte_view(args[0]), self.byte_view(args[1])) {
+                        (Some(bv0), Some(bv1)) => {
+                            let b0 = self.byte_view_base_expr(bv0, args[0])?;
+                            let o0 = self.byte_view_off_expr(args[0])?;
+                            let b1 = self.byte_view_base_expr(bv1, args[1])?;
+                            let o1 = self.byte_view_off_expr(args[1])?;
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                shim_call(ShimHelper::BstrCmpRange, vec![b0, o0, b1, o1, n]),
+                                jsast::num(0),
+                            )
+                        }
+                        (Some(bv0), None) => {
+                            let b0 = self.byte_view_base_expr(bv0, args[0])?;
+                            let o0 = self.byte_view_off_expr(args[0])?;
+                            let arr = self.expr_of(args[1])?;
+                            shim_call(ShimHelper::BstrEqArr, vec![b0, o0, arr, n])
+                        }
+                        (None, Some(bv1)) => {
+                            let arr = self.expr_of(args[0])?;
+                            let b1 = self.byte_view_base_expr(bv1, args[1])?;
+                            let o1 = self.byte_view_off_expr(args[1])?;
+                            shim_call(ShimHelper::BstrEqArr, vec![b1, o1, arr, n])
+                        }
+                        (None, None) => unreachable!(),
+                    },
+                ))
+            }
+            "transmute" | "transmute_unchecked"
+                if args.len() == 1
+                    && self.byte_view(args[0]).is_some()
+                    && self.ty_of(result).ok().is_some_and(|ty| {
+                        super::super::byte_view_analysis::is_immutable_str_ref_pub(self.table, ty)
+                    }) =>
+            {
+                Ok(Some(self.byte_view_to_str_expr(args[0])?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn byte_view_const_expr(
+        tree: &rcgjs_object::jir::semantic::ConstTree,
+        mode: super::super::ByteViewMode,
+    ) -> Option<Expr> {
+        let s = super::super::byte_view_analysis::const_u8_slice_str(tree)?;
+        let len = s.chars().count();
+        Some(match mode {
+            super::super::ByteViewMode::FullSlice => jsast::string(s),
+            super::super::ByteViewMode::VarSlice => {
+                mires_jsast::ptr::fat_slice(jsast::string(s), jsast::num(0), jsast::num(len as f64))
+            }
+            super::super::ByteViewMode::ThinPtr => jsast::num(0),
+        })
+    }
+
+    fn byte_view_producer_expr(
+        &mut self,
+        op: &Op,
+        res_bv: super::super::ByteView,
+        result: ValueId,
+    ) -> Res<Option<Expr>> {
+        let expr = match &op.kind {
+            OpKind::Const(tree) => {
+                let Some(expr) = Self::byte_view_const_expr(tree, res_bv.mode()) else {
+                    return self.byte_view_adt_or_field_expr(op, res_bv, result);
+                };
+                expr
+            }
+            OpKind::Cast {
+                kind: rcgjs_object::jir::semantic::CastKind::PointerCoercion,
+                v: src,
+                ..
+            } => {
+                if let Some(const_expr) = self
+                    .byte_view(*src)
+                    .is_none()
+                    .then(|| self.def_of(*src))
+                    .flatten()
+                    .and_then(|def| match &def.kind {
+                        OpKind::Const(tree) => Self::byte_view_const_expr(tree, res_bv.mode()),
+                        _ => None,
+                    })
+                {
+                    return Ok(Some(const_expr));
+                }
+                self.byte_view_cast_or_alias(*src, res_bv, result)?
+            }
+            OpKind::Cast { v, .. } | OpKind::Copy(v) | OpKind::Move(v) => {
+                self.byte_view_cast_or_alias(*v, res_bv, result)?
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(
+                    self.interns.str(*name).unwrap_or(""),
+                    "transmute" | "transmute_unchecked"
+                ) && !args.is_empty() =>
+            {
+                self.byte_view_cast_or_alias(args[0], res_bv, result)?
+            }
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            }
+            | OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                ..
+            } => return self.byte_view_index_or_subslice_expr(*v, path, res_bv, result),
+            OpKind::SliceView { ptr, len } => {
+                self.byte_view_slice_view_expr(*ptr, *len, res_bv, result)?
+            }
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                r,
+                ..
+            } => {
+                let off = self.byte_view_off_expr(*l)?;
+                self.unsigned_add_val(off, *r)?
+            }
+            OpKind::Intrinsic { name, args, .. }
+                if matches!(
+                    self.interns.str(*name).unwrap_or(""),
+                    "offset" | "arith_offset" | "slice_get_unchecked"
+                ) && args.len() >= 2 =>
+            {
+                let off = self.byte_view_off_expr(args[0])?;
+                self.unsigned_add_val(off, args[1])?
+            }
+            _ => return self.byte_view_adt_or_field_expr(op, res_bv, result),
+        };
+        Ok(Some(expr))
+    }
+
+    fn byte_view_index_or_subslice_expr(
+        &mut self,
+        v: ValueId,
+        path: &[mires_jir_ssa::repr::Proj],
+        res_bv: super::super::ByteView,
+        result: ValueId,
+    ) -> Res<Option<Expr>> {
+        use mires_jir_ssa::repr::Proj;
+        let expr = match path {
+            [Proj::Deref] => self.byte_view_cast_or_alias(v, res_bv, result)?,
+            [Proj::Deref, Proj::Index(idx)] => {
+                let base_off = self.byte_view_off_expr(v)?;
+                self.unsigned_add_val(base_off, *idx)?
+            }
+            [Proj::Deref, Proj::ConstantIndex {
+                offset, from_end, ..
+            }] => {
+                let base_off = self.byte_view_off_expr(v)?;
+                let idx = if *from_end {
+                    if let Some(arr_len) = self.ty_of(v).ok().and_then(|ty| {
+                        super::super::byte_view_analysis::is_immutable_byte_array_ptr(
+                            self.table, ty,
+                        )
+                    }) {
+                        jsast::num(arr_len.saturating_sub(*offset) as f64)
+                    } else {
+                        Self::unsigned_sub(self.byte_view_len_expr(v)?, jsast::num(*offset as f64))
+                    }
+                } else {
+                    jsast::num(*offset as f64)
+                };
+                if matches!(base_off, Expr::Num(n) if n == 0.0) {
+                    idx
+                } else {
+                    Self::unsigned_add(base_off, idx)
+                }
+            }
+            [Proj::Deref, Proj::Subslice { from, to, from_end }] => {
+                let base = if let Some(sbv) = self.byte_view(v) {
+                    self.byte_view_base_expr(sbv, v)?
+                } else {
+                    self.byte_view_base_expr(res_bv, result)?
+                };
+                let base_off = self.byte_view_off_expr(v)?;
+                let new_off = if *from == 0 {
+                    base_off
+                } else if matches!(base_off, Expr::Num(n) if n == 0.0) {
+                    jsast::num(*from as f64)
+                } else {
+                    Self::unsigned_add(base_off, jsast::num(*from as f64))
+                };
+                let new_len = if *from_end {
+                    let base_len = self.byte_view_len_expr(v)?;
+                    let trimmed = from.saturating_add(*to);
+                    if trimmed == 0 {
+                        base_len
+                    } else {
+                        Self::unsigned_sub(base_len, jsast::num(trimmed as f64))
+                    }
+                } else {
+                    jsast::num(to.saturating_sub(*from) as f64)
+                };
+                mires_jsast::ptr::fat_slice(base, new_off, new_len)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(expr))
+    }
+
+    fn byte_view_slice_view_expr(
+        &mut self,
+        ptr: ValueId,
+        len: ValueId,
+        res_bv: super::super::ByteView,
+        result: ValueId,
+    ) -> Res<Expr> {
+        let base = if let Some(pbv) = self.byte_view(ptr) {
+            self.byte_view_base_expr(pbv, ptr)?
+        } else {
+            self.byte_view_base_expr(res_bv, result)?
+        };
+        if matches!(res_bv, super::super::ByteView::FullSlice { .. }) {
+            Ok(base)
+        } else {
+            let off = self.byte_view_off_expr(ptr)?;
+            let len_expr = self.expr_of(len)?;
+            Ok(mires_jsast::ptr::fat_slice(base, off, len_expr))
+        }
+    }
+
+    fn byte_view_adt_or_field_expr(
+        &mut self,
+        op: &Op,
+        res_bv: super::super::ByteView,
+        result: ValueId,
+    ) -> Res<Option<Expr>> {
+        let expr = match &op.kind {
+            OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Variant { variant, .. })
+                if self.ty_of(result).ok().is_some_and(|ty| {
+                    super::super::byte_view_analysis::direct_null_niche_byte_payload(self.table, ty)
+                        .is_some_and(|(none_v, _, _, _, _)| *variant == none_v)
+                }) =>
+            {
+                jsast::null()
+            }
+            OpKind::Aggregate {
+                ty,
+                variant,
+                active_field,
+                fields,
+                ..
+            } => {
+                if let Some((none_v, some_v, fidx, _, _)) =
+                    super::super::byte_view_analysis::direct_null_niche_byte_payload(
+                        self.table, *ty,
+                    )
+                {
+                    if *variant == none_v {
+                        jsast::null()
+                    } else if *variant == some_v {
+                        let Some(&src) = fields.get(fidx as usize) else {
+                            return Ok(None);
+                        };
+                        self.byte_view_cast_or_alias(src, res_bv, result)?
+                    } else {
+                        return Ok(None);
+                    }
+                } else if fields.len() == 2
+                    && matches!(
+                        self.table.get(*ty).map(|d| &d.kind),
+                        Some(TypeKind::RawPointer { .. })
+                    )
+                {
+                    self.byte_view_slice_view_expr(fields[0], fields[1], res_bv, result)?
+                } else if let Some((d, inner)) = self
+                    .table
+                    .get(*ty)
+                    .and_then(|d| d.js.transparent.map(|inner| (d, inner)))
+                {
+                    let is_union = matches!(
+                        d.kind,
+                        TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }
+                    );
+                    if is_union && active_field.is_some_and(|a| a != inner.field) {
+                        return Ok(None);
+                    }
+                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let Some(&src) = fields.get(idx) else {
+                        return Ok(None);
+                    };
+                    self.byte_view_cast_or_alias(src, res_bv, result)?
+                } else {
+                    return Ok(None);
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } if self.ty_of(*base).ok().is_some_and(|bty| {
+                super::super::byte_view_analysis::direct_null_niche_byte_payload(self.table, bty)
+                    .is_some_and(|(_, some_v, fidx, _, _)| {
+                        *variant == Some(some_v) && *field == fidx
+                    })
+            }) =>
+            {
+                self.byte_view_cast_or_alias(*base, res_bv, result)?
+            }
+            OpKind::Field { base, field, .. }
+                if self
+                    .ty_of(*base)
+                    .ok()
+                    .and_then(|bty| self.table.get(bty))
+                    .and_then(|d| d.js.transparent)
+                    .is_some_and(|inner| inner.field == *field) =>
+            {
+                self.byte_view_cast_or_alias(*base, res_bv, result)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(expr))
+    }
+
+    fn byte_view_cast_or_alias(
+        &mut self,
+        src: ValueId,
+        res_bv: super::super::ByteView,
+        result: ValueId,
+    ) -> Res<Expr> {
+        match res_bv {
+            super::super::ByteView::FullSlice { .. } => self.expr_of(src),
+            super::super::ByteView::VarSlice { base } => {
+                if self
+                    .byte_view(src)
+                    .is_some_and(|sbv| matches!(sbv, super::super::ByteView::VarSlice { .. }))
+                {
+                    self.expr_of(src)
+                } else {
+                    let base = if let Some(sbv) = self.byte_view(src) {
+                        self.byte_view_base_expr(sbv, src)?
+                    } else if base.is_some() {
+                        self.byte_view_base_expr(res_bv, result)?
+                    } else {
+                        self.expr_of(src)?
+                    };
+                    let len = if self.byte_view(src).is_some() {
+                        self.byte_view_len_expr(src)?
+                    } else {
+                        jsast::member(base.clone(), "length")
+                    };
+                    Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
+                }
+            }
+            super::super::ByteView::ThinPtr { .. } => self.byte_view_off_expr(src),
+        }
+    }
+}

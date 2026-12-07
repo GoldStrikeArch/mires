@@ -601,16 +601,18 @@ fn find_unsigned_int_ty(table: &TypeTable, bits: u32) -> Option<TypeId> {
 }
 
 /// Traces `ptr` backward through `Copy`/`Move`, `Cast(PtrToPtr|Subtype)`, and `[Deref]` reborrows
-/// to a raw mutable byte pointer (`*mut u8`), returning `Some((byte_ptr, byte_ptr_ty, u8_ty))`
-/// only when at least one type-changing cast occurred.
+/// to a raw mutable byte pointer (`*mut u8`), returning `Some((byte_ptr, byte_ptr_ty, u8_ty, chain))`
+/// only when at least one type-changing cast occurred. `chain` lists every intermediate pointer
+/// value from `start` down to (excluding) `byte_ptr`.
 fn trace_mut_u8_ptr(
     func: &Func,
     table: &TypeTable,
     du: &DefUse,
     start: ValueId,
-) -> Option<(ValueId, TypeId, TypeId)> {
+) -> Option<(ValueId, TypeId, TypeId, Vec<ValueId>)> {
     let mut cur = start;
     let mut saw_cast = false;
+    let mut chain = Vec::new();
     for _ in 0..10 {
         let cur_def = func.values.get(cur)?;
         if cur_def.carrier != Carrier::Baseline {
@@ -625,10 +627,11 @@ fn trace_mut_u8_ptr(
                 if *pointee == table.peeled(*pointee)
                     && table.int_info(*pointee) == Some((false, 8))
                 {
-                    return Some((cur, cur_def.ty, *pointee));
+                    return Some((cur, cur_def.ty, *pointee, chain));
                 }
             }
         }
+        chain.push(cur);
         match du.def_kind(func, cur)? {
             OpKind::Copy(x) | OpKind::Move(x) => cur = *x,
             OpKind::Cast {
@@ -657,6 +660,19 @@ fn trace_mut_u8_ptr(
         }
     }
     None
+}
+
+/// True when `ty` is a raw pointer or reference whose peeled pointee is NOT a single byte (`u8`/`i8`).
+fn is_non_byte_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(pointee) = (match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }) => {
+            Some(*pointee)
+        }
+        _ => None,
+    }) else {
+        return false;
+    };
+    !matches!(table.int_info(table.peeled(pointee)), Some((_, 8)))
 }
 
 /// Decomposes `StoreThrough { ptr, v }` of a little-endian primitive integer (`u16`/`u32`/`u64`/
@@ -692,6 +708,7 @@ fn decompose_byte_ptr_stores(
         byte_ptr_ty: TypeId,
         u8_ty: TypeId,
         val: ValueId,
+        ptr_chain: Vec<ValueId>,
         unwrap_steps: Vec<(u32, TypeId)>,
         elem_ty: TypeId,
         elem_ref_ty: Option<TypeId>,
@@ -713,7 +730,8 @@ fn decompose_byte_ptr_stores(
                 {
                     continue;
                 }
-                let Some((byte_ptr, byte_ptr_ty, u8_ty)) = trace_mut_u8_ptr(func, table, du, *ptr)
+                let Some((byte_ptr, byte_ptr_ty, u8_ty, ptr_chain)) =
+                    trace_mut_u8_ptr(func, table, du, *ptr)
                 else {
                     continue;
                 };
@@ -818,6 +836,7 @@ fn decompose_byte_ptr_stores(
                     byte_ptr_ty,
                     u8_ty,
                     val: *v,
+                    ptr_chain,
                     unwrap_steps,
                     elem_ty,
                     elem_ref_ty,
@@ -829,6 +848,105 @@ fn decompose_byte_ptr_stores(
         }
         plans
     };
+
+    if plans.is_empty() {
+        return false;
+    }
+
+    // Soundness guard: rewriting `StoreThrough(bp as *mut T, v)` into raw `u8` stores on `bp`
+    // is only legal (and only eliminates the typed cast) when every typed pointer along the cast
+    // chain becomes dead after decomposition AND `bp` has no other live wide-typed cast. Otherwise
+    // a live typed view (e.g. `let raw = alloc(...) as *mut u32; *raw = 41; Box::from_raw(raw)`)
+    // would alias newly introduced raw byte writes after `byte_views::analyze_reachable` has run.
+    let (op_uses, term_used) = build_op_and_term_uses(func);
+    loop {
+        let planned_sites: BTreeSet<(RBlockId, usize)> =
+            plans.iter().map(|p| (p.bb, p.op_idx)).collect();
+        let chain_vals: BTreeSet<ValueId> = plans
+            .iter()
+            .flat_map(|p| p.ptr_chain.iter().copied())
+            .collect();
+        let mut dead_after: BTreeSet<ValueId> = chain_vals;
+        loop {
+            let next_dead: BTreeSet<ValueId> = dead_after
+                .iter()
+                .copied()
+                .filter(|&v| {
+                    if term_used[v.0 as usize] {
+                        return false;
+                    }
+                    op_uses[v.0 as usize].iter().all(|&(ubb, uoi)| {
+                        if planned_sites.contains(&(ubb, uoi)) {
+                            return matches!(
+                                func.blocks[ubb].op(uoi).map(|op| &op.kind),
+                                Some(OpKind::StoreThrough { ptr, v: val_v })
+                                    if *ptr == v && *val_v != v
+                            );
+                        }
+                        let Some(uop) = func.blocks[ubb].op(uoi) else {
+                            return false;
+                        };
+                        let Some(ures) = uop.result else {
+                            return false;
+                        };
+                        dead_after.contains(&ures)
+                            && (matches!(
+                                &uop.kind,
+                                OpKind::Copy(x)
+                                    | OpKind::Move(x)
+                                    | OpKind::Cast {
+                                        kind: CastKind::PtrToPtr | CastKind::Subtype,
+                                        v: x,
+                                        ..
+                                    }
+                                    if *x == v
+                            ) || matches!(
+                                &uop.kind,
+                                OpKind::BorrowView {
+                                    root: Root::Value(x),
+                                    path,
+                                    ..
+                                } | OpKind::RawView {
+                                    root: Root::Value(x),
+                                    path,
+                                    ..
+                                } if *x == v && path.as_slice() == [Proj::Deref]
+                            ))
+                    })
+                })
+                .collect();
+            if next_dead.len() == dead_after.len() {
+                break;
+            }
+            dead_after = next_dead;
+        }
+        let prev_len = plans.len();
+        plans.retain(|plan| {
+            if !plan.ptr_chain.iter().all(|v| dead_after.contains(v)) {
+                return false;
+            }
+            // Also ensure `byte_ptr` has no surviving wide-typed pointer cast aliasing the buffer.
+            !op_uses[plan.byte_ptr.0 as usize].iter().any(|&(ubb, uoi)| {
+                let Some(uop) = func.blocks[ubb].op(uoi) else {
+                    return false;
+                };
+                matches!(
+                    &uop.kind,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::Subtype | CastKind::PointerCoercion,
+                        v,
+                        to,
+                        ..
+                    } if *v == plan.byte_ptr
+                        && is_non_byte_ptr_ty(table, *to)
+                        && uop.result.is_none_or(|r| !dead_after.contains(&r))
+                )
+            })
+        });
+        if plans.len() == prev_len {
+            break;
+        }
+    }
 
     if plans.is_empty() {
         return false;

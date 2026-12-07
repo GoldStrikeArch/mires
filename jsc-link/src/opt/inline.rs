@@ -103,6 +103,21 @@ const SPEED_HOT_LOOP_CALLER_CAP: u64 = 24_576;
 /// longer bypass `SPEED_HOT_LOOP_CALLER_CAP`, preventing megafunctions from absorbing dozens of
 /// cold helpers one probe at a time.
 const SPEED_SMALL_SOLE_CALLER_CAP: u64 = 32_768;
+/// Maximum footprint for a sole-caller (`call_count == 1`) leaf returning an indirect fixed-size
+/// scalar array or small scalar struct/tuple whose inlining eliminates an aggregate call boundary
+/// with ~zero net program growth.
+const SPEED_REPR_SOLE_CALLEE_FOOTPRINT: u64 = 1_024;
+/// Generous caller size ceiling (`128 KiB`) for representation-unlocking sole-caller leaves under
+/// `ReleaseSpeed`, allowing unrolled large kernels to eliminate aggregate/BigInt-array call
+/// boundaries while keeping pathological megafunctions bounded for V8 TurboFan.
+const SPEED_REPR_SOLE_CALLER_CAP: u64 = 131_072;
+/// Maximum JIR op count for a representation-unlocking sole-caller leaf.
+const SPEED_REPR_SOLE_MAX_OPS: usize = 320;
+/// Maximum fixed array length for a scalar-array return type eligible for representation-unlocking
+/// sole-caller inlining (matching `i64_pair`'s pair-array ceiling).
+const SPEED_REPR_SOLE_MAX_ARRAY_LEN: u64 = 256;
+/// Maximum non-ZST field count for a small scalar struct/tuple return type.
+const SPEED_REPR_SOLE_MAX_STRUCT_FIELDS: usize = 8;
 /// Additional growth headroom allowed for `speed_tiny_exempt` leaves once a caller is already
 /// past `SPEED_HOT_LOOP_CALLER_CAP`, keeping megafunctions bounded while still inlining tiny
 /// leaves (e.g. `Vec::len`, `Ord::min`) into hot loops.
@@ -310,6 +325,7 @@ struct SiteCapQuery<'a> {
     in_loop: bool,
     has_track_caller: bool,
     trivial_leaf: bool,
+    repr_sole_exempt: bool,
 }
 
 /// Protects candidate native map/set/iterator methods and drop glues from being inlined before
@@ -384,6 +400,106 @@ fn is_speed_tiny_exempt(callee_func: &Func, callee_bytes: u64, trivial_leaf: boo
                         .sum::<usize>()
                         <= 8
                     && callee_bytes <= 256)))
+}
+
+/// Whether `ty` (after peeling transparent wrappers) is a direct, non-ZST scalar leaf value
+/// (integer, float, bool, char, primitive enum, reference, or raw pointer).
+fn is_scalar_leaf_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    desc.layout.is_sized()
+        && !desc.layout.is_zst()
+        && !desc.js.is_indirect
+        && (table.is_primitive_enum(peeled)
+            || matches!(
+                desc.kind,
+                TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+            ))
+}
+
+/// Whether `ty` (after peeling transparent wrappers) is an indirect fixed-size array `[T; N]` of
+/// direct scalar elements within [`SPEED_REPR_SOLE_MAX_ARRAY_LEN`].
+fn is_fixed_scalar_array_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    desc.js.is_indirect
+        && !desc.layout.needs_drop()
+        && matches!(
+            desc.kind,
+            TypeKind::Array { element, length }
+                if (1..=SPEED_REPR_SOLE_MAX_ARRAY_LEN).contains(&length)
+                    && is_scalar_leaf_ty(table, element)
+        )
+}
+
+/// Whether `ret_ty` is an indirect, non-Drop fixed-size scalar array `[T; N]` or small scalar
+/// struct/tuple whose call boundary prevents scalarization / paired-`i64` array lowering.
+fn returns_repr_unlocking_aggregate(table: &TypeTable, ret_ty: TypeId) -> bool {
+    let peeled = table.peeled(ret_ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !desc.js.is_indirect || desc.layout.is_zst() || desc.layout.needs_drop() {
+        return false;
+    }
+    let field_ok = |ty: TypeId| is_scalar_leaf_ty(table, ty) || is_fixed_scalar_array_ty(table, ty);
+    match &desc.kind {
+        TypeKind::Array { element, length } => {
+            (1..=SPEED_REPR_SOLE_MAX_ARRAY_LEN).contains(length)
+                && is_scalar_leaf_ty(table, *element)
+        }
+        TypeKind::Tuple(elems) => {
+            let mut live = 0usize;
+            for &elem in elems {
+                if table.is_zst(elem) {
+                    continue;
+                }
+                live += 1;
+                if live > SPEED_REPR_SOLE_MAX_STRUCT_FIELDS || !field_ok(elem) {
+                    return false;
+                }
+            }
+            live >= 1
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            let mut live = 0usize;
+            for field in fields {
+                if table.is_zst(field.ty) {
+                    continue;
+                }
+                live += 1;
+                if live > SPEED_REPR_SOLE_MAX_STRUCT_FIELDS || !field_ok(field.ty) {
+                    return false;
+                }
+            }
+            live >= 1
+        }
+        _ => false,
+    }
+}
+
+/// Whether `callee_func` is a small sole-caller candidate returning an indirect scalar array or
+/// small scalar struct/tuple whose inlining unlocks downstream representation lowering.
+fn is_repr_unlocking_sole_leaf(callee_func: &Func, table: &TypeTable) -> bool {
+    callee_func
+        .blocks
+        .iter()
+        .map(RBlock::op_count)
+        .sum::<usize>()
+        <= SPEED_REPR_SOLE_MAX_OPS
+        && returns_repr_unlocking_aggregate(table, callee_func.sig.result)
 }
 
 type Measurement = (u64, BTreeSet<JsName>);
@@ -496,6 +612,7 @@ struct SiteCostInput<'a> {
     removed: u64,
     trivial_leaf: bool,
     iterator_step: bool,
+    repr_sole_exempt: bool,
     callee_func: &'a Func,
 }
 
@@ -632,13 +749,19 @@ impl CostModel {
             && ((input.in_loop && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
                 || (input.caller_recursive
                     && input.callee_bytes <= SPEED_SOLE_RECURSIVE_FOOTPRINT));
-        let speed_budget_free = speed_hot_loop || speed_tiny_leaf || speed_sole_loop;
+        let repr_sole_exempt = speed
+            && input.repr_sole_exempt
+            && input.is_sole
+            && input.callee_bytes <= SPEED_REPR_SOLE_CALLEE_FOOTPRINT
+            && input.bytes <= SPEED_REPR_SOLE_CALLER_CAP;
+        let speed_budget_free =
+            speed_hot_loop || speed_tiny_leaf || speed_sole_loop || repr_sole_exempt;
         // Inlining a `#[track_caller]` callee substitutes a `{filename,line,col}` literal
         // (~70-96 B pre-hoist) before `hoist_consts` shrinks it, and inlining a sole-caller,
         // loop-virtualizable, or tiny leaf helper into a large caller may add temporary
         // local-renaming / `try/catch` scaffolding before downstream cleanup.
         // Account for that pre-cleanup slack under `ReleaseSpeed`.
-        let effective_callee_bytes = if speed_sole_loop {
+        let effective_callee_bytes = if speed_sole_loop || repr_sole_exempt {
             input.callee_bytes.saturating_add(256)
         } else if speed
             && (input.site.has_track_caller
@@ -654,7 +777,7 @@ impl CostModel {
             && input.is_sole
             && input.callee_bytes <= 512
             && input.bytes <= SPEED_SMALL_SOLE_CALLER_CAP;
-        let size_limit = if speed_tiny_exempt || small_sole_exempt {
+        let size_limit = if speed_tiny_exempt || small_sole_exempt || repr_sole_exempt {
             input
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)
@@ -2320,7 +2443,8 @@ impl CallerWorker<'_, '_> {
                 let is_small_sole = state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP
                     && cb <= 512
                     && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
-                if !is_small_sole && cb > headroom.saturating_add(128) {
+                let is_repr_sole = self.site_is_repr_sole_exempt(state, &sites[idx], lookup);
+                if !is_small_sole && !is_repr_sole && cb > headroom.saturating_add(128) {
                     processed[idx] = true;
                     self.stats.declined_budget += 1;
                     self.stats.decline(InlineDecline::CostRejected);
@@ -2347,8 +2471,10 @@ impl CallerWorker<'_, '_> {
                     let is_small_sole = state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP
                         && cb <= 512
                         && (self.config.sole_referrer)(&s.callee, state.caller);
+                    let is_repr_sole = self.site_is_repr_sole_exempt(state, s, lookup);
                     if deferred_blocks.contains(&s.block)
                         || is_small_sole
+                        || is_repr_sole
                         || cb <= headroom.saturating_add(128)
                     {
                         break;
@@ -2513,7 +2639,8 @@ impl CallerWorker<'_, '_> {
                     let is_small_sole = state.bytes() <= SPEED_SMALL_SOLE_CALLER_CAP
                         && cb <= 512
                         && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
-                    !is_small_sole && cb > headroom.saturating_add(128)
+                    let is_repr_sole = self.site_is_repr_sole_exempt(state, &sites[idx], lookup);
+                    !is_small_sole && !is_repr_sole && cb > headroom.saturating_add(128)
                 }) {
                     *cap_saturated = true;
                     for &idx in slice {
@@ -2797,6 +2924,7 @@ impl CallerWorker<'_, '_> {
                 in_loop: first_in_loop,
                 has_track_caller: all_track_caller,
                 trivial_leaf,
+                repr_sole_exempt: false,
             },
         );
         if blocked_by_cap || state.probe_budget_exhausted() {
@@ -2999,11 +3127,51 @@ impl CallerWorker<'_, '_> {
         false
     }
 
+    /// Whether `site` is a non-recursive, single-callsite (`call_count == 1`), sole-caller small
+    /// leaf returning an indirect fixed-size scalar array or small scalar struct/tuple under
+    /// `ReleaseSpeed`, eligible to bypass `SPEED_SMALL_SOLE_CALLER_CAP` up to
+    /// [`SPEED_REPR_SOLE_CALLER_CAP`].
+    fn site_is_repr_sole_exempt(
+        &self,
+        state: &CallerState<'_, '_>,
+        site: &Site,
+        lookup: SiteLookup<'_, '_>,
+    ) -> bool {
+        if !self.cost.is_speed()
+            || site.host_boundary
+            || self.recursive.contains(&site.callee)
+            || state.bytes() > SPEED_REPR_SOLE_CALLER_CAP
+        {
+            return false;
+        }
+        let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+        if callee_bytes > SPEED_REPR_SOLE_CALLEE_FOOTPRINT
+            || !(self.config.sole_referrer)(&site.callee, state.caller)
+        {
+            return false;
+        }
+        let (Some(Ok(callee_func)), Some(provider)) = (
+            lookup.funcs.get(&site.callee),
+            lookup.metadata.get(&site.callee),
+        ) else {
+            return false;
+        };
+        is_repr_unlocking_sole_leaf(callee_func, &self.backend.interns_of(provider).types)
+            && count_item_refs(
+                &state.current,
+                self.backend.interns_of(state.metadata()),
+                site.callee.as_str(),
+            ) == 1
+    }
+
     /// Exact pre-splice size-cap check matching [`CostModel::evaluate_site`], rejecting oversized
     /// sites before cloning, cleaning, and lowering the caller.
     fn site_blocked_by_cap(&self, state: &CallerState<'_, '_>, q: &SiteCapQuery<'_>) -> bool {
         let speed = self.cost.is_speed();
         let current_bytes = state.bytes();
+        if speed && q.repr_sole_exempt {
+            return current_bytes > SPEED_REPR_SOLE_CALLER_CAP;
+        }
         let speed_tiny_exempt =
             speed && is_speed_tiny_exempt(q.callee_func, q.callee_bytes, q.trivial_leaf);
         let small_sole_exempt = speed
@@ -3066,6 +3234,7 @@ impl CallerWorker<'_, '_> {
         let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
         let in_loop = state.is_looping(site.block);
+        let repr_sole_exempt = self.site_is_repr_sole_exempt(state, site, lookup);
         // Fast pre-splice cap and probe-budget check: if this site is over the exact
         // `size_limit` `evaluate_site` can grant (leaving 512 B headroom in case constant folding
         // shrinks the caller below the cap), or if a large caller exhausted its probe budget,
@@ -3079,6 +3248,7 @@ impl CallerWorker<'_, '_> {
                 in_loop,
                 has_track_caller: site.has_track_caller,
                 trivial_leaf,
+                repr_sole_exempt,
             },
         );
         if over_cap || state.probe_budget_exhausted() {
@@ -3181,6 +3351,7 @@ impl CallerWorker<'_, '_> {
             removed,
             trivial_leaf,
             iterator_step,
+            repr_sole_exempt: repr_sole_exempt && !refs.contains(&site.callee),
             callee_func: &callee_func,
         }) {
             Ok(ticket) => ticket,
