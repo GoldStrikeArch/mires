@@ -1,5 +1,4 @@
-//! The call-site format kernel (Phase 4, W4g): the recognition and inline emission of proven
-//! `format_args!` sites, ported from v1 `native_kernel.rs`'s format pipeline.
+//! The call-site format kernel: recognition and inline emission of proven `format_args!` sites.
 //!
 //! A *site* is a consumer call — the linked `alloc::fmt::format` item
 //! ([`StandardOperation::FormatArgsToString`]) or the exact `String::write_fmt` op
@@ -8,8 +7,7 @@
 //! `Argument::new_display` calls over proven default-`Display` values. Identity is exact, never
 //! shape: every callee resolves through the linked body's `BodySemantic::Standard` tag
 //! ([`analyze`]'s resolver), so a user function with the same signature is never mistaken for
-//! format machinery (v1 `OPTIMIZER.md`: "the kernel inlines a format site only on exact
-//! identity").
+//! format machinery (`OPTIMIZER.md`: "the kernel inlines a format site only on exact identity").
 //!
 //! The planner ([`crate::plan::representation`]) runs [`analyze`] over each pre-commit `Func`:
 //! a proven site frees the consumer's edges to the machinery items, prices the machinery the
@@ -19,12 +17,12 @@
 //! rename between those results and their consumers, [`Site::renames`], → the mark of the value
 //! it renames). The marks travel
 //! with the `Func` through phase C's optimizer, so [`intercept`] — the emission hook in
-//! `lower/js/call.rs` — needs no side table: a marked constructor call lowers to its text, the
+//! `lower/js/call/` — needs no side table: a marked constructor call lowers to its text, the
 //! consumer call to the concatenation in the native `String` layout, and an *unmarked* machinery
 //! call stays a plain call to the baseline item. A marked call the emitter can no longer prove
 //! is a `Decline`, never a generic emission — the lane retry then prints the baseline program.
 //!
-//! v1 semantics preserved exactly: a producer call feeding a template keeps its emission (only
+//! Preservation invariants: a producer call feeding a template keeps its emission (only
 //! the constructor apparatus is recognized, and every recognized value must be used exactly once
 //! along the spine, so a value the rest of the function reads keeps its baseline meaning); a
 //! `String` display argument needs a planned native representation, not a runtime test; an
@@ -466,7 +464,7 @@ impl<'a> View<'a> {
     }
 
     /// The constant bytes a template operand bottoms out in, together with the root `Const`
-    /// (or byte-array `Aggregate`) value holding them (v1 `follow_constant_bytes`).
+    /// (or byte-array `Aggregate`) value holding them.
     fn const_bytes_root(&self, v: ValueId) -> Option<(ValueId, Vec<u8>)> {
         match self.def(v).map(|op| &op.kind)? {
             OpKind::Const(tree) => Some((v, tree_bytes(tree, self.interns)?)),
@@ -514,14 +512,14 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The constant bytes a template operand bottoms out in (v1 `follow_constant_bytes`).
+    /// The constant bytes a template operand bottoms out in.
     fn const_bytes(&self, v: ValueId) -> Option<Vec<u8>> {
         self.const_bytes_root(v).map(|(_, bytes)| bytes)
     }
 
     /// The element values of the argument-list operand: `&[new_display; N]` (or MIR-inlined
-    /// `NonNull<Argument>` transmuted from `&[Argument; N]`) chased to its array aggregate
-    /// (v1 `follow_array_elements`). Returns the chain values crossed, for the use-once check.
+    /// `NonNull<Argument>` transmuted from `&[Argument; N]`) chased to its array aggregate.
+    /// Returns the chain values crossed, for the use-once check.
     fn list_elements(&self, v: ValueId) -> Option<(Vec<ValueId>, Vec<ValueId>)> {
         let mut spine = Vec::new();
         let mut at = v;
@@ -805,8 +803,7 @@ impl<'a> View<'a> {
     }
 
     /// The display source of a `new_display` reference operand: the borrowed place, extended by
-    /// a deref per intermediate reference, and the proven display kind (v1
-    /// `loaded_display_source` + `format_display_kind`).
+    /// a deref per intermediate reference, and the proven display kind.
     fn display_source(&self, reference: ValueId) -> Option<(Root, Vec<Proj>, DisplayKind)> {
         let reference = self.chase_ref(reference);
         let (pointee, root, mut path) = match *self.kind_of(self.ty(reference)?)? {
@@ -1118,7 +1115,7 @@ fn is_borrow_or_reborrow(path: &[Proj]) -> bool {
     matches!(path, [] | [Proj::Deref])
 }
 
-/// [`ConstTree`] to raw bytes, references peeled (v1 `const_tree_bytes`).
+/// [`ConstTree`] to raw bytes, references peeled.
 fn tree_bytes(tree: &ConstTree, interns: &Interns) -> Option<Vec<u8>> {
     match tree {
         ConstTree::Reference(inner) => tree_bytes(inner, interns),

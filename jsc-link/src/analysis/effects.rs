@@ -2518,7 +2518,7 @@ mod tests {
     }
 }
 
-/// The summary fuzzer (phase 5, W5b): every function of the fixture corpus (`build/**/*.o`, and
+/// The summary fuzzer: every function of the fixture corpus (`build/**/*.o`, and
 /// the sysroots' `libcore` under `RCGJS_SSA_FIXTURES=core`) is summarized, revalidated with the
 /// independent checker, and run on generated arguments by the JIR-R interpreter -- and every
 /// observed behavior must be admitted by the published summary: a `Const`/`Read` function

@@ -7,8 +7,7 @@ bench/melange/out/
 bench/vanilla/dist/
 bench/vanilla/dist-krausest/
 
-# Recovery inputs and private retained references
-/recovery/
+# Private retained references
 /experiments-2026-09-05/
 /experiments-pro/fp-pro/
 **/node_modules/

@@ -12,8 +12,7 @@
 //!                       "decline":null,"class":["refs","unwind"],"lane":"jir"}]}
 //! ```
 //!
-//! `availability` is one of `available`, `semantic`, `unavailable` — the same three words v1's
-//! optimizer report used, so the script reads either file the same way. `decline` is a
+//! `availability` is one of `available`, `semantic`, or `unavailable`. `decline` is a
 //! [`Decline::code`], the stable machine key, and is `null` exactly when the item is `available`.
 //! `bytes` is what a size report attributes to the item today (its printed text) so the numbers
 //! add up to the program. `lane` is which lowering printed the item: `baseline` when the lane
@@ -43,10 +42,8 @@ pub const LANE_REPORT_SCHEMA: u32 = 1;
 pub enum LaneAvailability {
     /// The lane produced the item's JavaScript.
     Available,
-    /// The lane understands the item's body but did not produce its JavaScript: the body is
-    /// available for analysis (call summaries, escape facts, representation decisions) while the
-    /// printed baseline text is still what ships. This is the state the shadow lane is in for most
-    /// of Phase 1, and it is counted separately because it is the population Phase 2 converts.
+    /// The lane understands the item's body for whole-program analysis (call summaries, escape
+    /// facts, representation decisions) without emitting its JavaScript.
     Semantic,
     /// The lane has nothing: `decline` says why.
     Unavailable,

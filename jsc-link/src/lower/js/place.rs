@@ -1,11 +1,10 @@
-//! Places: the JavaScript that reads and writes the storage a [`Root`] and a [`Proj`] path name
-//! (v1 `backend/src/place.rs`, over JIR-R roots instead of MIR locals).
+//! Places: the JavaScript that reads and writes the storage named by a [`Root`] and a [`Proj`]
+//! path.
 //!
-//! The walk is v1's exactly — `Deref` picks the pointer form from the type table, `Field` asks
-//! `TypeTable::field`, `Index`/`ConstantIndex`/`Subslice` spell element and window reads,
-//! `Downcast` is a no-op — and so are the four shapes it produces (`JsPlace`), the reference and
-//! raw pointer built by running it backwards (`borrow_view`/`raw_view`), and the write-through
-//! rules.
+//! `Deref` picks the pointer form from the type table, `Field` asks `TypeTable::field`,
+//! `Index`/`ConstantIndex`/`Subslice` spell element and window reads, and `Downcast` is a no-op;
+//! the walk produces a `JsPlace`, builds references and raw pointers by running backwards
+//! (`borrow_view`/`raw_view`), and applies the write-through rules.
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, Proj, Root, ValueId};

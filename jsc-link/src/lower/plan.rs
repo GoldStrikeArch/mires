@@ -19,11 +19,11 @@
 //!   `let x = []` and an unboxed one a plain `let x`. Every name is unique across values, cells and
 //!   copy temporaries, never starts with `$s` (the structurizer's `$s{n}` temporaries), never
 //!   spells `$loc` for anything but the caller location, and is a plain JavaScript identifier. Rust
-//!   names come from `Origin::local_name` (v1 `names.rs` rules); a compiler temporary is `_N` after
+//!   names come from `Origin::local_name`; a compiler temporary is `_N` after
 //!   its MIR local, an intermediate with no local `$v{n}`, and a copy temporary `$c{n}`.
 //! * **Inline values** ([`Plan::inline`]) are defined by an op that produces a value, used exactly
 //!   once, in the same block, at an op (or the terminator, or an edge copy) that follows the
-//!   definition with only commuting ops in between (v1 `queue.rs`'s purity ladder). The emitter
+//!   definition with only commuting ops in between (according to [`super::fuse::Purity`]). The emitter
 //!   spells the defining op's expression at the use site and emits nothing at the definition. An
 //!   inline value's expression must be spelled once; duplicating it is not the emitter's call to
 //!   make.
@@ -44,18 +44,18 @@
 //!   step is a `BorrowView` consumed by exactly one `Deref`/`StoreThrough` right after it; such a
 //!   view is always inline. Its type is a real reference type to the place when the type table has
 //!   one, the place's own type when that is not a pointer type, and a stand-in non-pointer type of
-//!   the table otherwise: the emitter must spell `Deref`/`StoreThrough` of an inline view as v1's
-//!   read/write of the walked place, taking the pointee type from the `Deref` result or the stored
+//!   the table otherwise: the emitter must spell `Deref`/`StoreThrough` of an inline view as a
+//!   direct read/write of the walked place, taking the pointee type from the `Deref` result or the stored
 //!   value, and never build a pointer record from the view's type. [`view_pointee`] answers for a
 //!   value whose type really is a pointer type.
 //! * **Discriminants.** A `Discriminant` value listed in [`Plan::tag_values`] reads a tagged enum's
-//!   tag (`v.TAG`) and its only uses are switch scrutinees; every other `Discriminant` is the
-//!   number (v1 `tag.rs`). [`RScrut::tag_enum`] carries the enum for such a switch, so case values
+//!   tag (`v.TAG`) and its only uses are switch scrutinees; every other `Discriminant` yields the
+//!   numeric discriminant. [`RScrut::tag_enum`] carries the enum for such a switch, so case values
 //!   are spelled as tag literals.
-//! * **Switch cases** in the region tree are sign-biased (v1 `cfg_adapter.rs`): spell a case or
+//! * **Switch cases** in the region tree are sign-biased: spell a case or
 //!   test bound through [`decode`]/[`case_value`] with the scrutinee's type.
-//! * **Consumed marker arguments.** An argument v1 read at lowering time rather than lowered
-//!   (`abi.rs::consumed_arguments`: the `&root` of `hole`/`handler`/`effect`/`component`, the
+//! * **Consumed marker arguments.** An argument read directly at lowering time rather than lowered
+//!   as a runtime operand (the `&root` of `hole`/`handler`/`effect`/`component`, the
 //!   `&list` of `push`/`pushkeyed`, the `&signal` of `signal`, the `&STATIC` of `template`) is
 //!   passed to the marker call as the borrowed value itself when it borrows a local — the value the
 //!   `template` call defined — never as a `BorrowView` and never through a box; a `&STATIC` is the
@@ -136,8 +136,7 @@ impl InvokePlan {
     }
 }
 
-/// The JavaScript name of the trailing caller `Location` parameter (v1
-/// `intrinsics::CALLER_LOCATION_PARAM`).
+/// The JavaScript name of the trailing caller `Location` parameter.
 pub const CALLER_LOCATION_NAME: &str = "$loc";
 
 /// One side of an edge copy: a value's name, or a temporary the sequentialization introduced
@@ -202,8 +201,7 @@ impl structurizer::Payload for BlockPayload {
     }
 }
 
-/// The value a branching block tests, with what decides how the tests read it (v1
-/// `cfg_adapter::Scrutinee`/`ScrutTy`).
+/// The value a branching block tests, along with the metadata controlling how branch tests read it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RScrut {
     Value {
@@ -254,7 +252,7 @@ pub struct Plan {
     /// so the alloc is spelled `x = []` or `x = {}` rather than nothing.
     pub fresh_allocs: BTreeSet<(RBlockId, u32)>,
     /// JavaScript name to Rust name, for every name whose spelling had to change (the source
-    /// map's `names` table; v1 `LocalNames::originals`).
+    /// map's `names` table).
     pub source_names: Vec<(String, String)>,
 }
 
@@ -273,7 +271,7 @@ pub struct Structured {
 }
 
 /// The bias that maps the values of `ty` onto the unsigned order: the sign bit, or nothing at
-/// all for a type that is already unsigned (v1 `cfg_adapter::bias`).
+/// all for a type that is already unsigned.
 fn bias(table: &TypeTable, ty: TypeId) -> u128 {
     match table.int_info(ty) {
         Some((true, bits)) if bits > 0 && bits <= 128 => 1u128 << (bits - 1),
@@ -292,7 +290,7 @@ pub fn decode(table: &TypeTable, ty: TypeId, encoded: u128) -> u128 {
     encoded ^ bias(table, ty)
 }
 
-/// Re-signs raw bits through `(signed, bits)` (v1 `value::resign`).
+/// Re-signs raw bits through `(signed, bits)`.
 pub fn resign(signed: bool, bits: u32, raw: u128) -> i128 {
     if bits == 0 || bits >= 128 {
         return raw as i128;

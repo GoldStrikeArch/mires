@@ -377,7 +377,7 @@ bash scripts/apps-e2e.sh
 - [`AGENTS.md`](AGENTS.md) — Compiler architecture boundaries, Rust invariant patterns, and build/test workflows
 - [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
 - [`scripts/fuzz/README.md`](scripts/fuzz/README.md) — Differential fuzzer comparing LLVM `wasm32` / native `rustc` output against `mires`
-- [`docs/COMPARATORS.md`](docs/COMPARATORS.md) — Running the eight other-language comparator builds
+- [`experiments/COMPARATORS.md`](experiments/COMPARATORS.md) — Running the eight other-language comparator builds
 
 ## Experiments
 

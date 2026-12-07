@@ -1,5 +1,5 @@
-//! Structural verification of a body against its tables: v1's `LateBody::validate` family, run
-//! after encoding and again after every decode so nothing downstream indexes out of bounds.
+//! Structural verification of a body against its tables, run after encoding and again after
+//! every decode so nothing downstream indexes out of bounds.
 //!
 //! What is checked: every `TypeId` resolves in the [`TypeTable`]; every `StrId`/`BytesId`/
 //! `SigId`/`SourceFactId` resolves in the [`Interns`]; local 0 of a function is the return place
@@ -36,7 +36,7 @@ pub enum VerifyErrorKind {
     Other,
 }
 
-/// A verification failure. The message is the v1 validator text where one existed.
+/// A structural or semantic verification failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifyError {
     pub kind: VerifyErrorKind,

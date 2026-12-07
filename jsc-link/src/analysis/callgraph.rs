@@ -17,9 +17,9 @@
 //!
 //! The components come out of Tarjan's algorithm in reverse topological order (callees before
 //! callers), which is the order a bottom-up interprocedural fixpoint wants
-//! ([`crate::analysis::effects`]) and the order the inliner visits (phase 5, D6). Everything is
-//! deterministic: nodes and edge sets are `BTreeMap`/`BTreeSet`, members of one component are
-//! sorted by `ItemId`.
+//! ([`crate::analysis::effects`]) and the order the inliner visits. Everything is deterministic:
+//! nodes and edge sets are `BTreeMap`/`BTreeSet`, members of one component are sorted by
+//! `ItemId`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,4 +1,4 @@
-//! Phase 5 universal native `{ s: byteString, cap: number }` `String` hooks and
+//! Universal native `{ s: byteString, cap: number }` `String` hooks and
 //! `str::to_{lower,upper}case` lowering.
 
 use jsc_runtime::rt_helper::ShimHelper;
@@ -10,7 +10,7 @@ use super::super::{shim_call, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
-    /// Lowers Phase 5 `alloc::string::rcgjs_str_*` hooks and `str::to_{lower,upper}case` directly
+    /// Lowers `alloc::string::rcgjs_str_*` hooks and `str::to_{lower,upper}case` directly
     /// against the universal `{ s: byteString, cap: number }` `String` representation.
     pub(super) fn lower_native_string_call(
         &mut self,

@@ -758,8 +758,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
 }
 
 fn call_semantic_for_operation(operation: StandardOperation) -> CallSemantic {
-    // Proven format sinks are inlined by the language kernel; keeping those calls Ordinary lets a
-    // user function join a native String region without staging `format` itself (v1 rule).
+    // Proven format sinks are inlined by the format kernel; keeping those calls Ordinary lets a
+    // user function join a native String region without staging `format` itself.
     // Float `FromStr` bodies are replaced whole during lowering, not representation-planned.
     match operation {
         StandardOperation::FormatArgsToString

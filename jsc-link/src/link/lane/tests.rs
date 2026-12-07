@@ -528,8 +528,7 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
     );
 }
 
-/// The `repr` block renders D12's exact shape, decisions included, so the exit gate and
-/// `scripts/repr-report-test.sh` read one stable schema.
+/// The `repr` block renders its stable sidecar schema, decisions and exports included.
 #[test]
 fn the_repr_block_is_the_shape_the_gate_reads() {
     let run = LaneRun {

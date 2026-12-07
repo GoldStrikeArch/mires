@@ -7,24 +7,20 @@ use crate::item::{JsName, LinkItem, CLEANUP_LOWERING_REQUIRED};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
 use crate::jir::summary::{MergeDecision, Side};
 
-/// One entry per name, under W4's identity rule.
+/// Deduplicates items by name using `SemanticKey` identity and normalized body hashes.
 ///
-/// v1 compared the two items' **printed text** and raised a hard error whenever it differed. That
-/// asked the wrong question twice over: two objects compiled with different emit options differ in
-/// every item's text (which [`super::Read::extend`] now catches once, against the header, with a
-/// message that names the fix), and two crates that ran one item through different MIR pipelines
-/// print bodies that mean the same thing.
+/// Emit-option mismatches across objects are caught up front by [`super::Read::extend`] against
+/// the object header, while two crates that ran the same Rust item through different MIR pipelines
+/// still share a `SemanticKey`:
 ///
-/// So the identity is `SemanticKey` and the comparison is the normalized body hash:
-///
-/// * different Rust items under one JavaScript name — still a hard error, and now the only one;
+/// * different Rust items under one JavaScript name — hard collision error;
 /// * equal normalized bodies — merge, keeping either;
 /// * a body on one side only — keep the side that has one;
 /// * different normalized bodies — keep the one with cleanup edges when only one has them, else
 ///   the smaller hash, and record the choice for the autopsy.
 ///
-/// Format 19 objects and link-synthesized items carry no summary; those fall back to v1's text
-/// comparison, which is all there is to go on. That path disappears with format 19.
+/// Items without a JIR summary (such as link-synthesized items) fall back to comparing printed
+/// text.
 pub(super) fn dedup(
     dcx: &Sink,
     items: Vec<LinkItem>,
@@ -41,8 +37,8 @@ pub(super) fn dedup(
                 let decision = crate::jir::summary::merge_duplicates(left, right);
                 apply_duplicate(dcx, existing, item, decision, conflicts);
             }
-            // No summary on one side: a format 19 object, or an item this link step made up.
-            // v1's comparison is the only evidence there is.
+            // No summary on one side (for example, a link-synthesized item): fall back to printed
+            // text comparison.
             _ if existing.code() == item.code() => existing.merge_duplicate_metadata(&item),
             _ => report_collision(dcx, existing, &item),
         }
@@ -174,7 +170,7 @@ fn duplicate_conflict(existing: &LinkItem, item: &LinkItem) -> ConflictRecord {
     }
 }
 
-/// v1's "two different definitions" error, which now fires only for a real name collision.
+/// Reports a hard link error when two distinct definitions collide under one JavaScript name.
 fn report_collision(dcx: &Sink, existing: &LinkItem, item: &LinkItem) {
     let mut diag = dcx.struct_err(format!(
         "rustc_codegen_js: two different definitions of `{}` (`{}` and `{}`) \

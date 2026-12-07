@@ -16,10 +16,10 @@ use crate::lane_report::{push_string, ItemLane};
 /// the run carries `passes`, `abi` and `plan_retries`.
 /// 2 → 3: `passes` splits into `would_apply` and `applied`, and `abi` carries `applied`, so
 /// `js-opt=report` can say what `js-opt=on` would do while printing what `js-opt=off` prints.
-/// 3 → 4: the run carries `repr`, the representation plan's gate accounting (Phase 4, D12):
+/// 3 → 4: the run carries `repr`, the representation plan's accounting:
 /// candidate/legal/cost-positive/committed counts, the per-region decisions, and the
 /// adapter/version/helper spend. `null` when the `native-representations` analysis did not run.
-/// 4 → 5: the run carries the O group's accounting (Phase 5, D5): `summaries`
+/// 4 → 5: the run carries the O group's accounting: `summaries`
 /// (`items`/`validated`/`top`), `inline` (`applied`/`declined_budget`/`bytes_before`/
 /// `bytes_after`), `devirt` (`applied`), `range` (`asserts_removed`), and `witnesses`
 /// (`recorded`/`failed`); `passes.would_apply`/`applied` gain `inline` and `devirt` counts.
@@ -36,7 +36,7 @@ use crate::lane_report::{push_string, ItemLane};
 /// 10 -> 11: physical decisions carry exact profile-aware minified, gzip, Brotli, and allocation
 /// economics for planned, validated, and final-emitted programs.
 /// 11 -> 12: `physical` records report-only exact numeric storage and executable cleanup choices,
-/// and `async` records the versioned post-transform coroutine facts available to Phase 8.
+/// and `async` records versioned post-transform coroutine facts.
 /// 12 -> 13: storage distinguishes constant initial reservation from proven final length, the
 /// physical mode names compiler-link artifact economics, and async suspension counts are
 /// explicitly estimated with their derivation.
@@ -84,7 +84,7 @@ pub(crate) struct LaneOutcome {
     pub class: ItemClass,
     pub disposition: LaneDisposition,
     pub bytes_baseline: usize,
-    /// The item's alloc-site accounting as JSON, when the analysis ran (W4).
+    /// The item's alloc-site accounting as JSON, when the analysis ran.
     pub alloc_json: Option<String>,
     /// Fresh literals in the final lowered JavaScript AST (schema 11).
     pub js_alloc_json: Option<String>,
@@ -154,7 +154,7 @@ pub(crate) struct Passes {
     pub(super) applied: PassCounts,
 }
 
-/// The O group's whole-map accounting (Phase 5, D5) for the sidecar's optimizer blocks.
+/// The O group's whole-map accounting for the sidecar's optimizer blocks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OGroup {
     /// How many bodies got an effects summary, how many the post-group revalidation confirmed,
@@ -209,14 +209,14 @@ impl ReprChoice {
 
 /// One region's row in the sidecar's `repr.decisions` list: what the solver chose for it.
 ///
-/// D12's shape exactly: `{subject, family, chosen, alternatives, decline?}`. A committed region
-/// has no `decline`; a candidate that stayed baseline names the [`Decline`] code (with its
-/// numbers, for `cost.no-improvement`) that stopped it.
+/// Emits `{subject, family, chosen, alternatives, decline?}`. A committed region has no
+/// `decline`; a candidate that stayed baseline names the [`Decline`] code (with its numbers,
+/// for `cost.no-improvement`) that stopped it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReprDecision {
     /// The region, named by its representative value: `<item>/v<id>`.
     pub subject: String,
-    /// The solve family that decided it: `carrier` (F1), `vec` (F2) or `string` (F3).
+    /// The solve family that decided it: `carrier`, `vec`, or `string`.
     pub family: String,
     /// The carrier the region ended on.
     pub chosen: String,
@@ -309,9 +309,8 @@ impl ReprDecision {
     }
 }
 
-/// One exported slot's published representation: the sidecar's `repr.exports` row — v2's
-/// export-representation contract (an outside caller owes the published carrier; `baseline`
-/// where the slot did not commit).
+/// One exported slot's published representation: the sidecar's `repr.exports` row (an outside
+/// caller owes the published carrier; `baseline` where the slot did not commit).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReprExport {
     /// The slot, named by its value node: `<item>/<slot>[.path]`.
@@ -320,23 +319,22 @@ pub(crate) struct ReprExport {
     pub chosen: String,
 }
 
-/// The sidecar's `repr` block: the representation plan's gate accounting (Phase 4, D12).
+/// The sidecar's `repr` block: whole-program representation plan accounting.
 ///
-/// Schema 7 reports three stages. `planned` describes the graph and approximate min-cut proposal;
-/// `validated` describes regions that passed exact whole-program D9 measurement and the
-/// transaction; `final_emitted` is recomputed after final reachability and is zero in report mode.
+/// Reports three stages: `planned` describes the graph and approximate min-cut proposal;
+/// `validated` describes regions that passed exact whole-program measurement and transactional
+/// commit; `final_emitted` is recomputed after final reachability and is zero in report mode.
 /// A *candidate* is one maximal same-family value region with at least one candidate-typed value,
-/// and *legal* has at least one finite native labeling. The historical Phase 4 gate compared
-/// validated commits with cost-positive regions; zero cost-positive regions do not pass it.
+/// and *legal* has at least one finite native labeling.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReprBlock {
-    /// How many solve families ran (F1 carrier, F2 vec, F3 string).
+    /// How many solve families ran (`carrier`, `vec`, `string`).
     pub families: u32,
     pub candidates: u32,
     pub legal: u32,
     pub cost_positive: u32,
     pub committed: u32,
-    /// Regions the approximate min-cut proposed before exact D9 validation.
+    /// Regions the approximate min-cut proposed before exact whole-program validation.
     pub planned: u32,
     /// Validated regions that survive in the final reachable output. Zero in report mode.
     pub applied: u32,
@@ -347,12 +345,12 @@ pub(crate) struct ReprBlock {
     pub versions: u32,
     /// The shim-member bytes the committed labels newly reach (`plan::cost::helper_bytes`).
     pub helper_bytes: u64,
-    /// D10b: regions blocked ONLY by item-boundary pins (`valueflow::pins`' `unknown-call`),
-    /// which one `$n` clone would bypass — the clone path's build-or-record evidence.
+    /// Regions blocked only by item-boundary pins (`unknown-call`), which a `$n` native version
+    /// clone could bypass.
     pub pinned_cost_positive: u32,
     /// The published export-representation contract, one row per exported candidate slot.
     pub exports: Vec<ReprExport>,
-    /// Exact D9 compact emitted bytes and total weighted scores.
+    /// Exact whole-program compact emitted bytes and total weighted scores.
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub score_before: u64,
@@ -463,10 +461,10 @@ pub(crate) struct LaneRun {
     /// Witnesses recorded and failed, the per-item passes and the O group together.
     pub(super) witnesses_recorded: u64,
     pub(super) witnesses_failed: u64,
-    /// The flat-call ABI plan as JSON, when one was made (W3).
+    /// The flat-call ABI plan as JSON, when one was made.
     pub(super) abi_json: Option<String>,
-    /// The representation plan's accounting, when its analysis ran (W4). Empty until the solver
-    /// lands; `None` renders as `"repr":null`.
+    /// The representation plan's accounting, when its analysis ran (`None` renders as
+    /// `"repr":null`).
     pub(super) repr: Option<ReprBlock>,
     /// How many times the run restarted with an empty ABI plan. See [`super::run`].
     pub(super) plan_retries: u32,
@@ -506,7 +504,7 @@ impl LaneRun {
         self.witnesses_failed
     }
 
-    /// The items the lowerer declined. The exit gate's number.
+    /// Number of offered items the lowerer declined.
     pub(crate) fn fallback_count(&self) -> usize {
         self.outcomes
             .values()

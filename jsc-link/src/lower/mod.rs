@@ -1,14 +1,9 @@
 //! The JIR-S → JavaScript lowerer: one item in, one declaration out.
 //!
-//! This module is the contract between the lane driver (`link/lane.rs`, W10) and the lowering
-//! itself (`lower/{ssa,fuse,structure,plan}.rs` and `lower/js/*`, W6b–W9). A function runs the
-//! pipeline `ssa::build → fuse::plan → structure::structure → js::function::lower`; a `static` and
-//! a vtable are lowered from the body's own tree. As of the end of Phase 2 every item the driver
-//! offers is lowered — 7,070 over the four fixture suites, 0 fallbacks — and the property the
-//! contract exists to guarantee still holds in the other direction: a lowerer that declined
-//! everything would link every program with 100 % fallback and byte-identical output to
-//! `js-lane=baseline`. Both ends are pinned by `scripts/lane-shadow-test.sh` and by the unit tests
-//! at the bottom of `link/lane.rs`.
+//! This module is the contract between the lane driver (`link/lane/`) and the lowering itself
+//! (`lower/{ssa,fuse,structure,plan}.rs` and `lower/js/*`). A function runs the pipeline
+//! `ssa::build → fuse::plan → structure::structure → js::function::lower`; a `static` and a vtable
+//! are lowered from the body's own tree.
 //!
 //! # The contract
 //!
@@ -20,12 +15,10 @@
 //!
 //! # What the lowerer produces, and what the driver produces
 //!
-//! The lowerer produces an **AST**, never text. Printing is the driver's, for two reasons: the
-//! printed form depends on link-time options the lowerer should not have to thread (`js-comments`,
-//! `js-minify`, source maps), and printing is where a lane has to be identical to the baseline
-//! path or a golden means nothing. So the driver builds an `rcgjs_object::item::JsItem` out of
-//! what came back here and runs it through `minify::shorten_locals` and `JsItem::to_js_mapped` —
-//! the same two calls the backend's own `driver.rs` makes on the baseline lane.
+//! The lowerer produces an **AST**, never text. Printing is the driver's responsibility because
+//! the printed form depends on link-time options (`js-comments`, `js-minify`, source maps) that
+//! the lowerer does not thread. The driver builds an `rcgjs_object::item::JsItem` out of what
+//! came back here and runs it through `minify::shorten_locals` and `JsItem::to_js_mapped`.
 //!
 //! What the lowerer therefore owes beyond the declaration is everything those two calls read that
 //! cannot be recovered from the AST: the `names` table that maps an emitted local to the Rust
@@ -35,16 +28,13 @@
 //! reachability walk runs on, so a lowering that under-reports one would drop a live item from
 //! the program.
 //!
-//! What the driver holds equal between the lanes is not the whole of `refs` but the part of it
-//! that names an item — the reachability walk's intersection with the item table, plus the
-//! namer-shaped `$h` names the link step stubs. The locals are the lowerer's own business: it
-//! names its temporaries `$vN` where the baseline printed `_N`, and that is the point of having
-//! two lowerings rather than one.
+//! What the driver tracks for reachability is the item-naming part of `refs` — its intersection
+//! with the item table, plus namer-shaped `$h` synthetic names. Local temporary names (`$vN`,
+//! `_N`) are private to each lowered declaration.
 //!
-//! `dts` is `None` until the lowerer runs the type walk that produces a signature, and `None`
-//! means "nothing to say": the driver keeps the baseline's rather than erasing it. `kind`,
-//! `linkage` and `order` are not in [`LoweredItem`] at all, because they are what the item IS
-//! and no lane may move an item in the program.
+//! `dts` is `None` when the lowerer has no override to emit, leaving any existing `.d.ts`
+//! signature intact. `kind`, `linkage` and `order` are not in [`LoweredItem`] at all, because
+//! they are intrinsic to the item.
 
 pub mod assembly;
 pub mod bigint;
@@ -150,9 +140,9 @@ impl<'a> ActiveAbi<'a> {
 
 /// Explicit lowering pipeline phase carried on [`LowerInput`].
 ///
-/// Replaces the disconnected `(final_lowering, bigints, abi, spills)` knobs and the deleted
-/// `INLINE_SIZING_PROBE` thread-local so invalid combinations (such as an inline-sizing probe
-/// carrying hoisted BigInt bindings or mismatched ABI spills) are unrepresentable.
+/// Couples each lowering phase with the exact context valid in that phase so invalid combinations
+/// (such as an inline-sizing probe carrying hoisted BigInt bindings or mismatched ABI spills) are
+/// unrepresentable.
 #[derive(Clone, Copy, Debug)]
 pub enum LoweringPhase<'a> {
     /// Throwaway inliner byte-sizing probe (`plan::cost::measure_inline_item`): skips post-AST
@@ -298,8 +288,8 @@ pub struct LowerInput<'a> {
     /// that takes ownership of a closure or a future names (`js/host.rs`).
     pub drop_glue: &'a js::host::DropGlueIndex,
     /// Every vtable item of the program by the `(concrete type, trait)` pair it is the vtable of:
-    /// what an unsizing coercion to `dyn` names (`js/unsize.rs`). v1 asked its namer for the
-    /// name; a link-time lowering reads it off the vtable items the program already contains.
+    /// what an unsizing coercion to `dyn` names (`js/unsize.rs`), read from the vtable items the
+    /// program already contains.
     pub vtables: &'a js::unsize::VtableIndex,
     /// Explicit lowering phase carrying any active flat direct-call ABI (with its spill register
     /// names) and final-only ES2018 BigInt hoisting names.
@@ -364,21 +354,9 @@ pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
 
 /// The function pipeline: `ssa::build → fuse::plan → structure::structure → js::function::lower`.
 ///
-/// # Why runtime checks are not folded here
-///
-/// `ssa::build_with` can take the decided edge of a `SwitchInt` on a `RuntimeCheck` operand
-/// (`ub_checks`), which under `-Cdebug-assertions=off` deletes every precondition check in the
-/// program. The baseline does not: `base.rs::switch_term` builds a `Term::Cond` on the boolean
-/// literal and leaves both edges in the CFG, and nothing in `js-opt=off` folds it afterwards, so
-/// v1 prints `if (false) { .. }` (135 of them in `core-tests/14_str` alone). v1 folds it only
-/// under `ast-dce`, which is an `js-opt=on` pass — and `js-lane=jir` with `js-opt=on` is refused
-/// in `opts.rs`, because two rewriters may not own one item.
-///
-/// So the fold is the OPTIMIZER's decision and the lane inherits it rather than making one of its
-/// own. `opts.applies(AstDce)` is false in every mode the lane can run in today, which is the
-/// answer: do what the baseline did. When Phase 3 re-lands `ast-dce` as a JIR pass the predicate
-/// becomes true and the fold turns on with it, and the driver's subset rule (`link/lane.rs`)
-/// already permits the smaller reference set it produces.
+/// Runtime checks (`ub_checks` `SwitchInt` on a `RuntimeCheck` operand) are folded only when
+/// `OptimizerPass::AstDce` is enabled, keeping unoptimized (`js-opt=off`) output faithful to the
+/// MIR CFG while letting optimized builds eliminate dead precondition checks.
 fn lower_function(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
     lower_func(input, &build_func(input)?)
 }

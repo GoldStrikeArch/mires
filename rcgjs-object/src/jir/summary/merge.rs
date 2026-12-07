@@ -26,8 +26,7 @@ pub enum Side {
 /// | same key, different normalized hashes, cleanup edges on one side only | [`MergeDecision::Choose`] — keep the side with cleanup edges |
 /// | same key, different normalized hashes, otherwise | [`MergeDecision::Choose`] — keep the smaller hash |
 ///
-/// A body difference is never unavailability. v1's `DUPLICATE_CONFLICT` degrade
-/// ([`MergeDecline::Conflict`]) has no case left here.
+/// A body difference is never unavailability; differing bodies pick deterministically.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergeDecision {
     /// The two summaries agree: keep either body and union the diagnostics.
@@ -45,16 +44,16 @@ pub enum MergeDecision {
         rejected: Hash128,
         decline: Decline,
     },
-    /// The two summaries cannot be one item. A hard link error, as in v1.
+    /// The two summaries cannot represent one item (hard link error).
     Error(MergeError),
 }
 
 /// Why two summaries cannot be merged at all.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergeError {
-    /// Two different Rust items were emitted under one JavaScript name: v1's "two different
-    /// definitions of `name` reached the same program". The likeliest cause is objects compiled
-    /// with different emit-affecting options, which [`merge_headers`] catches first.
+    /// Two different Rust items were emitted under one JavaScript name. The likeliest cause is
+    /// objects compiled with different emit-affecting options, which [`merge_headers`] catches
+    /// first.
     NameCollision {
         link_name: JsName,
         left: Option<ItemId>,
@@ -95,7 +94,7 @@ pub fn merge_duplicates(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
             right: b.key.link_name.clone(),
         });
     }
-    // Same JavaScript name, different Rust items: v1's real conflict, and the only one left.
+    // Same JavaScript name, different Rust items: hard collision.
     if a.key.item != b.key.item {
         return MergeDecision::Error(MergeError::NameCollision {
             link_name: a.key.link_name.clone(),
@@ -106,20 +105,13 @@ pub fn merge_duplicates(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     choose_body(a, b)
 }
 
-/// What the linker does with two items the **text** dedup pass proved interchangeable.
+/// What the linker does with two items `link_dedup` proved interchangeable.
 ///
-/// This is the other duplicate relation, and the one the FingerprintJS numbers are actually about.
 /// `link_dedup` merges items whose printed JavaScript is byte-identical under *different* names —
-/// two monomorphizations of one generic that erase to the same code — and points every reference
-/// at one winner. Those items are not the same [`super::SemanticKey`]: their type arguments differ,
-/// so their bodies differ, legitimately. The proof that the merge is sound is the printed text,
-/// which the caller has already established; all that is left is to choose one body for the
-/// surviving item.
-///
-/// So this is [`merge_duplicates`] without the identity check: never an error, never a loss of
-/// availability, and the deterministic `choose_body` pick recorded as
-/// [`MergeDecline::BodyChoice`] when the bodies differ. v1 instead declined the winner's late-IR
-/// availability outright, which is where all 74 of its `DUPLICATE_CONFLICT`s came from.
+/// two monomorphizations of one generic that erase to the same code — and redirects every
+/// reference to one winner. Their [`super::SemanticKey`] and bodies differ legitimately; once
+/// text equality is established, this picks one surviving body deterministically without failing
+/// availability and records [`MergeDecline::BodyChoice`] when bodies differ.
 pub fn merge_aliases(a: &ItemSummary, b: &ItemSummary) -> MergeDecision {
     choose_body(a, b)
 }

@@ -908,7 +908,7 @@ impl JsCx<'_> {
         )))
     }
 
-    /// Lowers Phase 5 `core::str` fast comparison/search hooks (`patches/0021-bstr-str-ops.patch`).
+    /// Lowers `core::str` fast comparison/search hooks.
     pub(super) fn lower_fast_str_call(
         &mut self,
         op: &Op,
@@ -1277,9 +1277,8 @@ impl JsCx<'_> {
         None
     }
 
-    /// Phase 2C + v6: Lowers authenticated `core::str::converts::from_utf8` /
-    /// `run_utf8_validation`, and `core::slice::<impl [u8]>::{starts_with,ends_with}` over
-    /// `ByteStr` (`js-str=bytes`) views.
+    /// Lowers authenticated `core::str::converts::from_utf8` / `run_utf8_validation`, and
+    /// `core::slice::<impl [u8]>::{starts_with,ends_with}` over `ByteStr` (`js-str=bytes`) views.
     pub(super) fn lower_bstr_slice_search(
         &mut self,
         op: &Op,

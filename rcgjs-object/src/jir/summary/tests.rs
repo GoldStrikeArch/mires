@@ -583,8 +583,8 @@ mod alias_tests {
         }
     }
 
-    /// The 74-conflict shape: two different items with the same printed text. v1 declined the
-    /// winner; the rule here picks a body and stays available.
+    /// Two different items with identical printed text pick a body deterministically rather than
+    /// declining availability.
     #[test]
     fn two_different_items_with_one_text_pick_a_body_instead_of_declining() {
         let winner = summary("a$h1", 1, Some(Hash128 { lo: 9, hi: 0 }));

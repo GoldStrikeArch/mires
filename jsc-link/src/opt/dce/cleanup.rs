@@ -145,9 +145,9 @@ impl DeadWorklist {
 ///
 /// Uses a single `O(Ops)` backward def-use and cell-observation refcount worklist so arbitrarily
 /// deep chains of dead definitions and unobserved `CellLoad`/`CellStore`/`CellAlloc` trees are
-/// swept in one linear pass. `pure_call` is the D7 extension: a `Call` with an unused result is
-/// `Effect` to [`op_purity`], but an oracle backed by the effects summaries can vouch that a
-/// particular callee neither writes nor observes, and then the dead call goes too.
+/// swept in one linear pass. When `pure_call` is provided, a `Call` with an unused result
+/// (normally `Effect` to [`op_purity`]) is also deleted if the effects-summary oracle vouches that
+/// its callee neither writes nor observes state.
 pub(super) fn remove_dead_ops(
     func: &mut Func,
     pure_call: Option<&dyn Fn(&RCallee) -> bool>,

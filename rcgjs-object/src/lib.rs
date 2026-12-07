@@ -3,7 +3,7 @@
 //!
 //! # JIR-S
 //!
-//! JIR-S is the **semantic** intermediate representation of `rustc_codegen_js` v2: an owned,
+//! JIR-S is the **semantic** intermediate representation of `mires`: an owned,
 //! versioned, MIR-shaped, representation-neutral body per monomorphic item
 //! ([`jir::semantic::Body`]), together with the crate-scope tables it refers into — the
 //! [`jir::types::TypeTable`] of type descriptors, the [`jir::interns::Interns`] of strings, byte
@@ -23,8 +23,8 @@
 //! paths. It feeds source maps, warnings, reports and the debugger, is stored separately, and never
 //! influences equality, hashing, or lowering.
 //!
-//! [`jir::decline`] is the one vocabulary of reasons a body, type, operation, or optimization is
-//! not taken further; its `Display` reproduces v1's report strings.
+//! [`jir::decline`] is the canonical vocabulary of reasons a body, type, operation, or
+//! optimization is declined.
 //!
 //! # Wire scope
 //!

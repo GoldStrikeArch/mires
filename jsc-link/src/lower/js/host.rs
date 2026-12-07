@@ -1,10 +1,9 @@
 //! Host calls: `#[js_extern]` declarations, `js!{}` blocks, and the `rcgjs.host.*`/`rcgjs.tc.*`/
-//! `rcgjs.map.*` marker functions (v1 `backend/src/host.rs`, `js_extern.rs`, `js_block.rs`,
-//! `map.rs`).
+//! `rcgjs.map.*` marker functions.
 //!
-//! # The seam (W8 → W9)
+//! # Dispatch boundary
 //!
-//! `call.rs` owns the Rust calling convention and routes everything host-shaped here **before**
+//! `call/` owns the Rust calling convention and routes everything host-shaped here **before**
 //! it looks at the callee, so this module sees the call exactly as the encoder recorded it:
 //!
 //! - every `OpKind::Call` whose `host` is `Some(payload)` (that is every `CallSemantic::{Host,
@@ -18,15 +17,13 @@
 //! (to spell them, and to look through their defining ops for the `&STATIC` a `rcgjs.tc.template`
 //! marker takes), the result value (to know the result type), and the origin. Everything else is
 //! reached through [`JsCx`] as in every other lowering module. The return value is the
-//! **expression** of the call, as `call.rs` returns: `emit.rs` binds it to the result's name, or
+//! **expression** of the call, as `call/` returns: `emit/` binds it to the result's name, or
 //! emits it as an expression statement when the result is unused. A host lowering that has to
-//! emit statements hoists them with `JsCx::temp` (as `ptr.rs` does) and returns the temporary.
+//! emit statements hoists them with `JsCx::temp` (as `ptr/` does) and returns the temporary.
 //!
 //! Every unsupported shape is a [`decline`], never a panic.
 //!
-//! # What a link-time host lowering cannot do yet
-//!
-//! # What v1 asked `tcx` and this module reads off the object instead
+//! # Link-time metadata read from the object
 //!
 //! * a **closure's body**, by the [`ItemId`] its type spells (`type_id_hash(instance.ty)` of a
 //!   closure instance IS the closure type), through [`super::super::LowerInput::items`];
@@ -56,8 +53,7 @@ use super::{decline, value, JsCx, Res};
 /// The parameter that gives a loop-created thunk its own closure environment.
 const CAPTURED_ENVIRONMENT: &str = "$c";
 
-/// Whether a host marker has a safe Rust body that optimizer modes may replace
-/// (v1 `host.rs::is_async_marker`).
+/// Whether a host marker has a safe Rust body that optimizer modes may replace.
 #[cfg_attr(
     not(test),
     expect(
@@ -69,7 +65,7 @@ pub fn is_async_marker(marker: &str) -> bool {
     HostIntrinsic::from_host_marker(marker).is_some_and(HostIntrinsic::is_async_driver)
 }
 
-/// Whether a `Callee::Direct` link name is one of the marker functions W9 intercepts.
+/// Whether a `Callee::Direct` link name is one of the host/map marker functions intercepted here.
 pub fn is_marker_name(name: &str) -> bool {
     name.starts_with(HOST_PREFIX) || name.starts_with(MAP_PREFIX)
 }
@@ -261,16 +257,15 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 // `rcgjs.host.*`
 // ---------------------------------------------------------------------------------------------
 
-/// Lowers one `mires-js` host marker (v1 `host.rs::codegen_host_marker`).
+/// Lowers one `mires-js` host marker.
 fn host_marker(
     cx: &mut JsCx<'_>,
     op: &Op,
     intrinsic: HostIntrinsic,
     args: &[ValueId],
 ) -> Res<Expr> {
-    // The async markers keep the ordinary safe Rust bodies they have unless the optimizer's
-    // future-poller pass applies, exactly as v1's `abi.rs::codegen_call` decides; `intercepts`
-    // is what gates that, so reaching here means the pass applies.
+    // The async markers keep their ordinary safe Rust bodies unless the optimizer's
+    // future-poller pass applies; `intercepts` gates that, so reaching here means the pass applies.
     if intrinsic.is_async_driver() {
         return future_driver(cx, op, intrinsic, args);
     }
@@ -486,11 +481,8 @@ fn host_marker(
     }
 }
 
-/// `throw value` as an expression: the statement wrapped in an immediately called arrow.
-///
-/// v1 emitted a `throw` statement, which the seam's expression result cannot carry. The two are
-/// the same control flow — the call never returns — and the wrapper is what makes it spellable in
-/// an operand position.
+/// `throw value` as an expression: the statement wrapped in an immediately called arrow so it
+/// can sit in operand position while preserving non-returning control flow.
 fn throw_expr(value: Expr) -> Expr {
     jsast::call(
         jsast::arrow_block(Vec::new(), vec![jsast::throw(value)]),
@@ -676,16 +668,14 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 // Closures
 // ---------------------------------------------------------------------------------------------
 
-/// The thunk a marker is handed for a closure argument, and the call inside it (v1
-/// `abi.rs::closure_thunk`).
+/// The thunk a marker is handed for a closure argument, and the call inside it.
 ///
 /// Answers the optional assignment that materializes an inline environment, the arrow
 /// `(...$aN) => body(env, ...$aN)`, and the call `body(env, ...$aN)` alone.
 ///
-/// v1 resolved the closure's own instance through `tcx`; here the closure type's `DefinitionId`
-/// and the type's own id are the instance's [`ItemId`] (the encoder builds one as
-/// `type_id_hash(instance.ty)`, which for a closure instance is the closure type), and the item
-/// index answers with its JavaScript name and its parameter count.
+/// The closure type's `DefinitionId` and the type's own id form the instance's [`ItemId`] (the
+/// encoder builds one as `type_id_hash(instance.ty)`, which for a closure instance is the closure
+/// type), and the item index answers with its JavaScript name and its parameter count.
 ///
 /// # The arrow snapshots its environment inside a loop
 ///
@@ -695,12 +685,12 @@ fn lower_prop_set(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
 ///   assigned to a generated temporary, so the host cannot rebuild it when it runs the thunk — the
 ///   `Rc::clone` of an already scheduled task, run after the task had moved on;
 /// * a **loop-reused** binding would be read again on a later turn, so every row's handler would
-///   see the last row's environment (v1's `in_cycle` snapshot, `abi.rs::closure_thunk`). A hoisted
-///   temporary alone does not help because the loop reuses that binding too. The arrow therefore
-///   receives its current value through an immediately invoked wrapper.
+///   see the last row's environment. A hoisted temporary alone does not help because the loop
+///   reuses that binding too. The arrow therefore receives its current value through an
+///   immediately invoked wrapper.
 ///
-/// A bare identifier in a body with no cycle is neither, and is spelled as v1 spelled it. The
-/// call form runs in the marker's own effect or accessor and matches v1's direct spelling.
+/// A bare identifier in a body with no cycle needs neither and is spelled directly. The call form
+/// runs in the marker's own effect or accessor.
 pub(super) fn closure_thunk(
     cx: &mut JsCx<'_>,
     closure: ValueId,
@@ -817,11 +807,9 @@ fn closure_thunk_parts(
 
 /// Whether this function's control flow graph has a cycle at all.
 ///
-/// v1 asked whether the *block* the thunk is built in is in a cycle (`base.rs::in_cycle`), which
-/// the JavaScript side of a link-time lowering does not know: the structurizer's regions are
-/// `emit.rs`'s and the thunk is built from an op. Whole-function is the conservative answer in the
-/// right direction — it snapshots in a few more places than v1 and never in fewer — and
-/// snapshotting is what keeps a loop-reused environment captured by value.
+/// Because closure thunks are lowered per-op without region nesting context from `emit/`,
+/// checking the whole function's CFG is conservatively sound: it never misses a loop-reused
+/// environment that must be snapshotted by value.
 fn function_has_cycle(cx: &JsCx<'_>) -> bool {
     let n = cx.func.blocks.len();
     // 0 = unvisited, 1 = on the stack, 2 = done. An edge to a block on the stack is a back edge.
@@ -975,8 +963,7 @@ fn closure_item(
     ))
 }
 
-/// The drop glue of a value a host marker takes ownership of, or `None` when the glue is empty
-/// (v1 asked `Instance::resolve_drop_glue` and looked for `ShimKind::DropGlue(_, None)`).
+/// The drop glue of a value a host marker takes ownership of, or `None` when the glue is empty.
 fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
     let peeled = cx.table.peeled(ty);
     if !cx
@@ -997,7 +984,7 @@ fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
 }
 
 /// The one-shot drop callback of a closure a host marker takes ownership of, or `None` when its
-/// drop glue is empty (v1 `host.rs::host_closure_drop`).
+/// drop glue is empty.
 fn closure_drop_with_env(
     cx: &mut JsCx<'_>,
     closure: ValueId,
@@ -1028,7 +1015,7 @@ fn closure_drop_with_env(
 }
 
 /// `spawn`/`spawnscoped`/the Promise terminals: the monomorphic poller backed by native
-/// JavaScript task state (v1 `host.rs::codegen_future_driver`/`codegen_future_promise`).
+/// JavaScript task state.
 ///
 /// The poller and the drop callback are the concrete future's own: `poll_once::<F>` /
 /// `poll_result::<F>` are the marker's sibling instances the encoder recorded on the payload
@@ -1139,8 +1126,7 @@ fn future_driver(
     Ok(jsast::rt_call(RtHelper::HostSpawn.js_name(), arguments))
 }
 
-/// Applies the representation rules a typed JavaScript result must satisfy before Rust sees it
-/// (v1 `js_extern.rs::host_boundary_value`).
+/// Applies the representation rules a typed JavaScript result must satisfy before Rust sees it.
 ///
 /// Under `js-str=bytes` every `str` the result reaches is host text becoming a Rust `str`:
 /// UTF-8 encoded into its byte string, wherever it sits in the value (`bstr::host_convert`), or
@@ -1216,7 +1202,7 @@ pub(super) fn crossing(
 // `js!{}`
 // ---------------------------------------------------------------------------------------------
 
-/// Lowers a call to a `js!{}` marker (v1 `js_block.rs::codegen_js_block`).
+/// Lowers a call to a `js!{}` marker.
 fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `js!{}` block section is not UTF-8"))?;
@@ -1258,8 +1244,7 @@ fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<E
 // `#[js_extern]`
 // ---------------------------------------------------------------------------------------------
 
-/// The expression that reads `steps` off `root`, one member at a time
-/// (v1 `js_extern.rs::walk`).
+/// The expression that reads `steps` off `root`, one member at a time.
 fn walk(root: Expr, steps: &[&str]) -> Expr {
     steps.iter().fold(root, |object, step| {
         jsast::member(object, (*step).to_owned())
@@ -1365,7 +1350,7 @@ fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr
     Ok(arr)
 }
 
-/// Lowers a call to a `#[js_extern]` declaration (v1 `js_extern.rs::codegen_js_extern`).
+/// Lowers a call to a `#[js_extern]` declaration.
 fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `#[js_extern]` descriptor is not UTF-8"))?;
@@ -1521,11 +1506,10 @@ fn js_extern_value(
 
     match descriptor.return_kind() {
         ReturnKind::Fallible => {
-            // The destination a `#[js(fallible)]` declaration promises
-            // (v1 `js_extern.rs::fallible_result`): a `Result<T, mires_js::JsValue>`, and nothing
-            // else. A lookalike error type would silently receive a JavaScript exception it has no
-            // representation for. The type table says which crate a nominal type belongs to through
-            // `PinnedBoundary::Host`, which is set for every `mires_js` type.
+            // The destination a `#[js(fallible)]` declaration promises is
+            // `Result<T, mires_js::JsValue>`, and nothing else. A lookalike error type would
+            // silently receive a JavaScript exception it has no representation for. The type table
+            // marks `mires_js` nominal types with `PinnedBoundary::Host`.
             let Some(ok_ty) = result_value_ty(cx, result_ty) else {
                 return Ok(cx.zombie(
                     "`#[js(fallible)]` returns a `Result<T, mires_js::JsValue>`, and this                  declaration does not"
@@ -1550,10 +1534,10 @@ fn js_extern_value(
 }
 
 /// What a `#[js_extern]` path is rooted at when it is not rooted at an argument: the module's
-/// imported binding, or a global of the same name (v1 `js_extern.rs::js_binding`).
+/// imported binding, or a global of the same name.
 ///
-/// The `ItemKind::Import` item the binding needs is already in the program: the baseline lowering
-/// of this very call interned it, and the JIR lane only has to name it the same way.
+/// The `ItemKind::Import` item the binding needs is already interned in the program, so lowering
+/// simply references it by its canonical extern import name.
 fn js_binding(descriptor: &Descriptor) -> Expr {
     let head = descriptor
         .segments()
@@ -1569,8 +1553,7 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
     }
 }
 
-/// `#[js(nullable)]`: `null` and `undefined` become `None`, anything else `Some`
-/// (v1 `js_extern.rs::nullable`).
+/// `#[js(nullable)]`: `null` and `undefined` become `None`, anything else `Some`.
 fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     let peeled = cx.table.peeled(ty);
     let variants = cx.table.variants(peeled);
@@ -1597,9 +1580,8 @@ fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
              type table",
         )
     })?;
-    // Always a temporary, as v1's `nullable` is: both arms read the value, and a declared
-    // interface may be called for its effects as well as its answer, so evaluating it twice
-    // would perform it twice.
+    // Always bind a temporary: both arms read the value, and a declared interface may be called
+    // for its effects as well as its answer, so evaluating it twice would perform it twice.
     let held_name = cx.alloc_temp();
     let held = jsast::id(held_name.clone());
     let setup = Some(jsast::assign(jsast::AssignTarget::ident(held_name), value));
@@ -1617,7 +1599,7 @@ fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     Ok(super::ptr::sequenced(setup, chosen))
 }
 
-/// The success type of a `Result<T, E>` (v1 `js_extern.rs::result_value_ty`).
+/// The success type of a `Result<T, E>`.
 fn result_value_ty(cx: &JsCx<'_>, ty: TypeId) -> Option<TypeId> {
     let peeled = cx.table.peeled(ty);
     cx.table.get(peeled)?.result_ok_variant()?;
@@ -1627,13 +1609,11 @@ fn result_value_ty(cx: &JsCx<'_>, ty: TypeId) -> Option<TypeId> {
     }
 }
 
-/// Whether the `Err` half of a `Result` destination is a `mires_js` host value
-/// (v1 `js_extern.rs::fallible_result`).
+/// Whether the `Err` half of a `Result` destination is a `mires_js` host value.
 ///
 /// The type table records the crate a nominal type belongs to as
-/// [`PinnedBoundary::Host`](rcgjs_object::jir::types::PinnedBoundary), which is what stands in
-/// for v1's `def_path_str(..) == "mires_js::JsValue"`: a lookalike in the user's crate carries
-/// no boundary at all, which is the case this guard exists for.
+/// [`PinnedBoundary::Host`](rcgjs_object::jir::types::PinnedBoundary): a lookalike `JsValue` in
+/// the user's crate carries no boundary, which is what this guard rejects.
 fn fallible_error_is_host_value(cx: &JsCx<'_>, result_ty: TypeId) -> bool {
     let peeled = cx.table.peeled(result_ty);
     let Some(TypeKind::Adt { args, .. }) = value::kind(cx.table, peeled) else {
@@ -1653,7 +1633,7 @@ fn fallible_error_is_host_value(cx: &JsCx<'_>, result_ty: TypeId) -> bool {
 // `rcgjs.map.*`
 // ---------------------------------------------------------------------------------------------
 
-/// Expected arity of each `mires-js` collection marker (v1 `map.rs::marker_arity`).
+/// Expected arity of each `mires-js` collection marker.
 const fn map_arity(intrinsic: MapIntrinsic) -> usize {
     match intrinsic {
         MapIntrinsic::New => 0,
@@ -1668,7 +1648,7 @@ const fn map_arity(intrinsic: MapIntrinsic) -> usize {
     }
 }
 
-/// Which argument of a marker is the key (v1 `map.rs::key_argument`).
+/// Which argument of a marker is the key.
 const fn map_key_argument(intrinsic: MapIntrinsic) -> Option<usize> {
     match intrinsic {
         MapIntrinsic::Has
@@ -1686,7 +1666,7 @@ const fn map_key_argument(intrinsic: MapIntrinsic) -> Option<usize> {
     }
 }
 
-/// Lowers a call to one of the `mires-js` collection markers (v1 `map.rs::codegen_map_marker`).
+/// Lowers a call to one of the `mires-js` collection markers.
 fn map_marker(cx: &mut JsCx<'_>, op: &Op, intrinsic: MapIntrinsic, args: &[ValueId]) -> Res<Expr> {
     let arity = map_arity(intrinsic);
     let wrong_arity = || {
@@ -1940,8 +1920,7 @@ fn unbox_slot_key(cx: &mut JsCx<'_>, value: Expr) -> Expr {
     elem
 }
 
-/// Checks that a marker's key argument is a reference to a class a host `Map` compares by value
-/// (v1 `map.rs::key_class_error`).
+/// Checks that a marker's key argument is a reference to a class a host `Map` compares by value.
 fn map_key_class(cx: &JsCx<'_>, key_ty: TypeId) -> Res<()> {
     let Some(TypeKind::Reference { pointee, .. }) = value::kind(cx.table, cx.table.peeled(key_ty))
     else {
@@ -1996,7 +1975,7 @@ pub struct ItemEntry {
 }
 
 /// Every item of the program by its semantic identity: what a closure body is called and how many
-/// arguments it takes, which v1 asked `Instance::new_raw` + `namer.fn_name` for.
+/// arguments it takes.
 pub type ItemIndex = BTreeMap<ItemId, ItemEntry>;
 
 /// The empty index a [`JsCx`] built without a driver carries.
@@ -2004,9 +1983,9 @@ pub static EMPTY_ITEMS: &ItemIndex = &BTreeMap::new();
 
 /// The drop glue of every type the program drops anywhere, by that type.
 ///
-/// v1 asked `Instance::resolve_drop_glue`; a JIR-S body records its own identity
-/// (`BodySemantic::DropGlue(ty)`), so the glue of a closure or a future a host marker takes
-/// ownership of is nameable here even though no `Drop` op in *this* body names it.
+/// Each drop-glue JIR-S body records its own identity (`BodySemantic::DropGlue(ty)`), so the glue
+/// of a closure or a future a host marker takes ownership of is nameable here even though no
+/// `Drop` op in *this* body names it.
 pub type DropGlueIndex = BTreeMap<TypeId, String>;
 
 /// The empty drop-glue index a [`JsCx`] built without a driver carries.

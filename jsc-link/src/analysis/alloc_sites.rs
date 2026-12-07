@@ -10,8 +10,8 @@
 //! built. That claim is not a byte count — the escape analysis trades an object literal for a few
 //! more locals, and the byte count can go either way — so the gate is the number of such sites, and
 //! above all the number of them the program runs **once per loop iteration**. A hot kernel with a
-//! `{ high, low }` built inside its `while` is the shape Phase 3 exists to remove, and it is
-//! invisible to every measure except this one.
+//! `{ high, low }` built inside its `while` is the shape partial escape analysis targets, and it
+//! is invisible to every measure except this one.
 //!
 //! Five kinds are counted, all of them over the final [`Func`] of the lane's phase C — after the
 //! passes, so what is counted is what will be printed:
@@ -19,20 +19,19 @@
 //! * `materialize`: an [`OpKind::Aggregate`] or [`OpKind::Repeat`] at a non-ZST, non-closure type —
 //!   an object or array literal in the emitted JavaScript;
 //! * `closure`: an `Aggregate` at a closure type, which prints as the captured-value array;
-//! * `copy`: an [`OpKind::Copy`] whose type `needs_clone`, which prints as v1's `clone_expr`;
+//! * `copy`: an [`OpKind::Copy`] whose type `needs_clone`, which lowers to a cloning expression;
 //! * `view`: a [`OpKind::BorrowView`], [`OpKind::RawView`], [`OpKind::SliceView`] or pointer
 //!   [`BinaryOp::Offset`] whose result type's [`PointerForm`] is a RECORD — `{ buf, off }`, `{ buf,
 //!   off, len }`, `{ ptr, meta }`. Those print a fresh object literal too, so leaving them out
 //!   understated what a loop builds; a `Thin` or `Str` pointer is a bare value and is not counted.
-//!   `view` is REPORTED and not gated: a reference carrier is not a PEA candidate by design
-//!   (D4/D5), so a gate on it would be a gate on a decision, not on a regression;
+//!   `view` is reported and not gated: a reference carrier is not a PEA candidate by design, so a
+//!   gate on it would be a gate on a design choice rather than a regression;
 //! * `alloc`: a [`CallSemantic::GlobalAllocator`] call, the `Vec`/`String`/`Box` heap.
 //!
 //! A ZST aggregate is not counted: it prints as a shared constant and allocates nothing.
 //! A payload-only host call with an empty argument array instead materializes a fresh array
-//! at the host boundary, and is counted there. The
-//! `Vec | String | Box` split of the `alloc` kind waits for the carriers of a later phase; until
-//! then one allocator call is one allocator call.
+//! at the host boundary, and is counted there. Allocator calls are counted uniformly under
+//! `alloc` without splitting by container kind.
 //!
 //! # Loop depth
 //!
@@ -204,8 +203,8 @@ pub(crate) fn classify(
             let ty = result_type(func, op)?;
             (!table.is_zst(ty)).then_some((AllocKind::Materialize, Some(ty)))
         }
-        // A copy of a primitive is a rename and costs nothing; only a `needs_clone` type prints
-        // v1's clone expression, which is where the allocation is.
+        // A copy of a primitive is a rename and costs nothing; only a `needs_clone` type lowers to
+        // a clone expression, which is where the allocation is.
         OpKind::Copy(v) => {
             let ty = func.values.get(*v)?.ty;
             table.needs_clone(ty).then_some((AllocKind::Copy, Some(ty)))

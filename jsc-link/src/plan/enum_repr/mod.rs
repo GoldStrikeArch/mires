@@ -7,9 +7,9 @@
 //! `JIR_SCHEMA`.
 //!
 //! # Soundness Guarantees
-//! - Every enum type crossing a JS/host/FFI/export/import/DTS/C-ABI boundary, a v1-emitted
-//!   `static`, a non-offered (v1 fallback) item, or an explicit retry exclusion keeps its
-//!   baseline `EnumRepr::Tag` representation (per-`TypeId`, never string-name poisoning).
+//! - Every enum type crossing a JS/host/FFI/export/import/DTS/C-ABI boundary, an unlowered
+//!   `static`, a non-offered (fallback) item, or an explicit retry exclusion keeps its baseline
+//!   `EnumRepr::Tag` representation (per-`TypeId`, never string-name poisoning).
 //! - `rcgjs.map.*` (`mires-js` `HashMap` / `HashSet`) markers are exempted from boundary
 //!   exclusion because `jsc-link/src/lower/js/host.rs` emits them through `value::enum_value`
 //!   and `mires-js::HashMap` stores indirect `MapEntry<V>` cells. If a legacy prebuilt crate
@@ -165,7 +165,7 @@ pub fn collect_item_signature_types_from_interns<'a>(
 }
 
 /// Collects all `TypeId`s reachable from an item's JIR signature (used to exclude declined items'
-/// types on retry so v1 fallback items never disagree with JIR items).
+/// types on retry so fallback items never disagree with JIR-lowered items).
 pub fn collect_item_signature_types(
     table: &BTreeMap<JsName, LinkItem>,
     names: &[JsName],

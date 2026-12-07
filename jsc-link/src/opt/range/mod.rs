@@ -1,4 +1,4 @@
-//! Bounds-check elision (D8): a forward interval analysis with symbolic length facts deletes an
+//! Bounds-check elision: a forward interval analysis with symbolic length facts deletes an
 //! `Assert` bounds check whose condition a dominating fact implies.
 //!
 //! Three ingredients, all per [`Func`]:
@@ -16,9 +16,9 @@
 //!   `Assert`, each normalized to `x < y` or `x <= y`.
 //!
 //! An assert `index < length` is deleted when either the intervals alone prove it, or a
-//! dominating fact `base + k' </<= length` covers the assert's peeled `base + k` — and, per the
-//! phase's ruling, no op that may observe or write memory sits on any fact-free path between the
-//! fact and the assert (`Purity::Effect`, asserts themselves excepted). The pass only removes
+//! dominating fact `base + k' </<= length` covers the assert's peeled `base + k` — provided no op
+//! that may observe or write memory sits on any fact-free path between the fact and the assert
+//! (`Purity::Effect`, asserts themselves excepted). The pass only removes
 //! `Assert` ops: no value or block is ever renumbered, so the recorded
 //! [`Witness::BoundsRemoved`] evidence stays checkable against the final function.
 

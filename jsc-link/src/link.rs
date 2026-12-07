@@ -49,7 +49,7 @@ mod classes;
 mod dedup_items;
 mod emit;
 mod facades;
-// `pub(crate)`: the representation planner (`plan/representation.rs`, W4b) fills the sidecar's
+// `pub(crate)`: the native-type planner (`plan/native_types.rs`) fills the sidecar's
 // `ReprBlock`, which is defined beside the sidecar it is rendered into.
 mod hoist_consts;
 pub(crate) mod lane;
@@ -1003,9 +1003,8 @@ fn reject_cleanup_fallbacks(
 /// item's own length, which is the measure the optimizer report and `scripts/jir-coverage.sh`
 /// both attribute to an item.
 ///
-/// An item that carries a decoded body is `semantic`, not `available`: Phase 1 still prints from
-/// the baseline lane, so having a body is not having produced JavaScript from it. Phase 2's lowerer
-/// is what moves a row to `available`.
+/// An item that carries a decoded body starts as `semantic` from its summary alone; the lane
+/// driver's outcome moves a lowered row to `Lowered` (or `Fallback` if lowering declined).
 fn write_lane_report(
     dcx: &Sink,
     path: &Path,
@@ -1808,8 +1807,8 @@ mod tests {
         }
     }
 
-    /// The case v1 declined on and this rule merges: one item, two objects, bodies that normalize
-    /// to the same thing even though their encoded bytes (and, here, their printed text) differ.
+    /// One item in two objects whose bodies normalize to the same semantic hash merges even when
+    /// their encoded bytes (and, here, their printed text) differ.
     #[test]
     fn one_item_from_two_objects_merges_on_the_normalized_hash() {
         let dcx = Sink::new();

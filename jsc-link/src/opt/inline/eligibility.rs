@@ -493,8 +493,8 @@ pub(super) fn bind_caller_location_param(
     Ok(())
 }
 
-/// Which of D6's criteria admitted a site: the in-loop virtualizable shape may pay for growth
-/// (the escape analysis cashes it), the size plays may not.
+/// Which eligibility criterion admitted an inline site: the in-loop virtualizable shape may pay
+/// for growth (which partial escape analysis recoups), while size-based criteria may not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Criterion {
     SmallCallee,

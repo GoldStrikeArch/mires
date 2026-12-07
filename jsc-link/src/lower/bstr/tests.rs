@@ -1832,7 +1832,7 @@ fn elide_readonly_bstr_bytes_handles_read_byte_at_and_scale_guard_ternary() {
                 Some(true),
             )),
         ),
-        // Canonical Wave 1C ternary: `f.$s === undefined ? read_byte_at(f.$b, f.$o + i) : read_byte({ $b: f.$b, $o: f.$o + i, $s: f.$s })`
+        // Canonical scaled-slot ternary: `f.$s === undefined ? read_byte_at(f.$b, f.$o + i) : read_byte({ $b: f.$b, $o: f.$o + i, $s: f.$s })`
         Stmt::Let(
             "c".to_owned(),
             Some(jsast::cond(

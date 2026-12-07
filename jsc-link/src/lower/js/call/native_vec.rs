@@ -305,9 +305,8 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Done(setup)))
     }
 
-    /// Lowers Mires v4 Phase 3 universal flat `Vec<T, Global>` hooks
-    /// (`StandardOperation::is_native_vec`) directly at call sites when
-    /// `self.heap().native_vec_enabled` holds.
+    /// Lowers universal flat `Vec<T, Global>` hooks (`StandardOperation::is_native_vec`) directly
+    /// at call sites when `self.heap().native_vec_enabled` holds.
     pub(super) fn lower_native_vec_call(
         &mut self,
         op: &Op,

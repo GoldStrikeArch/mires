@@ -1,6 +1,6 @@
 //! The pointer ABI over the type table: reading and writing through a pointer, offsets,
-//! comparisons, addresses, the pointer cast matrix, and the `str` hybrid (v1 `backend/src/ptr.rs`;
-//! the record shape itself is `mires_jsast::ptr`).
+//! comparisons, addresses, the pointer cast matrix, and the `str` hybrid (the record shape itself
+//! is `mires_jsast::ptr`).
 //!
 //! Decomposed into cohesive submodules:
 //! - [`carriers`]: zero-cost JS pointer representation carrier newtypes;

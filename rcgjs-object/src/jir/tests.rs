@@ -1,5 +1,4 @@
-//! Schema tests: a hand-built body round-trips through postcard, verifies, and the type-table
-//! helpers answer the way v1's `value.rs` did.
+//! Schema round-trip, verification, type-table query, and core-doc freshness tests.
 
 use std::num::NonZeroU64;
 

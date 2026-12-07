@@ -1,21 +1,19 @@
-//! The JavaScript lowering of a JIR-R [`Func`]: v1's `base.rs`/`place.rs`/`rvalue.rs`/`ptr.rs`/
-//! `value.rs`/`constant.rs`/`emit.rs` over `&TypeTable + &Interns` and W6b's [`Plan`] instead of
-//! a `TyCtxt` and MIR.
+//! The JavaScript lowering of a JIR-R [`Func`] over `&TypeTable`, `&Interns`, and [`Plan`].
 //!
-//! [`JsCx`] is the lowering context one function is lowered through. Everything is a method on
-//! it so W8 (`call.rs`, `intrinsics.rs`, `unsize.rs`) and W9 (`host.rs`, `template.rs`) extend it
-//! by adding modules, not by threading new state:
+//! [`JsCx`] is the lowering context one function is lowered through. Submodules (`call/`,
+//! `intrinsics/`, `unsize.rs`, `host.rs`, `place.rs`, `ptr/`, `rvalue.rs`, `constant.rs`,
+//! `emit/`) extend it via `impl JsCx<'_>` methods without threading extra state:
 //!
 //! - `expr_of(v)`: the JavaScript expression of an SSA value — the cached inline expression when
 //!   the plan inlined it, its `let` name otherwise (`ty_of(v)` is its type);
 //! - `cell_expr(c)`/`cell_ty(c)`: a cell's storage expression (`x` or `x[0]` when boxed);
 //! - `walk_place`/`borrow_view`/`raw_view`/`read_place`/`write_place` (`place.rs`);
-//! - `deref_read`/`deref_write`/`write_indirect`/`ptr_*`/`cast_pointer`/`build_fat` (`ptr.rs`);
+//! - `deref_read`/`deref_write`/`write_indirect`/`ptr_*`/`cast_pointer`/`build_fat` (`ptr/`);
 //! - `binary`/`unary`/`cast`/`aggregate`/`repeat`/`discriminant`/`set_discriminant` (`rvalue.rs`);
 //! - `const_expr`/`string_literal`/`caller_location_value` (`constant.rs`);
 //! - `temp(value)`: a hoisted `$tN` temporary declared in the prelude;
 //! - `zombie(message)`: records a zombie and returns the `__rt.js_abort` poison expression;
-//! - `loc_of(origin)`: the `Stmt::Loc` marker of an origin, deduplicated as v1 `names.rs::Locs`;
+//! - `loc_of(origin)`: the `Stmt::Loc` marker of an origin, deduplicated per block;
 //! - `decline(op, detail)`: the one way to say no (never panic, never emit wrong JavaScript).
 
 pub mod ast_util;
@@ -1644,8 +1642,7 @@ impl<'a> LowerEnv<'a> {
         self.interns.source_fact(origin.source?)
     }
 
-    /// The `Loc` of an origin, spelled as `names.rs::location_of` does; `None` without a fact or
-    /// with source maps off.
+    /// The `Loc` of an origin, or `None` without a fact or with source maps off.
     pub fn loc_of(&self, origin: Option<OriginId>) -> Option<Loc> {
         let origin = self.origins?.origin(origin?)?;
         self.loc_of_fact(origin.source?)
@@ -2681,7 +2678,7 @@ impl<'a> JsCx<'a> {
             }
         }
         // Every zero-sized value is `undefined`, whatever defined it and whatever it is called:
-        // naming one would only spell `x = undefined; .. x ..` where v1 spells `undefined`.
+        // naming one would only emit redundant `x = undefined; .. x ..` bindings.
         if self.env.table.is_zst(self.env.ty_of(v)?) {
             return Ok(jsast::undefined());
         }
@@ -2750,7 +2747,7 @@ impl<'a> JsCx<'a> {
         self.state.alloc_temp(&self.env.plan.globals)
     }
 
-    /// Allocates a hoisted temporary holding `value` (`base.rs::temp`): the statement that fills
+    /// Allocates a hoisted temporary holding `value`: the statement that fills
     /// it and the expression that reads it. Declared in the prelude.
     pub fn temp(&mut self, value: Expr) -> (Stmt, Expr) {
         let (stmt, name) = self.temp_var(value);
@@ -2924,8 +2921,7 @@ impl<'a> JsCx<'a> {
         self.env.fact_of(self.state.origin)
     }
 
-    /// Records something the lowering cannot translate and stands in for it with a runtime abort
-    /// (`base.rs::zombie`, `ZombieLog::record`).
+    /// Records something the lowering cannot translate and stands in for it with a runtime abort.
     pub fn zombie(&mut self, message: String) -> Expr {
         let loc = self
             .env

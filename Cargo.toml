@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["ecosystem", "experiments", "experiments-pro", "recovery", "legacy", "mires-std", "mires-test", "oracle"]
+exclude = ["ecosystem", "experiments", "experiments-pro", "mires-std", "mires-test", "oracle"]
 members = [
     "backend",
     "rcgjs-object",

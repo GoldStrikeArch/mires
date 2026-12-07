@@ -193,7 +193,7 @@ impl TypeEscapeFlags {
     pub(crate) const UNSAFE_CELL: Self = Self(1 << 6);
     /// Reachable from an `ItemKind::Static` item's type or initializer.
     pub(crate) const STATIC_INIT: Self = Self(1 << 7);
-    /// Crosses a non-offered / v1-fallback / declined / repr-overridden item, unoffered
+    /// Crosses a non-offered / fallback / declined / repr-overridden item, unoffered
     /// call/drop/fn-ptr/vtable, or explicit retry exclusion.
     pub(crate) const UNLOWERED_REF: Self = Self(1 << 8);
     /// Subject to in-place mutation (`&mut`, raw pointer, field/discriminant write, `static mut`,

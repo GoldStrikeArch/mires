@@ -2,25 +2,23 @@
 //!
 //! Three decisions are made here, in this order, and nothing in the function itself changes:
 //!
-//! 1. **Which values are spelled inline.** v1's expression queue (`queue.rs`) held an assignment
-//!    back and substituted it at the one place that read it, guarded by a purity ladder that says
-//!    what an expression may be moved past. Over SSA the same rule is a predicate on values: a
-//!    value is inline when it is defined by an op, used exactly once, in the block that defines it,
-//!    and every op between the definition and the use commutes with it — two expressions commute
-//!    when one is `Const`, or both are `Read` ([`Purity`]). Substituting an expression into its use
-//!    moves its evaluation later; nothing here ever moves one earlier, so that is the whole
-//!    correctness argument, exactly as in v1. An op's purity is its own class joined with the
-//!    purity of every operand it inlines, since those move with it.
+//! 1. **Which values are spelled inline.** A value is inline when it is defined by an op, used
+//!    exactly once, in the block that defines it, and every op between the definition and the use
+//!    commutes with it — two expressions commute when one is `Const`, or both are `Read`
+//!    ([`Purity`]). Substituting an expression into its use moves its evaluation later; nothing
+//!    here ever moves one earlier, so commuting past intervening ops is the whole correctness
+//!    argument. An op's purity is its own class joined with the purity of every operand it
+//!    inlines, since those move with it.
 //! 2. **Block arguments become assignments.** Every edge `(a, b)` whose target has parameters gets
 //!    the parallel copy `params(b) = args(a → b)`, sequentialized: a copy whose target nothing else
 //!    on the edge still reads goes first, and a cycle is broken through a temporary (`$c{n}`). A
 //!    source spelled inline reads the names its expression mentions, so such a copy waits for
 //!    those; if that would need a temporary the source is declared instead.
-//! 3. **Names.** v1 `names.rs`'s rules over the values: a value that defines a MIR local with a
-//!    user name is called that (sanitized, kept out of the compiler's `$` and `_N` namespaces and
-//!    the reserved words); the other values of that local get `$1`, `$2` suffixes; a value without
-//!    a user name is `_N` after its MIR local when known and `$v{n}` otherwise; cells follow the
-//!    same rule; every name is unique per function.
+//! 3. **Names.** A value that defines a MIR local with a user name is called that (sanitized, kept
+//!    out of the compiler's `$` and `_N` namespaces and the reserved words); subsequent values of
+//!    that local get `$1`, `$2` suffixes; a value without a user name is `_N` after its MIR local
+//!    when known and `$v{n}` otherwise; cells follow the same rule; every name is unique per
+//!    function.
 //!
 //! The plan is deterministic: every map is a `BTreeMap`, every walk is in block and op order.
 
@@ -48,7 +46,7 @@ use super::plan::{
     origin_opt, CopyOperand, EdgeCopy, InvokePlan, Plan, RScrut, CALLER_LOCATION_NAME,
 };
 
-/// How freely an expression may be moved (v1 `queue.rs::Purity`).
+/// How freely an expression may be moved.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Purity {
     /// Depends on nothing that can change, changes nothing.
@@ -67,8 +65,8 @@ pub fn commutes(a: Purity, b: Purity) -> bool {
 /// The purity of one op's own work, its operands aside (a value name reads as `Const`: SSA
 /// values are assigned once, and a block parameter only by the copies at a block's end).
 ///
-/// Classified over the JIR-R op the way v1 classified the JavaScript it produced: what v1's
-/// lowering of each op spells decides the class. Errs towards `Effect`.
+/// Classified over the JIR-R op according to the side effects of the JavaScript expression it
+/// lowers to. Errs towards `Effect`.
 pub fn op_purity(kind: &OpKind) -> Purity {
     match kind {
         OpKind::Const(_) | OpKind::Move(_) | OpKind::Aggregate { .. } => Purity::Const,
@@ -197,7 +195,7 @@ enum Def {
 /// Computes the plan of `func`.
 ///
 /// `origins` names the values after the MIR locals they came from (`None`: numbered names);
-/// `opts.names` picks readable or mangled names as v1's `js-names` did.
+/// `opts.link.names` picks readable or mangled names.
 pub fn plan(
     func: &Func,
     origins: Option<&OriginTable>,
@@ -742,8 +740,8 @@ impl<'a> Planner<'a> {
 
     /// A closure environment handed to a host marker call (`rcgjs.host.*`, `view-abi`) is a
     /// value the marker takes ownership of at the call, spelled inside the thunk the host runs
-    /// later: it has to be materialized before the call, as v1 did (`abi.rs::closure_thunk`), so
-    /// such an argument stays a named value whatever the ladder says.
+    /// later: it has to be materialized before the call, so such an argument stays a named value
+    /// whatever the purity ladder says.
     fn pin_host_environments(&mut self) {
         for block in &self.func.blocks {
             for op in block.all_ops() {
@@ -859,8 +857,8 @@ impl<'a> Planner<'a> {
     /// Whether the value `result`, defined by op `index` of `block` with effective purity
     /// `purity`, may be spelled at its single use: the use follows the definition in the same
     /// block or down a straight-line chain of blocks, and everything evaluated in between
-    /// commutes with it (v1 `queue.rs`: a queued entry is flushed before a statement that does
-    /// not commute with it).
+    /// commutes with it (a pending expression cannot cross a statement that does not commute with
+    /// it).
     /// Whether the emitter at `use_` requires an already captured operand.
     /// Intrinsics share their evaluation contract with final lowering. Unknown contracts
     /// are conservative even when the JIR operand has only one use.
@@ -870,7 +868,7 @@ impl<'a> Planner<'a> {
     /// test — eight times for a two-variant enum with three cloned fields. Inlining an expression
     /// there multiplies its text, and a chain of them squares it: on
     /// `core-tests/39_native_vec_drop` one such chain took `RawVec::grow_amortized` from 4.2 KB
-    /// to 10.9 KB. Such a reader gets a name to read instead, which is what v1 printed.
+    /// to 10.9 KB. Such a reader gets a named local to read instead.
     ///
     /// A slot dereference or store also reads both `p.buf` and `p.off`. An effectful slot
     /// expression must be materialized even when its SSA use count is one: otherwise an inlined
@@ -1364,7 +1362,7 @@ impl<'a> Planner<'a> {
         self.taken.extend(self.plan.globals.iter().cloned());
         // The names nothing may take: reserved words and the globals the emitted code reads are
         // handled by `rescue`; the numbered spellings of every MIR local are reserved up front so
-        // a user name that happens to read `_7` cannot take one (v1 `names.rs`).
+        // a user name that happens to read `_7` cannot take one.
         if let Some(origins) = self.origins {
             for index in 0..origins.locals.len() {
                 let name = format!("_{index}");
@@ -1587,8 +1585,8 @@ impl<'a> Planner<'a> {
     // -- scrutinees ---------------------------------------------------------------------------
 
     fn scrutinees(&mut self) {
-        // v1 `tag.rs`: a `Discriminant` of a tagged, multi-variant enum whose every use is a
-        // switch scrutinee reads the tag.
+        // A `Discriminant` of a tagged, multi-variant enum whose every use is a
+        // switch scrutinee reads the tag directly.
         for block in &self.func.blocks {
             for op in block.all_ops() {
                 let (Some(result), OpKind::Discriminant(base)) = (op.result, &op.kind) else {
@@ -1749,7 +1747,7 @@ fn slot_use_allowed(kind: &OpKind, value: ValueId) -> bool {
 /// (how `ssa.rs` spells a field, element or variant write into a cell), or a `SetDiscriminant` or
 /// `SetField` on a load of the cell (how it sets the variant of a whole one). That is the shape
 /// `lower/assembly.rs` gives a `CellAlloc` for. Everywhere else, which is nearly every cell, the
-/// container would be dead and the alloc stays the nothing v1 declares: a read before any store is
+/// container would be dead and the alloc emits nothing: a read before any store is
 /// only a drop-flag-guarded path that never runs. A backward liveness over the function: such a
 /// write needs the container, a store or another alloc ends the question.
 pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, u32)> {
@@ -1891,8 +1889,8 @@ fn uses_as_storage(kind: &OpKind, value: ValueId) -> bool {
     }
 }
 
-/// Whether the enum's layout tells its variants apart at run time (v1 `tag.rs`'s
-/// `Variants::Multiple` test): a direct tag on every variant, or a niche.
+/// Whether the enum's layout tells its variants apart at run time: a direct tag on every variant,
+/// or a niche.
 fn has_multiple_variants(table: &TypeTable, ty: TypeId) -> bool {
     let peeled = table.peeled(ty);
     let Some(descriptor) = table.get(peeled) else {
@@ -1908,8 +1906,7 @@ fn has_multiple_variants(table: &TypeTable, ty: TypeId) -> bool {
     }
 }
 
-/// Globals the emitted JavaScript reads, which a local of the same name would shadow (v1
-/// `names.rs::RESERVED`).
+/// Globals the emitted JavaScript reads, which a local of the same name would shadow.
 const RESERVED: &[&str] = &[
     "__rt",
     "Array",
@@ -1936,8 +1933,8 @@ const RESERVED: &[&str] = &[
     "undefined",
 ];
 
-/// Turns a Rust binding name into one that is safe to declare beside the backend's own names
-/// (v1 `names.rs::rescue`). `None` leaves the value numbered.
+/// Turns a Rust binding name into one that is safe to declare beside the backend's own names.
+/// `None` leaves the value numbered.
 pub fn rescue(raw: &str) -> Option<String> {
     if raw.is_empty() || raw == "_" {
         return None;

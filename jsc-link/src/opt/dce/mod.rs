@@ -1,9 +1,8 @@
 //! `ast-dce` over JIR-R: constant switches, unreachable blocks, dead ops, trivial block params.
 //!
-//! The JIR half of v1's `optimizer.rs`. The other half of the pass is already wired: the SSA
-//! builder's `fold_runtime_checks` takes the decided edge of a `SwitchInt` on a `RuntimeCheck`
-//! constant, which is what removes v1's 135 `if (false)` bodies from `core-tests/14_str`. This
-//! module is what tidies up after that fold and after the escape analysis:
+//! Complements the SSA builder's `fold_runtime_checks` (which takes the decided edge of a
+//! `SwitchInt` on a `RuntimeCheck` constant, eliminating dead check branches) by tidying up after
+//! that fold and after partial escape analysis:
 //!
 //! 1. an integer comparison of two constants becomes a constant, an `Assert` whose constant
 //!    condition says it can never fire is deleted, and a `Switch` on a constant scrutinee becomes a

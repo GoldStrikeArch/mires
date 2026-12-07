@@ -1048,8 +1048,8 @@ fn a_read_is_not_inlined_past_a_later_store() {
     assert!(plan.declared_order.contains(&returned));
 }
 
-/// `fn g(p: &mut Point) -> i32 { let v = (*p).x; h(); v }`: a read queued before a call is
-/// flushed before the call (v1 `queue.rs`), so `v` is declared, not inlined into the return.
+/// `fn g(p: &mut Point) -> i32 { let v = (*p).x; h(); v }`: a read before a call cannot cross
+/// the call's effects, so `v` is declared, not inlined into the return.
 #[test]
 fn a_read_is_not_inlined_past_a_call() {
     let interns = world(true);
@@ -1218,7 +1218,7 @@ fn a_direct_call_result_flows_to_its_destination() {
     let func = build(&body, None, &interns.types, &interns).expect("builds");
     func.verify(&interns.types).expect("verifies");
     // The call's result is defined at the end of the entry and used in the next block, a
-    // straight-line chain: inline, as v1's queue carried it into the next statement.
+    // straight-line chain, so it is inlined into the next statement.
     let plan = fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
     let call = func.blocks[RBlockId(0)]
         .plain_ops

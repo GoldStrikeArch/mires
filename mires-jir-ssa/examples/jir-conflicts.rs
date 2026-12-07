@@ -1,22 +1,17 @@
-//! `jir-conflicts`: what duplicate definitions of one item actually disagree about.
+//! `jir-conflicts`: classifies duplicate definitions of monomorphic items across objects.
 //!
-//! One monomorphic item can be codegenned by several crates and several codegen units. v1 keyed
-//! everything on the emitted JavaScript name, compared the printed text, and — when the late-IR
-//! bodies behind two identical texts were not byte-equal — declined the item's availability with
-//! `DUPLICATE_CONFLICT`. On the FingerprintJS idiomatic port that fired 74 times.
-//!
-//! This tool reproduces the comparison over v2 objects and says what each disagreement *is*:
+//! One monomorphic item can be codegenned by several crates and codegen units. This tool inspects
+//! duplicate entries across JIR objects and reports what each disagreement *is*:
 //!
 //! * `identical` — the two bodies are the same postcard bytes. Nothing to decide.
 //! * `normalized-identical` — the bytes differ and the normal form ([`NormalizedBody`]) does not:
 //!   storage markers, nops, borrowck edges, block numbering, dead blocks, dead locals, or intern
-//!   ids. v1 declined these; v2 merges them.
+//!   ids. Merged transparently.
 //! * `different` — the normal forms differ. The tool names the first field that does and guesses
 //!   the cause: `inlined` when one side's origins carry an inline stack and the other's do not (MIR
 //!   inlining ran on one of the two crates), `shape` when the CFGs are different sizes, `content`
 //!   otherwise.
-//! * `name-collision` — one JavaScript name over two different Rust items. The only case that is
-//!   still a hard link error.
+//! * `name-collision` — one JavaScript name over two different Rust items (hard link error).
 //!
 //! ```text
 //! cargo run -p mires-jir-ssa --example jir-conflicts -- [options] <file.rlib|object>...
@@ -404,8 +399,7 @@ fn print_group(objects: &[(String, RawObject)], group: &Group) {
     }
 }
 
-/// Reports on a list of names the caller already believes are conflicts: v1's report names them,
-/// and this says what v2 makes of each.
+/// Reports verdicts for an explicit list of expected link names read from `path`.
 fn report_expected(
     path: &str,
     verdicts: &BTreeMap<&'static str, Vec<Group>>,
@@ -432,8 +426,7 @@ fn report_expected(
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     println!("\n== expected ({}) ==", names.len());
     for name in &names {
-        // A name that is not a duplicate group is either in the program exactly once — so v1's
-        // conflict cannot have come from a cross-object duplicate — or not in it at all.
+        // A name not in any duplicate group appears once or is absent across the input objects.
         let (verdict, cause) = where_is.get(name).copied().unwrap_or_else(|| {
             match present.get(name).copied().unwrap_or(0) {
                 0 => ("absent", None),

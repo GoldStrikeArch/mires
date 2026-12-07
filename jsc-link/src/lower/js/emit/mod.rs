@@ -1,13 +1,13 @@
 //! The region tree as JavaScript statements, and the ops of one block as the statements and
-//! expressions they become (v1 `backend/src/emit.rs` plus the statement half of `base.rs`).
+//! expressions they become.
 //!
 //! # Ops
 //!
 //! A block's payload is its ops in order. An op whose result the plan inlined becomes an
 //! expression cached on the context and consumed at its use site (`JsCx::expr_of`); every other
-//! value-producing op is an assignment to its `let` name (declared once in the prelude, as v1
-//! declares every local); an effect is a statement. Every op is preceded by the `Stmt::Loc` marker
-//! of its origin under `js-source-map=on`, deduplicated per block exactly as v1 `names.rs::Locs`.
+//! value-producing op is an assignment to its `let` name (declared once in the prelude); an effect
+//! is a statement. Every op is preceded by the `Stmt::Loc` marker of its origin under
+//! `js-source-map=on`, deduplicated per block.
 //!
 //! # Regions
 //!
@@ -690,7 +690,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Appends the marker for `loc`, unless it would repeat the last one (`names.rs::Locs`).
+    /// Appends the marker for `loc`, unless it would repeat the last one.
     fn mark(&self, out: &mut Vec<Stmt>, last: &mut Option<Loc>, loc: Option<Loc>) {
         let Some(loc) = loc else { return };
         if last.as_ref() == Some(&loc) {

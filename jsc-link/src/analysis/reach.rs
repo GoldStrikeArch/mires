@@ -14,9 +14,9 @@ use crate::plan::native_types::NativeBody;
 enum OpInterception {
     /// Unconditional host-delegated float parser body replacement (`<f64/f32 as FromStr>::from_str`).
     HostDelegatedFloatParse,
-    /// Phase 3 Tier-A typed-heap `Global` / `Rc` / `Arc` allocator hooks.
+    /// Tier-A typed-heap `Global` / `Rc` / `Arc` allocator hooks.
     TypedHeapHook,
-    /// Phase 5 universal native `{ s, cap }` `String` hooks (`rcgjs_str_*`).
+    /// Universal native `{ s, cap }` `String` hooks (`rcgjs_str_*`).
     NativeStringHook,
     /// High-level `String` / `str` operations lowered at call sites only when `native_string` is
     /// active, whose Rust bodies are not dead hook items themselves.
@@ -25,7 +25,7 @@ enum OpInterception {
     NativeVecHook,
     /// High-level `Vec` operations lowered at call sites when `native_vec` is active.
     NativeVecCallSite,
-    /// Phase 5 `core::str` fast comparison/search hooks (`Bstr*`).
+    /// `core::str` fast comparison/search hooks (`Bstr*`).
     FastStrHook,
     /// `js-str=bytes` `str` call-site identities (including `<[u8]>::is_ascii`).
     StrCallSite,
@@ -383,7 +383,7 @@ pub(crate) fn item_standard_op(item: &LinkItem) -> Option<StandardOperation> {
 
 /// Whether `item` is replaced whole during lowering by a pure host-delegated body with no
 /// outgoing Rust calls or byte views (`lower/semantic_ops/num.rs`), and optionally (when
-/// `include_typed_heap` is `true`) a Phase 3 typed-heap `Global` allocator hook whose fallback
+/// `include_typed_heap` is `true`) a Tier-A typed-heap `Global` allocator hook whose fallback
 /// body only performs `Global` allocate/grow/shrink/deallocate without byte dereferences or
 /// escaping byte views.
 pub(crate) fn is_host_delegated_body(item: &LinkItem, include_typed_heap: bool) -> bool {

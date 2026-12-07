@@ -1,12 +1,11 @@
 //! JIR-S: the semantic, MIR-shaped, representation-neutral body.
 //!
-//! This is v1's `late_ir.rs` schema (11) moved out of the rustc dylib and extended. The executable
-//! body carries stable semantic identities and no source paths, spans, or text: strings are
-//! [`StrId`]s into the crate-scope [`super::interns::Interns`], types are [`TypeId`]s into the
-//! crate-scope [`super::types::TypeTable`], and everything positional (source facts, local names,
-//! inline stacks) lives in the separate [`super::origin::OriginTable`]. Two crates that describe
-//! one monomorphic item through different paths therefore produce **equal** bodies, and `Body`'s
-//! derived `PartialEq`/`Eq` is semantic equality.
+//! The executable body carries stable semantic identities and no source paths, spans, or text:
+//! strings are [`StrId`]s into the crate-scope [`super::interns::Interns`], types are [`TypeId`]s
+//! into the crate-scope [`super::types::TypeTable`], and everything positional (source facts,
+//! local names, inline stacks) lives in the separate [`super::origin::OriginTable`]. Two crates
+//! that describe one monomorphic item through different paths therefore produce **equal** bodies,
+//! and `Body`'s derived `PartialEq`/`Eq` is semantic equality.
 //!
 //! Every enum is **append-only**: postcard serializes a variant by index, so a variant may be added
 //! at the end and never reordered, renamed in place, or removed. A change to a variant's payload is
@@ -231,8 +230,7 @@ pub struct FnBody {
     pub blocks: BlockTable,
 }
 
-/// A `static` with its evaluated initializer decoded into a constant tree (v1 kept the
-/// initializer in the printed JavaScript only).
+/// A `static` with its evaluated initializer decoded into a constant tree.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StaticBody {
     pub item: ItemId,
@@ -802,7 +800,7 @@ impl StandardOperation {
         })
     }
 
-    /// Whether this is one of the Phase 3 typed-heap `Global` allocation/deallocation hooks.
+    /// Whether this is one of the typed-heap `Global` allocation/deallocation hooks.
     pub fn is_typed_heap(self) -> bool {
         matches!(
             self,
@@ -816,7 +814,7 @@ impl StandardOperation {
         )
     }
 
-    /// Whether this is one of the Phase 5 native `{ s, cap }` `String` hooks.
+    /// Whether this is one of the native `{ s, cap }` `String` hooks.
     pub fn is_native_string(self) -> bool {
         matches!(
             self,
@@ -871,7 +869,7 @@ impl StandardOperation {
         )
     }
 
-    /// Whether this is one of the Phase 5 `core::str` host-delegated comparison/search hooks.
+    /// Whether this is one of the `core::str` host-delegated comparison/search hooks.
     pub fn is_fast_str_op(self) -> bool {
         matches!(
             self,
@@ -1490,8 +1488,7 @@ pub enum StaticStep {
 pub enum GlobalReference {
     /// Append-only: postcard serializes this enum by index.
     Function(DirectItemRef),
-    /// A `static`, by its definition and the JavaScript name it is emitted under (v1 asked
-    /// `namer.static_name(def_id)`; a link-time consumer has no namer).
+    /// A `static`, identified by its definition and emitted JavaScript name.
     Static(StaticRef),
     Type(TypeId),
 }
@@ -1695,12 +1692,11 @@ impl CallSemantic {
 /// What a call the lowering intercepts carries, decoded from the marker's `link_section` at
 /// encode time so the consumer never needs rustc attributes.
 ///
-/// The encoder's convention (W1b): a `#[js_extern]` declaration is `Extern` (the descriptor
-/// bytes after the macro's `PREFIX`); a `js!{}` marker is `Block`; a `rcgjs.map.*` marker is
-/// `Map { marker }`; a `rcgjs.host.*` marker is `Marker { section: "rcgjs.host.<name>", .. }`
-/// (the async markers `spawn`/`futurepromise`/`futurenativepromise` included: whether they are
-/// intercepted or compiled as the safe Rust bodies they have is the consumer's mode decision).
-/// The `callee` of such a call is still the resolved marker instance.
+/// The encoder maps `#[js_extern]` declarations to `Extern` (the descriptor bytes after the
+/// macro's `PREFIX`), `js!{}` markers to `Block`, `rcgjs.map.*` markers to `Map { marker }`, and
+/// `rcgjs.host.*` markers to `Marker { section: "rcgjs.host.<name>", .. }` (including async
+/// markers `spawn`/`futurepromise`/`futurenativepromise`, whose interception is decided at link
+/// time). The `callee` of such a call is still the resolved marker instance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum HostPayload {
     /// Append-only: postcard serializes this enum by index.

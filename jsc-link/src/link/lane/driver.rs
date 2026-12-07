@@ -906,7 +906,7 @@ impl<'a> LaneSession<'a> {
                 str_prov,
             )
         });
-        // Effects-summary coverage (phase 5, W5b): analysis only, stderr only, computed on demand.
+        // Effects-summary coverage: analysis only, stderr only, computed on demand.
         if std::env::var("RCGJS_SUMMARY_REPORT").is_ok_and(|value| value == "1") {
             crate::analysis::effects::print_report(table, &pristine_funcs);
         }
@@ -1802,9 +1802,9 @@ impl LaneCore<'_> {
         enum_conflict_items: &[JsName],
     ) -> BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> {
         let _scope = crate::profile::scope("lane.retry");
-        // BOTH plans are emptied (D1): the retried run rebuilds pristine Funcs and rewrites
-        // nothing, so nothing it touched can decline. Each keeps its refusal accounting, so the
-        // sidecar still says what was considered on a run that kept none of it.
+        // Both plans are emptied: the retried run rebuilds pristine Funcs and rewrites nothing, so
+        // nothing it touched can decline. Each keeps its refusal accounting, so the sidecar still
+        // says what was considered on a run that kept none of it.
         stage_b2.plan = stage_b2.plan.emptied();
         stage_b1.repr.clear_for_retry();
         for clone in &stage_b2.abi_clone_names {
@@ -2276,8 +2276,7 @@ impl LaneCore<'_> {
             witnesses_recorded,
             witnesses_failed,
             abi_json: stage_b2.plan.json(true),
-            // The representation plan's accounting (Phase 4, D12): present whenever its analysis
-            // ran.
+            // The representation plan's accounting: present whenever its analysis ran.
             repr: stage_b1.repr.report_block(),
             plan_retries: result.plan_retries,
             added_items,
@@ -2312,9 +2311,9 @@ fn record_applied_passes(
             item.optimization.applied.insert("ast-dce".to_owned());
         }
     }
-    // The O group's item counts. Only the lane sidecar carries them: the report's `passes.applied`
-    // names are v1's five, and `inline`/`devirt` are not among them, so `item.optimization` is left
-    // alone.
+    // The O group's item counts. Only the lane sidecar carries them: `report.rs`'s
+    // `passes.applied` only tracks the five registered `OptimizerPass` names, and `inline`/`devirt`
+    // are not among them, so `item.optimization` is left alone.
     if o_stats.inline.items.contains(name) {
         passes.would_apply.inline += 1;
         if opts.applies(OptimizerPass::AstDce) {
@@ -3337,7 +3336,7 @@ fn lower_one_item(
     let mut alloc = None;
     let mut result = match lcx.repr.bodies.get(name) {
         // A committed standard-operation item: the registry's native body replaces the `Func`
-        // whole (Phase 4, D7), exactly like the `RCGJS_REPR_FORCE` harness.
+        // whole.
         Some(body) => Ok(native_body_item(
             name,
             body,
@@ -3635,8 +3634,8 @@ pub(super) fn item_index(table: &BTreeMap<JsName, LinkItem>) -> (ItemIndex, Drop
 /// Every vtable item of the program by the `(concrete type, principal trait)` pair it is the
 /// vtable of, which is what an unsizing coercion to `dyn` names (`lower/js/unsize.rs`).
 ///
-/// Built the same way and for the same reason as [`item_index`]: v1 asked its namer for the name,
-/// and the only thing that knows it here is the vtable item itself.
+/// Built the same way and for the same reason as [`item_index`]: the vtable item itself is the
+/// authoritative mapping from `(concrete type, principal trait)` to its linked JS name.
 pub(super) fn vtable_index(table: &BTreeMap<JsName, LinkItem>) -> VtableIndex {
     let mut index = VtableIndex::new();
     for (name, item) in table {
@@ -4088,10 +4087,9 @@ fn prepare_apply(
 /// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
 /// would take minified.
 ///
-/// Printing is v1's exact path: the declaration goes into a [`JsItem`], through
-/// `minify::shorten_locals` and `JsItem::to_js_mapped`, which is the pair the backend's own
-/// `driver.rs` runs the baseline through. A lane that printed by another route would make every
-/// golden a comparison of two printers rather than of two lowerings.
+/// Uses the same printing path as the production pipeline: the declaration goes into a [`JsItem`],
+/// through `minify::shorten_locals` and `JsItem::to_js_mapped`, so golden comparisons test the
+/// lowering itself rather than printer differences.
 #[cfg(test)]
 pub(super) fn apply(
     dcx: &Sink,

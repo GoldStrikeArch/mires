@@ -1,5 +1,4 @@
-//! Operators, casts, aggregates and discriminants (v1 `backend/src/rvalue.rs` and the coercion
-//! rows of `unsize.rs` that need no vtable name).
+//! Operators, casts, aggregates, discriminants, and pointer coercions that require no vtable name.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1924,7 +1923,7 @@ impl<'a> JsCx<'a> {
             // `ReifyFnPointer`: the function item itself, by name. The *operand* cannot say which
             // one — a `FnDef` is zero-sized, so its value is `undefined` — and neither can `def`,
             // which may be a trait method the impl resolves. The type table carries the resolved
-            // instance for exactly this (v1 asked `Instance::resolve` at the cast).
+            // instance for this cast.
             (
                 Some(TypeKind::FnDef {
                     instance: Some(instance),
@@ -1944,8 +1943,7 @@ impl<'a> JsCx<'a> {
             // `ClosureFnPointer`: the `FnOnce::call_once` shim of the closure, which takes the
             // environment as its first parameter. Only a non-capturing closure coerces, so that
             // environment is zero-sized and `undefined` is the whole of it — but it still occupies
-            // a parameter slot, so the coercion is the wrapper that puts it back
-            // (v1 `rvalue.rs::ClosureFnPointer`).
+            // a parameter slot, so the coercion wraps the shim to pass that `undefined` back in.
             (
                 Some(TypeKind::Closure {
                     fn_pointer_shim: Some(shim),
@@ -3338,8 +3336,7 @@ impl<'a> JsCx<'a> {
         value::is_uninhabited(self.table, ty)
     }
 
-    /// `SetDiscriminant` (`base.rs::codegen_set_discriminant`): the statements that change the
-    /// variant of `place` (of type `ty`, read as `target`).
+    /// `SetDiscriminant`: the statements that change the variant of `place` (of type `ty`).
     pub fn set_discriminant(
         &mut self,
         place: super::place::JsPlace,

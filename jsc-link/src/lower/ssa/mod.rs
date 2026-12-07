@@ -13,10 +13,10 @@
 //! A local is a [`CellDef`] rather than a run of SSA values when it is:
 //!
 //! * **address-taken and direct** — a reference, raw pointer, or drop with glue is taken of the
-//!   local itself (v1 `uses.rs` `bare_borrowed`: no projection, or only downcasts, opaque casts,
-//!   and fields of transparent wrappers) and the type is not indirect. Such a cell is `boxed`
-//!   (`[v]` in the baseline), the one place a `{ buf, off }` slot can point at. A borrow an
-//!   argument on its way to a `view-abi` marker takes is discounted, as v1 does (`consumed`).
+//!   local itself (no projection, or only downcasts, opaque casts, and fields of transparent
+//!   wrappers) and the type is not indirect. Such a cell is `boxed` (`[v]`), the one place a
+//!   `{ buf, off }` slot can point at. A borrow taken solely for a consumed `view-abi` marker
+//!   argument is discounted.
 //! * **written through projections and never assigned whole** — the storage has to exist before the
 //!   first field write, and a cell's does.
 //! * **read where no definition reaches** — a drop guarded by a drop flag reads a local that one
@@ -80,12 +80,10 @@ pub fn build(
     build_with(body, origins, table, interns, false)
 }
 
-/// [`build`], with the choice v1's per-item optimizer made: `fold_runtime_checks` takes the
-/// decided edge of a `SwitchInt` on a `RuntimeCheck` constant (`ub_checks`) and leaves the other
-/// arm — the `precondition_check` call — unreachable, exactly as v1's `ast-dce` folded
-/// `if (false)` before an item's references were taken. Pass `opts.applies(OptimizerPass::AstDce)`
-/// so the lane's references agree with the baseline's item for item; folding when the baseline
-/// did not (or the reverse) makes the two lanes reach different items.
+/// Builds the JIR-R function of `body`. When `fold_runtime_checks` is true (controlled by
+/// `opts.applies(OptimizerPass::AstDce)`), a `SwitchInt` on a compile-time `RuntimeCheck`
+/// constant (`ub_checks`) takes its decided edge and leaves the unreachable `precondition_check`
+/// arm out of the graph.
 pub fn build_with(
     body: &Body,
     origins: Option<&OriginTable>,
@@ -377,7 +375,7 @@ fn decline(op: OpClass, detail: impl Into<String>) -> Decline {
 // The pre-pass: what the body does with each local
 // -------------------------------------------------------------------------------------------
 
-/// What one local is used for (v1 `uses.rs` `LocalUse`, over JIR-S).
+/// What one local is used for across a JIR-S body.
 #[derive(Clone, Copy, Default, Debug)]
 struct LocalUse {
     /// Assignments to the bare local, and calls whose destination it is.
@@ -591,8 +589,7 @@ impl Analysis {
     }
 }
 
-/// Whether a place still names its local: every projection on it produces no JavaScript at all
-/// (v1 `uses.rs` `names_the_local`).
+/// Whether a place still names its local: every projection on it produces no JavaScript at all.
 fn names_the_local(place: &Place, locals: &LocalTable, table: &TypeTable) -> bool {
     let Some(local) = locals.get(place.local) else {
         return false;
@@ -2292,8 +2289,7 @@ impl<'a> Builder<'a> {
             }
             Terminator::Return => {
                 let ret = LocalId(0);
-                // A zero-sized result returns nothing, assigned or not (v1 returns nothing for
-                // `()`; the interpreters agree on the type's one value).
+                // A zero-sized result returns nothing, assigned or not.
                 if self.table.is_zst(self.fn_body.signature.result) {
                     return Ok(TermShape::Return(None));
                 }
@@ -2769,11 +2765,10 @@ fn single_field(projection: &[Projection]) -> (Option<u32>, Option<u32>) {
     }
 }
 
-/// The successors of a terminator along non-unwind edges.
 /// The one target of a `Switch` on a `RuntimeCheck` constant (`ub_checks`), which is decided
 /// at compile time: the case matching the constant, else `otherwise`. The other arm — the
-/// `precondition_check` call — is dead code v1's per-item optimizer folded away before it
-/// counted references, and it never enters the graph here.
+/// `precondition_check` call — is dead code and never enters the graph when runtime-check
+/// folding is enabled.
 fn folded_switch(terminator: &Terminator) -> Option<BlockId> {
     let Terminator::Switch {
         discriminant:

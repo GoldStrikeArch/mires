@@ -190,8 +190,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         .map_err(|_| EncodeDecline::StringConstantInvalid)?;
                     return Ok(Constant::Memory(ConstTree::Str(self.core.types.str(text))));
                 }
-                // `&CStr`-shaped: a struct whose unsized tail takes the length. v1 prints a
-                // zombie for these; the tree spells the record with its tail decoded.
+                // `&CStr`-shaped: a struct whose unsized tail takes the length; decode the tail
+                // inline into the constant tree.
                 if crate::value::unsized_tail_indexed(tcx, pointee).is_some() {
                     return Ok(Constant::Memory(ConstTree::Reference(Box::new(
                         self.core

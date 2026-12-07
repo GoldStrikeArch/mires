@@ -749,7 +749,7 @@ pub enum OpKind {
     /// A constant at the result's type: a scalar, a string, an aggregate tree, or a global
     /// reference. `ConstTree::Unit` at an aggregate type is that type's zero-sized value.
     Const(ConstTree),
-    /// A value duplicate (v1 `clone_expr` when the type `needs_clone`; nothing for a primitive).
+    /// A value duplicate (clones when the type `needs_clone`; no-op for primitives).
     Copy(ValueId),
     /// A rename that ends the operand's live range: the operand is dead after this op.
     Move(ValueId),
@@ -870,8 +870,7 @@ pub enum OpKind {
         msg: RAssertMessage,
         track_caller: CallerLocation,
     },
-    /// A construct the lowering could not translate: emits v1's zombie abort at run time. `msg`
-    /// is the reason.
+    /// A construct the lowering could not translate: emits a runtime abort with `msg`.
     Zombie(StrId),
     /// Reads spill register `slot` (preferred name `$r{slot}`, allocated unique by the plan):
     /// the extra out-parameter of a flat direct call (`jsc_link::plan::abi_flat`). Registers

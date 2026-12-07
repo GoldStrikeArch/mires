@@ -311,7 +311,7 @@ jobs:
             --mires-root "$PWD"
       - run: bash scripts/ergonomics-e2e.sh
       - run: bash scripts/framework-sdk-e2e.sh
-      - run: bash scripts/wave5a-e2e.sh
+      - run: bash scripts/dx-features-e2e.sh
       - run: bash scripts/panic-fmt-e2e.sh
       - run: bash scripts/web-codec-e2e.sh
       - name: Run multi-crate stress apps E2E (dev + release-speed)

@@ -10,13 +10,12 @@
 //!
 //! The decision is per object, not per program point: one monotone fixpoint over "escapes", then
 //! one rewrite. An escaping object is left exactly as the builder made it, and the output is
-//! plain JIR-R — a scalarized aggregate simply disappears. The one exception (D11a) is the
-//! merge: a virtual node passed as a block argument into a parameter that is real — escaped for
-//! its own reasons, of another shape or variant, or not a node at all — no longer escapes with
-//! it. The edge *materializes* the node instead: an `Aggregate` over its current field values,
-//! built in the predecessor, a by-value snapshot exactly like the scalar edge arguments a
-//! virtual merge already passes. General late materialization and re-virtualization stay a later
-//! phase's.
+//! plain JIR-R — a scalarized aggregate simply disappears. The one exception is a merge edge: a
+//! virtual node passed as a block argument into a parameter that is real — escaped for its own
+//! reasons, of another shape or variant, or not a node at all — no longer escapes with it. The
+//! edge *materializes* the node instead: an `Aggregate` over its current field values, built in
+//! the predecessor, a by-value snapshot exactly like the scalar edge arguments a virtual merge
+//! already passes.
 //!
 //! Everything the analysis does not recognise escapes. Correctness never depends on the escape
 //! set: escaping is the baseline, so a rule that is too coarse costs size and nothing else.
@@ -1719,8 +1718,8 @@ impl Analysis {
                 continue;
             }
             for (position, param) in block.params.iter().enumerate() {
-                // D10a: a value carrying a committed non-baseline representation is a
-                // pre-escaped root — never a node.
+                // A value carrying a committed non-baseline representation is a pre-escaped root —
+                // never a node.
                 if func.values[*param].carrier != Carrier::Baseline {
                     continue;
                 }
@@ -1836,7 +1835,7 @@ impl Analysis {
     ) -> bool {
         let func = cx.func;
         let table = cx.table;
-        // D10a: a committed non-baseline value is a pre-escaped root, never a node or a view.
+        // A committed non-baseline value is a pre-escaped root, never a node or a view.
         if func.values[result].carrier != Carrier::Baseline {
             return false;
         }
@@ -2462,8 +2461,8 @@ impl Analysis {
         constraints: &mut EscapeConstraints,
     ) {
         let doms = &cfg.doms;
-        // Nesting is not followed through a merge (D4 rule 4): a block parameter's fields are
-        // values, so a node that would sit in one becomes a real object instead.
+        // Nesting is not followed through a merge: a block parameter's fields are values, so a
+        // node that would sit in one becomes a real object instead.
         for block in &func.blocks {
             for param in &block.params {
                 if let Some(node) = self.node_of(*param) {
@@ -2536,8 +2535,8 @@ impl Analysis {
         // argument has no field state for an edge to pass on, but a virtual argument reaching a
         // parameter that is real — escaped for reasons of its own, of another shape, or not a
         // node at all — is *materialized on that edge* by the rewrite instead of escaping
-        // everywhere (D11a). A parameter whose incoming values disagree in shape can only be a
-        // real object, so it is seeded; its virtual arguments stay virtual.
+        // everywhere. A parameter whose incoming values disagree in shape can only be a real
+        // object, so it is seeded; its virtual arguments stay virtual.
         for (block_id, block) in func.blocks.iter_enumerated() {
             for (position, param) in block.params.iter().enumerate() {
                 let param_node = self.node_of(*param);
@@ -3778,8 +3777,8 @@ impl Rewriter<'_> {
     ) -> Option<ValueId> {
         let (element, to, bits) = types;
         let width = (bits / 8) as usize;
-        // Every byte a literal: the whole chain is one literal, which is what v1's `sroa` did for
-        // `u32::from_le_bytes([..])` over a constant array.
+        // Every byte is a literal: fold the whole chain into one constant (for example,
+        // `u32::from_le_bytes([..])` over a constant array).
         let literals: Option<Vec<u128>> = bytes
             .get(..width)?
             .iter()

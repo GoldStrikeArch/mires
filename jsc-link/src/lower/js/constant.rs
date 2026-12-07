@@ -1,6 +1,5 @@
-//! Constants: a [`ConstTree`] as a JavaScript expression at a type, the hoisted-constant names v1
-//! shares, the caller `Location` value, and the `static` initializer (v1 `backend/src/constant.rs`
-//! and `intrinsics.rs::caller_location_value`, over the decoded tree instead of an allocation).
+//! Constants: lowering a [`ConstTree`] to a JavaScript expression at a type, shared hoisted
+//! constant names, caller `Location` values, and `static` initializers.
 
 use std::collections::BTreeSet;
 
@@ -29,7 +28,7 @@ pub const HOIST_STRING_BYTES: usize = 32;
 /// scalar backing arrays (`$ms$h*`) for link-time byte-slice pooling and `Uint8Array` compaction.
 pub(crate) const U8_MEMORY_SLOT_PREFIX: &str = "$msb$h";
 
-/// v1 `naming.rs::hash64`: FNV-1a over the key of a synthetic item.
+/// FNV-1a hash over the key of a synthetic item (matching `backend/src/naming.rs::hash64`).
 pub fn hash64(bytes: &str) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -41,23 +40,12 @@ pub fn hash64(bytes: &str) -> u64 {
     hash
 }
 
-/// The name v1 gives a hoisted constant: `<prefix>$h<16 hex digits of hash64(key)>`
-/// (`naming.rs::readable` for a prefix that is already an identifier).
+/// Canonical name of a hoisted constant: `<prefix>$h<16 hex digits of hash64(key)>`.
 pub fn hoisted_name(prefix: &str, key: &str) -> String {
     format!("{prefix}$h{:016x}", hash64(key))
 }
 
 impl<'a> JsCx<'a> {
-    /// A `&str` literal: the shared `const` v1 hoisted it into when this item's baseline
-    /// references that constant, the inline literal otherwise.
-    ///
-    /// The producer decided whether to hoist (`js-hoist-consts`) and the item's `deps` say what it
-    /// decided: a hoisted string is referenced by name there. Following `deps` rather than the
-    /// link-time option is what keeps the lowering's `refs` equal to the baseline's.
-    ///
-    /// Under `js-str=bytes` the literal is the byte string of `text` (`lower/bstr.rs`). The shared
-    /// `const` the producer hoisted holds the UTF-16 text, which is the same string only when the
-    /// text is ASCII, so a non-ASCII literal is spelled inline.
     /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
     /// selective `&str` provenance analysis promotes `&str` to fat slices.
     pub fn fat_str_literal(&mut self, text: &str) -> Expr {
@@ -73,6 +61,9 @@ impl<'a> JsCx<'a> {
         jsast::id(name)
     }
 
+    /// A `&str` literal: references the hoisted `const` when the item's `deps` record one, or
+    /// spells the literal inline otherwise. Under `js-str=bytes` non-ASCII hoisted strings use the
+    /// byte-string `bs$h..` name (`lower/bstr/`).
     pub fn string_literal(&mut self, text: &str) -> Expr {
         if self.is_fat_str() {
             return self.fat_str_literal(text);
@@ -93,7 +84,7 @@ impl<'a> JsCx<'a> {
         jsast::string(text)
     }
 
-    /// A [`ConstTree`] as the JavaScript value of type `ty` (v1 `constant.rs`).
+    /// A [`ConstTree`] as the JavaScript value of type `ty`.
     pub fn const_expr(&mut self, tree: &ConstTree, ty: TypeId) -> Res<Expr> {
         self.const_expr_at(tree, ty, 0)
     }
@@ -1270,9 +1261,9 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// The caller `Location` of `fact`, as v1 `intrinsics.rs::caller_location_value` spells it:
-    /// the `panic_location` lang item's struct with its first three fields `file`, `line`,
-    /// `col + 1`, hoisted under `loc$h..` when this item's baseline references that constant.
+    /// The caller `Location` of `fact`: the `panic_location` lang item's struct with its first
+    /// three fields `file`, `line`, `col + 1`, hoisted under `loc$h..` when this item's `deps`
+    /// reference that constant.
     pub fn caller_location_value(&mut self, fact: &SourceFact) -> Res<Expr> {
         let file = self.interns.str(fact.file).unwrap_or("").to_owned();
         let line = fact.line;

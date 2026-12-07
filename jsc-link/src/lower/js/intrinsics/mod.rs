@@ -1,19 +1,16 @@
-//! Native intrinsic lowerings: v1 `backend/src/intrinsics.rs`, over the type table instead of
-//! `tcx`.
+//! Native intrinsic lowerings over the type table.
 //!
-//! [`lower`] is what `call.rs` reaches for an `OpKind::Intrinsic`. It answers in one of three
-//! ways, exactly as v1 does:
+//! [`lower`] handles an `OpKind::Intrinsic` from `call/` in one of three ways:
 //!
 //! * a native lowering — the whole call, including any statements it needs first;
 //! * the intrinsic's own MIR body, when the mono collector emitted one (`fallback`), called like
 //!   any other direct callee;
-//! * v1's zombie, when neither exists. A zombie is *not* a decline: v1 emits one too, so the two
-//!   lanes abort at the same place with the same message and the item still lowers.
+//! * a runtime-abort zombie, when neither exists. A zombie is *not* a decline: the item still
+//!   lowers and aborts if the unsupported intrinsic is reached at runtime.
 //!
-//! A construct v1 answers from a `tcx` query the type table does not carry is a [`decline`]
-//! instead — the item keeps its baseline text rather than aborting where v1 worked. Those are
-//! `type_name` (when the descriptor carries no printed path) and `const_eval_select` (when the
-//! runtime callee is unresolved); see the workstream report.
+//! A construct whose metadata is missing from the type table or interns is a [`decline`] instead —
+//! for example `type_name` (when the descriptor carries no printed path) and `const_eval_select`
+//! (when the runtime callee is unresolved).
 //!
 //! # Integer representation
 //!
@@ -263,7 +260,7 @@ pub fn lower(
     };
     let outcome = match intrinsic.lower(name)? {
         Some(outcome) => outcome,
-        // No native lowering: the intrinsic's own MIR body, or v1's zombie.
+        // No native lowering: fall back to the intrinsic's own MIR body, or emit a zombie.
         None => {
             let Intrinsic {
                 cx,
@@ -322,7 +319,7 @@ struct Intrinsic<'a, 'b> {
 }
 
 impl Intrinsic<'_, '_> {
-    /// The dispatch table (`intrinsics.rs::lower`). `None` means "no native lowering".
+    /// The dispatch table. `None` means "no native lowering".
     fn lower(&mut self, name: &str) -> Res<Option<Outcome>> {
         if name.starts_with("simd_") {
             return Ok(Some(self.unsupported(format!(
@@ -459,8 +456,8 @@ impl Intrinsic<'_, '_> {
             .unwrap_or_else(|| jsast::num(value as f64)))
     }
 
-    /// Records an intrinsic this backend cannot lower, exactly as v1 does: the zombie stands in
-    /// for the value, so the call site is still a complete lowering.
+    /// Records an intrinsic this backend cannot lower: the zombie stands in for the value so the
+    /// call site still lowers completely and aborts if reached at runtime.
     fn unsupported(&mut self, message: String) -> Outcome {
         Outcome::Value(self.cx.zombie(message))
     }

@@ -14,15 +14,15 @@ The matrix compares defined API subsets of 15 JavaScript libraries across nine c
 | `elm` | Elm 0.19.2 plus a JS host | `elm make --optimize`; comparator wrapper; compiler-aware Terser on the Elm module; Rollup over the host; common Terser |
 | `gopherjs` | GopherJS 1.21.0 + Go 1.21.13 | `gopherjs build -m`; comparator facade; common Terser |
 
-These are the production rows of [`docs/COMPARATORS.md`](../../docs/COMPARATORS.md) ("Which output
+These are the production rows of [`experiments/COMPARATORS.md`](../COMPARATORS.md) ("Which output
 to compare"), built with the same toolchain invocations as the comparator ports
 (`experiments/fingerprintjs-<family>/tools/build.mjs`). "Common Terser" is the comparator ports'
 pass: `{ format: { comments: false }, safari10: true, module: true }`.
 
 [`MATRIX.md`](MATRIX.md) reports parity, size and timings for each port. Start a new library
 with its Rust port and check it against the pinned npm package before completing its other eight
-ports. Record each mires compiler defect and its workaround in [`MIRES-BUGS.md`](MIRES-BUGS.md).
-Runnable examples live in [`mires-bugs/`](mires-bugs/).
+ports. For active compiler compatibility and open boundaries, see
+[`oracle/CRATES-FINDINGS.md`](../../oracle/CRATES-FINDINGS.md).
 
 The browser workloads use real host APIs. In the Elm rows, Elm implements the library logic for `idb`, `ky`, `uplot`, `workbox` and `explorer`, while each port's `js/index.js` executes only the documented I/O primitives (IndexedDB events, Fetch, service-worker caches and the Canvas context). The source and bundle figures in the report include the JavaScript host. Each workload's `CONTRACT.md` describes its API coverage and additional verifiers. [IndexedDB](libraries/idb/CONTRACT.md) · [Ky](libraries/ky/CONTRACT.md) · [uPlot](libraries/uplot/CONTRACT.md) · [Workbox](libraries/workbox/CONTRACT.md) · [Explorer](libraries/explorer/CONTRACT.md)
 
@@ -243,7 +243,7 @@ tree and no toolchain writes into the port.
 
 Each `languages/<language>/build.mjs` compiles one port with the family's production settings and
 packages the ESM; its header comment states every setting and where it comes from. Toolchains are
-the comparator ones, set up by the existing scripts (`docs/COMPARATORS.md`, "Install and
+the comparator ones, set up by the existing scripts (`experiments/COMPARATORS.md`, "Install and
 reproduce"); the builders never install or upgrade one.
 
 | Language | Needs | Set up by |
@@ -649,7 +649,7 @@ Found while writing the pilot; each one decides whether a library port reproduce
   ports, which are asynchronous in Elm (the wrapper's patch makes responses synchronous); a library
   needing browser APIs will be mostly JS host, and is labelled so above 50%.
 - **GopherJS.** Strings are UTF-8; JS strings convert at the boundary (a lone high surrogate
-  swallows the next code unit, a known GopherJS defect, `docs/COMPARATORS.md`), so corpora must be
+  swallows the next code unit, a known GopherJS defect, `experiments/COMPARATORS.md`), so corpora must be
   well-formed UTF-16. `int` is 32-bit and `int64`/`uint64` are emulated (two 32-bit halves, slow).
   `strconv.FormatFloat` rounds ties to even (0.125 at two digits is `0.12`). A float converted to
   `int` or `int32` lowers to `x >> 0`, ECMAScript ToInt32 (wrapping modulo 2^32, NaN to 0), and

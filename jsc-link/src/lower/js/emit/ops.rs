@@ -167,7 +167,7 @@ impl<'a> JsCx<'a> {
         Ok(stmts)
     }
 
-    /// The expression of a value-producing op (v1 `codegen_rvalue`/`codegen_operand`).
+    /// The expression of a value-producing op.
     pub(in crate::lower::js) fn op_expr(&mut self, op: &Op, result: ValueId) -> Res<Expr> {
         let table = self.table;
         let result_ty = self.ty_of(result)?;
@@ -342,7 +342,7 @@ impl<'a> JsCx<'a> {
         }
         let ty = self.ty_of(v)?;
         // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
-        // structure the value no longer has (Phase 4).
+        // structure the value no longer has.
         match self.func.values[v].carrier {
             mires_jir_ssa::repr::Carrier::HostString | mires_jir_ssa::repr::Carrier::NativeMap => {
                 Ok(value)
@@ -687,7 +687,7 @@ impl<'a> JsCx<'a> {
     /// A `CellAlloc` that creates its cell's container
     /// ([`crate::lower::plan::Plan::fresh_allocs`]): the cell
     /// holds an aggregate that MIR assembles field by field, so its storage is a new empty array or
-    /// object (v1 `assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
+    /// object (`lower/assembly.rs`). Under optimization, plain structs and uniform `IntTag` enums
     /// pre-populate canonical keys with `undefined` for monomorphic V8 Hidden Classes.
     pub(super) fn fresh_container(&self, cell: CellId) -> Res<Vec<Stmt>> {
         if let Some(info) = self
@@ -732,15 +732,15 @@ impl<'a> JsCx<'a> {
                 self.set_discriminant(JsPlace::Var(target), base_ty, *variant)
             }
             // The prelude declares the cell (`let x = []` when boxed); bringing it into existence
-            // is nothing at the alloc site, exactly as v1 declared every local once. The allocs
-            // that make an aggregate's container are `payload`'s (`fresh_container`).
+            // emits nothing at the alloc site. The allocs that make an aggregate's container are
+            // handled in `payload` (`fresh_container`).
             OpKind::CellAlloc(_) => Ok(Vec::new()),
             OpKind::CellStore { cell, v } => {
                 if self.is_dead_encode_utf8_scratch_cell(*cell) {
                     return Ok(Vec::new());
                 }
                 let value = self.expr_of(*v)?;
-                // A boxed parameter cell: v1 builds the box in the prelude, `x = [x];`, so the
+                // A boxed parameter cell is initialized in the prelude (`x = [x];`), so the
                 // parameter's own binding becomes the box — only when the parameter's canonical
                 // name is actually a formal parameter in the JS signature (not expanded into lanes).
                 if self.plan.param_cells.get(cell).is_some_and(|p| p == v) {
@@ -805,7 +805,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The statements of a call-shaped op: what its lowering has to run, then the binding of its
-    /// result (`base.rs`'s `write_place` after a call).
+    /// result.
     fn call_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
         let (mut out, value) = match self.lower_call_like(op)? {
             Lowered::Done(stmts) => return Ok(stmts),
@@ -865,7 +865,7 @@ impl<'a> JsCx<'a> {
         Ok(out)
     }
 
-    /// An `Assert` (`base.rs:707-723`, `857-901`): `if (!cond) { <panic> }`.
+    /// Lowers an `Assert` terminator to `if (!cond) { <panic> }`.
     /// Optional overflow checks from crates compiled with `-Coverflow-checks=off` are already
     /// dropped at JIR encode time (`backend/src/jir/encode/mir.rs`), so every `Assert` reaching
     /// `jsc-link` is active and emitted faithfully.
@@ -888,7 +888,7 @@ impl<'a> JsCx<'a> {
         )])
     }
 
-    /// The body of the `if` an `Assert` guards (`base.rs::codegen_assert_failure`).
+    /// The body of the `if` guarded by an `Assert`.
     fn assert_failure(
         &mut self,
         msg: &RAssertMessage,
@@ -907,8 +907,8 @@ impl<'a> JsCx<'a> {
             }
             other => (panic_function(other), Vec::new()),
         };
-        // The panic lang item is a `Direct` call the encoder did not record: it is found among
-        // the item's baseline references by its path's last segment.
+        // The panic lang item is resolved from the item's encoded `deps` by its path's last
+        // segment.
         let candidates: Vec<&JsName> = self
             .summary
             .deps
@@ -1066,7 +1066,7 @@ pub(crate) fn panic_function(msg: &RAssertMessage) -> &'static str {
     }
 }
 
-/// What a failed assertion says when the program defines no panic lang item (`base.rs:1022`).
+/// Fallback assertion message used when the program defines no panic lang item.
 fn assert_message(msg: &RAssertMessage) -> &'static str {
     match msg {
         RAssertMessage::BoundsCheck { .. } => "index out of bounds",

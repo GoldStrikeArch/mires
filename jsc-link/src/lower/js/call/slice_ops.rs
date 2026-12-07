@@ -1,4 +1,4 @@
-//! Phase 2C inline `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
+//! Inline `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
 //! `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` (`Ord::cmp` / `SliceOrd::compare`).
 
 use mires_jir_ssa::repr::{Op, RCallee, ValueId};
@@ -11,9 +11,9 @@ use super::super::{value, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
-    /// Phase 2C: Lowers authenticated `core::slice::<impl [T]>::reverse` and
-    /// `core::slice::reverse::revswap` to a tight inline two-pointer swap loop when element moves
-    /// cannot observe `_boxes` tracking or raw byte views.
+    /// Lowers authenticated `core::slice::<impl [T]>::reverse` and `core::slice::reverse::revswap`
+    /// to a tight inline two-pointer swap loop when element moves cannot observe `_boxes` tracking
+    /// or raw byte views.
     pub(super) fn lower_slice_reverse(
         &mut self,
         op: &Op,

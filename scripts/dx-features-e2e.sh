@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end verification of Wave 5A DX & correctness features:
+# End-to-end verification of DX & correctness features:
 #   1. `mires::js!{}` explicit `#{expr}` holes, reserved JS keys (`class`), raw templates, `Into<JsValue>`
 #   2. `mires-std` const `panic!("...")` & `panic!("{}", msg)` (unblocking chrono-style `const fn` crates)
 #   3. Type-attached `js_bindings! { pub type ...; impl ... { ... } }` (constructor, methods, getter/setter, static)
@@ -14,7 +14,7 @@ root=$(cd -- "$script_dir/.." && pwd)
 cargo_mires="$root/target/release/cargo-mires"
 
 if [ ! -x "$cargo_mires" ]; then
-	echo "wave5a-e2e.sh: missing $cargo_mires (run cargo build --release -p cargo-mires)" >&2
+	echo "dx-features-e2e.sh: missing $cargo_mires (run cargo build --release -p cargo-mires)" >&2
 	exit 1
 fi
 
@@ -24,7 +24,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ws="$tmp/w5a-ws"
+ws="$tmp/dx-ws"
 mkdir -p "$ws/dep-ui/src" "$ws/app/src" "$ws/wbg-fail/src"
 
 cat >"$ws/Cargo.toml" <<'EOF'
@@ -288,7 +288,7 @@ assert.equal(relMod.checkDebugAssert(false), false, "release build elides debug_
 const devDts = fs.readFileSync(devReport.dts, "utf8");
 assert.ok(devDts.includes("export declare function depBadge("), "depBadge missing from .d.mts:\n" + devDts);
 
-console.log("WAVE5A_E2E_NODE_OK");
+console.log("DX_FEATURES_E2E_NODE_OK");
 EOF
 
 echo "==> 4. Verifying wasm-bindgen link diagnostic"
@@ -309,5 +309,5 @@ echo "$wbg_out" | grep -q "wasm-bindgen" || {
 	echo "$wbg_out" >&2
 	exit 1
 }
-echo "WAVE5A_WBG_DIAGNOSTIC_OK"
-echo "=== WAVE 5A E2E PASSED ==="
+echo "DX_FEATURES_WBG_DIAGNOSTIC_OK"
+echo "=== DX FEATURES E2E PASSED ==="

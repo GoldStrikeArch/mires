@@ -2291,7 +2291,7 @@ fn clone_enum(
 }
 
 /// The empty container a value of `ty` is assembled in when MIR writes its fields one by one into a
-/// local that was never assigned whole (`lower/assembly.rs`, v1 `value.rs::fresh_container`): `[]`
+/// local that was never assigned whole (`lower/assembly.rs`): `[]`
 /// for a tuple, an array or the environment of a closure or an async closure, `{}` for a struct, a
 /// union or an enum with a payload. `None` for every other value, including a zero-sized one and a
 /// transparent wrapper around a scalar, whose field write is a write of the whole value.
@@ -2428,7 +2428,7 @@ pub fn size_of(table: &TypeTable, ty: TypeId) -> Option<u64> {
     descriptor.layout.size()
 }
 
-/// The alignment of `ty` in bytes (a W8 seam: `min_align_of`).
+/// The alignment of `ty` in bytes (used by `min_align_of`).
 pub fn align_of(table: &TypeTable, ty: TypeId) -> Option<u64> {
     table.get(ty)?.layout.align()
 }

@@ -798,8 +798,7 @@ impl Intrinsic<'_, '_> {
                 };
                 match bytes {
                     Some(bytes) => Outcome::Value(self.usize_literal(bytes)?),
-                    // v1 read the answer off `tcx.layout_of`; a type the encoder recorded no
-                    // layout for is the lowerer's gap, not the program's, so the item falls back.
+                    // Decline if the type table carries no layout for this type.
                     None => {
                         return Err(decline(
                             OpClass::Intrinsic,

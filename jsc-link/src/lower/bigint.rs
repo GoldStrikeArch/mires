@@ -19,9 +19,8 @@
 //! module evaluates, so it keeps `BigInt("…")`: naming its constants would cost a declaration per
 //! value and save nothing (`core`'s float formatting tables alone hold 1,302 constants, 1,271 of
 //! them used once). That also means no module-level initializer ever reads one of these bindings,
-//! so their position among the bindings `order` lays out cannot matter. The baseline lane's printed
-//! text keeps `BigInt("…")` too: it is never re-parsed. `js-ecma-target=latest` prints `33n`,
-//! which needs no hoisting, and never reaches this module.
+//! so their position among the bindings `order` lays out cannot matter. `js-ecma-target=latest`
+//! prints `33n`, which needs no hoisting, and never reaches this module.
 //!
 //! # Engines without `BigInt`
 //!

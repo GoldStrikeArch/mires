@@ -1,4 +1,4 @@
-//! Canonical body normalization and normalized semantic hashing (W4).
+//! Canonical body normalization and normalized semantic hashing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,8 +22,7 @@ use crate::jir::JIR_SCHEMA;
 /// same MIR through the same encoder, but not necessarily through the same MIR pipeline: the
 /// sysroot is built with `-Zinline-mir` and an application crate is not, and the passes that do
 /// run leave different numbers of storage markers, nops, false edges, dead blocks and dead locals
-/// behind. v1 hashed all of that and declined availability on any difference — the 74 duplicate
-/// conflicts the FingerprintJS report shows.
+/// behind. Hashing raw bytes would treat semantically identical bodies as conflicts.
 ///
 /// The normal form drops exactly what cannot change what the body does:
 ///

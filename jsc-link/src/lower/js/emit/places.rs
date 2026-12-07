@@ -736,7 +736,7 @@ impl<'a> JsCx<'a> {
         // because a thin form says only that the pointer is its pointee's reference form.
         // `from_raw_parts` takes its data half as any thin pointer (`*const ()`,
         // `*mut MaybeUninit<[T; N]>`, etc.); `build_fat` converts it from `pointer_ty` to the
-        // slice element pointer, as v1's `aggregate_raw_ptr` does.
+        // slice element pointer.
         let array_reference = table.pointer_form(pointer_ty) == Some(PointerForm::Thin)
             && matches!(
                 (
@@ -953,9 +953,8 @@ impl<'a> JsCx<'a> {
     ///
     /// A `{ buf, off }` slot is dereferenced as `p.buf[p.off]` and a `{ ptr, meta }` fat pointer
     /// as `p.ptr`/`p.meta`, so a *call* spelled there would run once per field. Such a value is
-    /// bound to a temporary at its definition instead, which is what v1's `ptr.rs::reread` does
-    /// for every pointer expression it repeats. Everything else — an argument, a field read, an
-    /// operand of an operator — spells its operand once and keeps the call inline.
+    /// bound to a temporary at its definition instead. Everything else — an argument, a field read,
+    /// an operand of an operator — spells its operand once and keeps the call inline.
     pub(super) fn reads_pointer_twice(&self, v: ValueId) -> Res<bool> {
         let v_ty = self.ty_of(v)?;
         let repeatable = matches!(
@@ -1099,7 +1098,7 @@ impl<'a> JsCx<'a> {
 
     /// The place a pointer value points at: the walked place itself for an inline synthetic view
     /// (`plan.rs`, "Synthetic views": a `BorrowView` consumed by exactly one `Deref`/`StoreThrough`
-    /// is spelled as v1's read/write of the place, never as a pointer record), and the `Deref`
+    /// is spelled as a direct read/write of the place, never as a pointer record), and the `Deref`
     /// of the pointer expression otherwise.
     pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::super::place::Walk> {
         if let Some(binding) = self.state.soa_binding(pointer).cloned() {

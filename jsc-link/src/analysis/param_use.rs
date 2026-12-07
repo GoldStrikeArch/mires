@@ -13,8 +13,8 @@
 //! compares it — would observe the copy rather than the caller's storage. Every such use is an
 //! escape here, and the parameter stays in the baseline shape.
 //!
-//! The rules are the ones the partial escape analysis uses on an object node
-//! (`checkpoints/phase-3-briefs.md`, D4), narrowed to what reaches a parameter: an **object** is
+//! The rules mirror partial escape analysis on an object node, narrowed to what reaches a
+//! parameter: an **object** is
 //! the aggregate itself and whatever `Copy`/`Move` renames it to, a **view** is a pointer into it
 //! (`BorrowView` with a `Deref`/`Field`/`Downcast` path, which is what `lower/ssa.rs` builds for
 //! `self.field = v` on a `&mut self`), and every use this module does not name is an escape. The

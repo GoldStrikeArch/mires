@@ -1,4 +1,4 @@
-//! Calls and drops: v1 `backend/src/abi.rs`.
+//! Calls and drops.
 //!
 //! # The calling convention
 //!
@@ -7,7 +7,7 @@
 //!
 //! * a `"rust-call"` callee (a closure body, an `Fn*` shim) takes the elements of its argument
 //!   tuple as separate parameters. The **encoder** splats the caller side
-//!   (`backend/src/jir/encode.rs::call_arguments`) exactly as it flattens the callee side into
+//!   (`backend/src/jir/encode/call.rs`) exactly as it flattens the callee side into
 //!   [`AbiSignature::parameters`], so a JIR-R call's arguments and its callee's parameters line up
 //!   one to one and nothing here has to know the call site's Rust ABI;
 //! * a `#[track_caller]` callee takes the caller's `Location` as a trailing argument. Which
@@ -47,7 +47,7 @@ use super::{decline, emit, host, intrinsics, value, JsCx, Res, CALLER_LOCATION_P
 
 pub(super) use native_vec::resolve_vec_call_target;
 
-/// The vtable slot holding the drop glue (`abi.rs::VTABLE_DROP_SLOT`).
+/// The vtable slot holding the drop glue.
 pub const VTABLE_DROP_SLOT: f64 = 0.0;
 
 /// What one call-shaped op became: statements that have to run first, and either a value or
@@ -125,7 +125,7 @@ impl JsCx<'_> {
         }
     }
 
-    /// A `Call` op (`abi.rs::codegen_call`).
+    /// Lowers a `Call` op.
     fn lower_call(&mut self, op: &Op) -> Res<Lowered> {
         let OpKind::Call {
             callee,
@@ -235,11 +235,10 @@ impl JsCx<'_> {
         track_caller: CallerLocation,
         semantic: &CallSemantic,
     ) -> Res<Option<Lowered>> {
-        // Everything host-shaped is W9's, and is recognized before anything asks what the callee
-        // is: a marker resolves to an ordinary Rust body whose only statement is `unreachable!`,
-        // so calling it would compile and abort at run time (`abi.rs`, "view-abi markers"). The
-        // exception `host::intercepts` makes is v1's: an async marker with a safe Rust body is an
-        // ordinary call unless the future-poller pass applies.
+        // Everything host-shaped is routed to `host` before inspecting the callee: a marker
+        // resolves to an ordinary Rust stub whose body is `unreachable!`, so calling it would
+        // compile and abort at run time. Async markers with safe Rust bodies remain ordinary calls
+        // unless the future-poller pass applies (`host::intercepts`).
         if host::intercepts(self, op) {
             return host::lower_call(self, op).map(Lowered::value).map(Some);
         }
@@ -250,9 +249,9 @@ impl JsCx<'_> {
             return Ok(Some(lowered));
         }
 
-        // A format call the representation plan committed (Phase 4, W4g): the constructor's text
-        // or the consumer's concatenation, inlined at the site. Inert unless the plan marked the
-        // site's carriers, so `off`/`report` and every uncommitted call stay plain calls.
+        // A format call committed by the representation plan: the constructor's text or the
+        // consumer's concatenation, inlined at the site. Inert unless the plan marked the site's
+        // carriers, so uncommitted calls stay plain calls.
         if let Some(lowered) = crate::lower::semantic_ops::fmt_kernel::intercept(self, op)? {
             return Ok(Some(lowered));
         }
@@ -263,9 +262,9 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::Done(Vec::new())));
         }
 
-        // Phase 2C: Constant-char `core::char::methods::encode_utf8*` folding (panic-free when
-        // destination buffer length is statically >= `ch.len_utf8()`, so `#[track_caller]` `$loc`
-        // is dead), native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}`, and inline
+        // Constant-char `core::char::methods::encode_utf8*` folding (panic-free when destination
+        // buffer length is statically >= `ch.len_utf8()`, so `#[track_caller]` `$loc` is dead),
+        // native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}`, and inline
         // `core::slice::<impl [T]>::{reverse,revswap}` when optimized.
         if self.opts.is_optimized() {
             if self.bstr_enabled() {
@@ -312,9 +311,9 @@ impl JsCx<'_> {
             }
         }
 
-        // Phase 12D's opt-in exact numeric storage is value-local, so it is intercepted at the
-        // prepared caller rather than changing the shared `Vec::with_capacity`/`Vec::push` bodies
-        // for every vector of the same element type.
+        // Opt-in exact numeric storage is value-local, so it is intercepted at the prepared caller
+        // rather than changing the shared `Vec::with_capacity`/`Vec::push` bodies for every vector
+        // of the same element type.
         if *operation == StandardOperation::VecAsSlice && self.heap().native_vec_enabled {
             if let Some(lowered) =
                 self.lower_soa_vec_call(op, StandardOperation::NativeVecAsSlice, args)?
@@ -340,14 +339,14 @@ impl JsCx<'_> {
             }
         }
 
-        // Phase 5 fast `core::str` comparison/search hooks when optimized.
+        // Fast `core::str` comparison/search hooks when optimized.
         if !self.is_fat_str() && operation.is_fast_str_op() && self.opts.is_optimized() {
             if let Some(lowered) = self.lower_fast_str_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
         }
 
-        // Phase 5 universal native `{ s, cap }` `String` hooks (`opts.is_optimized()` + `js-str=bytes`).
+        // Universal native `{ s, cap }` `String` hooks (`opts.is_optimized()` + `js-str=bytes`).
         if self.heap().native_string_enabled
             && (operation.is_native_string()
                 || matches!(
@@ -360,8 +359,8 @@ impl JsCx<'_> {
             }
         }
 
-        // Mires v4 Phase 3 universal flat `Vec<T, Global>` hooks (`opts.is_optimized()` + `Default`
-        // allocator + `!byte_views` + `!non_rc_raw_alloc_reachable`).
+        // Universal flat `Vec<T, Global>` hooks (`opts.is_optimized()` + `Default` allocator +
+        // `!byte_views` + `!non_rc_raw_alloc_reachable`).
         if self.heap().native_vec_enabled {
             if operation.is_native_vec() {
                 if let Some(lowered) = self.lower_soa_vec_call(op, *operation, args)? {
@@ -779,8 +778,7 @@ impl JsCx<'_> {
             return Ok(None);
         }
         // Inside a `#[track_caller]` body. Only a resolved Rust item can itself be
-        // `#[track_caller]`: a foreign symbol, a `__rt` member and a function pointer never are
-        // (v1 sets `tracks_caller` only on the resolved `FnDef` path).
+        // `#[track_caller]`: a foreign symbol, a `__rt` member, and a function pointer never are.
         let item =
             match callee {
                 RCallee::Direct { item, .. } => *item,
@@ -802,12 +800,9 @@ impl JsCx<'_> {
     /// count.
     fn callee_takes_caller_location(&self, item: ItemId, args: usize) -> Res<bool> {
         let Some(entry) = self.items.get(&item) else {
-            // The callee is not in the program at all: every call that reaches here is a
-            // `ub_checks` precondition shim the mono collector never emitted, left behind in a
-            // branch neither lane can execute. The baseline emits the call too — naming an
-            // identifier nothing defines — so emitting it is what keeps the two lanes' reference
-            // sets equal, and the trailing `$loc` is what the ABI of a `#[track_caller]` shim
-            // takes. Which of the two it is cannot change behaviour: reaching the call is a
+            // The callee is not in the program at all: typically a `ub_checks` precondition shim
+            // that mono collection never emitted, left behind in an unreachable branch. Forward
+            // `$loc` to match the `#[track_caller]` shim ABI; reaching the call is a
             // `ReferenceError` either way.
             return Ok(true);
         };
@@ -840,7 +835,7 @@ impl JsCx<'_> {
         })
     }
 
-    /// A `Drop` op (`base.rs::codegen_drop`): the glue called with a reference to the place.
+    /// A `Drop` op: the glue called with a reference to the place.
     fn lower_drop(&mut self, root: &Root, path: &[Proj], glue: DropGlue) -> Res<Lowered> {
         let drop_noop_nstr = self.heap().native_string_enabled
             && crate::analysis::heap::drop_targets_native_string(self.func, self.table, root, path);
@@ -940,7 +935,7 @@ impl JsCx<'_> {
                 }
             }
             // A trait object's glue is slot 0 of the receiver's vtable, called with the data
-            // pointer and skipped when the slot is null (`abi.rs::codegen_dyn_drop`).
+            // pointer and skipped when the slot is null.
             DropGlue::Dynamic => {
                 let value = self.borrow_view(root, path, true)?;
                 let (setup, receiver) = self.reread(value, &[ptr::META, ptr::PTR]);
@@ -959,7 +954,7 @@ impl JsCx<'_> {
     }
 }
 
-/// `receiver.meta[slot]`: one entry of the vtable a fat pointer carries (`abi.rs::vtable_slot`).
+/// `receiver.meta[slot]`: one entry of the vtable a fat pointer carries.
 pub fn vtable_slot(receiver: Expr, slot: f64) -> Expr {
     jsast::index(super::ptr::meta(receiver), jsast::num(slot))
 }

@@ -1,24 +1,22 @@
-//! Unsizing to `dyn`, and `transmute`: v1 `backend/src/unsize.rs`, `vtable.rs` and the
-//! `codegen_transmute` half of `backend/src/intrinsics.rs`.
+//! Unsizing coercions to `dyn`, vtable lookup, and `transmute` lowering.
 //!
 //! # Vtables
 //!
-//! `&T as &dyn Trait` needs the **name** of the vtable item `T as Trait` is emitted under, which
-//! v1 asked `namer.vtable_name(ty, trait_ref)` for. A link-time lowering has no namer and no
-//! printed type paths, so the driver hands over an index built from the vtable items the program
-//! already contains: every `Body::Vtable` body carries the `concrete` type and the trait it
-//! implements, which is exactly the key. See [`VtableIndex`].
+//! `&T as &dyn Trait` needs the **name** of the vtable item `T as Trait` is emitted under. Because
+//! link-time lowering has no `rustc` namer or printed type paths, the driver supplies an index
+//! built from the program's vtable items: every `Body::Vtable` body carries the `concrete` type
+//! and the trait it implements, which is the lookup key. See [`VtableIndex`].
 //!
-//! A `dyn` to `dyn` upcast is declined rather than guessed: which supertrait slot to read is
-//! `tcx.supertrait_vtable_slot`'s answer and no part of JIR-S records it.
+//! A `dyn` to `dyn` upcast is declined rather than guessed: supertrait vtable slot indices are
+//! not recorded in JIR-S.
 //!
 //! # `transmute`
 //!
-//! A transmute reinterprets bytes, and this backend has no bytes. What it has is the small set of
-//! cases where the *value* is unchanged, or is related to the target by a computation: the same
-//! representation class on both sides, a single-field wrapper peeled and rebuilt, a float and its
-//! bit pattern through a pair of typed array views, `[u8; N]` and the integer its bytes spell, and
-//! the niche decode `NonZero::new` is written as. Anything else is v1's zombie.
+//! A transmute reinterprets bytes, and this backend has no byte memory. It handles the cases where
+//! the *value* is unchanged or related to the target by a computation: the same representation
+//! class on both sides, a single-field wrapper peeled and rebuilt, a float and its bit pattern
+//! through a pair of typed array views, `[u8; N]` and the integer its bytes spell, and the niche
+//! decode `NonZero::new` is written as. Anything else lowers to a zombie abort.
 
 use std::collections::BTreeMap;
 
@@ -369,7 +367,7 @@ impl JsCx<'_> {
         let table = self.table;
         // Two types with the same *peeled* type have the same JavaScript value, whatever
         // transparent wrappers stand between them (`JsFacts::peeled`), so the transmute is the
-        // identity. v1 asked the same question by peeling as it unwrapped.
+        // identity.
         if from == to || table.peeled(from) == table.peeled(to) {
             return Ok(Some(value));
         }

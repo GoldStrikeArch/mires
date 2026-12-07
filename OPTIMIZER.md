@@ -66,7 +66,7 @@ If a Phase C function declines after Phase B reshaped its ABI, the driver retrie
 ## Reports and diagnostics
 
 - **`js-opt-report=<path>`** writes a deterministic version-6 JSON report listing per-crate and per-item byte counts, reachability parents, `link_dedup` merges, selected passes, and per-item JIR operation censuses (unsupported for chunked builds).
-- **`<out>.lane.json`** records per-phase pass counts (`would_apply` vs `applied`), inlining/devirtualization/range/witness totals, flat-ABI decisions, and `native_types` commits. Under `js-opt=report`, `would_apply` reflects simulated passes on clones while `applied` stays zero and the emitted JS matches `js-opt=off`.
+- **`<out>.lane.json`** records per-phase pass counts, inlining/devirtualization/range/witness totals, flat-ABI decisions, and `native_types` commits.
 - Workspace-scoped optimization warnings are deduplicated to at most one warning per source span; `core`, `alloc`, and dependency misses remain in the JSON report only.
 
 ## Verification
@@ -74,9 +74,6 @@ If a Phase C function declines after Phase B reshaped its ABI, the driver retrie
 ```sh
 bash scripts/check.sh
 RCGJS_WITNESS_CHECK=1 JS_EXTRA_ARGS='js-profile=release-speed' bash scripts/test.sh --require-core
-bash scripts/slice-lane-test.sh
-bash scripts/native-box-test.sh
 bash scripts/prune-invoke-test.sh
 bash scripts/bstr-probes.sh
-bash scripts/jir-report-test.sh
 ```

@@ -1,6 +1,5 @@
 //! Aggregates MIR assembles in place: where a local written field by field needs a fresh
-//! container. v1 `backend/src/assembly.rs` asks the same question of rustc's MIR; this module asks
-//! it of the JIR-S body, and the answer has to agree, because either lane may print an item.
+//! container, computed over the JIR-S body.
 //!
 //! rustc's clone shim for a tuple or a closure writes `_0.0`, `_0.1`, .. and never `_0` as a whole,
 //! and its MIR inliner splices that body into callers. An aggregate is a JavaScript array or

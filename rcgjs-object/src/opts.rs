@@ -7,9 +7,9 @@
 //! ```text
 //! -Cllvm-args=js-names=readable   readable|mangled   how identifiers are spelled (naming.rs)
 //! -Cllvm-args=js-root=NAME        repeatable         an extra DCE root, by emitted JS name
-//! -Cllvm-args=js-structure=...    regions|trampoline how control flow is rebuilt (stage 2)
-//! -Cllvm-args=js-queue=off        on|off             the expression queue (stage 2)
-//! -Cllvm-args=js-switch=dtree     dtree|flat         how `SwitchInt` is spelled (stage 2)
+//! -Cllvm-args=js-structure=...    regions|trampoline how control flow is rebuilt
+//! -Cllvm-args=js-queue=off        on|off             the expression queue
+//! -Cllvm-args=js-switch=dtree     dtree|flat         how `SwitchInt` is spelled
 //! -Cllvm-args=js-comments=on      on|off             per item header comments
 //! -Cllvm-args=js-line-comments    flag               `// file.rs:LINE` location comments
 //! -Cllvm-args=js-source-map=off   on|off             emit a source map beside the program
@@ -46,7 +46,7 @@
 //! -Cllvm-args=js-jir-ready-futures=off on|off       accepted compatibility no-op
 //! -Cllvm-args=js-str=bytes        utf16|bytes        how a Rust `str` is held at run time (defaults to `bytes` across `dev` and release)
 //! -Cllvm-args=js-opt-weight-alloc=24 an integer     the representation cost model's bytes per
-//!                                                   allocation site (Phase 4)
+//!                                                   allocation site
 //! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
 //! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-speed|release-size
 //!                                                    (see [`Profile`])
@@ -288,7 +288,7 @@ pub enum NameStyle {
 /// How control flow is rebuilt from the CFG.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Structure {
-    /// The structurizer's region tree (stage 2).
+    /// The structurizer's region tree.
     Regions,
     /// The `switch (bb)` trampoline.
     Trampoline,
@@ -463,7 +463,7 @@ pub enum OptimizerConfig {
         warnings: bool,
         /// What the representation planner's cost model charges per allocation site, in
         /// minified-byte equivalents: a site inside `depth` nested loops costs
-        /// `weight_alloc · 4^min(depth, 3)` (Phase 4, D9).
+        /// `weight_alloc · 4^min(depth, 3)`.
         weight_alloc: u64,
     },
 }

@@ -698,7 +698,7 @@ fn rewrite_unlabeled_breaks(stmts: &mut [Stmt], label: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Sign bias (v1 `cfg_adapter.rs`)
+// Sign bias
 // ---------------------------------------------------------------------------------------------
 
 impl<'a> JsCx<'a> {
@@ -864,7 +864,7 @@ impl<'a> JsCx<'a> {
                     self.state.pending_return = Some(super::super::PendingReturn::I64Pair(lo, hi));
                     return Ok(Vec::new());
                 }
-                // A `()` (or other zero-sized) result is a bare `return`, as v1's unit function.
+                // A `()` (or other zero-sized) result lowers to a bare `return`.
                 let pending = if self.table.is_zst(self.ty_of(*v)?) {
                     None
                 } else {

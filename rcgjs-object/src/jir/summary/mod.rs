@@ -10,8 +10,7 @@
 //! The second half of the module is the identity rule the link step deduplicates with:
 //! [`NormalizedBody`] and [`semantic_hash`] (what makes two bodies the same body),
 //! [`merge_duplicates`] (one item reached the linker twice) and [`merge_aliases`] (two items whose
-//! printed JavaScript the text optimizer proved identical). See `JIR.md` for the rule in prose and
-//! for the autopsy of v1's 74 duplicate conflicts.
+//! printed JavaScript `link_dedup` proved identical). See `JIR.md` for the rule in prose.
 
 mod merge;
 mod normalize;
@@ -42,9 +41,9 @@ use crate::object::{BlobRef, ItemKind, Linkage, SourceOrder};
 
 /// What two objects have to agree on for their items to be the same item.
 ///
-/// `link_name` is the emitted JavaScript identifier, which v1 keyed everything on. `item` is the
-/// stable Rust identity behind it, `None` for a synthesized item (allocator shim, hoisted constant,
-/// import) that has no mono item.
+/// `link_name` is the emitted JavaScript identifier. `item` is the stable Rust identity behind
+/// it, `None` for a synthesized item (allocator shim, hoisted constant, import) that has no mono
+/// item.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SemanticKey {
     pub link_name: JsName,
@@ -104,9 +103,8 @@ impl SummaryPayload {
 pub struct ItemSummary {
     pub key: SemanticKey,
     pub payload: SummaryPayload,
-    /// Every identifier the item's printed JavaScript mentions, sorted, the item's own name
-    /// excluded: v1's `JsItem.refs`, exactly. Over-approximate by design; the reachability walk
-    /// intersects it with the item table.
+    /// Every identifier the item references, sorted, excluding the item's own name.
+    /// Over-approximate by design; the reachability walk intersects it with the item table.
     pub deps: Vec<JsName>,
     pub kind: ItemKind,
     pub linkage: Linkage,

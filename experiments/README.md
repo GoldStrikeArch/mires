@@ -33,4 +33,4 @@ npm run build:comparators -- --suite oss
 npm run check:comparators -- --suite oss
 ```
 
-See [docs/COMPARATORS.md](../docs/COMPARATORS.md) for toolchain setup, production artifact paths, and known compiler caveats.
+See [COMPARATORS.md](COMPARATORS.md) for toolchain setup, production artifact paths, and known compiler caveats.

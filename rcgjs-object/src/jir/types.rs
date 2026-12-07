@@ -1,10 +1,5 @@
-//! Type descriptors: every tcx-derived fact the JavaScript lowering asks of a type, computed once
-//! by the producer and answered here without a `TyCtxt`.
-//!
-//! v1 answered these questions on demand from rustc (`value.rs`, `ptr.rs`, `names.rs`,
-//! `vtable.rs`, `coroutine_layout`, `fn_sig`). A link-time lowerer has no rustc, so the producer
-//! evaluates each query for every type a body mentions and stores the answers. The queries are
-//! kept as helpers on [`TypeTable`] so consumer code reads like v1's.
+//! Type descriptors: every `tcx`-derived fact the JavaScript lowering asks of a type, computed
+//! once by the producer and queried here via [`TypeTable`] helpers without a `TyCtxt`.
 //!
 //! The table is crate-scope (one per object, section S1) and serialized sorted by [`TypeId`],
 //! which is the stable `type_id_hash` rustc assigns a monomorphic type. Every `TypeId` a body
@@ -422,8 +417,8 @@ pub enum TypeKind {
     /// `instance` is the item the type **resolves to**, with the JavaScript name emitted for it.
     /// It is what a `ReifyFnPointer` coercion and `const_eval_select` name, and it is not
     /// recoverable from `def`: `def` may be a *trait* method, which resolves to the impl's body
-    /// through a query only rustc can answer (v1 `rvalue.rs` asked `Instance::resolve` at the
-    /// cast). `None` when the type does not resolve to one monomorphic item.
+    /// only through rustc's `Instance::resolve`. `None` when the type does not resolve to one
+    /// monomorphic item.
     FnDef {
         def: DefinitionId,
         sig: SigId,
@@ -1183,9 +1178,9 @@ pub enum PinnedBoundary {
     Host,
 }
 
-/// The JavaScript representation facts, exactly the answers v1's `value.rs`/`ptr.rs` computed
-/// from `tcx` (see each field). Every fact is asked of the type in the shape its JavaScript value
-/// has: a transparent wrapper answers the way the type it peels to does.
+/// JavaScript representation facts precomputed from `tcx` (see each field). Every fact describes
+/// the type's runtime JS representation: a transparent wrapper carries the facts of the type it
+/// peels to.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JsFacts {
     /// `Some` for an integer type (after peeling patterns and transparent wrappers).
@@ -1808,10 +1803,9 @@ impl TypeTable {
             .ok_or_else(|| VerifyError::missing_type(id, context))
     }
 
-    // Query helpers: the v1 `value.rs`/`ptr.rs` questions, answered from stored facts. Each
-    // returns a conservative default for an unknown id (the same default an unresolvable type got
-    // in v1: not indirect, no clone, no enum, no int), so lowering code stays total; `verify`
-    // rejects a body that names an unknown id before lowering ever sees it.
+    // Query helpers answered from stored facts. Each returns a conservative default for an
+    // unknown id (not indirect, no clone, no enum, no int) so lowering stays total; `verify`
+    // rejects unknown ids before lowering ever runs.
 
     /// Whether a reference to a place of this type is the place's own JS value. See
     /// [`JsFacts::is_indirect`].
@@ -2077,10 +2071,9 @@ impl TypeTable {
     /// Where to find field `field` of a place of type `id`, downcast to `variant` when given.
     ///
     /// The zero-sized and transparent cases answer [`FieldKey::Transparent`] whichever field is
-    /// named, exactly as v1's `field_key` did: a field projection of an all-ZST aggregate must
-    /// keep `undefined`, and a transparent wrapper is its field. An enum without a downcast reads
-    /// its first variant. A coroutine without a downcast reads an upvar by index; with one, a
-    /// saved local under its `$s{n}` key.
+    /// named: a field projection of an all-ZST aggregate must keep `undefined`, and a transparent
+    /// wrapper is its field. An enum without a downcast reads its first variant. A coroutine
+    /// without a downcast reads an upvar by index; with one, a saved local under its `$s{n}` key.
     pub fn field(&self, id: TypeId, variant: Option<u32>, field: u32) -> Option<FieldDescriptor> {
         let descriptor = self.get(id)?;
         let transparent = |ty: TypeId| {

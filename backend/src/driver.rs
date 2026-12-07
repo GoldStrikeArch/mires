@@ -202,7 +202,7 @@ fn collect_jir_outcome<'tcx>(
 }
 
 /// Builds a JIR-only function item: encodes MIR to JIR-S and populates `refs` from the JIR
-/// body's dependencies plus auxiliary refs so link-time reachability needs no v1 JS emission.
+/// body's dependencies plus auxiliary refs for link-time reachability.
 fn codegen_jir_fn<'tcx>(
     cx: &mut CguCx<'tcx>,
     instance: rustc_middle::ty::Instance<'tcx>,

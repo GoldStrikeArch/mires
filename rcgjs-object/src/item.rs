@@ -917,22 +917,16 @@ impl LinkItem {
         }
     }
 
-    /// Merges analysis metadata from a duplicate definition (W4).
+    /// Merges analysis metadata from a duplicate definition.
     ///
-    /// The two items are one item, or two items the text optimizer proved interchangeable. Either
-    /// way the *analyses* that produced their metadata ran in two compilation contexts and may
-    /// have found different facts, so the union is what is kept. What is **not** kept is v1's
-    /// degrade: v1 turned any disagreement between two bodies into
-    /// `Unavailable(DUPLICATE_CONFLICT)` and an optimizer miss against the item, which is where
-    /// every one of the FingerprintJS conflicts came from. v2 makes a deterministic choice
-    /// instead (`merge_choosing`), and records it — where it records anything — as a
-    /// `Decline::Merge(BodyChoice)` in the lane report rather than as a lost lane.
+    /// The two items are one item, or two items deduplicated as interchangeable. Their analyses
+    /// ran in separate compilation contexts and may have recorded different facts, so the union is
+    /// kept while a deterministic body choice is recorded as `Decline::Merge(BodyChoice)` when
+    /// bodies differ.
     ///
-    /// Origins are unioned in the only sense they can be: an origin table is **positional**, one
-    /// entry per statement of *its own* body, so two of them cannot be interleaved. The surviving
-    /// body keeps its own table, and the diagnostics that are not positional — zombies, misses,
-    /// selections, carrier bridges — are unioned by the merges above. That is what "origins take
-    /// no part in equality" means on this side of the rule.
+    /// Origins are positional (one entry per statement of their own body), so the surviving body
+    /// keeps its own origin table while non-positional diagnostics — zombies, misses, selections,
+    /// carrier bridges — are unioned.
     ///
     /// The caller decides which side's JIR body survives; see
     /// [`crate::jir::summary::merge_duplicates`]. This only fills a gap: an item encoded in one

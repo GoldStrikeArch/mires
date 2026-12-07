@@ -1,4 +1,4 @@
-//! Phase O (phase 5, D5): interprocedural summaries, cost-guided inlining, devirtualization,
+//! Phase O: interprocedural summaries, cost-guided inlining, devirtualization,
 //! projection cleanup, invoke pruning, and summary-driven pure-call DCE.
 
 use std::borrow::Cow;
@@ -529,13 +529,13 @@ fn func_affected_by_heap_diff(
     false
 }
 
-/// Phase O (phase 5, D5): the interprocedural group over the whole `funcs` map.
+/// Phase O: the interprocedural group over the whole `funcs` map.
 ///
 /// Summaries first ([`crate::analysis::effects`]), then the inliner and the devirtualizer, then
 /// `summary_check::enforce` demotes what the rewrites staled, then one dce run per func with the
-/// pure-call oracle the surviving summaries answer (D7c). Every rewrite is verified and witness-
-/// checked; a failure reverts that item's rewrite and the link goes on. `RCGJS_JIR_PASSES`
-/// selects the group's members exactly as it does the per-item passes.
+/// pure-call oracle the surviving summaries answer. Every rewrite is verified and witness-checked;
+/// a failure reverts that item's rewrite and the link goes on. `RCGJS_JIR_PASSES` selects the
+/// group's members exactly as it does the per-item passes.
 pub(super) fn o_group(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -1397,7 +1397,7 @@ fn run_post_inline_passes(
     (pruned_post_inline, round_devirt_applied, dirty)
 }
 
-/// D7(c): runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
+/// Runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
 /// non-unwinding, zombie-free callees with unused results are deletable).
 fn run_summary_pure_call_dce(
     table: &BTreeMap<JsName, LinkItem>,

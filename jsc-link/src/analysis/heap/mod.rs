@@ -1,4 +1,4 @@
-//! Whole-program heap & box-tracking analysis for Phase 3 (Tier A typed native heap).
+//! Whole-program heap & box-tracking analysis (Tier A typed native heap).
 //!
 //! Computes two conservative whole-program facts over items reachable from the link roots:
 //! 1. **Tier A typed-heap legality and raw-alloc reachability** (`typed_heap_enabled`,

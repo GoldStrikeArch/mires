@@ -996,7 +996,7 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
         "enum crossing unresolved Callee::Foreign must keep EnumRepr::Tag"
     );
 
-    // Negative check: if the closure body is NOT offered (v1 fallback), `rcgjs.host.try`
+    // Negative check: if the closure body is NOT offered (fallback), `rcgjs.host.try`
     // must conservatively exclude the closure's captured enums (`Entry` and `Option<u32>`).
     let offered_without_closure = vec![f_main, f_closure_drop, f_poll, f_panic];
     let fallback_plan = specialize_table(
@@ -1756,7 +1756,7 @@ fn unified_closure_markers_preserve_internal_enum_specialization_and_protect_uno
         table.insert(js_name, item);
     }
     // Offer everything except `drop_cl_disp` to verify both positive specialization and
-    // conservative protection when a drop-glue item falls back to v1.
+    // conservative protection when a drop-glue item is not offered to JIR lowering.
     let offered: Vec<JsName> = reachable
         .iter()
         .filter(|n| n.as_str() != "drop_cl_disp")

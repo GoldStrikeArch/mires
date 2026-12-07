@@ -284,11 +284,11 @@ After rustc's `StateTransform`, an `async fn` lowers as a stateful enum object (
 
 - `view-async` drives futures under a captured reactive owner (safe `Rc<Task>` unoptimized; `__rt.host_spawn` optimized), deferring first poll to a microtask and coalescing wakes.
 - Promise bridge: `__rt.microtask(f)` (`queueMicrotask`) and `__rt.settled(v, f)` (reads `v.then` once, invokes with `v` as receiver, delivers `f(x, true)` / `f(e, false)`, and queues non-thenables). `mires_js::await_promise` catches subscription throws into `Poll::Ready(Err(e))`.
-- Active-poll cleanup marks terminal state and removes the future from its slot before dropping so throwing polls or drops never leave a frame reachable (`scripts/active-poll-cleanup-test.sh`).
+- Active-poll cleanup marks terminal state and removes the future from its slot before dropping so throwing polls or drops never leave a frame reachable (`scripts/cleanup-smoke.sh`, `scripts/cleanup-transport-test.py`).
 
 ### Host Callbacks
 
-Non-generic function items passed as callbacks use signature metadata for arity without requiring cross-crate MIR (`scripts/function-item-callbacks-test.sh`).
+Non-generic function items passed as callbacks use signature metadata for arity without requiring cross-crate MIR.
 
 #### A thunk built inside a loop snapshots its environment
 
@@ -298,7 +298,7 @@ Because locals are declared once in a function's prelude, a closure thunk built 
 (($c) => ($a0) => per_row$closure_1($c, $a0))([picked, row])
 ```
 
-Outside a cycle, the arrow is emitted directly (`scripts/host-loop-callbacks-test.sh`).
+Outside a cycle, the arrow is emitted directly.
 
 ### Declared JavaScript Interfaces (`#[js_extern]`)
 

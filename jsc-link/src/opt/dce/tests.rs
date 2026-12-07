@@ -494,9 +494,9 @@ fn a_dead_parameter_and_a_trivial_neighbor_drop_together() {
     func.verify(&table()).unwrap();
 }
 
-/// `assert!(0 < size && size <= isize::MAX)` is two literal comparisons after
-/// monomorphization. v1 folded them before it took the item's references, so a lane that did
-/// not would reference a `panic` the optimized program no longer contains.
+/// `assert!(0 < size && size <= isize::MAX)` becomes two literal comparisons after
+/// monomorphization; folding them removes the unreachable panic arm and its dead `panic`
+/// reference.
 #[test]
 fn a_literal_comparison_folds_and_takes_the_panic_arm_with_it() {
     let mut b = builder();

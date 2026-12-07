@@ -14,7 +14,7 @@
 //! only removes `Assert` ops — it never renumbers; the trailing `dce` then sweeps the dead
 //! comparisons and length reads the removed asserts leave, with witnesses of its own.
 //!
-//! `RCGJS_JIR_PASSES` (link-time, D5) selects a subset of the passes by name for the metamorphic
+//! `RCGJS_JIR_PASSES` selects a subset of the passes by name for the metamorphic
 //! matrix: a comma-separated list out of
 //! `constprop,inline,devirt,pea,host-args,slice-iter,range,dce`; unset runs them all. `dce` maps to
 //! the deletions and the discriminant threading, `constprop` to the constant-value parameter merge;
@@ -548,7 +548,9 @@ pub fn optimize_for_probe(
     Ok(())
 }
 
-/// Verified counterpart of [`optimize_for_probe`] for [`VerifiedFunc<S>`].
+/// Verified counterpart of [`optimize_for_probe`] for [`VerifiedFunc<S>`] (`CostTrial`): runs
+/// GVN and range for exact allocation/size pricing without pure-op sinking, verifying the final IR
+/// once in release builds when any pass modified it.
 pub fn optimize_verified_for_probe<S>(
     func: VerifiedFunc<S>,
     table: &TypeTable,
@@ -1049,11 +1051,11 @@ fn verify_decline(pass: JirPass, err: rcgjs_object::jir::VerifyError) -> Decline
 
 /// `Func::verify` as a [`Decline`]: the item falls back rather than the build failing.
 ///
-/// Verified under the carriers the function's values already have: a committed representation
-/// plan (Phase 4) leaves non-baseline carriers behind, which its own commit verified under the
-/// exact committed policy — a pass must not decline the item for carrying them. A pass cannot
-/// invent a carrier (it only moves and copies `ValueDef`s), so deriving the policy from the
-/// values keeps the canary while accepting the plan's work.
+/// Verified under the carriers the function's values already have: a committed representation plan
+/// leaves non-baseline carriers behind, which its own commit verified under the exact committed
+/// policy — a pass must not decline the item for carrying them. A pass cannot invent a carrier (it
+/// only moves and copies `ValueDef`s), so deriving the policy from the values keeps the canary
+/// while accepting the plan's work.
 fn verified_with_interns(
     func: &Func,
     interns: &crate::jir::interns::Interns,

@@ -549,9 +549,9 @@ pub struct ValueDef {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CellDef {
     pub ty: TypeId,
-    /// Whether the cell is a `[v]` box in the baseline lowering (v1 `uses.rs` `boxed`): an
-    /// address-taken direct value whose references need a slot to point at. An unboxed cell is a
-    /// plain `let` the lowerer reads and writes by name.
+    /// Whether the cell is a `[v]` box in the baseline lowering: an address-taken direct value
+    /// whose references need a slot to point at. An unboxed cell is a plain `let` the lowerer
+    /// reads and writes by name.
     pub boxed: bool,
     /// The origin of the MIR local the cell stands for.
     pub origin: OriginId,
@@ -634,7 +634,7 @@ const _: () = {
 pub struct CarrierPolicy(u16);
 
 impl CarrierPolicy {
-    /// The baseline alone: the v1 ABI shape of every value's Rust type.
+    /// The baseline alone: the default ABI shape of every value's Rust type.
     pub const BASELINE: CarrierPolicy = CarrierPolicy(Carrier::Baseline.bit());
 
     /// Whether a value may carry `carrier`.

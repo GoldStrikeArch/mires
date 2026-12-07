@@ -1,5 +1,5 @@
-//! Devirtualization (phase 5, D6 + closed-world CHA): a dispatch whose target is **unique and
-//! constant** becomes a direct call; everything else is left exactly as it was.
+//! Devirtualization (local constant-target resolution + closed-world CHA): a dispatch whose target
+//! is **unique and constant** becomes a direct call; everything else is left exactly as it was.
 //!
 //! Three shapes:
 //!

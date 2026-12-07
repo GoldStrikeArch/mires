@@ -1,5 +1,4 @@
-//! One item as a top level declaration: a function (`base.rs::codegen_fn` and `codegen_body`),
-//! a `static` (`base.rs::codegen_static`), or a vtable (`vtable.rs`).
+//! One item as a top-level declaration: a function, a `static`, or a vtable.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -414,7 +413,7 @@ fn build_js_cx<'a>(
     )
 }
 
-/// Binds physical slice/slot locals and expands flat direct-call ABI parameters (`base.rs::params`),
+/// Binds physical slice/slot locals and expands flat direct-call ABI parameters,
 /// then verifies every `ByteStrParam` parameter survived `byte_view_analysis`.
 fn setup_flat_abi_params(
     cx: &mut JsCx<'_>,
@@ -598,7 +597,7 @@ fn setup_flat_abi_params(
 }
 
 /// Emits the structured region tree, prepends lazy `i64` entry unpacks, and builds the prelude
-/// declaration list (`base.rs::codegen_body`).
+/// declaration list.
 fn lower_body_regions(
     cx: &mut JsCx<'_>,
     plan: &Plan,
@@ -1536,8 +1535,7 @@ fn is_standard_partial_ord_lt(
         || (stem.starts_with("core$cmp$impls$") && stem.ends_with("$lt"))
 }
 
-/// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct
-/// (`base.rs::codegen_static`).
+/// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct.
 pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, Decline> {
     let Some(static_body) = input.body.as_static() else {
         return Err(decline(OpClass::Static, "not a static"));
@@ -1892,7 +1890,7 @@ fn retain_used_declarations(declarations: &mut Vec<(String, Option<Expr>)>, body
     });
 }
 
-/// Every identifier a finished body mentions (`base.rs::mentioned_names`).
+/// Every identifier a finished body mentions.
 fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
     let mut names = HashSet::new();
     for stmt in body {

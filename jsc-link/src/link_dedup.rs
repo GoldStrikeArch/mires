@@ -172,10 +172,9 @@ fn commit(
                 .expect("a merge group's surviving item is in the table");
             // These two are **not** one item: their type arguments differ, so their JIR bodies
             // differ for good reason, and the proof that merging them is sound is the printed text
-            // this pass has already compared. All that is left is to choose one body for the
-            // survivor. v1 instead ran the same conservative merge a same-name duplicate gets and
-            // declined the winner's late-IR availability outright, which is where every one of the
-            // 74 FingerprintJS `DUPLICATE_CONFLICT`s came from (`JIR.md`).
+            // this pass has already compared. Choose one deterministic alias body for the survivor
+            // instead of running the same-name duplicate merge, which would treat distinct generic
+            // instantiations as a conflict and drop late-IR availability.
             choose_alias_body(winner, &duplicate, conflicts);
             // The analyses that produced their metadata ran in two compilation contexts and may
             // have found different facts; the union is what is kept.

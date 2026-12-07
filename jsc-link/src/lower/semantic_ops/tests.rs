@@ -1,4 +1,4 @@
-//! Unit tests: every supported operation lowered at every legal carrier against the pinned v1
+//! Unit tests: every supported operation lowered at every legal carrier against its expected
 //! spelling, the registry table, and the string and vec `Convert` adapters over a
 //! hand-built canonical `String`/`Vec` type tree.
 
@@ -742,7 +742,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
     let wrap_fields = vec![field(&mut interns, "label", STRING)];
     type_table.insert(strukt(&mut interns, WRAPPER, "Wrap", wrap_fields, 12));
     type_table.insert(reference(WRAPPER_REF, WRAPPER, false));
-    // `Result<(), fmt::Error>` specialized to Phase 4 `EnumRepr::IntTag { fieldless: true }`.
+    // `Result<(), fmt::Error>` specialized to `EnumRepr::IntTag { fieldless: true }`.
     let mut int_tag_res = type_table.get(FMT_RESULT).unwrap().clone();
     int_tag_res.id = FMT_RESULT_INT;
     int_tag_res.js.peeled = FMT_RESULT_INT;

@@ -1,4 +1,4 @@
-//! The JIR-R function as a control flow graph the structurizer can read (v1 `cfg_adapter.rs`).
+//! The JIR-R function as a control flow graph the structurizer can read.
 //!
 //! Every block of the function contributes one structurizer block whose payload lists its ops
 //! and whose terminator is the JIR-R one: a `Goto`, a `Cond` for a switch on `bool` (MIR lists
@@ -34,8 +34,8 @@ use crate::jir::types::{TypeKind, TypeTable};
 
 use super::plan::{encode, BlockPayload, Plan, RScrut, Structured};
 
-/// Structures `func` under `plan`. `opts` is v1's `js-structure=trampoline` (`force_dispatch`)
-/// when set, the default options otherwise.
+/// Structures `func` under `plan`. `force_dispatch` forces the `js-structure=trampoline` flat
+/// dispatch form; otherwise the structurizer uses its default options.
 pub fn structure(
     func: &Func,
     plan: &Plan,

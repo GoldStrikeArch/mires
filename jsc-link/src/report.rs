@@ -373,7 +373,7 @@ fn actually_applied_passes(
             OptimizerPass::Sroa => applied("sroa"),
             OptimizerPass::AstDce => applied("ast-dce"),
             OptimizerPass::FuturePoller => applied("future-poller"),
-            // The v1 text lowerer is deleted; the pass name stays registered but never applies.
+            // Legacy pass name kept registered for report schema compatibility; never applies.
             OptimizerPass::NativeRepresentations => false,
             OptimizerPass::LinkDedup => applied("link-dedup") && dedup.records().next().is_some(),
         })

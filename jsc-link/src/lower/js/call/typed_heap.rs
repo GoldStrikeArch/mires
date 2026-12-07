@@ -1,5 +1,4 @@
-//! Phase 3 Tier A typed-heap `Global` allocation/deallocation hooks
-//! (`StandardOperation::is_typed_heap`).
+//! Tier A typed-heap `Global` allocation/deallocation hooks (`StandardOperation::is_typed_heap`).
 
 use jsc_runtime::rt_helper::ShimHelper;
 use mires_jir_ssa::repr::{Op, OpKind, ValueId};
